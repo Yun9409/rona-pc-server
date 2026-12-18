@@ -6,9 +6,10 @@ import { probeRuntime, type RuntimeInfo } from './cudaRuntime';
 import { detectCpu, detectGpu, recommendedLlmPreset8gb, recommendedSdPreset8gb, refreshVram } from './gpu';
 import { scanModels } from './modelScanner';
 import type { CpuInfo, GpuInfo, ModelCatalog, PresetStore, ServerConfig } from './types';
+import { ServerUpdater, type UpdaterOptions } from './updater';
 import { VramManager } from './vramManager';
 
-export const SERVER_VERSION = '1.0.3';
+export const SERVER_VERSION = '1.0.4';
 
 export interface AppContext {
   config: ServerConfig;
@@ -18,6 +19,8 @@ export interface AppContext {
   cpu: CpuInfo;
   runtime: RuntimeInfo;
   manager: VramManager;
+  updater: ServerUpdater;
+  requestShutdown?: () => Promise<void>;
   startedAt: number;
   publicDir: string;
   logger: (msg: string) => void;
@@ -36,7 +39,14 @@ export function resolvePublicDir(): string {
   return candidates.find((c) => existsSync(c)) || candidates[0];
 }
 
-export async function createContext(opts: { logger?: (msg: string) => void; configOverride?: Partial<ServerConfig> } = {}): Promise<AppContext> {
+export async function createContext(
+  opts: {
+    logger?: (msg: string) => void;
+    configOverride?: Partial<ServerConfig>;
+    updaterOptions?: Partial<UpdaterOptions>;
+    requestShutdown?: () => Promise<void>;
+  } = {}
+): Promise<AppContext> {
   const logger = opts.logger ?? ((m: string) => console.log(`[rona-pc-server] ${m}`));
   let config = loadConfig();
   if (opts.configOverride) config = sanitizeConfig({ ...config, ...opts.configOverride }, config);
@@ -53,6 +63,12 @@ export async function createContext(opts: { logger?: (msg: string) => void; conf
     cpu,
     runtime: probeRuntime(config.runtime_dir, gpu.backend, { llama: config.llama_binary_path, sd: config.sd_binary_path }),
     manager: undefined as unknown as VramManager,
+    updater: new ServerUpdater({
+      currentVersion: SERVER_VERSION,
+      logger,
+      ...(opts.updaterOptions || {}),
+    }),
+    requestShutdown: opts.requestShutdown,
     startedAt: Date.now(),
     publicDir: resolvePublicDir(),
     logger,

@@ -1,6 +1,6 @@
 import { normalizeFsPath } from './config';
 import { filterArgsByHelp, groupExtraArgs, pickFlag, type ArgGroup, type HelpProbe } from './flagGuard';
-import type { SdPreset } from './types';
+import type { SdLoraApplyMode, SdPreset } from './types';
 
 export interface SdArgsInput {
   host: string;
@@ -25,15 +25,86 @@ export interface SdArgsResult {
   droppedFlags: string[];
 }
 
+const VALID_PREDICTIONS = new Set([
+  'eps',
+  'v',
+  'edm_v',
+  'flow',
+  'flux_flow',
+  'sefi_flow',
+  'minit2i_flow',
+  'sensenova_u1_flow',
+  'flux3_flow',
+  'h3_av_flow',
+  'ming_image_flow',
+]);
+const VALID_VAE_FORMATS = new Set(['flux', 'sd3', 'flux2', 'wan']);
+const VALID_RNG_TYPES = new Set(['std_default', 'cuda', 'cpu']);
+const VALID_LORA_APPLY_MODES = new Set<SdLoraApplyMode>(['auto', 'immediately', 'at_runtime', 'merge', 'forward']);
+
+function normalizePrediction(raw?: string): string {
+  const clean = (raw || '').trim().toLowerCase();
+  if (!clean || clean === 'default') return '';
+  if (clean === 'sd3_flow' || clean === 'flux2_flow') return 'flow';
+  return VALID_PREDICTIONS.has(clean) ? clean : '';
+}
+
+function normalizeVaeFormat(raw?: string): string {
+  const clean = (raw || '').trim().toLowerCase();
+  if (!clean || clean === 'default' || clean === 'auto') return '';
+  return VALID_VAE_FORMATS.has(clean) ? clean : '';
+}
+
+function normalizeRng(raw?: string): string {
+  const clean = (raw || '').trim().toLowerCase();
+  if (!clean || clean === 'default') return '';
+  return VALID_RNG_TYPES.has(clean) ? clean : '';
+}
+
+export function normalizeLoraApplyMode(raw?: string): SdLoraApplyMode {
+  const clean = (raw || '').trim().toLowerCase() as SdLoraApplyMode | '' | 'default';
+  if (!clean || clean === 'default' || clean === 'auto') return 'auto';
+  return VALID_LORA_APPLY_MODES.has(clean) ? clean : 'auto';
+}
+
+function resolveFlashAttnValue(p: SdPreset): string {
+  const explicitMode = (p.flash_attn_mode || '').trim();
+  if (explicitMode) return explicitMode;
+  if (typeof p.flash_attn === 'string') {
+    const clean = p.flash_attn.trim();
+    const low = clean.toLowerCase();
+    if (!clean || low === 'false' || low === '0') return '';
+    if (low === 'true' || low === '1') return 'off,diffusion=on,vae=on';
+    return clean;
+  }
+  if (p.flash_attn === true) return 'off,diffusion=on,vae=on';
+  return '';
+}
+
+export function resolveEffectiveLoraApplyMode(args: string[], preset: SdPreset): string {
+  for (let i = args.length - 1; i >= 0; i -= 1) {
+    if (args[i] === '--lora-apply-mode' && i + 1 < args.length) return args[i + 1];
+  }
+  return normalizeLoraApplyMode(preset.lora_apply_mode);
+}
+
 export function buildSdArgs(input: SdArgsInput): SdArgsResult {
   const p = input.preset;
   const probe = input.probe;
   const g: ArgGroup[] = [];
   const unsupported: string[] = [];
+  const extraGroups = groupExtraArgs(p.extra_args);
+  const extraFlags = new Set(extraGroups.map((grp) => grp[0]).filter((f) => typeof f === 'string' && f.startsWith('-')));
+
   const add = (aliases: string[], ...values: Array<string | number>) => {
     const flag = pickFlag(probe, aliases);
     if (flag) g.push([flag, ...values.map(String)]);
     else unsupported.push(aliases[0]);
+  };
+  /** 기본 호환성/안전 플래그: 구형 sd-server가 미지원이면 경고 없이 생략합니다. */
+  const addOptional = (aliases: string[], ...values: Array<string | number>) => {
+    const flag = pickFlag(probe, aliases);
+    if (flag) g.push([flag, ...values.map(String)]);
   };
   const addPath = (aliases: string[], raw?: string) => {
     const clean = raw ? normalizeFsPath(raw) : '';
@@ -63,18 +134,64 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
     }
   }
 
-  if (p.flash_attn) add(['--diffusion-fa', '--fa']);
+  // 안드로이드 sd-server 실행 규격과 동기화: 모듈별 --flash-attn 우선, 구형 빌드는 --diffusion-fa/--fa 폴백
+  const hasExtraAttn =
+    extraFlags.has('--flash-attn') ||
+    extraFlags.has('--attn-type') ||
+    extraFlags.has('--diffusion-fa') ||
+    extraFlags.has('--fa');
+  const flashAttnVal = resolveFlashAttnValue(p);
+  if (!hasExtraAttn && flashAttnVal) {
+    const modernFlag = pickFlag(probe, ['--flash-attn']);
+    if (modernFlag) {
+      g.push([modernFlag, flashAttnVal]);
+    } else if (flashAttnVal.toLowerCase() !== 'off') {
+      add(['--diffusion-fa', '--fa']);
+    }
+  }
+
   if (p.offload_to_cpu) add(['--offload-to-cpu']);
   if (p.clip_on_cpu) add(['--clip-on-cpu']);
   if (p.vae_on_cpu) add(['--vae-on-cpu']);
   if (p.vae_tiling) {
     add(['--vae-tiling']);
     if (p.vae_tile_size > 0) add(['--vae-tile-size'], `${p.vae_tile_size}x${p.vae_tile_size}`);
+    if (!extraFlags.has('--vae-tile-overlap')) {
+      const overlap = typeof p.vae_tile_overlap === 'number' && Number.isFinite(p.vae_tile_overlap) ? p.vae_tile_overlap : 0.125;
+      addOptional(['--vae-tile-overlap'], overlap);
+    }
   }
   if (p.weight_type) add(['--type'], p.weight_type);
+
+  const normPrediction = normalizePrediction(p.prediction);
+  if (normPrediction && !extraFlags.has('--prediction')) add(['--prediction'], normPrediction);
+  const normVaeFormat = normalizeVaeFormat(p.vae_format);
+  if (normVaeFormat && !extraFlags.has('--vae-format')) add(['--vae-format'], normVaeFormat);
+  const normRng = normalizeRng(p.rng);
+  if (normRng && !extraFlags.has('--rng')) add(['--rng'], normRng);
+  const tensorRules = (p.tensor_type_rules || '').trim();
+  if (tensorRules && !extraFlags.has('--tensor-type-rules')) add(['--tensor-type-rules'], tensorRules);
+
+  if (!extraFlags.has('--conditioning-cache-size')) {
+    const cacheSize =
+      typeof p.conditioning_cache_size === 'number' && Number.isFinite(p.conditioning_cache_size)
+        ? Math.max(0, Math.round(p.conditioning_cache_size))
+        : 8;
+    addOptional(['--conditioning-cache-size'], cacheSize);
+  }
+  if (!extraFlags.has('--batched-cfg')) {
+    const batchedCfg = p.batched_cfg === 'on' ? 'on' : 'off';
+    addOptional(['--batched-cfg'], batchedCfg);
+  }
+  if (!extraFlags.has('--lora-apply-mode')) {
+    const loraMode = normalizeLoraApplyMode(p.lora_apply_mode);
+    if (loraMode === 'auto') addOptional(['--lora-apply-mode'], loraMode);
+    else add(['--lora-apply-mode'], loraMode);
+  }
+
   if (p.threads > 0) add(['--threads', '-t'], p.threads);
 
-  for (const group of groupExtraArgs(p.extra_args)) g.push(group);
+  for (const group of extraGroups) g.push(group);
 
   const filtered = filterArgsByHelp(g, probe);
   const args = filtered.args;

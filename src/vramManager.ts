@@ -9,7 +9,7 @@ import { buildRuntimeEnv, type RuntimeInfo } from './cudaRuntime';
 import { probeSupportedFlags, type HelpProbe } from './flagGuard';
 import { buildLlamaArgs } from './llmArgs';
 import { resolveModelRef } from './modelScanner';
-import { buildSdArgs } from './sdArgs';
+import { buildSdArgs, resolveEffectiveLoraApplyMode } from './sdArgs';
 import { resolveAutoSdTokenizer } from './sdTokenizer';
 import {
   SD_STAGE_LABELS,
@@ -59,6 +59,7 @@ interface ManagedProc {
   pid: number;
   port: number;
   key: string;
+  args: string[];
   modelId: string;
   modelName: string;
   startedAt: number;
@@ -295,6 +296,7 @@ export class VramManager extends EventEmitter {
       pid: child.pid || 0,
       port: opts.port,
       key: opts.key,
+      args: [...opts.args],
       modelId: opts.modelId,
       modelName: opts.modelName,
       startedAt: Date.now(),
@@ -880,32 +882,62 @@ export class VramManager extends EventEmitter {
       return { items: mount.items, warnings };
     }
     const verified: PreparedLoraItem[] = [];
+    const formatServerLorasSummary = () => {
+      if (!serverLoras || serverLoras.length === 0) return '목록 비어 있음(0개)';
+      const preview = serverLoras
+        .slice(0, 15)
+        .map((s) => s.path || s.display_path || s.name || '(알 수 없음)')
+        .join(', ');
+      return `${serverLoras.length}개 [${preview}${serverLoras.length > 15 ? ', ...' : ''}]`;
+    };
+    const normStr = (v?: string) => (typeof v === 'string' ? normalizeSlashPath(v).toLowerCase() : '');
+
     for (const item of mount.items) {
       const targetNorm = normalizeSlashPath(item.sdPath).toLowerCase();
       const absNorm = normalizeSlashPath(item.entry.absolutePath).toLowerCase();
       const relNorm = normalizeSlashPath(item.relativePath).toLowerCase();
-      let matched =
-        serverLoras.find((s) => typeof s.path === 'string' && s.path === item.sdPath) ||
-        serverLoras.find((s) => typeof s.path === 'string' && normalizeSlashPath(s.path).toLowerCase() === targetNorm) ||
-        serverLoras.find((s) => typeof s.display_path === 'string' && normalizeSlashPath(s.display_path).toLowerCase() === absNorm);
-      if (!matched && mount.modelDirs.length > 0) {
-        const bySuffix = serverLoras.filter(
-          (s) =>
-            typeof s.path === 'string' &&
-            (normalizeSlashPath(s.path).toLowerCase() === relNorm || normalizeSlashPath(s.path).toLowerCase().endsWith(`/${relNorm}`))
-        );
-        if (bySuffix.length === 1) matched = bySuffix[0];
-        else {
-          const byDisp = serverLoras.filter(
-            (s) => typeof s.display_path === 'string' && normalizeSlashPath(s.display_path).toLowerCase() === relNorm
-          );
+      let matched: { name?: string; path?: string; display_path?: string } | undefined;
+
+      if (mount.stagedDir) {
+        // stagedDir 모드: 스테이징된 파일명(path/display_path) 매칭 우선
+        matched =
+          serverLoras.find((s) => typeof s.path === 'string' && s.path === item.sdPath) ||
+          serverLoras.find((s) => normStr(s.path) === targetNorm) ||
+          serverLoras.find((s) => normStr(s.display_path) === targetNorm) ||
+          serverLoras.find((s) => normStr(s.display_path) === absNorm);
+      } else if (mount.modelDirs.length > 0) {
+        // 다중 루트 환경: computeSdServerRootId() 해시 추측보다 display_path / 실제 상대 경로 매칭을 우선 점검
+        matched = serverLoras.find((s) => normStr(s.display_path) === absNorm);
+        if (!matched) {
+          const byDisp = serverLoras.filter((s) => normStr(s.display_path) === relNorm);
           if (byDisp.length === 1) matched = byDisp[0];
         }
+        if (!matched) {
+          const bySuffix = serverLoras.filter((s) => {
+            const p = normStr(s.path);
+            return p === relNorm || p.endsWith(`/${relNorm}`);
+          });
+          if (bySuffix.length === 1) matched = bySuffix[0];
+        }
+        if (!matched) {
+          // 동일 상대 경로가 여러 루트에 공존할 때만 해시 경로(item.sdPath)로 식별
+          matched =
+            serverLoras.find((s) => typeof s.path === 'string' && s.path === item.sdPath) ||
+            serverLoras.find((s) => normStr(s.path) === targetNorm);
+        }
+      } else {
+        // 단일 루트(--lora-model-dir): path 및 display_path 기준 매칭
+        matched =
+          serverLoras.find((s) => typeof s.path === 'string' && s.path === item.sdPath) ||
+          serverLoras.find((s) => normStr(s.path) === targetNorm) ||
+          serverLoras.find((s) => normStr(s.display_path) === absNorm) ||
+          serverLoras.find((s) => normStr(s.display_path) === relNorm);
       }
+
       if (matched && typeof matched.path === 'string' && matched.path) {
         verified.push({ ...item, sdPath: matched.path });
       } else {
-        const msg = `sd-server가 LoRA를 인식하지 못해 제외했습니다: ${item.entry.relativePath} (요청 경로: ${item.sdPath})`;
+        const msg = `sd-server가 LoRA를 인식하지 못해 제외했습니다: ${item.entry.relativePath} (원본: ${item.entry.absolutePath}, 요청: ${item.sdPath}, 서버 응답: ${formatServerLorasSummary()})`;
         this.log(`경고: ${msg}`);
         warnings.push(msg);
       }
@@ -1045,7 +1077,22 @@ export class VramManager extends EventEmitter {
       // 3) 생성
       this.setStage(rec, 'generating', 25);
       this.setState('SD_GENERATING');
-      const onLine = (line: string) => this.parseSdProgress(rec, line);
+      let lastLoggedStep = -1;
+      const onLine = (line: string) => {
+        this.parseSdProgress(rec, line);
+        const stepMatch = line.match(/(\d+)\s*\/\s*(\d+)\s*-\s*[\d.]+\s*(?:s\/it|it\/s)/);
+        if (stepMatch) {
+          const stepNum = Number(stepMatch[1]);
+          if (stepNum !== lastLoggedStep) {
+            lastLoggedStep = stepNum;
+            this.log(`sd-server: ${line}`);
+          }
+          return;
+        }
+        if (/lora|sampl|step|generat|decode|condition|completed|taking|elapsed|\[W\]|\[E\]|\b(?:ms|s\/it|it\/s)\b/i.test(line)) {
+          this.log(`sd-server: ${line}`);
+        }
+      };
       sdProc.lineListeners.add(onLine);
       let body: Record<string, unknown>;
       try {
@@ -1090,13 +1137,31 @@ export class VramManager extends EventEmitter {
         if (rec.req.sampler) body.sampler_name = rec.req.sampler;
         if (rec.req.scheduler) body.scheduler = rec.req.scheduler;
         if (typeof rec.req.clip_skip === 'number' && rec.req.clip_skip > 0) body.clip_skip = rec.req.clip_skip;
+        if (typeof rec.req.flow_shift === 'number' && Number.isFinite(rec.req.flow_shift)) body.flow_shift = rec.req.flow_shift;
+        if (typeof rec.req.guidance === 'number' && Number.isFinite(rec.req.guidance)) body.guidance = rec.req.guidance;
+        if (typeof rec.req.distilled_guidance === 'number' && Number.isFinite(rec.req.distilled_guidance)) {
+          body.distilled_guidance = rec.req.distilled_guidance;
+        }
         let endpoint = '/sdapi/v1/txt2img';
         if (rec.req.init_image) {
           endpoint = '/sdapi/v1/img2img';
           body.init_images = [String(rec.req.init_image).replace(/^data:image\/[a-z]+;base64,/i, '')];
           body.denoising_strength = typeof rec.req.denoising_strength === 'number' ? rec.req.denoising_strength : 0.65;
         }
-        const logStartIdx = sdProc.logs.length;
+        const effLoraMode = resolveEffectiveLoraApplyMode(sdProc.args, preset);
+        const guidanceDesc =
+          body.guidance !== undefined
+            ? String(body.guidance)
+            : body.distilled_guidance !== undefined
+              ? String(body.distilled_guidance)
+              : 'default';
+        const distilledExtra =
+          body.guidance !== undefined && body.distilled_guidance !== undefined
+            ? `, distilled_guidance=${body.distilled_guidance}`
+            : '';
+        this.log(
+          `SD 생성 파라미터: steps=${body.steps}, cfg_scale=${body.cfg_scale}, sampler=${body.sampler_name ?? 'default'}, scheduler=${body.scheduler ?? 'default'}, clip_skip=${body.clip_skip ?? 'default'}, flow_shift=${body.flow_shift ?? 'auto'}, guidance=${guidanceDesc}${distilledExtra}, lora_apply_mode=${effLoraMode}`
+        );
         const res = await httpRequest({ port: sdProc.port, method: 'POST', path: endpoint, body, signal });
         if (res.status < 200 || res.status >= 300) {
           const errDetail = sdProc.logs
@@ -1105,10 +1170,6 @@ export class VramManager extends EventEmitter {
             .pop();
           const detailSuffix = errDetail ? ` (${errDetail.replace(/^\[E\]\s*/i, '').replace(/\s*---\s*[\w./\\-]+:\d+$/, '').trim()})` : '';
           throw new Error(`이미지 생성 서버 오류(${res.status}): ${res.text.slice(0, 300)}${detailSuffix}`);
-        }
-        if (activeLoras.length > 0) {
-          const loraLogs = sdProc.logs.slice(logStartIdx).filter((l) => /lora/i.test(l));
-          for (const line of loraLogs.slice(0, 10)) this.log(`sd-server: ${line}`);
         }
         const parsed = JSON.parse(res.text) as { images?: string[] };
         const b64 = parsed.images?.[0];

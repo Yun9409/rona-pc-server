@@ -834,4 +834,256 @@ describe('VRAM 상호배타 수명주기', () => {
     assert.equal(body2.lora[1].multiplier, -0.4);
     ctx.applyConfig({ lora_dirs: [] });
   });
+
+  it('sdArgs 안드로이드 플래그 동기화(--lora-apply-mode, --flash-attn, --vae-tile-overlap 등) 및 레거시 폴백', () => {
+    const modernProbe = {
+      flags: new Set([
+        '--listen-ip',
+        '--listen-port',
+        '--model',
+        '--flash-attn',
+        '--vae-tiling',
+        '--vae-tile-size',
+        '--vae-tile-overlap',
+        '--lora-apply-mode',
+        '--prediction',
+        '--vae-format',
+        '--rng',
+        '--tensor-type-rules',
+        '--conditioning-cache-size',
+        '--batched-cfg',
+      ]),
+      text: '',
+      ok: true,
+    };
+    const modern = lib.buildSdArgs({
+      host: '127.0.0.1',
+      port: 1234,
+      checkpointPath: 'x.safetensors',
+      preset: {
+        ...lib.defaultSdPreset(),
+        flash_attn: true,
+        vae_tiling: true,
+        vae_tile_size: 512,
+        prediction: 'sd3_flow',
+        vae_format: 'flux',
+        rng: 'cuda',
+        tensor_type_rules: '^model\\.=q4_K',
+      },
+      probe: modernProbe,
+    });
+    assert.equal(modern.args[modern.args.indexOf('--lora-apply-mode') + 1], 'auto');
+    assert.equal(modern.args[modern.args.indexOf('--flash-attn') + 1], 'off,diffusion=on,vae=on');
+    assert.equal(modern.args[modern.args.indexOf('--vae-tile-overlap') + 1], '0.125');
+    assert.equal(modern.args[modern.args.indexOf('--conditioning-cache-size') + 1], '8');
+    assert.equal(modern.args[modern.args.indexOf('--batched-cfg') + 1], 'off');
+    assert.equal(modern.args[modern.args.indexOf('--prediction') + 1], 'flow');
+    assert.equal(modern.args[modern.args.indexOf('--vae-format') + 1], 'flux');
+    assert.equal(modern.args[modern.args.indexOf('--rng') + 1], 'cuda');
+    assert.equal(modern.args[modern.args.indexOf('--tensor-type-rules') + 1], '^model\\.=q4_K');
+    assert.deepEqual(modern.warnings, []);
+
+    const legacy = lib.buildSdArgs({
+      host: '127.0.0.1',
+      port: 1234,
+      checkpointPath: 'x.safetensors',
+      preset: { ...lib.defaultSdPreset(), flash_attn: true },
+      probe: { flags: new Set(['--listen-ip', '--listen-port', '--model', '--diffusion-fa']), text: '', ok: true },
+    });
+    assert.ok(legacy.args.includes('--diffusion-fa'));
+    assert.ok(!legacy.args.includes('--flash-attn'));
+    assert.deepEqual(legacy.warnings, []);
+  });
+
+  it('txt2img에 flow_shift·guidance·distilled_guidance 전달 및 10줄 초과 LoRA·샘플링 진행·파라미터 로그 출력', async () => {
+    const ckpt = ctx.catalog.models.find((m) => m.filename === 'sdxl-base.safetensors');
+    const loraRoot = ctx.catalog.models.find((m) => m.filename === 'style-a.safetensors');
+    process.env.MOCK_SD_VERBOSE_LORA = '1';
+    const beforeLogCount = serverLogs.length;
+    try {
+      const gen = await req(port, 'POST', '/api/sd/generate', {
+        headers: auth,
+        body: {
+          prompt: '1girl, crisp detail',
+          steps: 3,
+          cfg_scale: 4.5,
+          sampler: 'euler',
+          scheduler: 'sgm_uniform',
+          clip_skip: 2,
+          flow_shift: 3.0,
+          guidance: 3.5,
+          distilled_guidance: 3.5,
+          model: ckpt.id,
+          loras: [{ id: loraRoot.id, weight: 0.9, enabled: true }],
+        },
+      });
+      assert.equal(gen.status, 202);
+      const job = await waitFor(async () => {
+        const j = (await req(port, 'GET', `/api/sd/jobs/${gen.json.id}`, { headers: auth })).json;
+        return j.status === 'done' || j.status === 'error' ? j : null;
+      }, 10000, 30);
+      assert.equal(job.status, 'done', job.error || '');
+      const body = JSON.parse(readFileSync(path.join(logDir, 'sd-last-body.json'), 'utf8'));
+      assert.equal(body.flow_shift, 3.0);
+      assert.equal(body.guidance, 3.5);
+      assert.equal(body.distilled_guidance, 3.5);
+
+      const newLogs = serverLogs.slice(beforeLogCount);
+      assert.ok(
+        newLogs.some(
+          (l) =>
+            l.includes('SD 생성 파라미터:') &&
+            l.includes('steps=3') &&
+            l.includes('cfg_scale=4.5') &&
+            l.includes('sampler=euler') &&
+            l.includes('scheduler=sgm_uniform') &&
+            l.includes('flow_shift=3') &&
+            l.includes('guidance=3.5') &&
+            l.includes('lora_apply_mode=auto')
+        ),
+        '생성 파라미터 요약 한 줄 로그 확인'
+      );
+      const loraLines = newLogs.filter((l) => l.includes('lora tensor group'));
+      assert.equal(loraLines.length, 12, '10줄 제한 없이 모든 LoRA 로그가 출력되어야 함');
+      assert.ok(newLogs.some((l) => l.includes('sampling completed')), '샘플링 완료 시간 로그 통과 확인');
+    } finally {
+      delete process.env.MOCK_SD_VERBOSE_LORA;
+    }
+  });
+});
+
+describe('인앱 자동 업데이트', () => {
+  it('버전 비교와 SHA256 체크섬 파싱', () => {
+    assert.ok(lib.compareVersions('1.0.4', '1.0.3') > 0);
+    assert.ok(lib.compareVersions('v2.0.0', 'v1.9.9') > 0);
+    assert.equal(lib.compareVersions('v1.0.3', '1.0.3'), 0);
+    assert.ok(lib.compareVersions('1.0.3', '1.0.4') < 0);
+    const sampleHash = 'a'.repeat(64);
+    assert.equal(
+      lib.parseSha256Text(`${sampleHash}  RONA-PC-Server-Setup-1.0.4.exe\n`, 'RONA-PC-Server-Setup-1.0.4.exe'),
+      sampleHash
+    );
+  });
+
+  it('최신 릴리스 확인, 다운로드, SHA256 검증 통과/실패 및 설치 실행 트리거', async () => {
+    const { createHash } = await import('node:crypto');
+    const payloadBuf = Buffer.from('mock-setup-exe-binary-payload-v1.0.9');
+    const validHash = createHash('sha256').update(payloadBuf).digest('hex');
+    const badHash = '0'.repeat(64);
+    let mode = 'valid';
+    let mockPort = 0;
+
+    const mockGh = http.createServer((rq, rs) => {
+      if (rq.url === '/repos/Yun9409/rona-pc-server/releases/latest') {
+        if (mode === 'ratelimit') {
+          rs.writeHead(403, { 'Content-Type': 'application/json', 'X-RateLimit-Remaining': '0' });
+          rs.end(JSON.stringify({ message: 'API rate limit exceeded' }));
+          return;
+        }
+        const sha = mode === 'badhash' ? badHash : validHash;
+        rs.writeHead(200, { 'Content-Type': 'application/json' });
+        rs.end(
+          JSON.stringify({
+            tag_name: 'v1.0.9',
+            html_url: 'https://github.com/Yun9409/rona-pc-server/releases/tag/v1.0.9',
+            published_at: '2026-12-18T00:00:00Z',
+            body: '- LoRA 호환성 개선\n- Windows Setup.exe 추가',
+            assets: [
+              {
+                name: 'RONA-PC-Server-Setup-1.0.9.exe',
+                size: payloadBuf.length,
+                browser_download_url: `http://127.0.0.1:${mockPort}/download/RONA-PC-Server-Setup-1.0.9.exe`,
+              },
+              {
+                name: 'RONA-PC-Server-Setup-1.0.9.exe.sha256',
+                size: 100,
+                browser_download_url: `http://127.0.0.1:${mockPort}/download/RONA-PC-Server-Setup-1.0.9.exe.sha256`,
+              },
+            ],
+          })
+        );
+        return;
+      }
+      if (rq.url === '/download/RONA-PC-Server-Setup-1.0.9.exe.sha256') {
+        const sha = mode === 'badhash' ? badHash : validHash;
+        rs.writeHead(200, { 'Content-Type': 'text/plain' });
+        rs.end(`${sha}  RONA-PC-Server-Setup-1.0.9.exe\n`);
+        return;
+      }
+      if (rq.url === '/download/RONA-PC-Server-Setup-1.0.9.exe') {
+        rs.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': payloadBuf.length });
+        rs.end(payloadBuf);
+        return;
+      }
+      rs.writeHead(404);
+      rs.end();
+    });
+    await new Promise((r) => mockGh.listen(0, '127.0.0.1', r));
+    mockPort = mockGh.address().port;
+
+    try {
+      const launched = [];
+      let unloaded = false;
+      let shutDown = false;
+      const tempUpdateDir = path.join(home, 'update-tmp');
+      const updater = new lib.ServerUpdater({
+        currentVersion: '1.0.3',
+        apiBaseUrl: `http://127.0.0.1:${mockPort}`,
+        allowLoopback: true,
+        tempDir: tempUpdateDir,
+        appDir: home,
+        platform: 'win32',
+        launchInstaller: (file, args) => launched.push({ file, args }),
+      });
+
+      // 1) GitHub API 호출 제한 시 서버 장애 없이 오류 메시지 반환
+      mode = 'ratelimit';
+      const rl = await updater.check();
+      assert.equal(rl.status, 'error');
+      assert.ok(rl.error.includes('제한'));
+
+      // 2) 체크섬 불일치 시 즉시 중단 및 임시 파일 정리
+      mode = 'badhash';
+      const badCheck = await updater.check();
+      assert.equal(badCheck.status, 'available');
+      updater.startDownload();
+      const badEnd = await waitFor(() => {
+        const s = updater.getStatus();
+        return s.status === 'error' || s.status === 'ready' ? s : null;
+      }, 5000, 30);
+      assert.equal(badEnd.status, 'error');
+      assert.ok(badEnd.error.includes('SHA256'));
+      assert.equal(existsSync(path.join(tempUpdateDir, 'RONA-PC-Server-Setup-1.0.9.exe')), false);
+
+      // 3) 정상 다운로드 + SHA256 검증 통과 + 설치 적용 트리거
+      mode = 'valid';
+      const okCheck = await updater.check();
+      assert.equal(okCheck.status, 'available');
+      assert.equal(okCheck.latestVersion, '1.0.9');
+      assert.equal(okCheck.expectedSha256, validHash);
+      updater.startDownload();
+      const ready = await waitFor(() => {
+        const s = updater.getStatus();
+        return s.status === 'ready' || s.status === 'error' ? s : null;
+      }, 5000, 30);
+      assert.equal(ready.status, 'ready', ready.error || '');
+      assert.equal(ready.downloadedReady, true);
+      assert.equal(ready.actualSha256, validHash);
+
+      await updater.apply({
+        unloadAll: async () => {
+          unloaded = true;
+        },
+        shutdownServer: async () => {
+          shutDown = true;
+        },
+      });
+      await waitFor(() => launched.length === 1 && unloaded && shutDown, 5000, 30);
+      assert.ok(launched[0].args.includes('/VERYSILENT'));
+      assert.ok(launched[0].args.includes(`/DIR=${home}`));
+      assert.ok(launched[0].args.includes('/LAUNCHSERVER'));
+    } finally {
+      await new Promise((r) => mockGh.close(r));
+    }
+  });
 });

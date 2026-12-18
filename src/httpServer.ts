@@ -132,6 +132,9 @@ function normalizeSdBody(body: Record<string, unknown>): SdGenerateRequest {
     sampler: pickString(body, 'sampler', 'sampler_name'),
     scheduler: pickString(body, 'scheduler'),
     clip_skip: pickNumber(body, 'clip_skip', 'clipSkip'),
+    flow_shift: pickNumber(body, 'flow_shift', 'flowShift'),
+    guidance: pickNumber(body, 'guidance'),
+    distilled_guidance: pickNumber(body, 'distilled_guidance', 'distilledGuidance', 'imgDistilledCfg'),
     model: pickString(body, 'model', 'model_id', 'modelId'),
     vae: pickString(body, 'vae', 'vae_id', 'vaeId'),
     clip_l: pickString(body, 'clip_l', 'clipL', 'clip_l_id'),
@@ -536,6 +539,47 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
       .then(() => ctx.refreshRuntime())
       .catch((e) => ctx.logger(`런타임 준비 실패: ${e instanceof Error ? e.message : String(e)}`));
     sendJson(res, 202, { ok: true, install: { ...installState, running: true } });
+    return;
+  }
+
+  if (method === 'GET' && p === '/api/update/status') {
+    sendJson(res, 200, { ok: true, update: ctx.updater.getStatus() });
+    return;
+  }
+  if (method === 'POST' && p === '/api/update/check') {
+    const update = await ctx.updater.check();
+    sendJson(res, 200, { ok: update.status !== 'error', update });
+    return;
+  }
+  if (method === 'POST' && p === '/api/update/download') {
+    const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
+    const autoApply = body.autoApply === true;
+    const update = ctx.updater.startDownload({
+      autoApply,
+      onReady: autoApply
+        ? () => {
+            void ctx.updater
+              .apply({
+                unloadAll: () => ctx.manager.unloadAll(),
+                shutdownServer: ctx.requestShutdown,
+              })
+              .catch((e) => ctx.logger(`자동 업데이트 적용 실패: ${e instanceof Error ? e.message : String(e)}`));
+          }
+        : undefined,
+    });
+    sendJson(res, 202, { ok: true, update });
+    return;
+  }
+  if (method === 'POST' && p === '/api/update/apply') {
+    try {
+      const update = await ctx.updater.apply({
+        unloadAll: () => ctx.manager.unloadAll(),
+        shutdownServer: ctx.requestShutdown,
+      });
+      sendJson(res, 202, { ok: true, update });
+    } catch (err) {
+      throw new HttpError(400, err instanceof Error ? err.message : String(err));
+    }
     return;
   }
 

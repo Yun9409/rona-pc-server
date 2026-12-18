@@ -6,6 +6,7 @@ import {
   type KvCacheType,
   type LlmPreset,
   type PresetStore,
+  type SdLoraApplyMode,
   type SdPreset,
   type ServerConfig,
 } from './types';
@@ -59,12 +60,21 @@ export function defaultLlmPreset(): LlmPreset {
 export function defaultSdPreset(): SdPreset {
   return {
     flash_attn: false,
+    flash_attn_mode: '',
     offload_to_cpu: false,
     clip_on_cpu: false,
     vae_on_cpu: false,
     vae_tiling: false,
     vae_tile_size: 512,
+    vae_tile_overlap: 0.125,
     weight_type: '',
+    lora_apply_mode: 'auto',
+    prediction: '',
+    vae_format: '',
+    rng: '',
+    tensor_type_rules: '',
+    conditioning_cache_size: 8,
+    batched_cfg: 'off',
     threads: 0,
     extra_args: '',
   };
@@ -223,16 +233,48 @@ export function sanitizeLlmPreset(input: unknown, base: LlmPreset = defaultLlmPr
   };
 }
 
+const SD_LORA_APPLY_MODES: readonly SdLoraApplyMode[] = ['auto', 'immediately', 'at_runtime', 'merge', 'forward'];
+
+function sanitizeSdFlashAttn(v: unknown, fallback: boolean | string): boolean | string {
+  if (typeof v === 'boolean') return v;
+  if (v === 1 || v === '1' || v === 'true') return true;
+  if (v === 0 || v === '0' || v === 'false') return false;
+  if (typeof v === 'string') {
+    const clean = v.trim();
+    if (clean) return clean;
+  }
+  return fallback;
+}
+
 export function sanitizeSdPreset(input: unknown, base: SdPreset = defaultSdPreset()): SdPreset {
   const src = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
+  const defaults = defaultSdPreset();
+  const baseMode = base.lora_apply_mode ?? defaults.lora_apply_mode ?? 'auto';
+  const rawLoraMode = typeof src.lora_apply_mode === 'string' ? src.lora_apply_mode.trim().toLowerCase() : src.lora_apply_mode;
+  const lora_apply_mode: SdLoraApplyMode =
+    rawLoraMode === '' || rawLoraMode === 'default'
+      ? 'auto'
+      : oneOf<SdLoraApplyMode>(rawLoraMode, SD_LORA_APPLY_MODES, baseMode);
+  const baseOverlap = base.vae_tile_overlap ?? defaults.vae_tile_overlap ?? 0.125;
+  const baseCache = base.conditioning_cache_size ?? defaults.conditioning_cache_size ?? 8;
+  const baseBatchedCfg = base.batched_cfg ?? defaults.batched_cfg ?? 'off';
   return {
-    flash_attn: bool(src.flash_attn, base.flash_attn),
+    flash_attn: sanitizeSdFlashAttn(src.flash_attn, base.flash_attn),
+    flash_attn_mode: str(src.flash_attn_mode, base.flash_attn_mode ?? '').trim(),
     offload_to_cpu: bool(src.offload_to_cpu, base.offload_to_cpu),
     clip_on_cpu: bool(src.clip_on_cpu, base.clip_on_cpu),
     vae_on_cpu: bool(src.vae_on_cpu, base.vae_on_cpu),
     vae_tiling: bool(src.vae_tiling, base.vae_tiling),
     vae_tile_size: Math.round(num(src.vae_tile_size, base.vae_tile_size, 0, 4096)),
+    vae_tile_overlap: num(src.vae_tile_overlap, baseOverlap, 0, 0.99),
     weight_type: str(src.weight_type, base.weight_type).trim(),
+    lora_apply_mode,
+    prediction: str(src.prediction, base.prediction ?? '').trim(),
+    vae_format: str(src.vae_format, base.vae_format ?? '').trim(),
+    rng: str(src.rng, base.rng ?? '').trim(),
+    tensor_type_rules: str(src.tensor_type_rules, base.tensor_type_rules ?? '').trim(),
+    conditioning_cache_size: Math.round(num(src.conditioning_cache_size, baseCache, 0, 128)),
+    batched_cfg: oneOf(src.batched_cfg, ['on', 'off'] as const, baseBatchedCfg),
     threads: Math.round(num(src.threads, base.threads, 0, 512)),
     extra_args: str(src.extra_args, base.extra_args),
   };

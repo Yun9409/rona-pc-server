@@ -18,13 +18,22 @@ usage: sd-server [options]
   --model-dir DIR
   --listen-ip IP
   --listen-port PORT
+  --flash-attn MODE
   --diffusion-fa
   --offload-to-cpu
   --clip-on-cpu
   --vae-on-cpu
   --vae-tiling
   --vae-tile-size [X]x[Y]
+  --vae-tile-overlap FLOAT
   --type TYPE
+  --prediction PRED
+  --vae-format FMT
+  --rng RNG
+  --tensor-type-rules RULES
+  --conditioning-cache-size N
+  --batched-cfg MODE
+  --lora-apply-mode MODE
   -t, --threads N
 `;
 if (argv.includes('--help')) {
@@ -158,6 +167,11 @@ setTimeout(() => {
               return;
             }
             process.stdout.write(`[I] LoRA applied: ${hit.fullpath} (multiplier=${item.multiplier})\n`);
+            if (process.env.MOCK_SD_VERBOSE_LORA === '1') {
+              for (let k = 1; k <= 12; k += 1) {
+                process.stdout.write(`[I] lora tensor group ${k}/12 applied for ${hit.name} (492 / 492)\n`);
+              }
+            }
           }
         }
         if (logDir) writeFileSync(`${logDir}/sd-last-body.json`, JSON.stringify(body));
@@ -169,6 +183,7 @@ setTimeout(() => {
           process.stdout.write(`  |==========| ${step}/${total} - 0.06s/it\r`);
           if (step >= total) {
             clearInterval(timer);
+            process.stdout.write(`[I] sampling completed, taking 0.24s\n`);
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ images: [PNG_1x1], info: '' }));
           }

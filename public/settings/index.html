@@ -27,11 +27,12 @@
   textarea { height:auto; min-height:76px; padding:8px 10px; font-family:ui-monospace, Consolas, monospace; font-size:12px; resize:vertical; }
   .check { display:flex; align-items:center; gap:8px; min-height:38px; }
   .check input { width:18px; height:18px; accent-color:var(--accent); }
-  .btn { height:38px; padding:0 14px; border-radius:12px; border:1px solid var(--line); background:var(--card); color:var(--text); font:600 13px inherit; cursor:pointer; white-space:nowrap; }
+  .btn { height:38px; padding:0 14px; border-radius:12px; border:1px solid var(--line); background:var(--card); color:var(--text); font:600 13px inherit; cursor:pointer; white-space:nowrap; display:inline-flex; align-items:center; justify-content:center; text-decoration:none; }
   .btn.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
   .btn.danger { color:var(--err); border-color:var(--err); }
   .btn:disabled { opacity:.5; cursor:default; }
-  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; min-width:0; }
+  .notes-box { margin:8px 0; padding:10px 12px; border-radius:10px; border:1px solid var(--line); background:var(--input); font-size:12px; line-height:1.5; white-space:pre-wrap; word-break:break-word; max-height:180px; overflow:auto; }
   .chips { display:flex; flex-wrap:wrap; gap:6px; margin-top:4px; }
   .chip { height:28px; padding:0 10px; border-radius:999px; border:1px solid var(--line); background:transparent; color:var(--muted); font:600 11px inherit; cursor:pointer; }
   .chip:hover { border-color:var(--accent); color:var(--accent-text); }
@@ -90,7 +91,7 @@
   'use strict';
   var TOKEN_KEY = 'rona_pc_server_token';
   var $ = function (s, r) { return (r || document).querySelector(s); };
-  var state = { status: null, models: null, config: null, presets: null, llmSel: '__default__', sdSel: '__default__', llm: null, sd: null, tab: 'status' };
+  var state = { status: null, models: null, config: null, presets: null, update: null, updateChecking: false, updateReconnectTimer: null, llmSel: '__default__', sdSel: '__default__', llm: null, sd: null, tab: 'status' };
 
   // ───────── 공통 ─────────
   function el(tag, attrs, children) {
@@ -201,14 +202,16 @@
     ] }
   ];
   var SD_SECTIONS = [
-    { title: '메모리 · 속도 (8GB VRAM 최적화)', fields: [
-      { k: 'flash_attn', label: 'Flash Attention', type: 'bool' },
-      { k: 'offload_to_cpu', label: '가중치 CPU 오프로드 (--offload-to-cpu)', type: 'bool' },
-      { k: 'clip_on_cpu', label: '텍스트 인코더(CLIP) CPU 유지', type: 'bool' },
+    { title: '메모리 · 속도 · 호환성', fields: [
+      { k: 'flash_attn', label: 'Flash Attention 사용', type: 'bool', hint: '켜면 기본적으로 확산 모델과 VAE에 적용합니다.' },
+      { k: 'flash_attn_mode', label: 'Flash Attention 세부 모드', type: 'select', opts: [['', '기본(체크박스 따름)'], ['off,diffusion=on,vae=on', '확산 + VAE (권장)'], ['off,diffusion=on', '확산만'], ['on', '전체 켜기'], ['auto', '자동'], ['off', '끄기']] },
+      { k: 'lora_apply_mode', label: 'LoRA 적용 방식', type: 'select', opts: [['auto', '자동 (권장)'], ['immediately', '가중치 병합'], ['at_runtime', '실행 시 적용']], hint: '양자화 모델에서는 자동 모드가 화질 저하를 방지합니다.' },
+      { k: 'offload_to_cpu', label: '가중치 CPU 오프로드', type: 'bool' },
+      { k: 'clip_on_cpu', label: '텍스트 인코더 CPU 유지', type: 'bool' },
       { k: 'vae_on_cpu', label: 'VAE CPU 유지', type: 'bool' },
-      { k: 'vae_tiling', label: 'VAE 타일링 (--vae-tiling)', type: 'bool' },
+      { k: 'vae_tiling', label: 'VAE 타일링', type: 'bool', hint: '켜면 겹침 비율 0.125가 함께 적용됩니다.' },
       { k: 'vae_tile_size', label: 'VAE 타일 크기(px)', type: 'number', min: 0, max: 4096, step: 64 },
-      { k: 'weight_type', label: '가중치 양자화 타입 (--type)', type: 'text', hint: '비우면 모델 기본값. 예: q8_0, q4_0, f16' },
+      { k: 'weight_type', label: '가중치 양자화 타입', type: 'text', hint: '비우면 모델 기본값. 예: q8_0, q4_0, f16' },
       { k: 'threads', label: 'CPU 스레드', type: 'number', min: 0, hint: '0이면 자동', recKey: 'threads' },
       { k: 'extra_args', label: '추가 CLI 인자', type: 'text' }
     ] }
@@ -358,7 +361,130 @@
       ]),
       (s.models.warnings || []).map(function (w) { return el('div', { class: 'banner warn', text: w }); })[0] || null
     ]);
-    [gpuCard, runtimeCard, engineCard, modelCard].forEach(function (n) { root.appendChild(n); });
+    var updateCard = buildUpdateCard(s);
+    [gpuCard, runtimeCard, engineCard, updateCard, modelCard].forEach(function (n) { root.appendChild(n); });
+  }
+
+  function startReconnectWatcher(prevVersion) {
+    if (state.updateReconnectTimer) clearInterval(state.updateReconnectTimer);
+    state.updateReconnectTimer = setInterval(function () {
+      fetch('/api/ping', { cache: 'no-store' }).then(function (r) { return r.ok ? r.json() : null; }).then(function (d) {
+        if (d && d.ok && d.version && d.version !== prevVersion) {
+          clearInterval(state.updateReconnectTimer);
+          state.updateReconnectTimer = null;
+          toast('새 버전(v' + d.version + ')으로 업데이트가 완료되었습니다. 화면을 새로고침합니다.', 'ok');
+          setTimeout(function () { location.reload(); }, 1200);
+        }
+      }).catch(function () {});
+    }, 2500);
+  }
+
+  function buildUpdateCard(s) {
+    var u = state.update || {
+      status: 'idle',
+      platformSupported: true,
+      currentVersion: s.version,
+      latestVersion: null,
+      updateAvailable: false,
+      releaseUrl: null,
+      releaseNotes: '',
+      assetName: null,
+      assetSize: 0,
+      downloadUrl: null,
+      downloadedReady: false,
+      progressPercent: 0,
+      downloadedBytes: 0,
+      totalBytes: 0,
+      message: '업데이트 확인 버튼을 눌러 새 버전을 조회할 수 있습니다.',
+      error: null
+    };
+    var busy = state.updateChecking || u.status === 'checking' || u.status === 'downloading' || u.status === 'verifying' || u.status === 'applying';
+    var latestLabel = u.latestVersion ? ('v' + u.latestVersion + (u.updateAvailable ? ' (새 버전)' : ' (최신)')) : '확인 전';
+    var children = [
+      el('h2', { text: '서버 업데이트' }),
+      el('p', { class: 'desc', text: '설정 파일과 번들 CUDA 런타임은 유지한 채 서버 프로그램만 안전하게 최신 버전으로 교체합니다.' }),
+      el('dl', { class: 'kv' }, [
+        el('dt', { text: '현재 버전' }), el('dd', { text: 'v' + (u.currentVersion || s.version) }),
+        el('dt', { text: '최신 버전' }), el('dd', { text: latestLabel })
+      ])
+    ];
+    if (u.status === 'up_to_date') {
+      children.push(el('div', { class: 'banner ok', text: u.message || '현재 최신 버전을 사용 중입니다.' }));
+    } else if (u.status === 'available') {
+      children.push(el('div', { class: 'banner info', text: u.message || ('새 버전 v' + u.latestVersion + '을 설치할 수 있습니다.') }));
+    } else if (u.status === 'downloading' || u.status === 'verifying' || u.status === 'applying') {
+      children.push(el('div', { class: 'banner info', text: u.message || '업데이트를 진행 중입니다...' }));
+      if (u.status === 'downloading' || u.status === 'verifying') {
+        children.push(el('div', { class: 'bar' }, [el('i', { style: 'width:' + (u.progressPercent || 0) + '%' })]));
+      }
+    } else if (u.status === 'ready') {
+      children.push(el('div', { class: 'banner ok', text: u.message || '설치 파일 검증이 완료되었습니다.' }));
+    } else if (u.status === 'error' && u.error) {
+      children.push(el('div', { class: 'banner err', text: u.error }));
+    }
+    if (u.updateAvailable && u.releaseNotes) {
+      children.push(el('div', { class: 'sec-title', text: '변경 사항 요약' }));
+      children.push(el('div', { class: 'notes-box', text: u.releaseNotes }));
+    }
+    var actions = [];
+    actions.push(el('button', {
+      class: 'btn',
+      text: (state.updateChecking || u.status === 'checking') ? '확인 중...' : '업데이트 확인',
+      disabled: busy ? 'disabled' : null,
+      onclick: function () {
+        state.updateChecking = true;
+        renderStatus();
+        api('/api/update/check', { method: 'POST', body: {} }).then(function (r) {
+          state.update = r.update;
+          if (r.update && r.update.error) toast(r.update.error, 'err');
+          else if (r.update && r.update.updateAvailable) toast('새 버전 v' + r.update.latestVersion + '을 찾았습니다.', 'ok');
+          else toast('현재 최신 버전을 사용 중입니다.', 'ok');
+        }).catch(function (e) {
+          toast(e.message, 'err');
+        }).finally(function () {
+          state.updateChecking = false;
+          renderStatus();
+        });
+      }
+    }));
+    if (u.updateAvailable && u.downloadUrl && u.platformSupported) {
+      if (u.status === 'ready' && u.downloadedReady) {
+        actions.push(el('button', {
+          class: 'btn primary',
+          text: '지금 설치 및 재시작',
+          disabled: busy ? 'disabled' : null,
+          onclick: function () {
+            if (!window.confirm('검증된 설치 파일로 업데이트를 시작하고 서버를 재시작할까요?')) return;
+            api('/api/update/apply', { method: 'POST', body: {} }).then(function (r) {
+              state.update = r.update;
+              toast('업데이트 설치를 시작했습니다. 완료 후 서버가 자동으로 다시 시작됩니다.', 'ok');
+              startReconnectWatcher(u.currentVersion || s.version);
+              renderStatus();
+            }).catch(function (e) { toast(e.message, 'err'); });
+          }
+        }));
+      } else {
+        actions.push(el('button', {
+          class: 'btn primary',
+          text: u.status === 'downloading' ? ('내려받는 중 (' + (u.progressPercent || 0) + '%)') : '다운로드 및 업데이트',
+          disabled: busy ? 'disabled' : null,
+          onclick: function () {
+            if (!window.confirm('새 버전(v' + u.latestVersion + ') 설치 파일을 내려받아 검증한 뒤 자동으로 업데이트할까요?\n설정과 CUDA 런타임은 그대로 유지됩니다.')) return;
+            api('/api/update/download', { method: 'POST', body: { autoApply: true } }).then(function (r) {
+              state.update = r.update;
+              toast('업데이트 파일 내려받기를 시작했습니다.', 'ok');
+              startReconnectWatcher(u.currentVersion || s.version);
+              renderStatus();
+            }).catch(function (e) { toast(e.message, 'err'); });
+          }
+        }));
+      }
+    }
+    if (u.releaseUrl) {
+      actions.push(el('a', { class: 'btn', href: u.releaseUrl, target: '_blank', rel: 'noopener noreferrer', text: '릴리스 보기' }));
+    }
+    children.push(el('div', { class: 'row', style: 'margin-top:10px' }, actions));
+    return el('div', { class: 'card' }, children);
   }
 
   // ───────── 모델 폴더 탭 ─────────
@@ -555,6 +681,12 @@
       if (state.tab === 'status') renderStatus();
     }).catch(function (e) { $('#hdrSub').textContent = '연결 실패: ' + e.message; });
   }
+  function loadUpdateStatus() {
+    return api('/api/update/status').then(function (r) {
+      if (r && r.update) state.update = r.update;
+      if (state.tab === 'status' && state.status) renderStatus();
+    }).catch(function () {});
+  }
   function loadModels() { return api('/api/models').then(function (m) { state.models = m; }); }
   function loadConfig() { return api('/api/config').then(function (c) { state.config = c; }); }
   function loadPresets() { return api('/api/presets').then(function (p) { state.presets = p; }); }
@@ -576,10 +708,14 @@
   });
 
   function init() {
-    Promise.all([loadStatus(), loadModels(), loadConfig(), loadPresets()]).then(function () { showTab(state.tab); }).catch(function (e) { toast(e.message, 'err'); });
+    Promise.all([loadStatus(), loadUpdateStatus(), loadModels(), loadConfig(), loadPresets()]).then(function () { showTab(state.tab); }).catch(function (e) { toast(e.message, 'err'); });
   }
   init();
   setInterval(function () { if (state.tab === 'status' && !document.hidden) loadStatus(); }, 3000);
+  setInterval(function () {
+    var st = state.update && state.update.status;
+    if (!document.hidden && (st === 'downloading' || st === 'verifying' || st === 'applying')) loadUpdateStatus();
+  }, 1000);
 })();
 </script>
 </body>

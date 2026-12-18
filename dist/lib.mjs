@@ -1,8 +1,8 @@
 import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);
 
 // src/app.ts
-import { existsSync as existsSync6, mkdirSync as mkdirSync5 } from "node:fs";
-import path6 from "node:path";
+import { existsSync as existsSync7, mkdirSync as mkdirSync6 } from "node:fs";
+import path7 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/config.ts
@@ -82,12 +82,21 @@ function defaultLlmPreset() {
 function defaultSdPreset() {
   return {
     flash_attn: false,
+    flash_attn_mode: "",
     offload_to_cpu: false,
     clip_on_cpu: false,
     vae_on_cpu: false,
     vae_tiling: false,
     vae_tile_size: 512,
+    vae_tile_overlap: 0.125,
     weight_type: "",
+    lora_apply_mode: "auto",
+    prediction: "",
+    vae_format: "",
+    rng: "",
+    tensor_type_rules: "",
+    conditioning_cache_size: 8,
+    batched_cfg: "off",
     threads: 0,
     extra_args: ""
   };
@@ -231,16 +240,43 @@ function sanitizeLlmPreset(input, base = defaultLlmPreset()) {
     extra_args: str(src.extra_args, base.extra_args)
   };
 }
+var SD_LORA_APPLY_MODES = ["auto", "immediately", "at_runtime", "merge", "forward"];
+function sanitizeSdFlashAttn(v, fallback) {
+  if (typeof v === "boolean") return v;
+  if (v === 1 || v === "1" || v === "true") return true;
+  if (v === 0 || v === "0" || v === "false") return false;
+  if (typeof v === "string") {
+    const clean = v.trim();
+    if (clean) return clean;
+  }
+  return fallback;
+}
 function sanitizeSdPreset(input, base = defaultSdPreset()) {
   const src = input && typeof input === "object" ? input : {};
+  const defaults = defaultSdPreset();
+  const baseMode = base.lora_apply_mode ?? defaults.lora_apply_mode ?? "auto";
+  const rawLoraMode = typeof src.lora_apply_mode === "string" ? src.lora_apply_mode.trim().toLowerCase() : src.lora_apply_mode;
+  const lora_apply_mode = rawLoraMode === "" || rawLoraMode === "default" ? "auto" : oneOf(rawLoraMode, SD_LORA_APPLY_MODES, baseMode);
+  const baseOverlap = base.vae_tile_overlap ?? defaults.vae_tile_overlap ?? 0.125;
+  const baseCache = base.conditioning_cache_size ?? defaults.conditioning_cache_size ?? 8;
+  const baseBatchedCfg = base.batched_cfg ?? defaults.batched_cfg ?? "off";
   return {
-    flash_attn: bool(src.flash_attn, base.flash_attn),
+    flash_attn: sanitizeSdFlashAttn(src.flash_attn, base.flash_attn),
+    flash_attn_mode: str(src.flash_attn_mode, base.flash_attn_mode ?? "").trim(),
     offload_to_cpu: bool(src.offload_to_cpu, base.offload_to_cpu),
     clip_on_cpu: bool(src.clip_on_cpu, base.clip_on_cpu),
     vae_on_cpu: bool(src.vae_on_cpu, base.vae_on_cpu),
     vae_tiling: bool(src.vae_tiling, base.vae_tiling),
     vae_tile_size: Math.round(num(src.vae_tile_size, base.vae_tile_size, 0, 4096)),
+    vae_tile_overlap: num(src.vae_tile_overlap, baseOverlap, 0, 0.99),
     weight_type: str(src.weight_type, base.weight_type).trim(),
+    lora_apply_mode,
+    prediction: str(src.prediction, base.prediction ?? "").trim(),
+    vae_format: str(src.vae_format, base.vae_format ?? "").trim(),
+    rng: str(src.rng, base.rng ?? "").trim(),
+    tensor_type_rules: str(src.tensor_type_rules, base.tensor_type_rules ?? "").trim(),
+    conditioning_cache_size: Math.round(num(src.conditioning_cache_size, baseCache, 0, 128)),
+    batched_cfg: oneOf(src.batched_cfg, ["on", "off"], baseBatchedCfg),
     threads: Math.round(num(src.threads, base.threads, 0, 512)),
     extra_args: str(src.extra_args, base.extra_args)
   };
@@ -1059,14 +1095,503 @@ function resolveModelRef(catalog, ref, categories) {
   return null;
 }
 
+// src/updater.ts
+import { spawn } from "node:child_process";
+import { createHash as createHash3 } from "node:crypto";
+import { createWriteStream as createWriteStream2, existsSync as existsSync4, mkdirSync as mkdirSync3, readFileSync as readFileSync3, renameSync as renameSync2, rmSync as rmSync2 } from "node:fs";
+import os2 from "node:os";
+import path4 from "node:path";
+var DEFAULT_REPO = "Yun9409/rona-pc-server";
+var TRUSTED_HOSTS = /* @__PURE__ */ new Set([
+  "github.com",
+  "api.github.com",
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com",
+  "codeload.github.com"
+]);
+function compareVersions(a, b) {
+  const parse = (raw) => {
+    const clean = String(raw || "").trim().replace(/^v/i, "");
+    const [main, pre = ""] = clean.split("-", 2);
+    const nums = main.split(".").map((p) => {
+      const n = Number.parseInt(p, 10);
+      return Number.isFinite(n) ? n : 0;
+    });
+    while (nums.length < 3) nums.push(0);
+    return { nums, pre };
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  const len = Math.max(pa.nums.length, pb.nums.length);
+  for (let i = 0; i < len; i += 1) {
+    const da = pa.nums[i] ?? 0;
+    const db = pb.nums[i] ?? 0;
+    if (da !== db) return da - db;
+  }
+  if (pa.pre === pb.pre) return 0;
+  if (!pa.pre && pb.pre) return 1;
+  if (pa.pre && !pb.pre) return -1;
+  return pa.pre.localeCompare(pb.pre);
+}
+function parseSha256Text(text, targetFileName) {
+  const lines = String(text || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const targetLow = (targetFileName || "").trim().toLowerCase();
+  let firstHash = null;
+  for (const line of lines) {
+    const m = line.match(/^([a-fA-F0-9]{64})(?:\s+\*?(.+))?$/);
+    if (!m) continue;
+    const hash = m[1].toLowerCase();
+    const file = (m[2] || "").trim().replace(/^\.\//, "").toLowerCase();
+    if (!firstHash) firstHash = hash;
+    if (targetLow && file && (file === targetLow || file.endsWith(`/${targetLow}`) || file.endsWith(`\\${targetLow}`))) {
+      return hash;
+    }
+  }
+  return lines.length === 1 ? firstHash : targetLow ? null : firstHash;
+}
+function isTrustedUpdateUrl(rawUrl, allowLoopback = false) {
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.toLowerCase();
+    if (allowLoopback && (host === "127.0.0.1" || host === "localhost" || host === "::1")) {
+      return u.protocol === "http:" || u.protocol === "https:";
+    }
+    if (u.protocol !== "https:") return false;
+    return TRUSTED_HOSTS.has(host) || host.endsWith(".githubusercontent.com");
+  } catch {
+    return false;
+  }
+}
+function normalizeDigestSha256(digest) {
+  if (!digest) return null;
+  const m = String(digest).trim().match(/^(?:sha256:)?([a-fA-F0-9]{64})$/i);
+  return m ? m[1].toLowerCase() : null;
+}
+function summarizeReleaseNotes(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return "";
+  return text.length > 3e3 ? `${text.slice(0, 3e3).trimEnd()}
+...` : text;
+}
+function pickInstallerAndChecksum(assets) {
+  const list = Array.isArray(assets) ? assets : [];
+  const installer = list.find((a) => typeof a.name === "string" && /^RONA-PC-Server-Setup-.*\.exe$/i.test(a.name)) || list.find((a) => typeof a.name === "string" && /setup.*\.exe$/i.test(a.name)) || null;
+  if (!installer || !installer.name) {
+    return { installer: null, digestSha256: null, checksumAsset: null };
+  }
+  const digestSha256 = normalizeDigestSha256(installer.digest);
+  const exactShaName = `${installer.name}.sha256`.toLowerCase();
+  const checksumAsset = list.find((a) => typeof a.name === "string" && a.name.toLowerCase() === exactShaName) || list.find((a) => typeof a.name === "string" && /^sha256sums(\.txt)?$/i.test(a.name)) || null;
+  return { installer, digestSha256, checksumAsset };
+}
+function sanitizeFileName(name) {
+  const base = path4.basename(name).replace(/[^A-Za-z0-9._-]/g, "_");
+  return base || "RONA-PC-Server-Setup.exe";
+}
+var ServerUpdater = class {
+  repo;
+  apiBaseUrl;
+  allowLoopback;
+  tempDir;
+  appDir;
+  platform;
+  logger;
+  launchInstaller;
+  downloadedFilePath = null;
+  state;
+  constructor(opts) {
+    this.repo = (opts.repo || process.env.RONA_UPDATE_REPO || DEFAULT_REPO).trim();
+    this.apiBaseUrl = (opts.apiBaseUrl || process.env.RONA_UPDATE_API_BASE || "https://api.github.com").replace(/\/+$/, "");
+    this.allowLoopback = opts.allowLoopback ?? Boolean(process.env.RONA_UPDATE_API_BASE);
+    this.tempDir = opts.tempDir || path4.join(os2.tmpdir(), "rona-pc-server-update");
+    this.appDir = opts.appDir || appRoot();
+    this.platform = opts.platform || process.platform;
+    this.logger = opts.logger ?? (() => void 0);
+    this.launchInstaller = opts.launchInstaller;
+    this.state = {
+      status: "idle",
+      platformSupported: this.platform === "win32",
+      currentVersion: opts.currentVersion,
+      latestVersion: null,
+      tagName: null,
+      updateAvailable: false,
+      releaseUrl: null,
+      publishedAt: null,
+      releaseNotes: "",
+      assetName: null,
+      assetSize: 0,
+      downloadUrl: null,
+      expectedSha256: null,
+      actualSha256: null,
+      downloadedReady: false,
+      progressPercent: 0,
+      downloadedBytes: 0,
+      totalBytes: 0,
+      message: "\uC5C5\uB370\uC774\uD2B8 \uD655\uC778 \uBC84\uD2BC\uC744 \uB20C\uB7EC \uCD5C\uC2E0 \uBC84\uC804\uC744 \uC870\uD68C\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4.",
+      error: null,
+      checkedAt: null
+    };
+  }
+  getStatus() {
+    const ready = Boolean(this.downloadedFilePath && existsSync4(this.downloadedFilePath));
+    return {
+      ...this.state,
+      downloadedReady: ready && (this.state.status === "ready" || this.state.status === "applying")
+    };
+  }
+  headers() {
+    return {
+      Accept: "application/vnd.github+json",
+      "User-Agent": `rona-pc-server/${this.state.currentVersion}`
+    };
+  }
+  async fetchWithRedirect(urlStr, timeoutMs, maxRedirects = 5) {
+    let current = urlStr;
+    for (let i = 0; i <= maxRedirects; i += 1) {
+      if (!isTrustedUpdateUrl(current, this.allowLoopback)) {
+        throw new Error("\uC2E0\uB8B0\uD560 \uC218 \uC5C6\uB294 \uC5C5\uB370\uC774\uD2B8 \uB2E4\uC6B4\uB85C\uB4DC \uC8FC\uC18C\uAC00 \uAC10\uC9C0\uB418\uC5B4 \uC694\uCCAD\uC744 \uC911\uB2E8\uD588\uC2B5\uB2C8\uB2E4.");
+      }
+      const res = await fetch(current, {
+        headers: this.headers(),
+        redirect: "manual",
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get("location");
+        if (!loc) throw new Error("\uC5C5\uB370\uC774\uD2B8 \uB2E4\uC6B4\uB85C\uB4DC \uB9AC\uB2E4\uC774\uB809\uD2B8 \uC8FC\uC18C\uAC00 \uBE44\uC5B4 \uC788\uC2B5\uB2C8\uB2E4.");
+        current = new URL(loc, current).toString();
+        continue;
+      }
+      return res;
+    }
+    throw new Error("\uC5C5\uB370\uC774\uD2B8 \uB2E4\uC6B4\uB85C\uB4DC \uB9AC\uB2E4\uC774\uB809\uD2B8\uAC00 \uB108\uBB34 \uB9CE\uC544 \uC911\uB2E8\uD588\uC2B5\uB2C8\uB2E4.");
+  }
+  async check() {
+    if (this.state.status === "downloading" || this.state.status === "verifying" || this.state.status === "applying") {
+      return this.getStatus();
+    }
+    this.state = {
+      ...this.state,
+      status: "checking",
+      error: null,
+      message: "\uCD5C\uC2E0 \uB9B4\uB9AC\uC2A4 \uC815\uBCF4\uB97C \uD655\uC778\uD558\uB294 \uC911\uC785\uB2C8\uB2E4..."
+    };
+    const url = `${this.apiBaseUrl}/repos/${this.repo}/releases/latest`;
+    try {
+      const res = await this.fetchWithRedirect(url, 15e3);
+      if (res.status === 403 || res.status === 429) {
+        const remaining = res.headers.get("x-ratelimit-remaining");
+        const msg = remaining === "0" || res.status === 429 ? "GitHub \uC5C5\uB370\uC774\uD2B8 \uC870\uD68C \uD69F\uC218 \uC81C\uD55C\uC5D0 \uB3C4\uB2EC\uD588\uC2B5\uB2C8\uB2E4. \uC7A0\uC2DC \uD6C4 \uB2E4\uC2DC \uC2DC\uB3C4\uD574 \uC8FC\uC138\uC694." : "GitHub \uB9B4\uB9AC\uC2A4 \uC815\uBCF4\uB97C \uC870\uD68C\uD560 \uAD8C\uD55C\uC774 \uC5C6\uAC70\uB098 \uC77C\uC2DC\uC801\uC73C\uB85C \uCC28\uB2E8\uB418\uC5C8\uC2B5\uB2C8\uB2E4.";
+        this.state = { ...this.state, status: "error", error: msg, message: msg, checkedAt: (/* @__PURE__ */ new Date()).toISOString() };
+        return this.getStatus();
+      }
+      if (res.status === 404) {
+        const msg = "\uACF5\uAC1C\uB41C \uCD5C\uC2E0 \uB9B4\uB9AC\uC2A4\uB97C \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.";
+        this.state = { ...this.state, status: "error", error: msg, message: msg, checkedAt: (/* @__PURE__ */ new Date()).toISOString() };
+        return this.getStatus();
+      }
+      if (!res.ok) {
+        const msg = `\uCD5C\uC2E0 \uB9B4\uB9AC\uC2A4 \uC870\uD68C\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4. (HTTP ${res.status})`;
+        this.state = { ...this.state, status: "error", error: msg, message: msg, checkedAt: (/* @__PURE__ */ new Date()).toISOString() };
+        return this.getStatus();
+      }
+      const rel = await res.json();
+      const tagName = String(rel.tag_name || "").trim();
+      if (!tagName) {
+        const msg = "\uB9B4\uB9AC\uC2A4 \uBC84\uC804 \uC815\uBCF4\uB97C \uC77D\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.";
+        this.state = { ...this.state, status: "error", error: msg, message: msg, checkedAt: (/* @__PURE__ */ new Date()).toISOString() };
+        return this.getStatus();
+      }
+      const latestVersion = tagName.replace(/^v/i, "");
+      const updateAvailable = compareVersions(latestVersion, this.state.currentVersion) > 0;
+      const { installer, digestSha256, checksumAsset } = pickInstallerAndChecksum(rel.assets || []);
+      let expectedSha256 = digestSha256;
+      if (!expectedSha256 && checksumAsset?.browser_download_url && installer?.name) {
+        try {
+          const shaRes = await this.fetchWithRedirect(checksumAsset.browser_download_url, 15e3);
+          if (shaRes.ok) {
+            const shaText = await shaRes.text();
+            expectedSha256 = parseSha256Text(shaText, installer.name);
+          }
+        } catch {
+        }
+      }
+      const checkedAt = (/* @__PURE__ */ new Date()).toISOString();
+      if (!updateAvailable) {
+        this.downloadedFilePath = null;
+        this.state = {
+          ...this.state,
+          status: "up_to_date",
+          latestVersion,
+          tagName,
+          updateAvailable: false,
+          releaseUrl: rel.html_url || null,
+          publishedAt: rel.published_at || null,
+          releaseNotes: summarizeReleaseNotes(rel.body),
+          assetName: installer?.name || null,
+          assetSize: Number(installer?.size || 0),
+          downloadUrl: installer?.browser_download_url || null,
+          expectedSha256,
+          actualSha256: null,
+          downloadedReady: false,
+          progressPercent: 0,
+          downloadedBytes: 0,
+          totalBytes: 0,
+          message: `\uD604\uC7AC \uCD5C\uC2E0 \uBC84\uC804(v${this.state.currentVersion})\uC744 \uC0AC\uC6A9 \uC911\uC785\uB2C8\uB2E4.`,
+          error: null,
+          checkedAt
+        };
+        return this.getStatus();
+      }
+      const hasInstaller = Boolean(installer?.browser_download_url);
+      this.state = {
+        ...this.state,
+        status: "available",
+        latestVersion,
+        tagName,
+        updateAvailable: true,
+        releaseUrl: rel.html_url || null,
+        publishedAt: rel.published_at || null,
+        releaseNotes: summarizeReleaseNotes(rel.body),
+        assetName: installer?.name || null,
+        assetSize: Number(installer?.size || 0),
+        downloadUrl: installer?.browser_download_url || null,
+        expectedSha256,
+        actualSha256: null,
+        downloadedReady: false,
+        progressPercent: 0,
+        downloadedBytes: 0,
+        totalBytes: Number(installer?.size || 0),
+        message: hasInstaller ? `\uC0C8 \uBC84\uC804 v${latestVersion}\uC744 \uC124\uCE58\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4.` : `\uC0C8 \uBC84\uC804 v${latestVersion}\uC774 \uC788\uC9C0\uB9CC Windows \uC124\uCE58 \uD30C\uC77C\uC774 \uC544\uC9C1 \uCCA8\uBD80\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4.`,
+        error: null,
+        checkedAt
+      };
+      return this.getStatus();
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      const msg = `\uC5C5\uB370\uC774\uD2B8 \uD655\uC778 \uC911 \uB124\uD2B8\uC6CC\uD06C \uC624\uB958\uAC00 \uBC1C\uC0DD\uD588\uC2B5\uB2C8\uB2E4: ${detail}`;
+      this.logger(`\uC5C5\uB370\uC774\uD2B8 \uD655\uC778 \uC2E4\uD328: ${detail}`);
+      this.state = {
+        ...this.state,
+        status: "error",
+        error: msg,
+        message: msg,
+        checkedAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      return this.getStatus();
+    }
+  }
+  startDownload(opts = {}) {
+    if (this.state.status === "downloading" || this.state.status === "verifying" || this.state.status === "applying") {
+      return this.getStatus();
+    }
+    this.state = {
+      ...this.state,
+      status: "downloading",
+      error: null,
+      progressPercent: 0,
+      downloadedBytes: 0,
+      message: "\uC5C5\uB370\uC774\uD2B8 \uC124\uCE58 \uD30C\uC77C\uC744 \uC900\uBE44\uD558\uB294 \uC911\uC785\uB2C8\uB2E4..."
+    };
+    void this.runDownload(opts);
+    return this.getStatus();
+  }
+  async runDownload(opts) {
+    let partFile = "";
+    try {
+      if (!this.state.downloadUrl || !this.state.updateAvailable) {
+        this.state = { ...this.state, status: "idle" };
+        const checked = await this.check();
+        if (checked.status === "error") return;
+        if (!checked.updateAvailable) return;
+      }
+      if (!this.state.platformSupported && !this.launchInstaller) {
+        throw new Error("\uC778\uC571 \uC790\uB3D9 \uC5C5\uB370\uC774\uD2B8 \uC124\uCE58\uB294 Windows \uD658\uACBD\uC5D0\uC11C\uB9CC \uC9C0\uC6D0\uD569\uB2C8\uB2E4.");
+      }
+      const downloadUrl = this.state.downloadUrl;
+      const assetName = this.state.assetName;
+      const expectedSha256 = this.state.expectedSha256;
+      if (!downloadUrl || !assetName) {
+        throw new Error("\uC774\uBC88 \uB9B4\uB9AC\uC2A4\uC5D0\uC11C Windows \uC124\uCE58 \uD30C\uC77C\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+      }
+      if (!expectedSha256) {
+        throw new Error("\uC5C5\uB370\uC774\uD2B8 \uD30C\uC77C\uC758 SHA256 \uCCB4\uD06C\uC12C \uC815\uBCF4\uB97C \uD655\uC778\uD560 \uC218 \uC5C6\uC5B4 \uC548\uC804\uC744 \uC704\uD574 \uC911\uB2E8\uD588\uC2B5\uB2C8\uB2E4.");
+      }
+      this.state = {
+        ...this.state,
+        status: "downloading",
+        error: null,
+        progressPercent: 0,
+        downloadedBytes: 0,
+        totalBytes: this.state.assetSize || 0,
+        message: `${assetName} \uB0B4\uB824\uBC1B\uB294 \uC911...`
+      };
+      mkdirSync3(this.tempDir, { recursive: true });
+      const safeName = sanitizeFileName(assetName);
+      const finalFile = path4.join(this.tempDir, safeName);
+      partFile = `${finalFile}.part`;
+      rmSync2(partFile, { force: true });
+      const res = await this.fetchWithRedirect(downloadUrl, 10 * 60 * 1e3);
+      if (!res.ok || !res.body) {
+        throw new Error(`\uC124\uCE58 \uD30C\uC77C\uC744 \uB0B4\uB824\uBC1B\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4. (HTTP ${res.status})`);
+      }
+      const headerTotal = Number(res.headers.get("content-length") || 0);
+      const totalBytes = headerTotal > 0 ? headerTotal : this.state.assetSize || 0;
+      const hasher = createHash3("sha256");
+      const ws = createWriteStream2(partFile);
+      let downloaded = 0;
+      try {
+        const reader = res.body.getReader();
+        for (; ; ) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const chunk = Buffer.from(value);
+          hasher.update(chunk);
+          downloaded += chunk.length;
+          if (!ws.write(chunk)) {
+            await new Promise((resolve, reject) => {
+              ws.once("drain", resolve);
+              ws.once("error", reject);
+            });
+          }
+          const pct = totalBytes > 0 ? Math.min(99, Math.round(downloaded / totalBytes * 100)) : 0;
+          this.state = {
+            ...this.state,
+            status: "downloading",
+            downloadedBytes: downloaded,
+            totalBytes,
+            progressPercent: pct,
+            message: totalBytes > 0 ? `\uC124\uCE58 \uD30C\uC77C \uB0B4\uB824\uBC1B\uB294 \uC911 (${pct}%)` : `\uC124\uCE58 \uD30C\uC77C \uB0B4\uB824\uBC1B\uB294 \uC911 (${Math.round(downloaded / 1048576)}MB)`
+          };
+        }
+        await new Promise((resolve, reject) => {
+          ws.once("error", reject);
+          ws.end(() => resolve());
+        });
+      } catch (streamErr) {
+        ws.destroy();
+        throw streamErr;
+      }
+      this.state = {
+        ...this.state,
+        status: "verifying",
+        downloadedBytes: downloaded,
+        totalBytes: totalBytes || downloaded,
+        progressPercent: 99,
+        message: "\uB2E4\uC6B4\uB85C\uB4DC\uD55C \uC124\uCE58 \uD30C\uC77C\uC758 \uBB34\uACB0\uC131(SHA256)\uC744 \uAC80\uC99D\uD558\uB294 \uC911\uC785\uB2C8\uB2E4..."
+      };
+      const actualSha256 = hasher.digest("hex").toLowerCase();
+      if (actualSha256 !== expectedSha256.toLowerCase()) {
+        rmSync2(partFile, { force: true });
+        throw new Error("\uB2E4\uC6B4\uB85C\uB4DC\uD55C \uC124\uCE58 \uD30C\uC77C\uC758 SHA256 \uAC80\uC99D\uC5D0 \uC2E4\uD328\uD574 \uC5C5\uB370\uC774\uD2B8\uB97C \uC911\uB2E8\uD588\uC2B5\uB2C8\uB2E4.");
+      }
+      rmSync2(finalFile, { force: true });
+      renameSync2(partFile, finalFile);
+      partFile = "";
+      this.downloadedFilePath = finalFile;
+      this.state = {
+        ...this.state,
+        status: "ready",
+        actualSha256,
+        downloadedReady: true,
+        progressPercent: 100,
+        message: `v${this.state.latestVersion} \uC124\uCE58 \uD30C\uC77C \uAC80\uC99D\uC774 \uC644\uB8CC\uB418\uC5C8\uC2B5\uB2C8\uB2E4.`,
+        error: null
+      };
+      this.logger(`\uC5C5\uB370\uC774\uD2B8 \uD30C\uC77C \uAC80\uC99D \uC644\uB8CC: ${safeName} (SHA256 \uC77C\uCE58)`);
+      if (opts.autoApply && opts.onReady) {
+        opts.onReady();
+      }
+    } catch (err) {
+      if (partFile) rmSync2(partFile, { force: true });
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logger(`\uC5C5\uB370\uC774\uD2B8 \uB2E4\uC6B4\uB85C\uB4DC \uC2E4\uD328: ${msg}`);
+      this.state = {
+        ...this.state,
+        status: "error",
+        error: msg,
+        message: msg,
+        downloadedReady: false
+      };
+    }
+  }
+  async apply(opts) {
+    if (this.state.status === "applying") return this.getStatus();
+    if (!this.state.platformSupported && !this.launchInstaller) {
+      throw new Error("\uC778\uC571 \uC790\uB3D9 \uC5C5\uB370\uC774\uD2B8 \uC124\uCE58\uB294 Windows \uD658\uACBD\uC5D0\uC11C\uB9CC \uC9C0\uC6D0\uD569\uB2C8\uB2E4.");
+    }
+    const filePath = this.downloadedFilePath;
+    if (this.state.status !== "ready" || !filePath || !existsSync4(filePath)) {
+      throw new Error("\uBA3C\uC800 \uC5C5\uB370\uC774\uD2B8 \uC124\uCE58 \uD30C\uC77C\uC744 \uB0B4\uB824\uBC1B\uACE0 \uAC80\uC99D\uC744 \uC644\uB8CC\uD574 \uC8FC\uC138\uC694.");
+    }
+    if (!this.state.expectedSha256) {
+      throw new Error("\uAC80\uC99D \uAE30\uC900 SHA256 \uAC12\uC774 \uC5C6\uC5B4 \uC124\uCE58\uB97C \uC2DC\uC791\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+    }
+    const recheck = createHash3("sha256").update(readFileSync3(filePath)).digest("hex").toLowerCase();
+    if (recheck !== this.state.expectedSha256.toLowerCase()) {
+      rmSync2(filePath, { force: true });
+      this.downloadedFilePath = null;
+      const msg = "\uC124\uCE58 \uC9C1\uC804 \uD30C\uC77C \uBB34\uACB0\uC131 \uC7AC\uAC80\uC99D\uC5D0 \uC2E4\uD328\uD574 \uC5C5\uB370\uC774\uD2B8\uB97C \uC911\uB2E8\uD588\uC2B5\uB2C8\uB2E4.";
+      this.state = { ...this.state, status: "error", error: msg, message: msg, downloadedReady: false };
+      throw new Error(msg);
+    }
+    this.state = {
+      ...this.state,
+      status: "applying",
+      error: null,
+      message: "\uC5C5\uB370\uC774\uD2B8 \uC124\uCE58 \uD504\uB85C\uADF8\uB7A8\uC744 \uC2E4\uD589\uD558\uACE0 \uC11C\uBC84\uB97C \uC548\uC804\uD558\uAC8C \uC7AC\uC2DC\uC791\uD569\uB2C8\uB2E4..."
+    };
+    const installerArgs = [
+      "/VERYSILENT",
+      "/SUPPRESSMSGBOXES",
+      "/NORESTART",
+      "/SP-",
+      `/DIR=${this.appDir}`,
+      "/LAUNCHSERVER"
+    ];
+    setTimeout(() => {
+      void (async () => {
+        try {
+          this.logger("\uC5C5\uB370\uC774\uD2B8 \uC801\uC6A9\uC744 \uC704\uD574 \uC2E4\uD589 \uC911\uC778 \uC5D4\uC9C4\uC744 \uC815\uB9AC\uD569\uB2C8\uB2E4.");
+          await opts.unloadAll();
+        } catch (e) {
+          this.logger(`\uC5C5\uB370\uC774\uD2B8 \uC804 \uC5D4\uC9C4 \uC885\uB8CC \uC911 \uACBD\uACE0: ${e instanceof Error ? e.message : String(e)}`);
+        }
+        try {
+          this.logger(`\uAC80\uC99D\uB41C \uC124\uCE58 \uD504\uB85C\uADF8\uB7A8\uC744 \uC2E4\uD589\uD569\uB2C8\uB2E4: ${path4.basename(filePath)}`);
+          if (this.launchInstaller) {
+            this.launchInstaller(filePath, installerArgs);
+          } else {
+            const child = spawn(filePath, installerArgs, {
+              detached: true,
+              stdio: "ignore",
+              windowsHide: false
+            });
+            child.unref();
+          }
+        } catch (err) {
+          const msg = `\uC124\uCE58 \uD504\uB85C\uADF8\uB7A8\uC744 \uC2E4\uD589\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4: ${err instanceof Error ? err.message : String(err)}`;
+          this.logger(msg);
+          this.state = { ...this.state, status: "error", error: msg, message: msg };
+          return;
+        }
+        if (opts.shutdownServer) {
+          await opts.shutdownServer();
+        }
+      })();
+    }, 250);
+    return this.getStatus();
+  }
+};
+
 // src/vramManager.ts
-import { execFile as execFile4, spawn } from "node:child_process";
-import { createHash as createHash3, randomBytes as randomBytes2 } from "node:crypto";
+import { execFile as execFile4, spawn as spawn2 } from "node:child_process";
+import { createHash as createHash4, randomBytes as randomBytes2 } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { copyFileSync, existsSync as existsSync5, linkSync, mkdirSync as mkdirSync4, rmSync as rmSync3, writeFileSync as writeFileSync4 } from "node:fs";
+import { copyFileSync, existsSync as existsSync6, linkSync, mkdirSync as mkdirSync5, rmSync as rmSync4, writeFileSync as writeFileSync4 } from "node:fs";
 import http from "node:http";
 import net from "node:net";
-import path5 from "node:path";
+import path6 from "node:path";
 
 // src/flagGuard.ts
 import { execFile as execFile3 } from "node:child_process";
@@ -1368,15 +1893,77 @@ function mergeSamplingBody(body, preset) {
 }
 
 // src/sdArgs.ts
+var VALID_PREDICTIONS = /* @__PURE__ */ new Set([
+  "eps",
+  "v",
+  "edm_v",
+  "flow",
+  "flux_flow",
+  "sefi_flow",
+  "minit2i_flow",
+  "sensenova_u1_flow",
+  "flux3_flow",
+  "h3_av_flow",
+  "ming_image_flow"
+]);
+var VALID_VAE_FORMATS = /* @__PURE__ */ new Set(["flux", "sd3", "flux2", "wan"]);
+var VALID_RNG_TYPES = /* @__PURE__ */ new Set(["std_default", "cuda", "cpu"]);
+var VALID_LORA_APPLY_MODES = /* @__PURE__ */ new Set(["auto", "immediately", "at_runtime", "merge", "forward"]);
+function normalizePrediction(raw) {
+  const clean = (raw || "").trim().toLowerCase();
+  if (!clean || clean === "default") return "";
+  if (clean === "sd3_flow" || clean === "flux2_flow") return "flow";
+  return VALID_PREDICTIONS.has(clean) ? clean : "";
+}
+function normalizeVaeFormat(raw) {
+  const clean = (raw || "").trim().toLowerCase();
+  if (!clean || clean === "default" || clean === "auto") return "";
+  return VALID_VAE_FORMATS.has(clean) ? clean : "";
+}
+function normalizeRng(raw) {
+  const clean = (raw || "").trim().toLowerCase();
+  if (!clean || clean === "default") return "";
+  return VALID_RNG_TYPES.has(clean) ? clean : "";
+}
+function normalizeLoraApplyMode(raw) {
+  const clean = (raw || "").trim().toLowerCase();
+  if (!clean || clean === "default" || clean === "auto") return "auto";
+  return VALID_LORA_APPLY_MODES.has(clean) ? clean : "auto";
+}
+function resolveFlashAttnValue(p) {
+  const explicitMode = (p.flash_attn_mode || "").trim();
+  if (explicitMode) return explicitMode;
+  if (typeof p.flash_attn === "string") {
+    const clean = p.flash_attn.trim();
+    const low = clean.toLowerCase();
+    if (!clean || low === "false" || low === "0") return "";
+    if (low === "true" || low === "1") return "off,diffusion=on,vae=on";
+    return clean;
+  }
+  if (p.flash_attn === true) return "off,diffusion=on,vae=on";
+  return "";
+}
+function resolveEffectiveLoraApplyMode(args, preset) {
+  for (let i = args.length - 1; i >= 0; i -= 1) {
+    if (args[i] === "--lora-apply-mode" && i + 1 < args.length) return args[i + 1];
+  }
+  return normalizeLoraApplyMode(preset.lora_apply_mode);
+}
 function buildSdArgs(input) {
   const p = input.preset;
   const probe = input.probe;
   const g = [];
   const unsupported = [];
+  const extraGroups = groupExtraArgs(p.extra_args);
+  const extraFlags = new Set(extraGroups.map((grp) => grp[0]).filter((f) => typeof f === "string" && f.startsWith("-")));
   const add = (aliases, ...values) => {
     const flag = pickFlag(probe, aliases);
     if (flag) g.push([flag, ...values.map(String)]);
     else unsupported.push(aliases[0]);
+  };
+  const addOptional = (aliases, ...values) => {
+    const flag = pickFlag(probe, aliases);
+    if (flag) g.push([flag, ...values.map(String)]);
   };
   const addPath = (aliases, raw) => {
     const clean = raw ? normalizeFsPath(raw) : "";
@@ -1404,17 +1991,51 @@ function buildSdArgs(input) {
       add(["--model-dir"], clean);
     }
   }
-  if (p.flash_attn) add(["--diffusion-fa", "--fa"]);
+  const hasExtraAttn = extraFlags.has("--flash-attn") || extraFlags.has("--attn-type") || extraFlags.has("--diffusion-fa") || extraFlags.has("--fa");
+  const flashAttnVal = resolveFlashAttnValue(p);
+  if (!hasExtraAttn && flashAttnVal) {
+    const modernFlag = pickFlag(probe, ["--flash-attn"]);
+    if (modernFlag) {
+      g.push([modernFlag, flashAttnVal]);
+    } else if (flashAttnVal.toLowerCase() !== "off") {
+      add(["--diffusion-fa", "--fa"]);
+    }
+  }
   if (p.offload_to_cpu) add(["--offload-to-cpu"]);
   if (p.clip_on_cpu) add(["--clip-on-cpu"]);
   if (p.vae_on_cpu) add(["--vae-on-cpu"]);
   if (p.vae_tiling) {
     add(["--vae-tiling"]);
     if (p.vae_tile_size > 0) add(["--vae-tile-size"], `${p.vae_tile_size}x${p.vae_tile_size}`);
+    if (!extraFlags.has("--vae-tile-overlap")) {
+      const overlap = typeof p.vae_tile_overlap === "number" && Number.isFinite(p.vae_tile_overlap) ? p.vae_tile_overlap : 0.125;
+      addOptional(["--vae-tile-overlap"], overlap);
+    }
   }
   if (p.weight_type) add(["--type"], p.weight_type);
+  const normPrediction = normalizePrediction(p.prediction);
+  if (normPrediction && !extraFlags.has("--prediction")) add(["--prediction"], normPrediction);
+  const normVaeFormat = normalizeVaeFormat(p.vae_format);
+  if (normVaeFormat && !extraFlags.has("--vae-format")) add(["--vae-format"], normVaeFormat);
+  const normRng = normalizeRng(p.rng);
+  if (normRng && !extraFlags.has("--rng")) add(["--rng"], normRng);
+  const tensorRules = (p.tensor_type_rules || "").trim();
+  if (tensorRules && !extraFlags.has("--tensor-type-rules")) add(["--tensor-type-rules"], tensorRules);
+  if (!extraFlags.has("--conditioning-cache-size")) {
+    const cacheSize = typeof p.conditioning_cache_size === "number" && Number.isFinite(p.conditioning_cache_size) ? Math.max(0, Math.round(p.conditioning_cache_size)) : 8;
+    addOptional(["--conditioning-cache-size"], cacheSize);
+  }
+  if (!extraFlags.has("--batched-cfg")) {
+    const batchedCfg = p.batched_cfg === "on" ? "on" : "off";
+    addOptional(["--batched-cfg"], batchedCfg);
+  }
+  if (!extraFlags.has("--lora-apply-mode")) {
+    const loraMode = normalizeLoraApplyMode(p.lora_apply_mode);
+    if (loraMode === "auto") addOptional(["--lora-apply-mode"], loraMode);
+    else add(["--lora-apply-mode"], loraMode);
+  }
   if (p.threads > 0) add(["--threads", "-t"], p.threads);
-  for (const group of groupExtraArgs(p.extra_args)) g.push(group);
+  for (const group of extraGroups) g.push(group);
   const filtered = filterArgsByHelp(g, probe);
   const args = filtered.args;
   const droppedFlags = [...unsupported, ...filtered.droppedFlags];
@@ -1426,8 +2047,8 @@ function buildSdArgs(input) {
 }
 
 // src/sdTokenizer.ts
-import { closeSync, existsSync as existsSync4, fstatSync, mkdirSync as mkdirSync3, openSync, readFileSync as readFileSync3, readSync, renameSync as renameSync2, rmSync as rmSync2, statSync as statSync4, writeFileSync as writeFileSync3 } from "node:fs";
-import path4 from "node:path";
+import { closeSync, existsSync as existsSync5, fstatSync, mkdirSync as mkdirSync4, openSync, readFileSync as readFileSync4, readSync, renameSync as renameSync3, rmSync as rmSync3, statSync as statSync4, writeFileSync as writeFileSync3 } from "node:fs";
+import path5 from "node:path";
 var QWEN35_PRE_REGEX = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 var QWEN35_HF_URL = "https://huggingface.co/Qwen/Qwen3.5-9B/resolve/main/tokenizer.json";
 var GGUF_SCALAR_SIZE = { 0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8 };
@@ -1538,7 +2159,7 @@ var GgufReader = class {
   }
 };
 function isQwen35Gguf(filePath) {
-  if (!filePath.toLowerCase().endsWith(".gguf") || !existsSync4(filePath)) return false;
+  if (!filePath.toLowerCase().endsWith(".gguf") || !existsSync5(filePath)) return false;
   let r = null;
   try {
     if (statSync4(filePath).size < 64) return false;
@@ -1566,7 +2187,7 @@ function isQwen35Gguf(filePath) {
   }
 }
 function extractQwen35TokenizerFromGguf(ggufPath, outPath) {
-  if (!ggufPath.toLowerCase().endsWith(".gguf") || !existsSync4(ggufPath)) return false;
+  if (!ggufPath.toLowerCase().endsWith(".gguf") || !existsSync5(ggufPath)) return false;
   let r = null;
   try {
     if (statSync4(ggufPath).size < 1024) return false;
@@ -1670,10 +2291,10 @@ function extractQwen35TokenizerFromGguf(ggufPath, outPath) {
         })
       }
     };
-    mkdirSync3(path4.dirname(outPath), { recursive: true });
+    mkdirSync4(path5.dirname(outPath), { recursive: true });
     const tmp = `${outPath}.tmp.${process.pid}.${Date.now()}`;
     writeFileSync3(tmp, JSON.stringify(doc), "utf8");
-    renameSync2(tmp, outPath);
+    renameSync3(tmp, outPath);
     return true;
   } catch {
     return false;
@@ -1683,8 +2304,8 @@ function extractQwen35TokenizerFromGguf(ggufPath, outPath) {
 }
 function isValidQwen35TokenizerFile(filePath) {
   try {
-    if (!existsSync4(filePath) || statSync4(filePath).size < 1024 * 1024) return false;
-    const j = JSON.parse(readFileSync3(filePath, "utf8"));
+    if (!existsSync5(filePath) || statSync4(filePath).size < 1024 * 1024) return false;
+    const j = JSON.parse(readFileSync4(filePath, "utf8"));
     return j?.model?.type === "BPE" && Boolean(j.model.vocab) && Object.keys(j.model.vocab).length >= 2e5;
   } catch {
     return false;
@@ -1708,12 +2329,12 @@ async function downloadQwen35Tokenizer(outPath, signal) {
     if (parsed?.model?.type !== "BPE" || !parsed.model.vocab || Object.keys(parsed.model.vocab).length < 2e5) {
       return false;
     }
-    mkdirSync3(path4.dirname(outPath), { recursive: true });
+    mkdirSync4(path5.dirname(outPath), { recursive: true });
     writeFileSync3(tmp, text, "utf8");
-    renameSync2(tmp, outPath);
+    renameSync3(tmp, outPath);
     return true;
   } catch {
-    rmSync2(tmp, { force: true });
+    rmSync3(tmp, { force: true });
     return false;
   } finally {
     clearTimeout(timer);
@@ -1741,7 +2362,7 @@ async function resolveAutoSdTokenizer(opts) {
       return { path: cand.absolutePath };
     }
   }
-  const cached = path4.join(opts.runtimeDir, "tokenizers", "qwen35-tokenizer.json");
+  const cached = path5.join(opts.runtimeDir, "tokenizers", "qwen35-tokenizer.json");
   if (isValidQwen35TokenizerFile(cached)) {
     return { path: cached };
   }
@@ -1932,11 +2553,11 @@ var VramManager = class extends EventEmitter {
     return prev.then(() => release);
   }
   spawnManaged(opts) {
-    const child = spawn(opts.binary, [...opts.prefixArgs, ...opts.args], {
+    const child = spawn2(opts.binary, [...opts.prefixArgs, ...opts.args], {
       env: opts.env,
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
-      cwd: path5.dirname(opts.binary)
+      cwd: path6.dirname(opts.binary)
     });
     let resolveExit;
     const exitPromise = new Promise((r) => {
@@ -1948,6 +2569,7 @@ var VramManager = class extends EventEmitter {
       pid: child.pid || 0,
       port: opts.port,
       key: opts.key,
+      args: [...opts.args],
       modelId: opts.modelId,
       modelName: opts.modelName,
       startedAt: Date.now(),
@@ -2027,7 +2649,7 @@ ${this.tail(proc)}`);
     const cfg = this.deps.getConfig();
     const rt = this.deps.getRuntime();
     const binary = cfg.llama_binary_path || rt.llamaServerPath;
-    if (!binary || !existsSync5(binary)) {
+    if (!binary || !existsSync6(binary)) {
       throw new HttpError(503, "llama-server\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4. \uC124\uC815 \uD654\uBA74\uC5D0\uC11C [\uB7F0\uD0C0\uC784 \uC900\uBE44]\uB97C \uBA3C\uC800 \uC2E4\uD589\uD574 \uC8FC\uC138\uC694.");
     }
     return { binary, prefix: cfg.llama_binary_prefix_args, env: buildRuntimeEnv(process.env, rt, binary) };
@@ -2036,7 +2658,7 @@ ${this.tail(proc)}`);
     const cfg = this.deps.getConfig();
     const rt = this.deps.getRuntime();
     const binary = cfg.sd_binary_path || rt.sdServerPath;
-    if (!binary || !existsSync5(binary)) {
+    if (!binary || !existsSync6(binary)) {
       throw new HttpError(503, "sd-server\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4. \uC124\uC815 \uD654\uBA74\uC5D0\uC11C [\uB7F0\uD0C0\uC784 \uC900\uBE44]\uB97C \uBA3C\uC800 \uC2E4\uD589\uD574 \uC8FC\uC138\uC694.");
     }
     return { binary, prefix: cfg.sd_binary_prefix_args, env: buildRuntimeEnv(process.env, rt, binary) };
@@ -2115,7 +2737,7 @@ ${this.tail(proc)}`);
       preset,
       probe
     });
-    const key = createHash3("sha1").update(JSON.stringify(probeArgs.args)).digest("hex");
+    const key = createHash4("sha1").update(JSON.stringify(probeArgs.args)).digest("hex");
     this.lastLlmWarnings = probeArgs.warnings;
     if (this.llm && !this.llm.exited && this.llm.key === key) {
       return { port: this.llm.port, preset: probeArgs.preset };
@@ -2268,7 +2890,7 @@ ${this.tail(proc)}`);
         initialWarnings.push(msg);
         continue;
       }
-      if (!existsSync5(entry.absolutePath)) {
+      if (!existsSync6(entry.absolutePath)) {
         const msg = `\uD65C\uC131 LoRA \uD30C\uC77C\uC774 \uB514\uC2A4\uD06C\uC5D0 \uC5C6\uC5B4 \uC801\uC6A9\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4: ${entry.relativePath}`;
         this.log(`\uACBD\uACE0: ${msg}`);
         initialWarnings.push(msg);
@@ -2364,7 +2986,7 @@ ${this.tail(proc)}`);
     }
     const valid = [];
     for (const item of rec.loras) {
-      if (!existsSync5(item.entry.absolutePath)) {
+      if (!existsSync6(item.entry.absolutePath)) {
         const msg = `\uD65C\uC131 LoRA \uD30C\uC77C\uC774 \uB514\uC2A4\uD06C\uC5D0 \uC5C6\uC5B4 \uC801\uC6A9\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4: ${item.entry.relativePath}`;
         this.log(`\uACBD\uACE0: ${msg}`);
         warnings.push(msg);
@@ -2382,7 +3004,7 @@ ${this.tail(proc)}`);
     const uniqueRoots = [];
     const seenRoots = /* @__PURE__ */ new Set();
     for (const { entry } of valid) {
-      const root = normalizeFsPath(entry.rootPath || path5.dirname(entry.absolutePath));
+      const root = normalizeFsPath(entry.rootPath || path6.dirname(entry.absolutePath));
       const key = normKey(root);
       if (!seenRoots.has(key)) {
         seenRoots.add(key);
@@ -2392,21 +3014,21 @@ ${this.tail(proc)}`);
     if (uniqueRoots.length === 1) {
       const loraDir = uniqueRoots[0];
       const items2 = valid.map(({ entry, weight }) => {
-        const rel = normalizeSlashPath(path5.relative(loraDir, normalizeFsPath(entry.absolutePath)));
+        const rel = normalizeSlashPath(path6.relative(loraDir, normalizeFsPath(entry.absolutePath)));
         return { entry, weight, sdPath: rel, relativePath: rel };
       });
       return { loraDir, modelDirs: [], stagedDir: null, items: items2, warnings };
     }
     const canUseMultiModelDir = (!probe || !probe.ok || probe.flags.has("--model-dir")) && uniqueRoots.every((r) => {
-      const base = path5.basename(r).toLowerCase();
-      const parent = normalizeFsPath(path5.dirname(r));
+      const base = path6.basename(r).toLowerCase();
+      const parent = normalizeFsPath(path6.dirname(r));
       return (base === "loras" || base === "lora") && parent !== "" && normKey(parent) !== normKey(r);
     });
     if (canUseMultiModelDir) {
       const modelDirs = [];
       const seenParents = /* @__PURE__ */ new Set();
       for (const r of uniqueRoots) {
-        const parent = normalizeFsPath(path5.dirname(r));
+        const parent = normalizeFsPath(path6.dirname(r));
         const pk = normKey(parent);
         if (!seenParents.has(pk)) {
           seenParents.add(pk);
@@ -2415,21 +3037,21 @@ ${this.tail(proc)}`);
       }
       const primaryParentKey = normKey(modelDirs[0]);
       const items2 = valid.map(({ entry, weight }) => {
-        const root = normalizeFsPath(entry.rootPath || path5.dirname(entry.absolutePath));
-        const rel = normalizeSlashPath(path5.relative(root, normalizeFsPath(entry.absolutePath)));
-        const isPrimary = normKey(path5.dirname(root)) === primaryParentKey && path5.basename(root).toLowerCase() === "loras";
+        const root = normalizeFsPath(entry.rootPath || path6.dirname(entry.absolutePath));
+        const rel = normalizeSlashPath(path6.relative(root, normalizeFsPath(entry.absolutePath)));
+        const isPrimary = normKey(path6.dirname(root)) === primaryParentKey && path6.basename(root).toLowerCase() === "loras";
         const sdPath = isPrimary ? rel : `${computeSdServerRootId(root)}/${rel}`;
         return { entry, weight, sdPath, relativePath: rel };
       });
       return { loraDir: null, modelDirs, stagedDir: null, items: items2, warnings };
     }
-    const stagedDir = normalizeFsPath(path5.join(workDir, "lora-links", rec.job.id));
-    mkdirSync4(stagedDir, { recursive: true });
+    const stagedDir = normalizeFsPath(path6.join(workDir, "lora-links", rec.job.id));
+    mkdirSync5(stagedDir, { recursive: true });
     const items = [];
     const usedNames = /* @__PURE__ */ new Set();
     for (const { entry, weight } of valid) {
-      const ext = path5.extname(entry.filename);
-      const baseStem = path5.basename(entry.filename, ext);
+      const ext = path6.extname(entry.filename);
+      const baseStem = path6.basename(entry.filename, ext);
       let stem = baseStem;
       let n = 1;
       while (usedNames.has(`${stem}${ext}`.toLowerCase())) {
@@ -2438,7 +3060,7 @@ ${this.tail(proc)}`);
       }
       const fileName = `${stem}${ext}`;
       usedNames.add(fileName.toLowerCase());
-      const dest = path5.join(stagedDir, fileName);
+      const dest = path6.join(stagedDir, fileName);
       let ok = false;
       try {
         linkSync(entry.absolutePath, dest);
@@ -2478,27 +3100,42 @@ ${this.tail(proc)}`);
       return { items: mount.items, warnings };
     }
     const verified = [];
+    const formatServerLorasSummary = () => {
+      if (!serverLoras || serverLoras.length === 0) return "\uBAA9\uB85D \uBE44\uC5B4 \uC788\uC74C(0\uAC1C)";
+      const preview = serverLoras.slice(0, 15).map((s) => s.path || s.display_path || s.name || "(\uC54C \uC218 \uC5C6\uC74C)").join(", ");
+      return `${serverLoras.length}\uAC1C [${preview}${serverLoras.length > 15 ? ", ..." : ""}]`;
+    };
+    const normStr = (v) => typeof v === "string" ? normalizeSlashPath(v).toLowerCase() : "";
     for (const item of mount.items) {
       const targetNorm = normalizeSlashPath(item.sdPath).toLowerCase();
       const absNorm = normalizeSlashPath(item.entry.absolutePath).toLowerCase();
       const relNorm = normalizeSlashPath(item.relativePath).toLowerCase();
-      let matched = serverLoras.find((s) => typeof s.path === "string" && s.path === item.sdPath) || serverLoras.find((s) => typeof s.path === "string" && normalizeSlashPath(s.path).toLowerCase() === targetNorm) || serverLoras.find((s) => typeof s.display_path === "string" && normalizeSlashPath(s.display_path).toLowerCase() === absNorm);
-      if (!matched && mount.modelDirs.length > 0) {
-        const bySuffix = serverLoras.filter(
-          (s) => typeof s.path === "string" && (normalizeSlashPath(s.path).toLowerCase() === relNorm || normalizeSlashPath(s.path).toLowerCase().endsWith(`/${relNorm}`))
-        );
-        if (bySuffix.length === 1) matched = bySuffix[0];
-        else {
-          const byDisp = serverLoras.filter(
-            (s) => typeof s.display_path === "string" && normalizeSlashPath(s.display_path).toLowerCase() === relNorm
-          );
+      let matched;
+      if (mount.stagedDir) {
+        matched = serverLoras.find((s) => typeof s.path === "string" && s.path === item.sdPath) || serverLoras.find((s) => normStr(s.path) === targetNorm) || serverLoras.find((s) => normStr(s.display_path) === targetNorm) || serverLoras.find((s) => normStr(s.display_path) === absNorm);
+      } else if (mount.modelDirs.length > 0) {
+        matched = serverLoras.find((s) => normStr(s.display_path) === absNorm);
+        if (!matched) {
+          const byDisp = serverLoras.filter((s) => normStr(s.display_path) === relNorm);
           if (byDisp.length === 1) matched = byDisp[0];
         }
+        if (!matched) {
+          const bySuffix = serverLoras.filter((s) => {
+            const p = normStr(s.path);
+            return p === relNorm || p.endsWith(`/${relNorm}`);
+          });
+          if (bySuffix.length === 1) matched = bySuffix[0];
+        }
+        if (!matched) {
+          matched = serverLoras.find((s) => typeof s.path === "string" && s.path === item.sdPath) || serverLoras.find((s) => normStr(s.path) === targetNorm);
+        }
+      } else {
+        matched = serverLoras.find((s) => typeof s.path === "string" && s.path === item.sdPath) || serverLoras.find((s) => normStr(s.path) === targetNorm) || serverLoras.find((s) => normStr(s.display_path) === absNorm) || serverLoras.find((s) => normStr(s.display_path) === relNorm);
       }
       if (matched && typeof matched.path === "string" && matched.path) {
         verified.push({ ...item, sdPath: matched.path });
       } else {
-        const msg = `sd-server\uAC00 LoRA\uB97C \uC778\uC2DD\uD558\uC9C0 \uBABB\uD574 \uC81C\uC678\uD588\uC2B5\uB2C8\uB2E4: ${item.entry.relativePath} (\uC694\uCCAD \uACBD\uB85C: ${item.sdPath})`;
+        const msg = `sd-server\uAC00 LoRA\uB97C \uC778\uC2DD\uD558\uC9C0 \uBABB\uD574 \uC81C\uC678\uD588\uC2B5\uB2C8\uB2E4: ${item.entry.relativePath} (\uC6D0\uBCF8: ${item.entry.absolutePath}, \uC694\uCCAD: ${item.sdPath}, \uC11C\uBC84 \uC751\uB2F5: ${formatServerLorasSummary()})`;
         this.log(`\uACBD\uACE0: ${msg}`);
         warnings.push(msg);
       }
@@ -2587,7 +3224,7 @@ ${this.tail(proc)}`);
         probe
       };
       const keyArgs = buildSdArgs(argInput);
-      const key = createHash3("sha1").update(JSON.stringify(keyArgs.args)).digest("hex");
+      const key = createHash4("sha1").update(JSON.stringify(keyArgs.args)).digest("hex");
       this.lastSdWarnings = keyArgs.warnings;
       job.warnings.push(...keyArgs.warnings);
       if (this.sd && !this.sd.exited && this.sd.key === key) {
@@ -2628,7 +3265,22 @@ ${this.tail(proc)}`);
       if (signal.aborted) throw new DOMException("Aborted", "AbortError");
       this.setStage(rec, "generating", 25);
       this.setState("SD_GENERATING");
-      const onLine = (line) => this.parseSdProgress(rec, line);
+      let lastLoggedStep = -1;
+      const onLine = (line) => {
+        this.parseSdProgress(rec, line);
+        const stepMatch = line.match(/(\d+)\s*\/\s*(\d+)\s*-\s*[\d.]+\s*(?:s\/it|it\/s)/);
+        if (stepMatch) {
+          const stepNum = Number(stepMatch[1]);
+          if (stepNum !== lastLoggedStep) {
+            lastLoggedStep = stepNum;
+            this.log(`sd-server: ${line}`);
+          }
+          return;
+        }
+        if (/lora|sampl|step|generat|decode|condition|completed|taking|elapsed|\[W\]|\[E\]|\b(?:ms|s\/it|it\/s)\b/i.test(line)) {
+          this.log(`sd-server: ${line}`);
+        }
+      };
       sdProc.lineListeners.add(onLine);
       let body;
       try {
@@ -2671,30 +3323,36 @@ ${this.tail(proc)}`);
         if (rec.req.sampler) body.sampler_name = rec.req.sampler;
         if (rec.req.scheduler) body.scheduler = rec.req.scheduler;
         if (typeof rec.req.clip_skip === "number" && rec.req.clip_skip > 0) body.clip_skip = rec.req.clip_skip;
+        if (typeof rec.req.flow_shift === "number" && Number.isFinite(rec.req.flow_shift)) body.flow_shift = rec.req.flow_shift;
+        if (typeof rec.req.guidance === "number" && Number.isFinite(rec.req.guidance)) body.guidance = rec.req.guidance;
+        if (typeof rec.req.distilled_guidance === "number" && Number.isFinite(rec.req.distilled_guidance)) {
+          body.distilled_guidance = rec.req.distilled_guidance;
+        }
         let endpoint = "/sdapi/v1/txt2img";
         if (rec.req.init_image) {
           endpoint = "/sdapi/v1/img2img";
           body.init_images = [String(rec.req.init_image).replace(/^data:image\/[a-z]+;base64,/i, "")];
           body.denoising_strength = typeof rec.req.denoising_strength === "number" ? rec.req.denoising_strength : 0.65;
         }
-        const logStartIdx = sdProc.logs.length;
+        const effLoraMode = resolveEffectiveLoraApplyMode(sdProc.args, preset);
+        const guidanceDesc = body.guidance !== void 0 ? String(body.guidance) : body.distilled_guidance !== void 0 ? String(body.distilled_guidance) : "default";
+        const distilledExtra = body.guidance !== void 0 && body.distilled_guidance !== void 0 ? `, distilled_guidance=${body.distilled_guidance}` : "";
+        this.log(
+          `SD \uC0DD\uC131 \uD30C\uB77C\uBBF8\uD130: steps=${body.steps}, cfg_scale=${body.cfg_scale}, sampler=${body.sampler_name ?? "default"}, scheduler=${body.scheduler ?? "default"}, clip_skip=${body.clip_skip ?? "default"}, flow_shift=${body.flow_shift ?? "auto"}, guidance=${guidanceDesc}${distilledExtra}, lora_apply_mode=${effLoraMode}`
+        );
         const res = await httpRequest({ port: sdProc.port, method: "POST", path: endpoint, body, signal });
         if (res.status < 200 || res.status >= 300) {
           const errDetail = sdProc.logs.slice(-20).filter((l) => /\[E\]/i.test(l) && !/generate failed:/i.test(l)).pop();
           const detailSuffix = errDetail ? ` (${errDetail.replace(/^\[E\]\s*/i, "").replace(/\s*---\s*[\w./\\-]+:\d+$/, "").trim()})` : "";
           throw new Error(`\uC774\uBBF8\uC9C0 \uC0DD\uC131 \uC11C\uBC84 \uC624\uB958(${res.status}): ${res.text.slice(0, 300)}${detailSuffix}`);
         }
-        if (activeLoras.length > 0) {
-          const loraLogs = sdProc.logs.slice(logStartIdx).filter((l) => /lora/i.test(l));
-          for (const line of loraLogs.slice(0, 10)) this.log(`sd-server: ${line}`);
-        }
         const parsed = JSON.parse(res.text);
         const b64 = parsed.images?.[0];
         if (!b64) throw new Error("\uC774\uBBF8\uC9C0 \uC0DD\uC131 \uACB0\uACFC\uAC00 \uBE44\uC5B4 \uC788\uC2B5\uB2C8\uB2E4.");
-        mkdirSync4(cfg.outputs_dir, { recursive: true });
+        mkdirSync5(cfg.outputs_dir, { recursive: true });
         const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[-:T]/g, "").slice(0, 14);
         const file = `rona-${stamp}-${job.id.slice(-6)}.png`;
-        const full = path5.join(cfg.outputs_dir, file);
+        const full = path6.join(cfg.outputs_dir, file);
         writeFileSync4(full, Buffer.from(b64, "base64"));
         writeFileSync4(
           `${full}.json`,
@@ -2752,7 +3410,7 @@ ${this.tail(proc)}`);
       } catch (e) {
         this.log(`SD \uC815\uB9AC \uC911 \uC624\uB958: ${e instanceof Error ? e.message : String(e)}`);
       }
-      if (stagedLoraDir) rmSync3(stagedLoraDir, { recursive: true, force: true });
+      if (stagedLoraDir) rmSync4(stagedLoraDir, { recursive: true, force: true });
       job.status = outcome;
       job.finishedAt = Date.now();
       if (job.startedAt) job.elapsedMs = job.finishedAt - job.startedAt;
@@ -2838,12 +3496,12 @@ ${this.tail(proc)}`);
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.3";
+var SERVER_VERSION = "1.0.4";
 function resolvePublicDir() {
-  if (process.env.RONA_PC_SERVER_PUBLIC) return path6.resolve(process.env.RONA_PC_SERVER_PUBLIC);
-  const here = path6.dirname(fileURLToPath(import.meta.url));
-  const candidates = [path6.resolve(here, "..", "public"), path6.resolve(here, "public"), path6.join(appRoot(), "public")];
-  return candidates.find((c) => existsSync6(c)) || candidates[0];
+  if (process.env.RONA_PC_SERVER_PUBLIC) return path7.resolve(process.env.RONA_PC_SERVER_PUBLIC);
+  const here = path7.dirname(fileURLToPath(import.meta.url));
+  const candidates = [path7.resolve(here, "..", "public"), path7.resolve(here, "public"), path7.join(appRoot(), "public")];
+  return candidates.find((c) => existsSync7(c)) || candidates[0];
 }
 async function createContext(opts = {}) {
   const logger = opts.logger ?? ((m) => console.log(`[rona-pc-server] ${m}`));
@@ -2852,7 +3510,7 @@ async function createContext(opts = {}) {
   const presets = loadPresets();
   const gpu = await detectGpu();
   const cpu = detectCpu();
-  mkdirSync5(config.outputs_dir, { recursive: true });
+  mkdirSync6(config.outputs_dir, { recursive: true });
   const ctx = {
     config,
     presets,
@@ -2861,6 +3519,12 @@ async function createContext(opts = {}) {
     cpu,
     runtime: probeRuntime(config.runtime_dir, gpu.backend, { llama: config.llama_binary_path, sd: config.sd_binary_path }),
     manager: void 0,
+    updater: new ServerUpdater({
+      currentVersion: SERVER_VERSION,
+      logger,
+      ...opts.updaterOptions || {}
+    }),
+    requestShutdown: opts.requestShutdown,
     startedAt: Date.now(),
     publicDir: resolvePublicDir(),
     logger,
@@ -2884,7 +3548,7 @@ async function createContext(opts = {}) {
       const merged = sanitizeConfig({ ...prev, ...next }, prev);
       ctx.config = merged;
       saveConfig(merged);
-      mkdirSync5(merged.outputs_dir, { recursive: true });
+      mkdirSync6(merged.outputs_dir, { recursive: true });
       ctx.rescan();
       ctx.refreshRuntime();
       ctx.manager.rescheduleIdle();
@@ -2910,9 +3574,9 @@ async function createContext(opts = {}) {
 
 // src/httpServer.ts
 import { timingSafeEqual } from "node:crypto";
-import { createReadStream as createReadStream2, existsSync as existsSync7, readdirSync as readdirSync3, readFileSync as readFileSync4, statSync as statSync5 } from "node:fs";
+import { createReadStream as createReadStream2, existsSync as existsSync8, readdirSync as readdirSync3, readFileSync as readFileSync5, statSync as statSync5 } from "node:fs";
 import http2 from "node:http";
-import path7 from "node:path";
+import path8 from "node:path";
 var MAX_BODY = 96 * 1024 * 1024;
 var MIME = {
   ".html": "text/html; charset=utf-8",
@@ -3022,6 +3686,9 @@ function normalizeSdBody(body) {
     sampler: pickString(body, "sampler", "sampler_name"),
     scheduler: pickString(body, "scheduler"),
     clip_skip: pickNumber(body, "clip_skip", "clipSkip"),
+    flow_shift: pickNumber(body, "flow_shift", "flowShift"),
+    guidance: pickNumber(body, "guidance"),
+    distilled_guidance: pickNumber(body, "distilled_guidance", "distilledGuidance", "imgDistilledCfg"),
     model: pickString(body, "model", "model_id", "modelId"),
     vae: pickString(body, "vae", "vae_id", "vaeId"),
     clip_l: pickString(body, "clip_l", "clipL", "clip_l_id"),
@@ -3214,13 +3881,13 @@ function safeJoin(root, rel) {
     return null;
   }
   if (decoded.includes("\0")) return null;
-  const target = path7.resolve(root, `.${decoded.startsWith("/") ? decoded : `/${decoded}`}`);
-  const base = path7.resolve(root);
-  if (target !== base && !target.startsWith(base + path7.sep)) return null;
+  const target = path8.resolve(root, `.${decoded.startsWith("/") ? decoded : `/${decoded}`}`);
+  const base = path8.resolve(root);
+  if (target !== base && !target.startsWith(base + path8.sep)) return null;
   return target;
 }
 function serveFile(res, file, extraHeaders = {}) {
-  const ext = path7.extname(file).toLowerCase();
+  const ext = path8.extname(file).toLowerCase();
   const st = statSync5(file);
   res.writeHead(200, {
     "Content-Type": MIME[ext] || "application/octet-stream",
@@ -3232,7 +3899,7 @@ function serveFile(res, file, extraHeaders = {}) {
 }
 var BRIDGE_TAG = '<script src="/bridge/pc-rona-bridge.js"></script>';
 function serveLanaIndex(res, file) {
-  let html = readFileSync4(file, "utf8");
+  let html = readFileSync5(file, "utf8");
   if (!html.includes("pc-rona-bridge.js")) {
     html = /<head[^>]*>/i.test(html) ? html.replace(/<head[^>]*>/i, (m) => `${m}
     ${BRIDGE_TAG}`) : `${BRIDGE_TAG}
@@ -3245,25 +3912,25 @@ ${html}`;
 function serveStatic(ctx, url, res) {
   const pathname = url.pathname;
   if (pathname === "/settings" || pathname === "/settings/") {
-    const f2 = path7.join(ctx.publicDir, "settings", "index.html");
-    if (existsSync7(f2)) {
+    const f2 = path8.join(ctx.publicDir, "settings", "index.html");
+    if (existsSync8(f2)) {
       serveFile(res, f2);
       return true;
     }
     return false;
   }
   if (pathname.startsWith("/bridge/")) {
-    const f2 = safeJoin(path7.join(ctx.publicDir, "bridge"), pathname.slice("/bridge".length));
-    if (f2 && existsSync7(f2) && statSync5(f2).isFile()) {
+    const f2 = safeJoin(path8.join(ctx.publicDir, "bridge"), pathname.slice("/bridge".length));
+    if (f2 && existsSync8(f2) && statSync5(f2).isFile()) {
       serveFile(res, f2, { "Cache-Control": "no-store" });
       return true;
     }
     return false;
   }
-  const lanaRoot = path7.join(ctx.publicDir, "lana");
+  const lanaRoot = path8.join(ctx.publicDir, "lana");
   if (pathname === "/" || pathname === "/index.html") {
-    const f2 = path7.join(lanaRoot, "index.html");
-    if (existsSync7(f2)) {
+    const f2 = path8.join(lanaRoot, "index.html");
+    if (existsSync8(f2)) {
       serveLanaIndex(res, f2);
       return true;
     }
@@ -3276,7 +3943,7 @@ function serveStatic(ctx, url, res) {
     return true;
   }
   const f = safeJoin(lanaRoot, pathname);
-  if (f && existsSync7(f) && statSync5(f).isFile()) {
+  if (f && existsSync8(f) && statSync5(f).isFile()) {
     serveFile(res, f);
     return true;
   }
@@ -3285,15 +3952,15 @@ function serveStatic(ctx, url, res) {
 var OUTPUT_NAME = /^[A-Za-z0-9._ \-()\uAC00-\uD7A3]+\.(png|jpg|jpeg|webp)$/i;
 function listOutputs(ctx, limit, offset) {
   const dir = ctx.config.outputs_dir;
-  if (!existsSync7(dir)) return { total: 0, items: [] };
+  if (!existsSync8(dir)) return { total: 0, items: [] };
   const files = readdirSync3(dir).filter((n) => OUTPUT_NAME.test(n)).map((n) => {
-    const st = statSync5(path7.join(dir, n));
+    const st = statSync5(path8.join(dir, n));
     return { name: n, mtime: st.mtimeMs, size: st.size };
   }).sort((a, b) => b.mtime - a.mtime);
   const items = files.slice(offset, offset + limit).map((f) => {
     let meta = {};
     try {
-      meta = JSON.parse(readFileSync4(path7.join(dir, `${f.name}.json`), "utf8"));
+      meta = JSON.parse(readFileSync5(path8.join(dir, `${f.name}.json`), "utf8"));
     } catch {
     }
     return { file: f.name, url: `/outputs/${encodeURIComponent(f.name)}`, sizeBytes: f.size, createdAt: new Date(f.mtime).toISOString(), ...meta };
@@ -3401,6 +4068,42 @@ async function route(ctx, req, res) {
     sendJson(res, 202, { ok: true, install: { ...installState, running: true } });
     return;
   }
+  if (method === "GET" && p === "/api/update/status") {
+    sendJson(res, 200, { ok: true, update: ctx.updater.getStatus() });
+    return;
+  }
+  if (method === "POST" && p === "/api/update/check") {
+    const update = await ctx.updater.check();
+    sendJson(res, 200, { ok: update.status !== "error", update });
+    return;
+  }
+  if (method === "POST" && p === "/api/update/download") {
+    const body = await readJson(req).catch(() => ({}));
+    const autoApply = body.autoApply === true;
+    const update = ctx.updater.startDownload({
+      autoApply,
+      onReady: autoApply ? () => {
+        void ctx.updater.apply({
+          unloadAll: () => ctx.manager.unloadAll(),
+          shutdownServer: ctx.requestShutdown
+        }).catch((e) => ctx.logger(`\uC790\uB3D9 \uC5C5\uB370\uC774\uD2B8 \uC801\uC6A9 \uC2E4\uD328: ${e instanceof Error ? e.message : String(e)}`));
+      } : void 0
+    });
+    sendJson(res, 202, { ok: true, update });
+    return;
+  }
+  if (method === "POST" && p === "/api/update/apply") {
+    try {
+      const update = await ctx.updater.apply({
+        unloadAll: () => ctx.manager.unloadAll(),
+        shutdownServer: ctx.requestShutdown
+      });
+      sendJson(res, 202, { ok: true, update });
+    } catch (err) {
+      throw new HttpError(400, err instanceof Error ? err.message : String(err));
+    }
+    return;
+  }
   if (method === "GET" && p === "/v1/models") {
     const llms = ctx.catalog.models.filter((m) => m.category === "llm").map(toPublic);
     sendJson(res, 200, {
@@ -3440,7 +4143,7 @@ async function route(ctx, req, res) {
       return;
     }
     if (action === "image" && method === "GET") {
-      if (rec.job.status !== "done" || !rec.imagePath || !existsSync7(rec.imagePath)) {
+      if (rec.job.status !== "done" || !rec.imagePath || !existsSync8(rec.imagePath)) {
         sendError(res, 404, "\uC544\uC9C1 \uC0DD\uC131\uB41C \uC774\uBBF8\uC9C0\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4.");
         return;
       }
@@ -3467,8 +4170,8 @@ async function route(ctx, req, res) {
     } catch {
       name = "";
     }
-    const full = path7.join(ctx.config.outputs_dir, name);
-    if (!OUTPUT_NAME.test(name) || !existsSync7(full)) {
+    const full = path8.join(ctx.config.outputs_dir, name);
+    if (!OUTPUT_NAME.test(name) || !existsSync8(full)) {
       sendError(res, 404, "\uD30C\uC77C\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
       return;
     }
@@ -3498,11 +4201,13 @@ function createHttpServer(ctx) {
 export {
   HttpError,
   SERVER_VERSION,
+  ServerUpdater,
   VramManager,
   applyLlmSafetyGuards,
   buildLlamaArgs,
   buildRuntimeEnv,
   buildSdArgs,
+  compareVersions,
   createContext,
   createHttpServer,
   defaultConfig,
@@ -3517,11 +4222,14 @@ export {
   installState,
   isQwen35Gguf,
   isSafeRelativePath,
+  isTrustedUpdateUrl,
   mergeSamplingBody,
   needsQwen35Tokenizer,
   normalizeFsPath,
+  normalizeLoraApplyMode,
   parseHelpFlags,
   parseNvidiaSmiCsv,
+  parseSha256Text,
   pickLlamaAssets,
   pickSdAssets,
   probeCuda,
@@ -3530,6 +4238,7 @@ export {
   recommendedLlmPreset8gb,
   recommendedSdPreset8gb,
   resolveAutoSdTokenizer,
+  resolveEffectiveLoraApplyMode,
   resolveModelRef,
   sanitizeChatCompletionBody,
   sanitizeConfig,

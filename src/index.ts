@@ -75,6 +75,7 @@ async function main() {
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 2000).unref();
   };
+  ctx.requestShutdown = () => shutdown('UPDATE');
   process.on('SIGINT', () => void shutdown('SIGINT'));
   process.on('SIGTERM', () => void shutdown('SIGTERM'));
 }

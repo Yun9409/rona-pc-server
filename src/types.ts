@@ -118,14 +118,25 @@ export interface LlmPreset {
   extra_args: string;
 }
 
+export type SdLoraApplyMode = 'auto' | 'immediately' | 'at_runtime' | 'merge' | 'forward';
+
 export interface SdPreset {
-  flash_attn: boolean;
+  flash_attn: boolean | string;
+  flash_attn_mode?: string;
   offload_to_cpu: boolean;
   clip_on_cpu: boolean;
   vae_on_cpu: boolean;
   vae_tiling: boolean;
   vae_tile_size: number;
+  vae_tile_overlap?: number;
   weight_type: string;
+  lora_apply_mode?: SdLoraApplyMode;
+  prediction?: string;
+  vae_format?: string;
+  rng?: string;
+  tensor_type_rules?: string;
+  conditioning_cache_size?: number;
+  batched_cfg?: 'on' | 'off';
   threads: number;
   extra_args: string;
 }
@@ -237,6 +248,9 @@ export interface SdGenerateRequest {
   sampler?: string;
   scheduler?: string;
   clip_skip?: number;
+  flow_shift?: number;
+  guidance?: number;
+  distilled_guidance?: number;
   model?: string;
   vae?: string;
   clip_l?: string;

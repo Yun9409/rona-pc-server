@@ -1,6 +1,6 @@
 {
   "name": "rona-pc-server",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "RONA용 단독 실행 PC GPU 서버 — LLM과 이미지 생성을 온디맨드로 제공하고 VRAM을 상호배타로 관리합니다.",
   "private": true,
   "type": "module",
@@ -15,7 +15,8 @@
     "test": "node --test \"tests/*.test.mjs\"",
     "runtime:setup": "node scripts/bundle-runtime.mjs",
     "sync:lana": "node scripts/sync-lana.mjs",
-    "package": "node scripts/package-release.mjs"
+    "package": "node scripts/package-release.mjs",
+    "package:installer": "node scripts/build-installer.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.14.0",
