@@ -1,8 +1,9 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import {
   KV_CACHE_TYPES,
+  type EngineSettingsServerFields,
   type KvCacheType,
   type LlmPreset,
   type PresetStore,
@@ -233,7 +234,359 @@ export function sanitizeLlmPreset(input: unknown, base: LlmPreset = defaultLlmPr
   };
 }
 
-const SD_LORA_APPLY_MODES: readonly SdLoraApplyMode[] = ['auto', 'immediately', 'at_runtime', 'merge', 'forward'];
+export const SD_LORA_APPLY_MODES: readonly SdLoraApplyMode[] = ['auto', 'immediately', 'at_runtime', 'merge', 'forward'];
+
+const SD_FLASH_ATTN_VALUES = new Set(['on', 'off', 'auto', 'flash', 'sage', 'int8', 'i8', 'sol', 'spark']);
+const SD_FLASH_ATTN_MODULES = new Set([
+  'diffusion',
+  'dit',
+  'unet',
+  'vae',
+  'te',
+  'clip',
+  'text_encoder',
+  'controlnet',
+  'llm',
+]);
+const SD_PREDICTION_VALUES = new Set([
+  '',
+  'default',
+  'eps',
+  'v',
+  'edm_v',
+  'flow',
+  'sd3_flow',
+  'flux2_flow',
+  'flux_flow',
+  'sefi_flow',
+  'minit2i_flow',
+  'sensenova_u1_flow',
+  'flux3_flow',
+  'h3_av_flow',
+  'ming_image_flow',
+]);
+const SD_VAE_FORMAT_VALUES = new Set(['', 'default', 'auto', 'flux', 'sd3', 'flux2', 'wan']);
+const SD_RNG_VALUES = new Set(['', 'default', 'std_default', 'cuda', 'cpu']);
+
+export function isValidSdFlashAttnExpr(raw: string): boolean {
+  const clean = raw.trim();
+  if (!clean) return true;
+  const parts = clean.split(',');
+  for (const part of parts) {
+    const token = part.trim().toLowerCase();
+    if (!token) return false;
+    if (token.includes('=')) {
+      const [mod, val, ...rest] = token.split('=');
+      if (rest.length > 0 || !mod || !val) return false;
+      if (!SD_FLASH_ATTN_MODULES.has(mod.trim()) || !SD_FLASH_ATTN_VALUES.has(val.trim())) return false;
+    } else if (!SD_FLASH_ATTN_VALUES.has(token)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export interface ValidationFailure {
+  ok: false;
+  field: string;
+  message: string;
+}
+
+export interface ValidationSuccess<T> {
+  ok: true;
+  value: T;
+}
+
+export type ValidationResult<T> = ValidationSuccess<T> | ValidationFailure;
+
+function fail(field: string, message: string): ValidationFailure {
+  return { ok: false, field, message };
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function checkBool(obj: Record<string, unknown>, key: string, label: string): ValidationResult<boolean | undefined> {
+  if (!(key in obj) || obj[key] === undefined) return { ok: true, value: undefined };
+  if (typeof obj[key] !== 'boolean') return fail(key, `${label} 값은 참/거짓(boolean)이어야 합니다.`);
+  return { ok: true, value: obj[key] as boolean };
+}
+
+function checkNumRange(
+  obj: Record<string, unknown>,
+  key: string,
+  label: string,
+  min: number,
+  max: number,
+  integer = false
+): ValidationResult<number | undefined> {
+  if (!(key in obj) || obj[key] === undefined) return { ok: true, value: undefined };
+  const raw = obj[key];
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return fail(key, `${label} 값은 숫자여야 합니다.`);
+  }
+  if (integer && !Number.isInteger(raw)) {
+    return fail(key, `${label} 값은 정수여야 합니다.`);
+  }
+  if (raw < min || raw > max) {
+    return fail(key, `${label} 값은 ${min}~${max} 범위여야 합니다.`);
+  }
+  return { ok: true, value: raw };
+}
+
+function checkEnum<T extends string>(
+  obj: Record<string, unknown>,
+  key: string,
+  label: string,
+  allowed: readonly T[],
+  caseInsensitive = false
+): ValidationResult<T | undefined> {
+  if (!(key in obj) || obj[key] === undefined) return { ok: true, value: undefined };
+  const raw = obj[key];
+  if (typeof raw !== 'string') return fail(key, `${label} 값은 문자열이어야 합니다.`);
+  const norm = caseInsensitive ? raw.trim().toLowerCase() : raw.trim();
+  if (!(allowed as readonly string[]).includes(norm)) {
+    return fail(key, `${label} 값은 ${allowed.join(', ')} 중 하나여야 합니다.`);
+  }
+  return { ok: true, value: norm as T };
+}
+
+function checkString(
+  obj: Record<string, unknown>,
+  key: string,
+  label: string,
+  maxLen = 2048
+): ValidationResult<string | undefined> {
+  if (!(key in obj) || obj[key] === undefined) return { ok: true, value: undefined };
+  if (typeof obj[key] !== 'string') return fail(key, `${label} 값은 문자열이어야 합니다.`);
+  const s = obj[key] as string;
+  if (s.length > maxLen) return fail(key, `${label} 값이 너무 깁니다.`);
+  return { ok: true, value: s };
+}
+
+export function validateSdPresetPatch(input: unknown): ValidationResult<Partial<SdPreset>> {
+  if (!isPlainObject(input)) return fail('sd', '이미지 엔진 설정 형식이 올바르지 않습니다.');
+  const out: Partial<SdPreset> = {};
+
+  for (const [key, label] of [
+    ['vae_tiling', 'VAE 타일링'],
+    ['vae_on_cpu', 'VAE CPU 처리'],
+    ['clip_on_cpu', '텍스트 인코더 CPU 처리'],
+    ['offload_to_cpu', '가중치 CPU 오프로드'],
+  ] as const) {
+    const r = checkBool(input, key, label);
+    if (!r.ok) return r;
+    if (r.value !== undefined) out[key] = r.value;
+  }
+
+  const tileSize = checkNumRange(input, 'vae_tile_size', 'VAE 타일 크기', 0, 4096, true);
+  if (!tileSize.ok) return tileSize;
+  if (tileSize.value !== undefined) out.vae_tile_size = tileSize.value;
+
+  const tileOverlap = checkNumRange(input, 'vae_tile_overlap', 'VAE 타일 겹침 비율', 0, 0.99, false);
+  if (!tileOverlap.ok) return tileOverlap;
+  if (tileOverlap.value !== undefined) out.vae_tile_overlap = tileOverlap.value;
+
+  const condCache = checkNumRange(input, 'conditioning_cache_size', '컨디셔닝 캐시 크기', 0, 128, true);
+  if (!condCache.ok) return condCache;
+  if (condCache.value !== undefined) out.conditioning_cache_size = condCache.value;
+
+  const threads = checkNumRange(input, 'threads', '이미지 엔진 CPU 스레드', 0, 512, true);
+  if (!threads.ok) return threads;
+  if (threads.value !== undefined) out.threads = threads.value;
+
+  const loraMode = checkEnum(input, 'lora_apply_mode', 'LoRA 적용 방식', SD_LORA_APPLY_MODES, true);
+  if (!loraMode.ok) return loraMode;
+  if (loraMode.value !== undefined) out.lora_apply_mode = loraMode.value;
+
+  const batchedCfg = checkEnum(input, 'batched_cfg', '배치 CFG', ['on', 'off'] as const, true);
+  if (!batchedCfg.ok) return batchedCfg;
+  if (batchedCfg.value !== undefined) out.batched_cfg = batchedCfg.value;
+
+  if ('flash_attn' in input && input.flash_attn !== undefined) {
+    const v = input.flash_attn;
+    if (typeof v === 'boolean') {
+      out.flash_attn = v;
+    } else if (typeof v === 'string') {
+      if (!isValidSdFlashAttnExpr(v)) {
+        return fail('flash_attn', 'Flash Attention 설정 형식이 올바르지 않습니다.');
+      }
+      out.flash_attn = v.trim();
+    } else {
+      return fail('flash_attn', 'Flash Attention 값은 참/거짓 또는 허용된 모드 문자열이어야 합니다.');
+    }
+  }
+
+  if ('flash_attn_mode' in input && input.flash_attn_mode !== undefined) {
+    if (typeof input.flash_attn_mode !== 'string') {
+      return fail('flash_attn_mode', 'Flash Attention 세부 모드는 문자열이어야 합니다.');
+    }
+    if (!isValidSdFlashAttnExpr(input.flash_attn_mode)) {
+      return fail('flash_attn_mode', 'Flash Attention 세부 모드 값이 올바르지 않습니다.');
+    }
+    out.flash_attn_mode = input.flash_attn_mode.trim();
+  }
+
+  for (const [key, label, maxLen] of [
+    ['weight_type', '가중치 양자화 형식', 64],
+    ['tensor_type_rules', '텐서별 양자화 규칙', 512],
+    ['extra_args', '이미지 엔진 추가 옵션', 2048],
+  ] as const) {
+    const r = checkString(input, key, label, maxLen);
+    if (!r.ok) return r;
+    if (r.value !== undefined) out[key] = key === 'extra_args' ? r.value : r.value.trim();
+  }
+
+  if ('prediction' in input && input.prediction !== undefined) {
+    if (typeof input.prediction !== 'string' || !SD_PREDICTION_VALUES.has(input.prediction.trim().toLowerCase())) {
+      return fail('prediction', '지원하지 않는 예측 방식 값입니다.');
+    }
+    out.prediction = input.prediction.trim().toLowerCase();
+  }
+  if ('vae_format' in input && input.vae_format !== undefined) {
+    if (typeof input.vae_format !== 'string' || !SD_VAE_FORMAT_VALUES.has(input.vae_format.trim().toLowerCase())) {
+      return fail('vae_format', '지원하지 않는 VAE 형식 값입니다.');
+    }
+    out.vae_format = input.vae_format.trim().toLowerCase();
+  }
+  if ('rng' in input && input.rng !== undefined) {
+    if (typeof input.rng !== 'string' || !SD_RNG_VALUES.has(input.rng.trim().toLowerCase())) {
+      return fail('rng', '지원하지 않는 난수 생성기 값입니다.');
+    }
+    out.rng = input.rng.trim().toLowerCase();
+  }
+
+  return { ok: true, value: out };
+}
+
+export function validateLlmPresetPatch(input: unknown): ValidationResult<Partial<LlmPreset>> {
+  if (!isPlainObject(input)) return fail('llm', 'LLM 엔진 설정 형식이 올바르지 않습니다.');
+  const out: Partial<LlmPreset> = {};
+
+  for (const [key, label] of [
+    ['cpu_moe', 'MoE 전체 CPU 배치'],
+    ['kv_offload', 'KV 캐시 GPU 배치'],
+    ['swa_full', '슬라이딩 윈도우 전체 확장'],
+    ['jinja', 'Jinja 템플릿 사용'],
+  ] as const) {
+    const r = checkBool(input, key, label);
+    if (!r.ok) return r;
+    if (r.value !== undefined) out[key] = r.value;
+  }
+
+  if ('n_gpu_layers' in input && input.n_gpu_layers !== undefined) {
+    const v = input.n_gpu_layers;
+    if (v === 'auto' || v === 'AUTO') {
+      out.n_gpu_layers = 'auto';
+    } else if (typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 999) {
+      out.n_gpu_layers = v;
+    } else {
+      return fail('n_gpu_layers', 'GPU 레이어 수는 auto 또는 0~999 범위의 정수여야 합니다.');
+    }
+  }
+
+  if ('override_tensor' in input && input.override_tensor !== undefined) {
+    const v = input.override_tensor;
+    if (!Array.isArray(v) || !v.every((item) => typeof item === 'string')) {
+      return fail('override_tensor', '텐서 단위 배치 규칙은 문자열 목록이어야 합니다.');
+    }
+    out.override_tensor = v.map((s) => s.trim()).filter(Boolean);
+  }
+
+  const fit = checkEnum(input, 'fit', '자동 메모리 맞춤', ['on', 'off'] as const);
+  if (!fit.ok) return fit;
+  if (fit.value !== undefined) out.fit = fit.value;
+
+  const loadMode = checkEnum(input, 'load_mode', '모델 로딩 방식', ['mmap', 'no-mmap', 'mlock'] as const);
+  if (!loadMode.ok) return loadMode;
+  if (loadMode.value !== undefined) out.load_mode = loadMode.value;
+
+  const splitMode = checkEnum(input, 'split_mode', '멀티 GPU 분할', ['none', 'layer', 'row', 'tensor'] as const);
+  if (!splitMode.ok) return splitMode;
+  if (splitMode.value !== undefined) out.split_mode = splitMode.value;
+
+  const flashAttn = checkEnum(input, 'flash_attn', 'Flash Attention', ['auto', 'on', 'off'] as const);
+  if (!flashAttn.ok) return flashAttn;
+  if (flashAttn.value !== undefined) out.flash_attn = flashAttn.value;
+
+  const cacheK = checkEnum(input, 'cache_type_k', 'K 캐시 양자화', KV_CACHE_TYPES);
+  if (!cacheK.ok) return cacheK;
+  if (cacheK.value !== undefined) out.cache_type_k = cacheK.value;
+
+  const cacheV = checkEnum(input, 'cache_type_v', 'V 캐시 양자화', KV_CACHE_TYPES);
+  if (!cacheV.ok) return cacheV;
+  if (cacheV.value !== undefined) out.cache_type_v = cacheV.value;
+
+  const specMode = checkEnum(input, 'speculative_mode', '투기적 디코딩 방식', ['none', 'draft-mtp', 'draft-model'] as const);
+  if (!specMode.ok) return specMode;
+  if (specMode.value !== undefined) out.speculative_mode = specMode.value;
+
+  const thinking = checkEnum(input, 'enable_thinking', '추론 모드', ['auto', 'on', 'off'] as const);
+  if (!thinking.ok) return thinking;
+  if (thinking.value !== undefined) out.enable_thinking = thinking.value;
+
+  const intFields: Array<[keyof LlmPreset, string, number, number]> = [
+    ['fit_ctx', '최소 컨텍스트 하한', 256, 1048576],
+    ['n_cpu_moe', 'CPU MoE 레이어 수', 0, 999],
+    ['main_gpu', '주 GPU 번호', 0, 63],
+    ['ctx_size', '컨텍스트 길이', 256, 4194304],
+    ['batch_size', '배치 크기', 1, 65536],
+    ['ubatch_size', '마이크로배치 크기', 1, 65536],
+    ['parallel', '병렬 슬롯 수', 1, 64],
+    ['threads', 'CPU 스레드 수', 0, 512],
+    ['threads_batch', '배치 스레드 수', 0, 512],
+    ['prio', '프로세스 우선순위', -1, 3],
+    ['spec_draft_n_max', '최대 초안 토큰 수', 1, 256],
+    ['top_k', '상위 후보 개수', 0, 100000],
+    ['seed', '고정 시드', -1, 4294967295],
+    ['max_tokens', '최대 응답 토큰 수', -1, 4194304],
+  ];
+  for (const [key, label, min, max] of intFields) {
+    const r = checkNumRange(input, key, label, min, max, true);
+    if (!r.ok) return r;
+    if (r.value !== undefined) (out as Record<string, unknown>)[key] = r.value;
+  }
+
+  const floatFields: Array<[keyof LlmPreset, string, number, number]> = [
+    ['spec_draft_p_min', '최소 채택 확률', 0, 1],
+    ['temperature', '창의성 온도', 0, 5],
+    ['top_p', '누적 확률 임계값', 0, 1],
+    ['min_p', '최소 확률 임계값', 0, 1],
+    ['repeat_penalty', '반복 억제', 0, 5],
+    ['presence_penalty', '등장 빈도 억제', -5, 5],
+    ['frequency_penalty', '빈도 비례 억제', -5, 5],
+  ];
+  for (const [key, label, min, max] of floatFields) {
+    const r = checkNumRange(input, key, label, min, max, false);
+    if (!r.ok) return r;
+    if (r.value !== undefined) (out as Record<string, unknown>)[key] = r.value;
+  }
+
+  const draftId = checkString(input, 'draft_model_id', '드래프트 모델', 512);
+  if (!draftId.ok) return draftId;
+  if (draftId.value !== undefined) out.draft_model_id = draftId.value;
+
+  const extraArgs = checkString(input, 'extra_args', 'LLM 추가 옵션', 2048);
+  if (!extraArgs.ok) return extraArgs;
+  if (extraArgs.value !== undefined) out.extra_args = extraArgs.value;
+
+  return { ok: true, value: out };
+}
+
+export function validateServerEnginePatch(input: unknown): ValidationResult<Partial<EngineSettingsServerFields>> {
+  if (!isPlainObject(input)) return fail('server', '서버 엔진 설정 형식이 올바르지 않습니다.');
+  const out: Partial<EngineSettingsServerFields> = {};
+  const idle = checkNumRange(input, 'llm_idle_timeout_sec', 'LLM 유휴 자동 언로드 시간', -1, 86400, false);
+  if (!idle.ok) return idle;
+  if (idle.value !== undefined) out.llm_idle_timeout_sec = idle.value;
+
+  const grace = checkNumRange(input, 'sd_unload_grace_sec', '이미지 모델 유지 시간', 0, 3600, false);
+  if (!grace.ok) return grace;
+  if (grace.value !== undefined) out.sd_unload_grace_sec = grace.value;
+
+  return { ok: true, value: out };
+}
 
 function sanitizeSdFlashAttn(v: unknown, fallback: boolean | string): boolean | string {
   if (typeof v === 'boolean') return v;
@@ -325,6 +678,16 @@ export function presetsFilePath(): string {
   return path.join(appRoot(), 'presets.json');
 }
 
+function readRawJsonObject(file: string): Record<string, unknown> | null {
+  if (!existsSync(file)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as unknown;
+    return isPlainObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 export function loadConfig(): ServerConfig {
   const base = defaultConfig();
   const file = configFilePath();
@@ -332,35 +695,69 @@ export function loadConfig(): ServerConfig {
     atomicWriteJson(file, base);
     return base;
   }
-  try {
-    const raw = JSON.parse(readFileSync(file, 'utf8')) as unknown;
-    const merged = sanitizeConfig(raw, base);
-    atomicWriteJson(file, merged);
-    return merged;
-  } catch {
-    return base;
-  }
+  const raw = readRawJsonObject(file);
+  if (!raw) return base;
+  // 기존 사용자의 config.json 값은 조회·업그레이드 시 임의로 덮어쓰지 않습니다.
+  return sanitizeConfig(raw, base);
 }
 
-export function saveConfig(cfg: ServerConfig): void {
-  atomicWriteJson(configFilePath(), cfg);
+export function saveConfig(
+  cfg: ServerConfig,
+  engineDefaults?: { llm_default?: LlmPreset; sd_default?: SdPreset }
+): void {
+  const file = configFilePath();
+  const existing = readRawJsonObject(file) ?? {};
+  const payload: Record<string, unknown> = {
+    ...existing,
+    ...cfg,
+  };
+  if (engineDefaults?.llm_default) payload.llm_default = engineDefaults.llm_default;
+  if (engineDefaults?.sd_default) payload.sd_default = engineDefaults.sd_default;
+  atomicWriteJson(file, payload);
 }
 
 export function loadPresets(): PresetStore {
-  const file = presetsFilePath();
-  const store: PresetStore = {
+  const pFile = presetsFilePath();
+  const cFile = configFilePath();
+  let store: PresetStore = {
     llm_default: defaultLlmPreset(),
     sd_default: defaultSdPreset(),
     llm: {},
     sd: {},
   };
-  if (!existsSync(file)) return store;
-  try {
-    const raw = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
-    return mergePresetPayload(store, raw).store;
-  } catch {
+  const cfgRaw = readRawJsonObject(cFile);
+  const cfgHasEngine = Boolean(
+    cfgRaw && (isPlainObject(cfgRaw.llm_default) || isPlainObject(cfgRaw.sd_default))
+  );
+  const presetRaw = readRawJsonObject(pFile);
+  const cfgEnginePayload: Record<string, unknown> | null = cfgHasEngine && cfgRaw
+    ? {
+        ...(isPlainObject(cfgRaw.llm_default) ? { llm_default: cfgRaw.llm_default } : {}),
+        ...(isPlainObject(cfgRaw.sd_default) ? { sd_default: cfgRaw.sd_default } : {}),
+      }
+    : null;
+
+  if (cfgEnginePayload && presetRaw) {
+    let cfgMtime = 0;
+    let presetMtime = 0;
+    try {
+      cfgMtime = statSync(cFile).mtimeMs;
+      presetMtime = statSync(pFile).mtimeMs;
+    } catch {
+      /* 기본 순서 사용 */
+    }
+    if (cfgMtime > presetMtime) {
+      store = mergePresetPayload(store, presetRaw).store;
+      store = mergePresetPayload(store, cfgEnginePayload).store;
+    } else {
+      store = mergePresetPayload(store, cfgEnginePayload).store;
+      store = mergePresetPayload(store, presetRaw).store;
+    }
     return store;
   }
+  if (cfgEnginePayload) store = mergePresetPayload(store, cfgEnginePayload).store;
+  if (presetRaw) store = mergePresetPayload(store, presetRaw).store;
+  return store;
 }
 
 export function savePresets(store: PresetStore): void {

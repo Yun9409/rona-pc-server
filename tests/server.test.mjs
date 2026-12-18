@@ -1087,3 +1087,190 @@ describe('인앱 자동 업데이트', () => {
     }
   });
 });
+
+describe('원격 PC 엔진 설정 API (/api/engine/settings)', () => {
+  const auth = { Authorization: 'Bearer test-token-1234' };
+
+  it('CORS OPTIONS에 PATCH 허용 및 잘못된 SD/LLM 값 전송 시 400 한국어 오류 반환', async () => {
+    const preflight = await req(port, 'OPTIONS', '/api/engine/settings');
+    assert.equal(preflight.status, 204);
+    assert.ok(String(preflight.headers['access-control-allow-methods'] || '').includes('PATCH'));
+
+    const badLora = await req(port, 'PATCH', '/api/engine/settings', {
+      headers: auth,
+      body: { sd: { lora_apply_mode: 'invalid_mode' } },
+    });
+    assert.equal(badLora.status, 400);
+    assert.ok(badLora.json.error.message.includes('LoRA 적용 방식'));
+
+    const badOverlap = await req(port, 'PATCH', '/api/engine/settings', {
+      headers: auth,
+      body: { sd: { vae_tile_overlap: 1.5 } },
+    });
+    assert.equal(badOverlap.status, 400);
+    assert.ok(badOverlap.json.error.message.includes('겹침 비율'));
+
+    const badFa = await req(port, 'PATCH', '/api/engine/settings', {
+      headers: auth,
+      body: { sd: { flash_attn_mode: 'bogus_module=nope' } },
+    });
+    assert.equal(badFa.status, 400);
+    assert.ok(badFa.json.error.message.includes('Flash Attention'));
+
+    const badCtx = await req(port, 'PATCH', '/api/engine/settings', {
+      headers: auth,
+      body: { llm: { ctx_size: 32 } },
+    });
+    assert.equal(badCtx.status, 400);
+    assert.ok(badCtx.json.error.message.includes('컨텍스트 길이'));
+
+    const badIdle = await req(port, 'PATCH', '/api/engine/settings', {
+      headers: auth,
+      body: { llm: { llm_idle_timeout_sec: -5 } },
+    });
+    assert.equal(badIdle.status, 400);
+    assert.ok(badIdle.json.error.message.includes('언로드 시간'));
+  });
+
+  it('SD·LLM 설정 PATCH → config.json 즉시 영속화(기존 키 보존) 및 다음 기동 인자 반영', async () => {
+    const ckpt = ctx.catalog.models.find((m) => m.filename === 'sdxl-base.safetensors');
+    const llmModel = ctx.catalog.models.find((m) => m.filename === 'test-model-q4.gguf');
+    const cfgFile = lib.configFilePath();
+
+    // 기존 사용자 config.json 커스텀 키가 조회(loadConfig) 및 저장 시 보존되는지 확인
+    const beforeCfg = JSON.parse(readFileSync(cfgFile, 'utf8'));
+    writeFileSync(cfgFile, JSON.stringify({ ...beforeCfg, custom_user_note: 'keep-me' }, null, 2), 'utf8');
+    lib.loadConfig();
+    assert.equal(JSON.parse(readFileSync(cfgFile, 'utf8')).custom_user_note, 'keep-me');
+
+    const getRes = await req(port, 'GET', '/api/engine/settings', { headers: auth });
+    assert.equal(getRes.status, 200);
+    assert.equal(getRes.json.ok, true);
+    assert.equal(typeof getRes.json.sd.vae_tiling, 'boolean');
+    assert.equal(typeof getRes.json.llm.ctx_size, 'number');
+
+    const patchRes = await req(port, 'PATCH', '/api/engine/settings', {
+      headers: auth,
+      body: {
+        sd: {
+          vae_tiling: true,
+          vae_tile_overlap: 0.125,
+          vae_on_cpu: true,
+          clip_on_cpu: true,
+          offload_to_cpu: true,
+          lora_apply_mode: 'forward',
+          flash_attn: true,
+          flash_attn_mode: 'off,diffusion=on,vae=on',
+          conditioning_cache_size: 4,
+          batched_cfg: 'on',
+        },
+        llm: {
+          ctx_size: 16384,
+          n_gpu_layers: 24,
+          threads: 6,
+          threads_batch: 10,
+          batch_size: 1024,
+          ubatch_size: 256,
+          flash_attn: 'on',
+          cache_type_k: 'q8_0',
+          cache_type_v: 'q8_0',
+          load_mode: 'mlock',
+          temperature: 0.45,
+          llm_idle_timeout_sec: 120,
+        },
+      },
+    });
+    assert.equal(patchRes.status, 200, patchRes.text);
+    assert.equal(patchRes.json.sd.vae_tiling, true);
+    assert.equal(patchRes.json.sd.vae_tile_overlap, 0.125);
+    assert.equal(patchRes.json.sd.clip_on_cpu, true);
+    assert.equal(patchRes.json.sd.vae_on_cpu, true);
+    assert.equal(patchRes.json.sd.offload_to_cpu, true);
+    assert.equal(patchRes.json.sd.lora_apply_mode, 'forward');
+    assert.equal(patchRes.json.sd.conditioning_cache_size, 4);
+    assert.equal(patchRes.json.sd.batched_cfg, 'on');
+    assert.equal(patchRes.json.llm.ctx_size, 16384);
+    assert.equal(patchRes.json.llm.threads, 6);
+    assert.equal(patchRes.json.llm.llm_idle_timeout_sec, 120);
+
+    // config.json 영속화 및 기존 커스텀 키 보존 확인
+    const savedCfg = JSON.parse(readFileSync(cfgFile, 'utf8'));
+    assert.equal(savedCfg.custom_user_note, 'keep-me');
+    assert.equal(savedCfg.llm_idle_timeout_sec, 120);
+    assert.equal(savedCfg.sd_default.vae_tiling, true);
+    assert.equal(savedCfg.sd_default.vae_tile_overlap, 0.125);
+    assert.equal(savedCfg.sd_default.clip_on_cpu, true);
+    assert.equal(savedCfg.sd_default.vae_on_cpu, true);
+    assert.equal(savedCfg.sd_default.offload_to_cpu, true);
+    assert.equal(savedCfg.sd_default.lora_apply_mode, 'forward');
+    assert.equal(savedCfg.llm_default.ctx_size, 16384);
+    assert.equal(savedCfg.llm_default.threads, 6);
+
+    // 다음 이미지 생성 시 새 SD 인자 반영 및 로그 출력 확인
+    const logIdxBeforeSd = serverLogs.length;
+    const gen = await req(port, 'POST', '/api/sd/generate', {
+      headers: auth,
+      body: { prompt: '1girl, tiling check', steps: 2, model: ckpt.id },
+    });
+    assert.equal(gen.status, 202);
+    const job = await waitFor(async () => {
+      const j = (await req(port, 'GET', `/api/sd/jobs/${gen.json.id}`, { headers: auth })).json;
+      return j.status === 'done' || j.status === 'error' ? j : null;
+    }, 10000, 30);
+    assert.equal(job.status, 'done', job.error || '');
+    const sdArgs = JSON.parse(readFileSync(path.join(logDir, 'sd-args.json'), 'utf8'));
+    assert.ok(sdArgs.includes('--vae-tiling'));
+    assert.equal(sdArgs[sdArgs.indexOf('--vae-tile-overlap') + 1], '0.125');
+    assert.ok(sdArgs.includes('--clip-on-cpu'));
+    assert.ok(sdArgs.includes('--vae-on-cpu'));
+    assert.ok(sdArgs.includes('--offload-to-cpu'));
+    assert.equal(sdArgs[sdArgs.indexOf('--lora-apply-mode') + 1], 'forward');
+    assert.equal(sdArgs[sdArgs.indexOf('--flash-attn') + 1], 'off,diffusion=on,vae=on');
+    assert.equal(sdArgs[sdArgs.indexOf('--conditioning-cache-size') + 1], '4');
+    assert.equal(sdArgs[sdArgs.indexOf('--batched-cfg') + 1], 'on');
+    const sdLogLines = serverLogs.slice(logIdxBeforeSd);
+    assert.ok(sdLogLines.some((l) => l.includes('--vae-tiling') && l.includes('--vae-tile-overlap 0.125')));
+
+    // 다음 채팅 요청 시 새 LLM 인자 반영 확인 + 유휴 LLM 상태에서 재로드 안내 확인
+    const chat1 = await req(port, 'POST', '/v1/chat/completions', {
+      headers: auth,
+      body: { model: llmModel.id, messages: [{ role: 'user', content: '첫 요청' }], stream: false },
+    });
+    assert.equal(chat1.status, 200);
+    const pid1 = readPid('llama-pid.txt');
+    const llamaArgs1 = JSON.parse(readFileSync(path.join(logDir, 'llama-args.json'), 'utf8'));
+    assert.equal(llamaArgs1[llamaArgs1.indexOf('--ctx-size') + 1], '16384');
+    assert.equal(llamaArgs1[llamaArgs1.indexOf('--threads') + 1], '6');
+    assert.equal(llamaArgs1[llamaArgs1.indexOf('--threads-batch') + 1], '10');
+    assert.equal(llamaArgs1[llamaArgs1.indexOf('-ngl') + 1], '24');
+    assert.equal(llamaArgs1[llamaArgs1.indexOf('--cache-type-k') + 1], 'q8_0');
+    assert.ok(llamaArgs1.includes('--mlock'));
+
+    // LLM 유휴 상주 중 ctx_size 변경 → llmReloadOnNextRequest true 반환, 다음 요청 시 재로드
+    const patch2 = await req(port, 'PATCH', '/api/engine/settings', {
+      headers: auth,
+      body: { llm: { ctx_size: 4096 } },
+    });
+    assert.equal(patch2.status, 200);
+    assert.equal(patch2.json.llmReloadOnNextRequest, true);
+    const chat2 = await req(port, 'POST', '/v1/chat/completions', {
+      headers: auth,
+      body: { model: llmModel.id, messages: [{ role: 'user', content: '두 번째 요청' }], stream: false },
+    });
+    assert.equal(chat2.status, 200);
+    const pid2 = readPid('llama-pid.txt');
+    assert.notEqual(pid1, pid2);
+    const llamaArgs2 = JSON.parse(readFileSync(path.join(logDir, 'llama-args.json'), 'utf8'));
+    assert.equal(llamaArgs2[llamaArgs2.indexOf('--ctx-size') + 1], '4096');
+
+    // 테스트 종료 후 기본값 복구
+    await ctx.manager.unloadAll();
+    await req(port, 'PATCH', '/api/engine/settings', {
+      headers: auth,
+      body: {
+        sd: lib.defaultSdPreset(),
+        llm: { ...lib.defaultLlmPreset(), llm_idle_timeout_sec: 1.8 },
+      },
+    });
+  });
+});

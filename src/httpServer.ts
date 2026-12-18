@@ -3,7 +3,14 @@ import { createReadStream, existsSync, readdirSync, readFileSync, statSync } fro
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
 import { SERVER_VERSION, type AppContext } from './app';
-import { mergePresetPayload } from './config';
+import {
+  mergePresetPayload,
+  sanitizeLlmPreset,
+  sanitizeSdPreset,
+  validateLlmPresetPatch,
+  validateSdPresetPatch,
+  validateServerEnginePatch,
+} from './config';
 import { ensureRuntimeBinaries, installState, runtimeDirSize } from './cudaRuntime';
 import { applyLlmSafetyGuards } from './flagGuard';
 import { mergeSamplingBody } from './llmArgs';
@@ -33,7 +40,7 @@ const MIME: Record<string, string> = {
 
 function setCors(res: ServerResponse) {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
   res.setHeader('Access-Control-Allow-Private-Network', 'true');
   res.setHeader('Access-Control-Max-Age', '600');
@@ -46,8 +53,14 @@ function sendJson(res: ServerResponse, status: number, body: unknown) {
   res.end(text);
 }
 
-function sendError(res: ServerResponse, status: number, message: string) {
-  sendJson(res, status, { error: { message, type: status >= 500 ? 'server_error' : 'invalid_request_error' } });
+function sendError(res: ServerResponse, status: number, message: string, field?: string) {
+  sendJson(res, status, {
+    error: {
+      message,
+      type: status >= 500 ? 'server_error' : 'invalid_request_error',
+      ...(field ? { field } : {}),
+    },
+  });
 }
 
 function readBody(req: IncomingMessage): Promise<Buffer> {
@@ -478,7 +491,7 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
       sendJson(res, 200, ctx.config);
       return;
     }
-    if (method === 'PUT') {
+    if (method === 'PUT' || method === 'PATCH') {
       const body = await readJson(req);
       const out = ctx.applyConfig(body as never);
       sendJson(res, 200, { config: out.config, restartRequired: out.restartRequired, models: publicCatalog(ctx.catalog).counts });
@@ -490,7 +503,7 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
       sendJson(res, 200, { ...ctx.presets, recommended: ctx.recommended(), cpu: ctx.cpu });
       return;
     }
-    if (method === 'PUT') {
+    if (method === 'PUT' || method === 'PATCH') {
       const body = await readJson(req);
       const merged = mergePresetPayload(ctx.presets, body).store;
       const warnings: Record<string, string[]> = {};
@@ -513,7 +526,186 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
       }
       const finalStore = { ...merged, llm: guardedLlm, llm_default: llmDefault };
       ctx.applyPresets(finalStore);
-      sendJson(res, 200, { ...finalStore, warnings });
+      const impact = ctx.manager.notifyEngineSettingsUpdated({
+        sdChanged: Boolean(body.sd_default || body.sd),
+        llmChanged: Boolean(body.llm_default || body.llm),
+      });
+      sendJson(res, 200, { ...finalStore, warnings, ...impact });
+      return;
+    }
+  }
+  if (p === '/api/engine/settings') {
+    const buildPayload = (
+      sdModelId: string,
+      llmModelId: string,
+      extra?: {
+        warnings?: string[];
+        sdInvalidated?: boolean;
+        llmRunning?: boolean;
+        llmBusy?: boolean;
+        llmReloadOnNextRequest?: boolean;
+        appliedMessage?: string;
+      }
+    ) => {
+      const snap = ctx.manager.snapshot(false);
+      const sdBase = sdModelId && ctx.presets.sd[sdModelId] ? ctx.presets.sd[sdModelId] : ctx.presets.sd_default;
+      const llmBase = llmModelId && ctx.presets.llm[llmModelId] ? ctx.presets.llm[llmModelId] : ctx.presets.llm_default;
+      return {
+        ok: true,
+        sdModelId,
+        llmModelId,
+        sd: { ...sdBase, sd_unload_grace_sec: ctx.config.sd_unload_grace_sec },
+        llm: { ...llmBase, llm_idle_timeout_sec: ctx.config.llm_idle_timeout_sec },
+        sd_default: ctx.presets.sd_default,
+        llm_default: ctx.presets.llm_default,
+        sd_models: ctx.presets.sd,
+        llm_models: ctx.presets.llm,
+        server: {
+          llm_idle_timeout_sec: ctx.config.llm_idle_timeout_sec,
+          sd_unload_grace_sec: ctx.config.sd_unload_grace_sec,
+        },
+        recommended: ctx.recommended(),
+        cpu: ctx.cpu,
+        engine: {
+          state: snap.state,
+          stateLabel: snap.stateLabel,
+          llmRunning: snap.llm.running,
+          llmModelId: snap.llm.modelId,
+          llmModelName: snap.llm.modelName,
+          sdRunning: snap.sd.running,
+          sdModelName: snap.sd.modelName,
+        },
+        ...(extra ?? {}),
+      };
+    };
+
+    if (method === 'GET') {
+      const sdModelId = (url.searchParams.get('sdModel') || '').trim();
+      const llmModelId = (url.searchParams.get('llmModel') || '').trim();
+      sendJson(res, 200, buildPayload(sdModelId, llmModelId));
+      return;
+    }
+    if (method === 'PATCH' || method === 'POST' || method === 'PUT') {
+      const body = await readJson(req);
+      const sdModelId = typeof body.sdModelId === 'string' ? body.sdModelId.trim() : '';
+      const llmModelId = typeof body.llmModelId === 'string' ? body.llmModelId.trim() : '';
+      const resetSdModel = body.resetSdModel === true;
+      const resetLlmModel = body.resetLlmModel === true;
+
+      const serverRaw: Record<string, unknown> =
+        body.server && typeof body.server === 'object' && !Array.isArray(body.server)
+          ? { ...(body.server as Record<string, unknown>) }
+          : {};
+      if ('llm_idle_timeout_sec' in body && body.llm_idle_timeout_sec !== undefined) {
+        serverRaw.llm_idle_timeout_sec = body.llm_idle_timeout_sec;
+      }
+      if ('sd_unload_grace_sec' in body && body.sd_unload_grace_sec !== undefined) {
+        serverRaw.sd_unload_grace_sec = body.sd_unload_grace_sec;
+      }
+
+      let sdRaw: Record<string, unknown> | undefined;
+      if ('sd' in body && body.sd !== undefined) {
+        if (!body.sd || typeof body.sd !== 'object' || Array.isArray(body.sd)) {
+          sendError(res, 400, '이미지 엔진 설정 형식이 올바르지 않습니다.', 'sd');
+          return;
+        }
+        sdRaw = { ...(body.sd as Record<string, unknown>) };
+        if ('sd_unload_grace_sec' in sdRaw && sdRaw.sd_unload_grace_sec !== undefined) {
+          serverRaw.sd_unload_grace_sec = sdRaw.sd_unload_grace_sec;
+          delete sdRaw.sd_unload_grace_sec;
+        }
+      }
+
+      let llmRaw: Record<string, unknown> | undefined;
+      if ('llm' in body && body.llm !== undefined) {
+        if (!body.llm || typeof body.llm !== 'object' || Array.isArray(body.llm)) {
+          sendError(res, 400, 'LLM 엔진 설정 형식이 올바르지 않습니다.', 'llm');
+          return;
+        }
+        llmRaw = { ...(body.llm as Record<string, unknown>) };
+        if ('llm_idle_timeout_sec' in llmRaw && llmRaw.llm_idle_timeout_sec !== undefined) {
+          serverRaw.llm_idle_timeout_sec = llmRaw.llm_idle_timeout_sec;
+          delete llmRaw.llm_idle_timeout_sec;
+        }
+      }
+
+      const sdCheck = sdRaw ? validateSdPresetPatch(sdRaw) : null;
+      if (sdCheck && !sdCheck.ok) {
+        sendError(res, 400, sdCheck.message, sdCheck.field);
+        return;
+      }
+      const llmCheck = llmRaw ? validateLlmPresetPatch(llmRaw) : null;
+      if (llmCheck && !llmCheck.ok) {
+        sendError(res, 400, llmCheck.message, llmCheck.field);
+        return;
+      }
+      const srvCheck = Object.keys(serverRaw).length > 0 ? validateServerEnginePatch(serverRaw) : null;
+      if (srvCheck && !srvCheck.ok) {
+        sendError(res, 400, srvCheck.message, srvCheck.field);
+        return;
+      }
+
+      const nextPresets = {
+        llm_default: ctx.presets.llm_default,
+        sd_default: ctx.presets.sd_default,
+        llm: { ...ctx.presets.llm },
+        sd: { ...ctx.presets.sd },
+      };
+      const warnings: string[] = [];
+      let sdChanged = false;
+      let llmChanged = false;
+
+      if (resetSdModel && sdModelId) {
+        delete nextPresets.sd[sdModelId];
+        sdChanged = true;
+      } else if (sdCheck && sdCheck.ok && Object.keys(sdCheck.value).length > 0) {
+        if (sdModelId) {
+          const base = nextPresets.sd[sdModelId] ?? nextPresets.sd_default;
+          nextPresets.sd[sdModelId] = sanitizeSdPreset({ ...base, ...sdCheck.value }, base);
+        } else {
+          nextPresets.sd_default = sanitizeSdPreset({ ...nextPresets.sd_default, ...sdCheck.value }, nextPresets.sd_default);
+        }
+        sdChanged = true;
+      }
+
+      if (resetLlmModel && llmModelId) {
+        delete nextPresets.llm[llmModelId];
+        llmChanged = true;
+      } else if (llmCheck && llmCheck.ok && Object.keys(llmCheck.value).length > 0) {
+        const base = llmModelId ? (nextPresets.llm[llmModelId] ?? nextPresets.llm_default) : nextPresets.llm_default;
+        const sanitized = sanitizeLlmPreset({ ...base, ...llmCheck.value }, base);
+        const guarded = applyLlmSafetyGuards(sanitized);
+        if (guarded.warnings.length > 0) warnings.push(...guarded.warnings);
+        if (llmModelId) nextPresets.llm[llmModelId] = guarded.preset;
+        else nextPresets.llm_default = guarded.preset;
+        llmChanged = true;
+      }
+
+      if (srvCheck && srvCheck.ok && Object.keys(srvCheck.value).length > 0) {
+        ctx.applyConfig(srvCheck.value);
+        if (srvCheck.value.sd_unload_grace_sec !== undefined) sdChanged = true;
+        if (srvCheck.value.llm_idle_timeout_sec !== undefined) llmChanged = true;
+      }
+
+      if (sdChanged || llmChanged) {
+        ctx.applyPresets(nextPresets);
+      }
+
+      const impact = ctx.manager.notifyEngineSettingsUpdated({ sdChanged, llmChanged });
+      let appliedMessage = '설정이 저장되었습니다.';
+      if (sdChanged && llmChanged) {
+        appliedMessage = impact.llmReloadOnNextRequest
+          ? '저장됨 — 다음 이미지 생성 및 다음 대화 요청 시 새 설정으로 다시 불러옵니다.'
+          : '저장됨 — 다음 이미지 생성 및 대화 로드부터 적용됩니다.';
+      } else if (sdChanged) {
+        appliedMessage = '저장됨 — 다음 이미지 생성부터 적용됩니다.';
+      } else if (llmChanged) {
+        appliedMessage = impact.llmReloadOnNextRequest
+          ? '저장됨 — 다음 대화 요청 시 새 설정으로 LLM을 다시 불러옵니다.'
+          : '저장됨 — 다음 대화 로드부터 적용됩니다.';
+      }
+
+      sendJson(res, 200, buildPayload(sdModelId, llmModelId, { warnings, ...impact, appliedMessage }));
       return;
     }
   }

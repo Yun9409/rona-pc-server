@@ -9,7 +9,7 @@ import type { CpuInfo, GpuInfo, ModelCatalog, PresetStore, ServerConfig } from '
 import { ServerUpdater, type UpdaterOptions } from './updater';
 import { VramManager } from './vramManager';
 
-export const SERVER_VERSION = '1.0.4';
+export const SERVER_VERSION = '1.0.5';
 
 export interface AppContext {
   config: ServerConfig;
@@ -101,6 +101,7 @@ export async function createContext(
     applyPresets(nextStore) {
       ctx.presets = nextStore;
       savePresets(nextStore);
+      saveConfig(ctx.config, { llm_default: nextStore.llm_default, sd_default: nextStore.sd_default });
     },
     recommended() {
       return { llm: recommendedLlmPreset8gb(ctx.cpu), sd: recommendedSdPreset8gb(ctx.cpu) };

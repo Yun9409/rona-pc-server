@@ -148,6 +148,11 @@ export interface PresetStore {
   sd: Record<string, SdPreset>;
 }
 
+export interface EngineSettingsServerFields {
+  llm_idle_timeout_sec: number;
+  sd_unload_grace_sec: number;
+}
+
 export interface ServerConfig {
   host: string;
   port: number;

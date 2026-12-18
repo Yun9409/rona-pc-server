@@ -6,7 +6,7 @@ import path7 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/config.ts
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import path from "node:path";
 
@@ -241,6 +241,286 @@ function sanitizeLlmPreset(input, base = defaultLlmPreset()) {
   };
 }
 var SD_LORA_APPLY_MODES = ["auto", "immediately", "at_runtime", "merge", "forward"];
+var SD_FLASH_ATTN_VALUES = /* @__PURE__ */ new Set(["on", "off", "auto", "flash", "sage", "int8", "i8", "sol", "spark"]);
+var SD_FLASH_ATTN_MODULES = /* @__PURE__ */ new Set([
+  "diffusion",
+  "dit",
+  "unet",
+  "vae",
+  "te",
+  "clip",
+  "text_encoder",
+  "controlnet",
+  "llm"
+]);
+var SD_PREDICTION_VALUES = /* @__PURE__ */ new Set([
+  "",
+  "default",
+  "eps",
+  "v",
+  "edm_v",
+  "flow",
+  "sd3_flow",
+  "flux2_flow",
+  "flux_flow",
+  "sefi_flow",
+  "minit2i_flow",
+  "sensenova_u1_flow",
+  "flux3_flow",
+  "h3_av_flow",
+  "ming_image_flow"
+]);
+var SD_VAE_FORMAT_VALUES = /* @__PURE__ */ new Set(["", "default", "auto", "flux", "sd3", "flux2", "wan"]);
+var SD_RNG_VALUES = /* @__PURE__ */ new Set(["", "default", "std_default", "cuda", "cpu"]);
+function isValidSdFlashAttnExpr(raw) {
+  const clean = raw.trim();
+  if (!clean) return true;
+  const parts = clean.split(",");
+  for (const part of parts) {
+    const token = part.trim().toLowerCase();
+    if (!token) return false;
+    if (token.includes("=")) {
+      const [mod, val, ...rest] = token.split("=");
+      if (rest.length > 0 || !mod || !val) return false;
+      if (!SD_FLASH_ATTN_MODULES.has(mod.trim()) || !SD_FLASH_ATTN_VALUES.has(val.trim())) return false;
+    } else if (!SD_FLASH_ATTN_VALUES.has(token)) {
+      return false;
+    }
+  }
+  return true;
+}
+function fail(field, message) {
+  return { ok: false, field, message };
+}
+function isPlainObject(v) {
+  return Boolean(v) && typeof v === "object" && !Array.isArray(v);
+}
+function checkBool(obj, key, label) {
+  if (!(key in obj) || obj[key] === void 0) return { ok: true, value: void 0 };
+  if (typeof obj[key] !== "boolean") return fail(key, `${label} \uAC12\uC740 \uCC38/\uAC70\uC9D3(boolean)\uC774\uC5B4\uC57C \uD569\uB2C8\uB2E4.`);
+  return { ok: true, value: obj[key] };
+}
+function checkNumRange(obj, key, label, min, max, integer = false) {
+  if (!(key in obj) || obj[key] === void 0) return { ok: true, value: void 0 };
+  const raw = obj[key];
+  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+    return fail(key, `${label} \uAC12\uC740 \uC22B\uC790\uC5EC\uC57C \uD569\uB2C8\uB2E4.`);
+  }
+  if (integer && !Number.isInteger(raw)) {
+    return fail(key, `${label} \uAC12\uC740 \uC815\uC218\uC5EC\uC57C \uD569\uB2C8\uB2E4.`);
+  }
+  if (raw < min || raw > max) {
+    return fail(key, `${label} \uAC12\uC740 ${min}~${max} \uBC94\uC704\uC5EC\uC57C \uD569\uB2C8\uB2E4.`);
+  }
+  return { ok: true, value: raw };
+}
+function checkEnum(obj, key, label, allowed, caseInsensitive = false) {
+  if (!(key in obj) || obj[key] === void 0) return { ok: true, value: void 0 };
+  const raw = obj[key];
+  if (typeof raw !== "string") return fail(key, `${label} \uAC12\uC740 \uBB38\uC790\uC5F4\uC774\uC5B4\uC57C \uD569\uB2C8\uB2E4.`);
+  const norm = caseInsensitive ? raw.trim().toLowerCase() : raw.trim();
+  if (!allowed.includes(norm)) {
+    return fail(key, `${label} \uAC12\uC740 ${allowed.join(", ")} \uC911 \uD558\uB098\uC5EC\uC57C \uD569\uB2C8\uB2E4.`);
+  }
+  return { ok: true, value: norm };
+}
+function checkString(obj, key, label, maxLen = 2048) {
+  if (!(key in obj) || obj[key] === void 0) return { ok: true, value: void 0 };
+  if (typeof obj[key] !== "string") return fail(key, `${label} \uAC12\uC740 \uBB38\uC790\uC5F4\uC774\uC5B4\uC57C \uD569\uB2C8\uB2E4.`);
+  const s = obj[key];
+  if (s.length > maxLen) return fail(key, `${label} \uAC12\uC774 \uB108\uBB34 \uAE41\uB2C8\uB2E4.`);
+  return { ok: true, value: s };
+}
+function validateSdPresetPatch(input) {
+  if (!isPlainObject(input)) return fail("sd", "\uC774\uBBF8\uC9C0 \uC5D4\uC9C4 \uC124\uC815 \uD615\uC2DD\uC774 \uC62C\uBC14\uB974\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.");
+  const out = {};
+  for (const [key, label] of [
+    ["vae_tiling", "VAE \uD0C0\uC77C\uB9C1"],
+    ["vae_on_cpu", "VAE CPU \uCC98\uB9AC"],
+    ["clip_on_cpu", "\uD14D\uC2A4\uD2B8 \uC778\uCF54\uB354 CPU \uCC98\uB9AC"],
+    ["offload_to_cpu", "\uAC00\uC911\uCE58 CPU \uC624\uD504\uB85C\uB4DC"]
+  ]) {
+    const r = checkBool(input, key, label);
+    if (!r.ok) return r;
+    if (r.value !== void 0) out[key] = r.value;
+  }
+  const tileSize = checkNumRange(input, "vae_tile_size", "VAE \uD0C0\uC77C \uD06C\uAE30", 0, 4096, true);
+  if (!tileSize.ok) return tileSize;
+  if (tileSize.value !== void 0) out.vae_tile_size = tileSize.value;
+  const tileOverlap = checkNumRange(input, "vae_tile_overlap", "VAE \uD0C0\uC77C \uACB9\uCE68 \uBE44\uC728", 0, 0.99, false);
+  if (!tileOverlap.ok) return tileOverlap;
+  if (tileOverlap.value !== void 0) out.vae_tile_overlap = tileOverlap.value;
+  const condCache = checkNumRange(input, "conditioning_cache_size", "\uCEE8\uB514\uC154\uB2DD \uCE90\uC2DC \uD06C\uAE30", 0, 128, true);
+  if (!condCache.ok) return condCache;
+  if (condCache.value !== void 0) out.conditioning_cache_size = condCache.value;
+  const threads = checkNumRange(input, "threads", "\uC774\uBBF8\uC9C0 \uC5D4\uC9C4 CPU \uC2A4\uB808\uB4DC", 0, 512, true);
+  if (!threads.ok) return threads;
+  if (threads.value !== void 0) out.threads = threads.value;
+  const loraMode = checkEnum(input, "lora_apply_mode", "LoRA \uC801\uC6A9 \uBC29\uC2DD", SD_LORA_APPLY_MODES, true);
+  if (!loraMode.ok) return loraMode;
+  if (loraMode.value !== void 0) out.lora_apply_mode = loraMode.value;
+  const batchedCfg = checkEnum(input, "batched_cfg", "\uBC30\uCE58 CFG", ["on", "off"], true);
+  if (!batchedCfg.ok) return batchedCfg;
+  if (batchedCfg.value !== void 0) out.batched_cfg = batchedCfg.value;
+  if ("flash_attn" in input && input.flash_attn !== void 0) {
+    const v = input.flash_attn;
+    if (typeof v === "boolean") {
+      out.flash_attn = v;
+    } else if (typeof v === "string") {
+      if (!isValidSdFlashAttnExpr(v)) {
+        return fail("flash_attn", "Flash Attention \uC124\uC815 \uD615\uC2DD\uC774 \uC62C\uBC14\uB974\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.");
+      }
+      out.flash_attn = v.trim();
+    } else {
+      return fail("flash_attn", "Flash Attention \uAC12\uC740 \uCC38/\uAC70\uC9D3 \uB610\uB294 \uD5C8\uC6A9\uB41C \uBAA8\uB4DC \uBB38\uC790\uC5F4\uC774\uC5B4\uC57C \uD569\uB2C8\uB2E4.");
+    }
+  }
+  if ("flash_attn_mode" in input && input.flash_attn_mode !== void 0) {
+    if (typeof input.flash_attn_mode !== "string") {
+      return fail("flash_attn_mode", "Flash Attention \uC138\uBD80 \uBAA8\uB4DC\uB294 \uBB38\uC790\uC5F4\uC774\uC5B4\uC57C \uD569\uB2C8\uB2E4.");
+    }
+    if (!isValidSdFlashAttnExpr(input.flash_attn_mode)) {
+      return fail("flash_attn_mode", "Flash Attention \uC138\uBD80 \uBAA8\uB4DC \uAC12\uC774 \uC62C\uBC14\uB974\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.");
+    }
+    out.flash_attn_mode = input.flash_attn_mode.trim();
+  }
+  for (const [key, label, maxLen] of [
+    ["weight_type", "\uAC00\uC911\uCE58 \uC591\uC790\uD654 \uD615\uC2DD", 64],
+    ["tensor_type_rules", "\uD150\uC11C\uBCC4 \uC591\uC790\uD654 \uADDC\uCE59", 512],
+    ["extra_args", "\uC774\uBBF8\uC9C0 \uC5D4\uC9C4 \uCD94\uAC00 \uC635\uC158", 2048]
+  ]) {
+    const r = checkString(input, key, label, maxLen);
+    if (!r.ok) return r;
+    if (r.value !== void 0) out[key] = key === "extra_args" ? r.value : r.value.trim();
+  }
+  if ("prediction" in input && input.prediction !== void 0) {
+    if (typeof input.prediction !== "string" || !SD_PREDICTION_VALUES.has(input.prediction.trim().toLowerCase())) {
+      return fail("prediction", "\uC9C0\uC6D0\uD558\uC9C0 \uC54A\uB294 \uC608\uCE21 \uBC29\uC2DD \uAC12\uC785\uB2C8\uB2E4.");
+    }
+    out.prediction = input.prediction.trim().toLowerCase();
+  }
+  if ("vae_format" in input && input.vae_format !== void 0) {
+    if (typeof input.vae_format !== "string" || !SD_VAE_FORMAT_VALUES.has(input.vae_format.trim().toLowerCase())) {
+      return fail("vae_format", "\uC9C0\uC6D0\uD558\uC9C0 \uC54A\uB294 VAE \uD615\uC2DD \uAC12\uC785\uB2C8\uB2E4.");
+    }
+    out.vae_format = input.vae_format.trim().toLowerCase();
+  }
+  if ("rng" in input && input.rng !== void 0) {
+    if (typeof input.rng !== "string" || !SD_RNG_VALUES.has(input.rng.trim().toLowerCase())) {
+      return fail("rng", "\uC9C0\uC6D0\uD558\uC9C0 \uC54A\uB294 \uB09C\uC218 \uC0DD\uC131\uAE30 \uAC12\uC785\uB2C8\uB2E4.");
+    }
+    out.rng = input.rng.trim().toLowerCase();
+  }
+  return { ok: true, value: out };
+}
+function validateLlmPresetPatch(input) {
+  if (!isPlainObject(input)) return fail("llm", "LLM \uC5D4\uC9C4 \uC124\uC815 \uD615\uC2DD\uC774 \uC62C\uBC14\uB974\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.");
+  const out = {};
+  for (const [key, label] of [
+    ["cpu_moe", "MoE \uC804\uCCB4 CPU \uBC30\uCE58"],
+    ["kv_offload", "KV \uCE90\uC2DC GPU \uBC30\uCE58"],
+    ["swa_full", "\uC2AC\uB77C\uC774\uB529 \uC708\uB3C4\uC6B0 \uC804\uCCB4 \uD655\uC7A5"],
+    ["jinja", "Jinja \uD15C\uD50C\uB9BF \uC0AC\uC6A9"]
+  ]) {
+    const r = checkBool(input, key, label);
+    if (!r.ok) return r;
+    if (r.value !== void 0) out[key] = r.value;
+  }
+  if ("n_gpu_layers" in input && input.n_gpu_layers !== void 0) {
+    const v = input.n_gpu_layers;
+    if (v === "auto" || v === "AUTO") {
+      out.n_gpu_layers = "auto";
+    } else if (typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 999) {
+      out.n_gpu_layers = v;
+    } else {
+      return fail("n_gpu_layers", "GPU \uB808\uC774\uC5B4 \uC218\uB294 auto \uB610\uB294 0~999 \uBC94\uC704\uC758 \uC815\uC218\uC5EC\uC57C \uD569\uB2C8\uB2E4.");
+    }
+  }
+  if ("override_tensor" in input && input.override_tensor !== void 0) {
+    const v = input.override_tensor;
+    if (!Array.isArray(v) || !v.every((item) => typeof item === "string")) {
+      return fail("override_tensor", "\uD150\uC11C \uB2E8\uC704 \uBC30\uCE58 \uADDC\uCE59\uC740 \uBB38\uC790\uC5F4 \uBAA9\uB85D\uC774\uC5B4\uC57C \uD569\uB2C8\uB2E4.");
+    }
+    out.override_tensor = v.map((s) => s.trim()).filter(Boolean);
+  }
+  const fit = checkEnum(input, "fit", "\uC790\uB3D9 \uBA54\uBAA8\uB9AC \uB9DE\uCDA4", ["on", "off"]);
+  if (!fit.ok) return fit;
+  if (fit.value !== void 0) out.fit = fit.value;
+  const loadMode = checkEnum(input, "load_mode", "\uBAA8\uB378 \uB85C\uB529 \uBC29\uC2DD", ["mmap", "no-mmap", "mlock"]);
+  if (!loadMode.ok) return loadMode;
+  if (loadMode.value !== void 0) out.load_mode = loadMode.value;
+  const splitMode = checkEnum(input, "split_mode", "\uBA40\uD2F0 GPU \uBD84\uD560", ["none", "layer", "row", "tensor"]);
+  if (!splitMode.ok) return splitMode;
+  if (splitMode.value !== void 0) out.split_mode = splitMode.value;
+  const flashAttn = checkEnum(input, "flash_attn", "Flash Attention", ["auto", "on", "off"]);
+  if (!flashAttn.ok) return flashAttn;
+  if (flashAttn.value !== void 0) out.flash_attn = flashAttn.value;
+  const cacheK = checkEnum(input, "cache_type_k", "K \uCE90\uC2DC \uC591\uC790\uD654", KV_CACHE_TYPES);
+  if (!cacheK.ok) return cacheK;
+  if (cacheK.value !== void 0) out.cache_type_k = cacheK.value;
+  const cacheV = checkEnum(input, "cache_type_v", "V \uCE90\uC2DC \uC591\uC790\uD654", KV_CACHE_TYPES);
+  if (!cacheV.ok) return cacheV;
+  if (cacheV.value !== void 0) out.cache_type_v = cacheV.value;
+  const specMode = checkEnum(input, "speculative_mode", "\uD22C\uAE30\uC801 \uB514\uCF54\uB529 \uBC29\uC2DD", ["none", "draft-mtp", "draft-model"]);
+  if (!specMode.ok) return specMode;
+  if (specMode.value !== void 0) out.speculative_mode = specMode.value;
+  const thinking = checkEnum(input, "enable_thinking", "\uCD94\uB860 \uBAA8\uB4DC", ["auto", "on", "off"]);
+  if (!thinking.ok) return thinking;
+  if (thinking.value !== void 0) out.enable_thinking = thinking.value;
+  const intFields = [
+    ["fit_ctx", "\uCD5C\uC18C \uCEE8\uD14D\uC2A4\uD2B8 \uD558\uD55C", 256, 1048576],
+    ["n_cpu_moe", "CPU MoE \uB808\uC774\uC5B4 \uC218", 0, 999],
+    ["main_gpu", "\uC8FC GPU \uBC88\uD638", 0, 63],
+    ["ctx_size", "\uCEE8\uD14D\uC2A4\uD2B8 \uAE38\uC774", 256, 4194304],
+    ["batch_size", "\uBC30\uCE58 \uD06C\uAE30", 1, 65536],
+    ["ubatch_size", "\uB9C8\uC774\uD06C\uB85C\uBC30\uCE58 \uD06C\uAE30", 1, 65536],
+    ["parallel", "\uBCD1\uB82C \uC2AC\uB86F \uC218", 1, 64],
+    ["threads", "CPU \uC2A4\uB808\uB4DC \uC218", 0, 512],
+    ["threads_batch", "\uBC30\uCE58 \uC2A4\uB808\uB4DC \uC218", 0, 512],
+    ["prio", "\uD504\uB85C\uC138\uC2A4 \uC6B0\uC120\uC21C\uC704", -1, 3],
+    ["spec_draft_n_max", "\uCD5C\uB300 \uCD08\uC548 \uD1A0\uD070 \uC218", 1, 256],
+    ["top_k", "\uC0C1\uC704 \uD6C4\uBCF4 \uAC1C\uC218", 0, 1e5],
+    ["seed", "\uACE0\uC815 \uC2DC\uB4DC", -1, 4294967295],
+    ["max_tokens", "\uCD5C\uB300 \uC751\uB2F5 \uD1A0\uD070 \uC218", -1, 4194304]
+  ];
+  for (const [key, label, min, max] of intFields) {
+    const r = checkNumRange(input, key, label, min, max, true);
+    if (!r.ok) return r;
+    if (r.value !== void 0) out[key] = r.value;
+  }
+  const floatFields = [
+    ["spec_draft_p_min", "\uCD5C\uC18C \uCC44\uD0DD \uD655\uB960", 0, 1],
+    ["temperature", "\uCC3D\uC758\uC131 \uC628\uB3C4", 0, 5],
+    ["top_p", "\uB204\uC801 \uD655\uB960 \uC784\uACC4\uAC12", 0, 1],
+    ["min_p", "\uCD5C\uC18C \uD655\uB960 \uC784\uACC4\uAC12", 0, 1],
+    ["repeat_penalty", "\uBC18\uBCF5 \uC5B5\uC81C", 0, 5],
+    ["presence_penalty", "\uB4F1\uC7A5 \uBE48\uB3C4 \uC5B5\uC81C", -5, 5],
+    ["frequency_penalty", "\uBE48\uB3C4 \uBE44\uB840 \uC5B5\uC81C", -5, 5]
+  ];
+  for (const [key, label, min, max] of floatFields) {
+    const r = checkNumRange(input, key, label, min, max, false);
+    if (!r.ok) return r;
+    if (r.value !== void 0) out[key] = r.value;
+  }
+  const draftId = checkString(input, "draft_model_id", "\uB4DC\uB798\uD504\uD2B8 \uBAA8\uB378", 512);
+  if (!draftId.ok) return draftId;
+  if (draftId.value !== void 0) out.draft_model_id = draftId.value;
+  const extraArgs = checkString(input, "extra_args", "LLM \uCD94\uAC00 \uC635\uC158", 2048);
+  if (!extraArgs.ok) return extraArgs;
+  if (extraArgs.value !== void 0) out.extra_args = extraArgs.value;
+  return { ok: true, value: out };
+}
+function validateServerEnginePatch(input) {
+  if (!isPlainObject(input)) return fail("server", "\uC11C\uBC84 \uC5D4\uC9C4 \uC124\uC815 \uD615\uC2DD\uC774 \uC62C\uBC14\uB974\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.");
+  const out = {};
+  const idle = checkNumRange(input, "llm_idle_timeout_sec", "LLM \uC720\uD734 \uC790\uB3D9 \uC5B8\uB85C\uB4DC \uC2DC\uAC04", -1, 86400, false);
+  if (!idle.ok) return idle;
+  if (idle.value !== void 0) out.llm_idle_timeout_sec = idle.value;
+  const grace = checkNumRange(input, "sd_unload_grace_sec", "\uC774\uBBF8\uC9C0 \uBAA8\uB378 \uC720\uC9C0 \uC2DC\uAC04", 0, 3600, false);
+  if (!grace.ok) return grace;
+  if (grace.value !== void 0) out.sd_unload_grace_sec = grace.value;
+  return { ok: true, value: out };
+}
 function sanitizeSdFlashAttn(v, fallback) {
   if (typeof v === "boolean") return v;
   if (v === 1 || v === "1" || v === "true") return true;
@@ -322,6 +602,15 @@ function configFilePath() {
 function presetsFilePath() {
   return path.join(appRoot(), "presets.json");
 }
+function readRawJsonObject(file) {
+  if (!existsSync(file)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8"));
+    return isPlainObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
 function loadConfig() {
   const base = defaultConfig();
   const file = configFilePath();
@@ -329,33 +618,59 @@ function loadConfig() {
     atomicWriteJson(file, base);
     return base;
   }
-  try {
-    const raw = JSON.parse(readFileSync(file, "utf8"));
-    const merged = sanitizeConfig(raw, base);
-    atomicWriteJson(file, merged);
-    return merged;
-  } catch {
-    return base;
-  }
+  const raw = readRawJsonObject(file);
+  if (!raw) return base;
+  return sanitizeConfig(raw, base);
 }
-function saveConfig(cfg) {
-  atomicWriteJson(configFilePath(), cfg);
+function saveConfig(cfg, engineDefaults) {
+  const file = configFilePath();
+  const existing = readRawJsonObject(file) ?? {};
+  const payload = {
+    ...existing,
+    ...cfg
+  };
+  if (engineDefaults?.llm_default) payload.llm_default = engineDefaults.llm_default;
+  if (engineDefaults?.sd_default) payload.sd_default = engineDefaults.sd_default;
+  atomicWriteJson(file, payload);
 }
 function loadPresets() {
-  const file = presetsFilePath();
-  const store = {
+  const pFile = presetsFilePath();
+  const cFile = configFilePath();
+  let store = {
     llm_default: defaultLlmPreset(),
     sd_default: defaultSdPreset(),
     llm: {},
     sd: {}
   };
-  if (!existsSync(file)) return store;
-  try {
-    const raw = JSON.parse(readFileSync(file, "utf8"));
-    return mergePresetPayload(store, raw).store;
-  } catch {
+  const cfgRaw = readRawJsonObject(cFile);
+  const cfgHasEngine = Boolean(
+    cfgRaw && (isPlainObject(cfgRaw.llm_default) || isPlainObject(cfgRaw.sd_default))
+  );
+  const presetRaw = readRawJsonObject(pFile);
+  const cfgEnginePayload = cfgHasEngine && cfgRaw ? {
+    ...isPlainObject(cfgRaw.llm_default) ? { llm_default: cfgRaw.llm_default } : {},
+    ...isPlainObject(cfgRaw.sd_default) ? { sd_default: cfgRaw.sd_default } : {}
+  } : null;
+  if (cfgEnginePayload && presetRaw) {
+    let cfgMtime = 0;
+    let presetMtime = 0;
+    try {
+      cfgMtime = statSync(cFile).mtimeMs;
+      presetMtime = statSync(pFile).mtimeMs;
+    } catch {
+    }
+    if (cfgMtime > presetMtime) {
+      store = mergePresetPayload(store, presetRaw).store;
+      store = mergePresetPayload(store, cfgEnginePayload).store;
+    } else {
+      store = mergePresetPayload(store, cfgEnginePayload).store;
+      store = mergePresetPayload(store, presetRaw).store;
+    }
     return store;
   }
+  if (cfgEnginePayload) store = mergePresetPayload(store, cfgEnginePayload).store;
+  if (presetRaw) store = mergePresetPayload(store, presetRaw).store;
+  return store;
 }
 function savePresets(store) {
   atomicWriteJson(presetsFilePath(), store);
@@ -396,7 +711,7 @@ function mergePresetPayload(current, payload) {
 
 // src/cudaRuntime.ts
 import { createHash } from "node:crypto";
-import { createReadStream, createWriteStream, existsSync as existsSync2, mkdirSync as mkdirSync2, readdirSync, readFileSync as readFileSync2, rmSync, statSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { createReadStream, createWriteStream, existsSync as existsSync2, mkdirSync as mkdirSync2, readdirSync, readFileSync as readFileSync2, rmSync, statSync as statSync2, writeFileSync as writeFileSync2 } from "node:fs";
 import { execFile } from "node:child_process";
 import path2 from "node:path";
 import { Readable } from "node:stream";
@@ -686,7 +1001,7 @@ function runtimeDirSize(dir) {
       if (e.isDirectory()) walk(p);
       else {
         try {
-          total += statSync(p).size;
+          total += statSync2(p).size;
         } catch {
         }
       }
@@ -902,7 +1217,7 @@ function recommendedSdPreset8gb(cpu) {
 
 // src/modelScanner.ts
 import { createHash as createHash2 } from "node:crypto";
-import { existsSync as existsSync3, readdirSync as readdirSync2, realpathSync, statSync as statSync2 } from "node:fs";
+import { existsSync as existsSync3, readdirSync as readdirSync2, realpathSync, statSync as statSync3 } from "node:fs";
 import path3 from "node:path";
 var ALL_EXTS = /* @__PURE__ */ new Set([".gguf", ".safetensors", ".ckpt", ".pt"]);
 var GGUF_ONLY = ["llm", "draft_mtp"];
@@ -978,7 +1293,7 @@ function scanModels(config) {
   for (const { root, category } of roots) {
     let realRoot;
     try {
-      if (!existsSync3(root) || !statSync2(root).isDirectory()) continue;
+      if (!existsSync3(root) || !statSync3(root).isDirectory()) continue;
       realRoot = realpathSync(root);
     } catch {
       warnings.push(`\uD3F4\uB354\uB97C \uC77D\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4: ${root}`);
@@ -1009,7 +1324,7 @@ function scanModels(config) {
           let isDir = ent.isDirectory();
           if (ent.isSymbolicLink()) {
             try {
-              isDir = statSync2(full).isDirectory();
+              isDir = statSync3(full).isDirectory();
             } catch {
               continue;
             }
@@ -1030,7 +1345,7 @@ function scanModels(config) {
         if (!isInside(realRoot, real)) continue;
         let st;
         try {
-          st = statSync2(real);
+          st = statSync3(real);
         } catch {
           continue;
         }
@@ -1595,7 +1910,7 @@ import path6 from "node:path";
 
 // src/flagGuard.ts
 import { execFile as execFile3 } from "node:child_process";
-import { statSync as statSync3 } from "node:fs";
+import { statSync as statSync4 } from "node:fs";
 var V_CACHE_FA_FREE = /* @__PURE__ */ new Set(["f16", "f32", "bf16"]);
 function applyLlmSafetyGuards(input) {
   const preset = { ...input };
@@ -1625,7 +1940,7 @@ function parseHelpFlags(text) {
 async function probeSupportedFlags(binary, prefixArgs, env) {
   let mtime = 0;
   try {
-    mtime = statSync3(binary).mtimeMs;
+    mtime = statSync4(binary).mtimeMs;
   } catch {
   }
   const key = `${binary}|${prefixArgs.join(" ")}|${mtime}`;
@@ -2047,7 +2362,7 @@ function buildSdArgs(input) {
 }
 
 // src/sdTokenizer.ts
-import { closeSync, existsSync as existsSync5, fstatSync, mkdirSync as mkdirSync4, openSync, readFileSync as readFileSync4, readSync, renameSync as renameSync3, rmSync as rmSync3, statSync as statSync4, writeFileSync as writeFileSync3 } from "node:fs";
+import { closeSync, existsSync as existsSync5, fstatSync, mkdirSync as mkdirSync4, openSync, readFileSync as readFileSync4, readSync, renameSync as renameSync3, rmSync as rmSync3, statSync as statSync5, writeFileSync as writeFileSync3 } from "node:fs";
 import path5 from "node:path";
 var QWEN35_PRE_REGEX = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 var QWEN35_HF_URL = "https://huggingface.co/Qwen/Qwen3.5-9B/resolve/main/tokenizer.json";
@@ -2162,7 +2477,7 @@ function isQwen35Gguf(filePath) {
   if (!filePath.toLowerCase().endsWith(".gguf") || !existsSync5(filePath)) return false;
   let r = null;
   try {
-    if (statSync4(filePath).size < 64) return false;
+    if (statSync5(filePath).size < 64) return false;
     r = new GgufReader(filePath);
     if (r.readBytes(4).toString("utf8") !== "GGUF") return false;
     const ver = r.readU32();
@@ -2190,7 +2505,7 @@ function extractQwen35TokenizerFromGguf(ggufPath, outPath) {
   if (!ggufPath.toLowerCase().endsWith(".gguf") || !existsSync5(ggufPath)) return false;
   let r = null;
   try {
-    if (statSync4(ggufPath).size < 1024) return false;
+    if (statSync5(ggufPath).size < 1024) return false;
     r = new GgufReader(ggufPath);
     if (r.readBytes(4).toString("utf8") !== "GGUF") return false;
     const ver = r.readU32();
@@ -2304,7 +2619,7 @@ function extractQwen35TokenizerFromGguf(ggufPath, outPath) {
 }
 function isValidQwen35TokenizerFile(filePath) {
   try {
-    if (!existsSync5(filePath) || statSync4(filePath).size < 1024 * 1024) return false;
+    if (!existsSync5(filePath) || statSync5(filePath).size < 1024 * 1024) return false;
     const j = JSON.parse(readFileSync4(filePath, "utf8"));
     return j?.model?.type === "BPE" && Boolean(j.model.vocab) && Object.keys(j.model.vocab).length >= 2e5;
   } catch {
@@ -2700,6 +3015,45 @@ ${this.tail(proc)}`);
   rescheduleIdle() {
     if (this.llm && this.state === "LLM_READY") this.scheduleIdle();
   }
+  /**
+   * 원격/로컬 엔진 설정 변경 직후 유휴 캐시를 안전하게 무효화합니다.
+   * 진행 중인 생성·채팅 스트림은 절대 중단하지 않습니다.
+   */
+  notifyEngineSettingsUpdated(opts) {
+    let sdInvalidated = false;
+    if (opts.sdChanged && this.sd && !this.sd.exited) {
+      this.sd.key = "";
+      sdInvalidated = true;
+      if (this.state === "IDLE" && !this.current) {
+        this.clearSdTimer();
+        void this.unloadIdleSdSafely();
+      }
+    }
+    const llmAlive = Boolean(this.llm && !this.llm.exited);
+    const llmBusy = this.state === "LLM_GENERATING" || this.state === "LLM_LOADING" || this.activeRequests > 0;
+    const llmReloadOnNextRequest = Boolean(opts.llmChanged && llmAlive);
+    return {
+      sdInvalidated,
+      llmRunning: llmAlive,
+      llmBusy,
+      llmReloadOnNextRequest
+    };
+  }
+  async unloadIdleSdSafely() {
+    const release = await this.acquire();
+    try {
+      if (!this.sd || this.sd.exited || this.state !== "IDLE" || this.current) return;
+      this.clearSdTimer();
+      this.setState("UNLOADING");
+      const proc = this.sd;
+      this.sd = null;
+      this.lastSdWarnings = [];
+      await this.stopProc(proc);
+      this.setState("IDLE");
+    } finally {
+      release();
+    }
+  }
   async idleUnload() {
     const release = await this.acquire();
     try {
@@ -2759,6 +3113,7 @@ ${this.tail(proc)}`);
       preset,
       probe
     });
+    this.log(`llama-server \uC2E4\uD589 \uC778\uC790: ${built.args.join(" ")}`);
     const proc = this.spawnManaged({
       kind: "llm",
       binary,
@@ -3241,6 +3596,7 @@ ${this.tail(proc)}`);
         this.setState("SD_LOADING");
         const port = await findFreePort();
         const built = buildSdArgs({ ...argInput, port });
+        this.log(`sd-server \uC2E4\uD589 \uC778\uC790: ${built.args.join(" ")}`);
         const proc = this.spawnManaged({
           kind: "sd",
           binary,
@@ -3496,7 +3852,7 @@ ${this.tail(proc)}`);
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.4";
+var SERVER_VERSION = "1.0.5";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path7.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path7.dirname(fileURLToPath(import.meta.url));
@@ -3557,6 +3913,7 @@ async function createContext(opts = {}) {
     applyPresets(nextStore) {
       ctx.presets = nextStore;
       savePresets(nextStore);
+      saveConfig(ctx.config, { llm_default: nextStore.llm_default, sd_default: nextStore.sd_default });
     },
     recommended() {
       return { llm: recommendedLlmPreset8gb(ctx.cpu), sd: recommendedSdPreset8gb(ctx.cpu) };
@@ -3574,7 +3931,7 @@ async function createContext(opts = {}) {
 
 // src/httpServer.ts
 import { timingSafeEqual } from "node:crypto";
-import { createReadStream as createReadStream2, existsSync as existsSync8, readdirSync as readdirSync3, readFileSync as readFileSync5, statSync as statSync5 } from "node:fs";
+import { createReadStream as createReadStream2, existsSync as existsSync8, readdirSync as readdirSync3, readFileSync as readFileSync5, statSync as statSync6 } from "node:fs";
 import http2 from "node:http";
 import path8 from "node:path";
 var MAX_BODY = 96 * 1024 * 1024;
@@ -3597,7 +3954,7 @@ var MIME = {
 };
 function setCors(res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
+  res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type");
   res.setHeader("Access-Control-Allow-Private-Network", "true");
   res.setHeader("Access-Control-Max-Age", "600");
@@ -3608,8 +3965,14 @@ function sendJson(res, status, body) {
   res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Content-Length": Buffer.byteLength(text), "Cache-Control": "no-store" });
   res.end(text);
 }
-function sendError(res, status, message) {
-  sendJson(res, status, { error: { message, type: status >= 500 ? "server_error" : "invalid_request_error" } });
+function sendError(res, status, message, field) {
+  sendJson(res, status, {
+    error: {
+      message,
+      type: status >= 500 ? "server_error" : "invalid_request_error",
+      ...field ? { field } : {}
+    }
+  });
 }
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -3888,7 +4251,7 @@ function safeJoin(root, rel) {
 }
 function serveFile(res, file, extraHeaders = {}) {
   const ext = path8.extname(file).toLowerCase();
-  const st = statSync5(file);
+  const st = statSync6(file);
   res.writeHead(200, {
     "Content-Type": MIME[ext] || "application/octet-stream",
     "Content-Length": st.size,
@@ -3921,7 +4284,7 @@ function serveStatic(ctx, url, res) {
   }
   if (pathname.startsWith("/bridge/")) {
     const f2 = safeJoin(path8.join(ctx.publicDir, "bridge"), pathname.slice("/bridge".length));
-    if (f2 && existsSync8(f2) && statSync5(f2).isFile()) {
+    if (f2 && existsSync8(f2) && statSync6(f2).isFile()) {
       serveFile(res, f2, { "Cache-Control": "no-store" });
       return true;
     }
@@ -3943,7 +4306,7 @@ function serveStatic(ctx, url, res) {
     return true;
   }
   const f = safeJoin(lanaRoot, pathname);
-  if (f && existsSync8(f) && statSync5(f).isFile()) {
+  if (f && existsSync8(f) && statSync6(f).isFile()) {
     serveFile(res, f);
     return true;
   }
@@ -3954,7 +4317,7 @@ function listOutputs(ctx, limit, offset) {
   const dir = ctx.config.outputs_dir;
   if (!existsSync8(dir)) return { total: 0, items: [] };
   const files = readdirSync3(dir).filter((n) => OUTPUT_NAME.test(n)).map((n) => {
-    const st = statSync5(path8.join(dir, n));
+    const st = statSync6(path8.join(dir, n));
     return { name: n, mtime: st.mtimeMs, size: st.size };
   }).sort((a, b) => b.mtime - a.mtime);
   const items = files.slice(offset, offset + limit).map((f) => {
@@ -4007,7 +4370,7 @@ async function route(ctx, req, res) {
       sendJson(res, 200, ctx.config);
       return;
     }
-    if (method === "PUT") {
+    if (method === "PUT" || method === "PATCH") {
       const body = await readJson(req);
       const out = ctx.applyConfig(body);
       sendJson(res, 200, { config: out.config, restartRequired: out.restartRequired, models: publicCatalog(ctx.catalog).counts });
@@ -4019,7 +4382,7 @@ async function route(ctx, req, res) {
       sendJson(res, 200, { ...ctx.presets, recommended: ctx.recommended(), cpu: ctx.cpu });
       return;
     }
-    if (method === "PUT") {
+    if (method === "PUT" || method === "PATCH") {
       const body = await readJson(req);
       const merged = mergePresetPayload(ctx.presets, body).store;
       const warnings = {};
@@ -4042,7 +4405,156 @@ async function route(ctx, req, res) {
       }
       const finalStore = { ...merged, llm: guardedLlm, llm_default: llmDefault };
       ctx.applyPresets(finalStore);
-      sendJson(res, 200, { ...finalStore, warnings });
+      const impact = ctx.manager.notifyEngineSettingsUpdated({
+        sdChanged: Boolean(body.sd_default || body.sd),
+        llmChanged: Boolean(body.llm_default || body.llm)
+      });
+      sendJson(res, 200, { ...finalStore, warnings, ...impact });
+      return;
+    }
+  }
+  if (p === "/api/engine/settings") {
+    const buildPayload = (sdModelId, llmModelId, extra) => {
+      const snap = ctx.manager.snapshot(false);
+      const sdBase = sdModelId && ctx.presets.sd[sdModelId] ? ctx.presets.sd[sdModelId] : ctx.presets.sd_default;
+      const llmBase = llmModelId && ctx.presets.llm[llmModelId] ? ctx.presets.llm[llmModelId] : ctx.presets.llm_default;
+      return {
+        ok: true,
+        sdModelId,
+        llmModelId,
+        sd: { ...sdBase, sd_unload_grace_sec: ctx.config.sd_unload_grace_sec },
+        llm: { ...llmBase, llm_idle_timeout_sec: ctx.config.llm_idle_timeout_sec },
+        sd_default: ctx.presets.sd_default,
+        llm_default: ctx.presets.llm_default,
+        sd_models: ctx.presets.sd,
+        llm_models: ctx.presets.llm,
+        server: {
+          llm_idle_timeout_sec: ctx.config.llm_idle_timeout_sec,
+          sd_unload_grace_sec: ctx.config.sd_unload_grace_sec
+        },
+        recommended: ctx.recommended(),
+        cpu: ctx.cpu,
+        engine: {
+          state: snap.state,
+          stateLabel: snap.stateLabel,
+          llmRunning: snap.llm.running,
+          llmModelId: snap.llm.modelId,
+          llmModelName: snap.llm.modelName,
+          sdRunning: snap.sd.running,
+          sdModelName: snap.sd.modelName
+        },
+        ...extra ?? {}
+      };
+    };
+    if (method === "GET") {
+      const sdModelId = (url.searchParams.get("sdModel") || "").trim();
+      const llmModelId = (url.searchParams.get("llmModel") || "").trim();
+      sendJson(res, 200, buildPayload(sdModelId, llmModelId));
+      return;
+    }
+    if (method === "PATCH" || method === "POST" || method === "PUT") {
+      const body = await readJson(req);
+      const sdModelId = typeof body.sdModelId === "string" ? body.sdModelId.trim() : "";
+      const llmModelId = typeof body.llmModelId === "string" ? body.llmModelId.trim() : "";
+      const resetSdModel = body.resetSdModel === true;
+      const resetLlmModel = body.resetLlmModel === true;
+      const serverRaw = body.server && typeof body.server === "object" && !Array.isArray(body.server) ? { ...body.server } : {};
+      if ("llm_idle_timeout_sec" in body && body.llm_idle_timeout_sec !== void 0) {
+        serverRaw.llm_idle_timeout_sec = body.llm_idle_timeout_sec;
+      }
+      if ("sd_unload_grace_sec" in body && body.sd_unload_grace_sec !== void 0) {
+        serverRaw.sd_unload_grace_sec = body.sd_unload_grace_sec;
+      }
+      let sdRaw;
+      if ("sd" in body && body.sd !== void 0) {
+        if (!body.sd || typeof body.sd !== "object" || Array.isArray(body.sd)) {
+          sendError(res, 400, "\uC774\uBBF8\uC9C0 \uC5D4\uC9C4 \uC124\uC815 \uD615\uC2DD\uC774 \uC62C\uBC14\uB974\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.", "sd");
+          return;
+        }
+        sdRaw = { ...body.sd };
+        if ("sd_unload_grace_sec" in sdRaw && sdRaw.sd_unload_grace_sec !== void 0) {
+          serverRaw.sd_unload_grace_sec = sdRaw.sd_unload_grace_sec;
+          delete sdRaw.sd_unload_grace_sec;
+        }
+      }
+      let llmRaw;
+      if ("llm" in body && body.llm !== void 0) {
+        if (!body.llm || typeof body.llm !== "object" || Array.isArray(body.llm)) {
+          sendError(res, 400, "LLM \uC5D4\uC9C4 \uC124\uC815 \uD615\uC2DD\uC774 \uC62C\uBC14\uB974\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.", "llm");
+          return;
+        }
+        llmRaw = { ...body.llm };
+        if ("llm_idle_timeout_sec" in llmRaw && llmRaw.llm_idle_timeout_sec !== void 0) {
+          serverRaw.llm_idle_timeout_sec = llmRaw.llm_idle_timeout_sec;
+          delete llmRaw.llm_idle_timeout_sec;
+        }
+      }
+      const sdCheck = sdRaw ? validateSdPresetPatch(sdRaw) : null;
+      if (sdCheck && !sdCheck.ok) {
+        sendError(res, 400, sdCheck.message, sdCheck.field);
+        return;
+      }
+      const llmCheck = llmRaw ? validateLlmPresetPatch(llmRaw) : null;
+      if (llmCheck && !llmCheck.ok) {
+        sendError(res, 400, llmCheck.message, llmCheck.field);
+        return;
+      }
+      const srvCheck = Object.keys(serverRaw).length > 0 ? validateServerEnginePatch(serverRaw) : null;
+      if (srvCheck && !srvCheck.ok) {
+        sendError(res, 400, srvCheck.message, srvCheck.field);
+        return;
+      }
+      const nextPresets = {
+        llm_default: ctx.presets.llm_default,
+        sd_default: ctx.presets.sd_default,
+        llm: { ...ctx.presets.llm },
+        sd: { ...ctx.presets.sd }
+      };
+      const warnings = [];
+      let sdChanged = false;
+      let llmChanged = false;
+      if (resetSdModel && sdModelId) {
+        delete nextPresets.sd[sdModelId];
+        sdChanged = true;
+      } else if (sdCheck && sdCheck.ok && Object.keys(sdCheck.value).length > 0) {
+        if (sdModelId) {
+          const base = nextPresets.sd[sdModelId] ?? nextPresets.sd_default;
+          nextPresets.sd[sdModelId] = sanitizeSdPreset({ ...base, ...sdCheck.value }, base);
+        } else {
+          nextPresets.sd_default = sanitizeSdPreset({ ...nextPresets.sd_default, ...sdCheck.value }, nextPresets.sd_default);
+        }
+        sdChanged = true;
+      }
+      if (resetLlmModel && llmModelId) {
+        delete nextPresets.llm[llmModelId];
+        llmChanged = true;
+      } else if (llmCheck && llmCheck.ok && Object.keys(llmCheck.value).length > 0) {
+        const base = llmModelId ? nextPresets.llm[llmModelId] ?? nextPresets.llm_default : nextPresets.llm_default;
+        const sanitized = sanitizeLlmPreset({ ...base, ...llmCheck.value }, base);
+        const guarded = applyLlmSafetyGuards(sanitized);
+        if (guarded.warnings.length > 0) warnings.push(...guarded.warnings);
+        if (llmModelId) nextPresets.llm[llmModelId] = guarded.preset;
+        else nextPresets.llm_default = guarded.preset;
+        llmChanged = true;
+      }
+      if (srvCheck && srvCheck.ok && Object.keys(srvCheck.value).length > 0) {
+        ctx.applyConfig(srvCheck.value);
+        if (srvCheck.value.sd_unload_grace_sec !== void 0) sdChanged = true;
+        if (srvCheck.value.llm_idle_timeout_sec !== void 0) llmChanged = true;
+      }
+      if (sdChanged || llmChanged) {
+        ctx.applyPresets(nextPresets);
+      }
+      const impact = ctx.manager.notifyEngineSettingsUpdated({ sdChanged, llmChanged });
+      let appliedMessage = "\uC124\uC815\uC774 \uC800\uC7A5\uB418\uC5C8\uC2B5\uB2C8\uB2E4.";
+      if (sdChanged && llmChanged) {
+        appliedMessage = impact.llmReloadOnNextRequest ? "\uC800\uC7A5\uB428 \u2014 \uB2E4\uC74C \uC774\uBBF8\uC9C0 \uC0DD\uC131 \uBC0F \uB2E4\uC74C \uB300\uD654 \uC694\uCCAD \uC2DC \uC0C8 \uC124\uC815\uC73C\uB85C \uB2E4\uC2DC \uBD88\uB7EC\uC635\uB2C8\uB2E4." : "\uC800\uC7A5\uB428 \u2014 \uB2E4\uC74C \uC774\uBBF8\uC9C0 \uC0DD\uC131 \uBC0F \uB300\uD654 \uB85C\uB4DC\uBD80\uD130 \uC801\uC6A9\uB429\uB2C8\uB2E4.";
+      } else if (sdChanged) {
+        appliedMessage = "\uC800\uC7A5\uB428 \u2014 \uB2E4\uC74C \uC774\uBBF8\uC9C0 \uC0DD\uC131\uBD80\uD130 \uC801\uC6A9\uB429\uB2C8\uB2E4.";
+      } else if (llmChanged) {
+        appliedMessage = impact.llmReloadOnNextRequest ? "\uC800\uC7A5\uB428 \u2014 \uB2E4\uC74C \uB300\uD654 \uC694\uCCAD \uC2DC \uC0C8 \uC124\uC815\uC73C\uB85C LLM\uC744 \uB2E4\uC2DC \uBD88\uB7EC\uC635\uB2C8\uB2E4." : "\uC800\uC7A5\uB428 \u2014 \uB2E4\uC74C \uB300\uD654 \uB85C\uB4DC\uBD80\uD130 \uC801\uC6A9\uB429\uB2C8\uB2E4.";
+      }
+      sendJson(res, 200, buildPayload(sdModelId, llmModelId, { warnings, ...impact, appliedMessage }));
       return;
     }
   }
@@ -4208,6 +4720,7 @@ export {
   buildRuntimeEnv,
   buildSdArgs,
   compareVersions,
+  configFilePath,
   createContext,
   createHttpServer,
   defaultConfig,
@@ -4223,6 +4736,9 @@ export {
   isQwen35Gguf,
   isSafeRelativePath,
   isTrustedUpdateUrl,
+  isValidSdFlashAttnExpr,
+  loadConfig,
+  loadPresets,
   mergeSamplingBody,
   needsQwen35Tokenizer,
   normalizeFsPath,
@@ -4232,6 +4748,7 @@ export {
   parseSha256Text,
   pickLlamaAssets,
   pickSdAssets,
+  presetsFilePath,
   probeCuda,
   probeRuntime,
   publicCatalog,
@@ -4243,6 +4760,10 @@ export {
   sanitizeChatCompletionBody,
   sanitizeConfig,
   sanitizeLlmPreset,
+  sanitizeSdPreset,
   scanModels,
-  tokenizeArgs
+  tokenizeArgs,
+  validateLlmPresetPatch,
+  validateSdPresetPatch,
+  validateServerEnginePatch
 };

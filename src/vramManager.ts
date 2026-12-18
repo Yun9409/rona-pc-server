@@ -447,6 +447,52 @@ export class VramManager extends EventEmitter {
     if (this.llm && this.state === 'LLM_READY') this.scheduleIdle();
   }
 
+  /**
+   * 원격/로컬 엔진 설정 변경 직후 유휴 캐시를 안전하게 무효화합니다.
+   * 진행 중인 생성·채팅 스트림은 절대 중단하지 않습니다.
+   */
+  notifyEngineSettingsUpdated(opts: { sdChanged?: boolean; llmChanged?: boolean }): {
+    sdInvalidated: boolean;
+    llmRunning: boolean;
+    llmBusy: boolean;
+    llmReloadOnNextRequest: boolean;
+  } {
+    let sdInvalidated = false;
+    if (opts.sdChanged && this.sd && !this.sd.exited) {
+      this.sd.key = '';
+      sdInvalidated = true;
+      if (this.state === 'IDLE' && !this.current) {
+        this.clearSdTimer();
+        void this.unloadIdleSdSafely();
+      }
+    }
+    const llmAlive = Boolean(this.llm && !this.llm.exited);
+    const llmBusy = this.state === 'LLM_GENERATING' || this.state === 'LLM_LOADING' || this.activeRequests > 0;
+    const llmReloadOnNextRequest = Boolean(opts.llmChanged && llmAlive);
+    return {
+      sdInvalidated,
+      llmRunning: llmAlive,
+      llmBusy,
+      llmReloadOnNextRequest,
+    };
+  }
+
+  private async unloadIdleSdSafely(): Promise<void> {
+    const release = await this.acquire();
+    try {
+      if (!this.sd || this.sd.exited || this.state !== 'IDLE' || this.current) return;
+      this.clearSdTimer();
+      this.setState('UNLOADING');
+      const proc = this.sd;
+      this.sd = null;
+      this.lastSdWarnings = [];
+      await this.stopProc(proc);
+      this.setState('IDLE');
+    } finally {
+      release();
+    }
+  }
+
   private async idleUnload() {
     const release = await this.acquire();
     try {
@@ -510,6 +556,7 @@ export class VramManager extends EventEmitter {
       preset,
       probe,
     });
+    this.log(`llama-server 실행 인자: ${built.args.join(' ')}`);
     const proc = this.spawnManaged({
       kind: 'llm',
       binary,
@@ -1051,6 +1098,7 @@ export class VramManager extends EventEmitter {
         this.setState('SD_LOADING');
         const port = await findFreePort();
         const built = buildSdArgs({ ...argInput, port });
+        this.log(`sd-server 실행 인자: ${built.args.join(' ')}`);
         const proc = this.spawnManaged({
           kind: 'sd',
           binary,

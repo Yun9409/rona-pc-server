@@ -10,4 +10,20 @@ export { scanModels, resolveModelRef, isSafeRelativePath, publicCatalog } from '
 export { probeCuda, probeRuntime, buildRuntimeEnv, pickLlamaAssets, pickSdAssets, ensureRuntimeBinaries, installState } from './cudaRuntime';
 export { detectGpu, detectCpu, parseNvidiaSmiCsv, recommendedLlmPreset8gb, recommendedSdPreset8gb } from './gpu';
 export { VramManager, HttpError } from './vramManager';
-export { defaultConfig, defaultLlmPreset, defaultSdPreset, normalizeFsPath, sanitizeConfig, sanitizeLlmPreset } from './config';
+export {
+  configFilePath,
+  defaultConfig,
+  defaultLlmPreset,
+  defaultSdPreset,
+  isValidSdFlashAttnExpr,
+  loadConfig,
+  loadPresets,
+  normalizeFsPath,
+  presetsFilePath,
+  sanitizeConfig,
+  sanitizeLlmPreset,
+  sanitizeSdPreset,
+  validateLlmPresetPatch,
+  validateSdPresetPatch,
+  validateServerEnginePatch,
+} from './config';
