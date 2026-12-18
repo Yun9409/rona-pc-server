@@ -245,14 +245,6 @@ async function handleChat(ctx: AppContext, req: IncomingMessage, res: ServerResp
   res.on('close', () => {
     if (!res.writableEnded) clientAbort.abort();
   });
-  let keepAlive: NodeJS.Timeout | null = null;
-  if (stream) {
-    writeSseHeaders(res);
-    res.write(': 연결됨\n\n');
-    keepAlive = setInterval(() => {
-      if (!res.writableEnded) res.write(': 대기 중\n\n');
-    }, 5000);
-  }
   try {
     await ctx.manager.withLlm({ modelRef, signal: clientAbort.signal }, async ({ port, preset, model, signal }) => {
       const payload = mergeSamplingBody({ ...body, model: model.displayName }, preset);
@@ -268,33 +260,55 @@ async function handleChat(ctx: AppContext, req: IncomingMessage, res: ServerResp
             headers: { 'Content-Type': 'application/json', 'Content-Length': data.length },
           },
           (upRes) => {
-            if (keepAlive) {
-              clearInterval(keepAlive);
-              keepAlive = null;
+            const upStatus = upRes.statusCode || 200;
+            const upOk = upStatus >= 200 && upStatus < 300;
+            if (!upOk) {
+              const errChunks: Buffer[] = [];
+              upRes.on('data', (c: Buffer) => errChunks.push(c));
+              upRes.on('end', () => {
+                const rawBuf = Buffer.concat(errChunks);
+                const buf =
+                  rawBuf.length > 0
+                    ? rawBuf
+                    : Buffer.from(
+                        JSON.stringify({
+                          error: {
+                            message: 'LLM 서버 오류',
+                            type: upStatus >= 500 ? 'server_error' : 'invalid_request_error',
+                            code: upStatus,
+                          },
+                        }),
+                        'utf8'
+                      );
+                if (!res.headersSent) {
+                  res.writeHead(upStatus, {
+                    'Content-Type': String(upRes.headers['content-type'] || 'application/json; charset=utf-8'),
+                    'Content-Length': buf.length,
+                    'Cache-Control': 'no-store',
+                  });
+                }
+                if (!res.writableEnded) res.end(buf);
+                resolve();
+              });
+              upRes.on('error', reject);
+              return;
             }
             if (stream) {
-              if ((upRes.statusCode || 200) >= 400) {
-                const errChunks: Buffer[] = [];
-                upRes.on('data', (c: Buffer) => errChunks.push(c));
-                upRes.on('end', () => {
-                  const msg = Buffer.concat(errChunks).toString('utf8').slice(0, 500);
-                  res.write(`data: ${JSON.stringify({ error: { message: msg || 'LLM 서버 오류', code: upRes.statusCode } })}\n\n`);
-                  res.write('data: [DONE]\n\n');
-                  resolve();
-                });
-                return;
-              }
+              if (!res.headersSent) writeSseHeaders(res);
               upRes.on('data', (c: Buffer) => {
                 if (!res.writableEnded) res.write(c);
               });
-              upRes.on('end', () => resolve());
+              upRes.on('end', () => {
+                if (!res.writableEnded) res.end();
+                resolve();
+              });
               upRes.on('error', reject);
             } else {
               const chunks: Buffer[] = [];
               upRes.on('data', (c: Buffer) => chunks.push(c));
               upRes.on('end', () => {
                 const buf = Buffer.concat(chunks);
-                res.writeHead(upRes.statusCode || 200, {
+                res.writeHead(upStatus, {
                   'Content-Type': String(upRes.headers['content-type'] || 'application/json'),
                   'Content-Length': buf.length,
                 });
@@ -317,9 +331,8 @@ async function handleChat(ctx: AppContext, req: IncomingMessage, res: ServerResp
         up.end();
       });
     });
-    if (stream && !res.writableEnded) res.end();
+    if (stream && res.headersSent && !res.writableEnded) res.end();
   } catch (err) {
-    if (keepAlive) clearInterval(keepAlive);
     const aborted = err instanceof DOMException && err.name === 'AbortError';
     if (aborted) {
       if (!res.writableEnded) res.end();

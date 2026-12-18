@@ -506,6 +506,26 @@ describe('VRAM 상호배타 수명주기', () => {
     await ctx.manager.unloadAll();
   });
 
+  it('스트리밍 요청에서 llama-server가 400(exceed_context_size) 반환 시 200 SSE가 아닌 실제 HTTP 400 + JSON 오류 전달', async () => {
+    const model = ctx.catalog.models.find((m) => m.filename === 'test-model-q4.gguf');
+    const r = await req(port, 'POST', '/v1/chat/completions', {
+      headers: auth,
+      body: {
+        model: model.id,
+        messages: [{ role: 'user', content: '__TRIGGER_EXCEED_CTX__' }],
+        stream: true,
+      },
+    });
+    assert.equal(r.status, 400, `200 SSE가 아닌 실제 400 상태 코드여야 함 (실제: ${r.status})`);
+    assert.ok(
+      String(r.headers['content-type'] || '').includes('application/json'),
+      `Content-Type이 application/json이어야 함 (실제: ${r.headers['content-type']})`
+    );
+    assert.equal(r.json?.error?.type, 'exceed_context_size_error');
+    assert.ok(String(r.json?.error?.message || '').includes('exceeds the available context size'));
+    await ctx.manager.unloadAll();
+  });
+
   it('경로 중복 역슬래시 정규화 및 sdArgs --tokenizer 전달', () => {
     if (process.platform === 'win32') {
       assert.equal(lib.normalizeFsPath('C:\\\\Users\\\\trace\\\\models\\\\'), 'C:\\Users\\trace\\models');

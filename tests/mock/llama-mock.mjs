@@ -79,6 +79,24 @@ const server = http.createServer((req, res) => {
     req.on('end', () => {
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
       if (logDir) writeFileSync(`${logDir}/llama-last-body.json`, JSON.stringify(body));
+      const joinedMsgs = Array.isArray(body.messages)
+        ? body.messages.map((m) => (typeof m?.content === 'string' ? m.content : '')).join('\n')
+        : '';
+      if (joinedMsgs.includes('__TRIGGER_EXCEED_CTX__')) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: {
+              code: 400,
+              message: 'request (9123 tokens) exceeds the available context size (4096 tokens), try increasing it',
+              type: 'exceed_context_size_error',
+              n_prompt_tokens: 9123,
+              n_ctx: 4096,
+            },
+          })
+        );
+        return;
+      }
       for (const field of ['repeat_last_n', 'dry_penalty_last_n', 'dry_allowed_length', 'min_keep']) {
         if (field in body && body[field] !== null && body[field] !== undefined) {
           const val = Number(body[field]);
