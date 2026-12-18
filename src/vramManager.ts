@@ -1,12 +1,12 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { existsSync, linkSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, linkSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { buildRuntimeEnv, type RuntimeInfo } from './cudaRuntime';
-import { probeSupportedFlags } from './flagGuard';
+import { probeSupportedFlags, type HelpProbe } from './flagGuard';
 import { buildLlamaArgs } from './llmArgs';
 import { resolveModelRef } from './modelScanner';
 import { buildSdArgs } from './sdArgs';
@@ -18,13 +18,14 @@ import {
   type ModelCatalog,
   type ModelEntry,
   type PresetStore,
+  type SdAppliedLora,
   type SdGenerateRequest,
   type SdJob,
   type SdJobStage,
   type SdPreset,
   type ServerConfig,
 } from './types';
-import { defaultSdPreset, sanitizeSdPreset } from './config';
+import { defaultSdPreset, normalizeFsPath, sanitizeSdPreset } from './config';
 
 export class HttpError extends Error {
   status: number;
@@ -81,6 +82,74 @@ interface JobRecord {
   tokenizer: ModelEntry | null;
   loras: Array<{ entry: ModelEntry; weight: number }>;
   imagePath: string | null;
+}
+
+interface PreparedLoraItem {
+  entry: ModelEntry;
+  weight: number;
+  sdPath: string;
+  relativePath: string;
+}
+
+interface PreparedLoraMount {
+  loraDir: string | null;
+  modelDirs: string[];
+  stagedDir: string | null;
+  items: PreparedLoraItem[];
+  warnings: string[];
+}
+
+function normalizeSlashPath(p: string): string {
+  return p.replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/+$/, '');
+}
+
+/** sd-server(model_catalog.cpp)와 동일한 FNV-1a 64-bit 루트 식별자(@<16hex>) */
+function computeSdServerRootId(dirPath: string): string {
+  const norm = normalizeSlashPath(normalizeFsPath(dirPath));
+  const key = process.platform === 'win32' ? norm.toLowerCase() : norm;
+  const bytes = Buffer.from(key, 'utf8');
+  let hash = 14695981039346656037n;
+  const prime = 1099511628211n;
+  const mask = 0xffffffffffffffffn;
+  for (const b of bytes) {
+    hash ^= BigInt(b);
+    hash = (hash * prime) & mask;
+  }
+  return `@${hash.toString(16).padStart(16, '0')}`;
+}
+
+/** sd-server는 구조화 `lora` 필드로만 LoRA를 적용하므로 활성 LoRA와 중복되는 프롬프트 `<lora:...>` 태그를 정리합니다. */
+function stripRedundantLoraTags(prompt: string, entries: ModelEntry[]): string {
+  if (!prompt || entries.length === 0 || !/<lora:/i.test(prompt)) return prompt.trim();
+  const keys = new Set<string>();
+  const addKey = (raw: string) => {
+    const clean = normalizeSlashPath(raw.trim()).replace(/^(?:\.\/)+/, '').toLowerCase();
+    if (!clean) return;
+    keys.add(clean);
+    const noExt = clean.replace(/\.[^/.]+$/, '');
+    if (noExt) keys.add(noExt);
+    const base = clean.split('/').pop() || '';
+    if (base) {
+      keys.add(base);
+      const baseNoExt = base.replace(/\.[^/.]+$/, '');
+      if (baseNoExt) keys.add(baseNoExt);
+    }
+  };
+  for (const e of entries) {
+    addKey(e.displayName);
+    addKey(e.filename);
+    addKey(e.relativePath);
+  }
+  const cleaned = prompt.replace(/<lora:([^:>]+):[^>]*>/gi, (full, rawName: string) => {
+    const norm = normalizeSlashPath(String(rawName || '').trim()).replace(/^(?:\.\/)+/, '').toLowerCase();
+    const normNoExt = norm.replace(/\.[^/.]+$/, '');
+    return keys.has(norm) || keys.has(normNoExt) ? '' : full;
+  });
+  return cleaned
+    .replace(/\s*,\s*,+/g, ', ')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^,\s*|\s*,$/g, '')
+    .trim();
 }
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -553,10 +622,40 @@ export class VramManager extends EventEmitter {
     const llmEncoder = need(req.llm_encoder, ['text_encoders', 'llm'], 'LLM 인코더');
     const tokenizer = need(req.tokenizer, ['text_encoders'], 'Tokenizer');
     const loras: JobRecord['loras'] = [];
+    const initialWarnings: string[] = [];
     for (const l of req.loras || []) {
-      const ref = l.id || l.path || l.name;
-      const entry = need(ref, ['loras'], 'LoRA');
-      if (entry) loras.push({ entry, weight: typeof l.weight === 'number' && Number.isFinite(l.weight) ? l.weight : 1 });
+      if (l.enabled === false) continue;
+      const weight = typeof l.weight === 'number' && Number.isFinite(l.weight) ? l.weight : 1;
+      if (weight === 0) {
+        const zeroLabel = l.name || l.path || l.id || '(이름 없음)';
+        this.log(`LoRA 가중치가 0이어서 적용을 건너뜁니다: ${zeroLabel}`);
+        continue;
+      }
+      const candidates = [l.id, l.path, l.name]
+        .map((v) => (typeof v === 'string' ? v.trim() : ''))
+        .filter(Boolean);
+      let entry: ModelEntry | null = null;
+      for (const ref of candidates) {
+        const hit = resolveModelRef(catalog, ref, ['loras']);
+        if (hit) {
+          entry = hit;
+          break;
+        }
+      }
+      if (!entry) {
+        const label = l.name || l.path || l.id || '(식별자 없음)';
+        const msg = `활성 LoRA를 찾을 수 없어 적용하지 못했습니다: ${label}`;
+        this.log(`경고: ${msg}`);
+        initialWarnings.push(msg);
+        continue;
+      }
+      if (!existsSync(entry.absolutePath)) {
+        const msg = `활성 LoRA 파일이 디스크에 없어 적용하지 못했습니다: ${entry.relativePath}`;
+        this.log(`경고: ${msg}`);
+        initialWarnings.push(msg);
+        continue;
+      }
+      loras.push({ entry, weight });
     }
 
     const clampInt = (v: unknown, d: number, lo: number, hi: number) => {
@@ -585,7 +684,8 @@ export class VramManager extends EventEmitter {
       height: clampInt(req.height, 1024, 64, 4096),
       model: model.displayName,
       outputFile: null,
-      warnings: [],
+      warnings: [...initialWarnings],
+      loras: [],
     };
     const rec: JobRecord = {
       job,
@@ -644,55 +744,173 @@ export class VramManager extends EventEmitter {
     return rec.job;
   }
 
-  private async prepareLoraDir(rec: JobRecord, workDir: string): Promise<{ dir: string | null; names: string[]; warnings: string[] }> {
+  private prepareLoraMount(rec: JobRecord, workDir: string, probe: HelpProbe | null): PreparedLoraMount {
     const warnings: string[] = [];
-    if (rec.loras.length === 0) return { dir: null, names: [], warnings };
-    const dir = path.join(workDir, 'lora-links', rec.job.id);
-    mkdirSync(dir, { recursive: true });
-    const names: string[] = [];
-    const usedStems = new Set<string>();
-    let linked = 0;
-    for (const { entry } of rec.loras) {
-      let stem = path.basename(entry.filename, path.extname(entry.filename));
-      let n = 1;
-      while (usedStems.has(stem.toLowerCase())) {
-        n += 1;
-        stem = `${path.basename(entry.filename, path.extname(entry.filename))}_${n}`;
+    if (rec.loras.length === 0) {
+      return { loraDir: null, modelDirs: [], stagedDir: null, items: [], warnings };
+    }
+    const valid: Array<{ entry: ModelEntry; weight: number }> = [];
+    for (const item of rec.loras) {
+      if (!existsSync(item.entry.absolutePath)) {
+        const msg = `활성 LoRA 파일이 디스크에 없어 적용하지 못했습니다: ${item.entry.relativePath}`;
+        this.log(`경고: ${msg}`);
+        warnings.push(msg);
+        continue;
       }
-      usedStems.add(stem.toLowerCase());
-      const dest = path.join(dir, `${stem}${path.extname(entry.filename)}`);
+      valid.push(item);
+    }
+    if (valid.length === 0) {
+      return { loraDir: null, modelDirs: [], stagedDir: null, items: [], warnings };
+    }
+
+    const normKey = (p: string) => {
+      const n = normalizeFsPath(p);
+      return process.platform === 'win32' ? n.toLowerCase() : n;
+    };
+    const uniqueRoots: string[] = [];
+    const seenRoots = new Set<string>();
+    for (const { entry } of valid) {
+      const root = normalizeFsPath(entry.rootPath || path.dirname(entry.absolutePath));
+      const key = normKey(root);
+      if (!seenRoots.has(key)) {
+        seenRoots.add(key);
+        uniqueRoots.push(root);
+      }
+    }
+
+    // 1) 모든 활성 LoRA가 한 루트 폴더 아래(하위 폴더 포함)에 있으면 링크·복사 없이 --lora-model-dir 직접 지정
+    if (uniqueRoots.length === 1) {
+      const loraDir = uniqueRoots[0];
+      const items: PreparedLoraItem[] = valid.map(({ entry, weight }) => {
+        const rel = normalizeSlashPath(path.relative(loraDir, normalizeFsPath(entry.absolutePath)));
+        return { entry, weight, sdPath: rel, relativePath: rel };
+      });
+      return { loraDir, modelDirs: [], stagedDir: null, items, warnings };
+    }
+
+    // 2) 서로 다른 루트가 모두 표준 loras/lora 하위 폴더이고 --model-dir 을 지원하면 반복 --model-dir 사용(무복사)
+    const canUseMultiModelDir =
+      (!probe || !probe.ok || probe.flags.has('--model-dir')) &&
+      uniqueRoots.every((r) => {
+        const base = path.basename(r).toLowerCase();
+        const parent = normalizeFsPath(path.dirname(r));
+        return (base === 'loras' || base === 'lora') && parent !== '' && normKey(parent) !== normKey(r);
+      });
+    if (canUseMultiModelDir) {
+      const modelDirs: string[] = [];
+      const seenParents = new Set<string>();
+      for (const r of uniqueRoots) {
+        const parent = normalizeFsPath(path.dirname(r));
+        const pk = normKey(parent);
+        if (!seenParents.has(pk)) {
+          seenParents.add(pk);
+          modelDirs.push(parent);
+        }
+      }
+      const primaryParentKey = normKey(modelDirs[0]);
+      const items: PreparedLoraItem[] = valid.map(({ entry, weight }) => {
+        const root = normalizeFsPath(entry.rootPath || path.dirname(entry.absolutePath));
+        const rel = normalizeSlashPath(path.relative(root, normalizeFsPath(entry.absolutePath)));
+        const isPrimary =
+          normKey(path.dirname(root)) === primaryParentKey && path.basename(root).toLowerCase() === 'loras';
+        const sdPath = isPrimary ? rel : `${computeSdServerRootId(root)}/${rel}`;
+        return { entry, weight, sdPath, relativePath: rel };
+      });
+      return { loraDir: null, modelDirs, stagedDir: null, items, warnings };
+    }
+
+    // 3) 그 외 다중 폴더: sd-server가 외부 심볼릭 링크를 거부하므로 하드링크 → 실패(다른 드라이브 등) 시 임시 복사 사용
+    const stagedDir = normalizeFsPath(path.join(workDir, 'lora-links', rec.job.id));
+    mkdirSync(stagedDir, { recursive: true });
+    const items: PreparedLoraItem[] = [];
+    const usedNames = new Set<string>();
+    for (const { entry, weight } of valid) {
+      const ext = path.extname(entry.filename);
+      const baseStem = path.basename(entry.filename, ext);
+      let stem = baseStem;
+      let n = 1;
+      while (usedNames.has(`${stem}${ext}`.toLowerCase())) {
+        n += 1;
+        stem = `${baseStem}_${n}`;
+      }
+      const fileName = `${stem}${ext}`;
+      usedNames.add(fileName.toLowerCase());
+      const dest = path.join(stagedDir, fileName);
       let ok = false;
       try {
-        symlinkSync(entry.absolutePath, dest, 'file');
+        linkSync(entry.absolutePath, dest);
         ok = true;
       } catch {
         try {
-          linkSync(entry.absolutePath, dest);
+          copyFileSync(entry.absolutePath, dest);
           ok = true;
-        } catch {
-          ok = false;
+        } catch (err) {
+          const msg = `LoRA 파일 준비에 실패했습니다: ${entry.relativePath} (${err instanceof Error ? err.message : String(err)})`;
+          this.log(`경고: ${msg}`);
+          warnings.push(msg);
         }
       }
       if (ok) {
-        linked += 1;
-        names.push(stem);
-      } else {
-        names.push('');
-        warnings.push(`LoRA 연결에 실패했습니다: ${entry.filename}`);
+        items.push({ entry, weight, sdPath: fileName, relativePath: entry.relativePath });
       }
     }
-    if (linked === 0) {
-      // 링크 생성이 불가능한 환경: 첫 LoRA가 있는 폴더를 그대로 사용 (복사 없음)
-      const first = rec.loras[0].entry;
-      const sameDir = rec.loras.map((l) => path.dirname(l.entry.absolutePath) === path.dirname(first.absolutePath));
-      rmSync(dir, { recursive: true, force: true });
-      rec.loras.forEach((l, i) => {
-        names[i] = sameDir[i] ? path.basename(l.entry.filename, path.extname(l.entry.filename)) : '';
-      });
-      if (sameDir.some((s) => !s)) warnings.push('서로 다른 폴더의 LoRA 일부는 연결할 수 없어 제외했습니다.');
-      return { dir: path.dirname(first.absolutePath), names, warnings };
+    return { loraDir: items.length > 0 ? stagedDir : null, modelDirs: [], stagedDir, items, warnings };
+  }
+
+  private async verifyLorasWithSdServer(
+    sdProc: ManagedProc,
+    mount: PreparedLoraMount,
+    signal: AbortSignal
+  ): Promise<{ items: PreparedLoraItem[]; warnings: string[] }> {
+    const warnings: string[] = [];
+    if (mount.items.length === 0) return { items: [], warnings };
+    let serverLoras: Array<{ name?: string; path?: string; display_path?: string }> | null = null;
+    try {
+      const res = await httpRequest({ port: sdProc.port, method: 'GET', path: '/sdapi/v1/loras', signal, timeoutMs: 5000 });
+      if (res.status >= 200 && res.status < 300) {
+        const parsed = JSON.parse(res.text) as unknown;
+        if (Array.isArray(parsed)) {
+          serverLoras = parsed.filter((x): x is { name?: string; path?: string; display_path?: string } => Boolean(x && typeof x === 'object'));
+        }
+      }
+    } catch {
+      serverLoras = null;
     }
-    return { dir, names, warnings };
+    if (!serverLoras) {
+      return { items: mount.items, warnings };
+    }
+    const verified: PreparedLoraItem[] = [];
+    for (const item of mount.items) {
+      const targetNorm = normalizeSlashPath(item.sdPath).toLowerCase();
+      const absNorm = normalizeSlashPath(item.entry.absolutePath).toLowerCase();
+      const relNorm = normalizeSlashPath(item.relativePath).toLowerCase();
+      let matched =
+        serverLoras.find((s) => typeof s.path === 'string' && s.path === item.sdPath) ||
+        serverLoras.find((s) => typeof s.path === 'string' && normalizeSlashPath(s.path).toLowerCase() === targetNorm) ||
+        serverLoras.find((s) => typeof s.display_path === 'string' && normalizeSlashPath(s.display_path).toLowerCase() === absNorm);
+      if (!matched && mount.modelDirs.length > 0) {
+        const bySuffix = serverLoras.filter(
+          (s) =>
+            typeof s.path === 'string' &&
+            (normalizeSlashPath(s.path).toLowerCase() === relNorm || normalizeSlashPath(s.path).toLowerCase().endsWith(`/${relNorm}`))
+        );
+        if (bySuffix.length === 1) matched = bySuffix[0];
+        else {
+          const byDisp = serverLoras.filter(
+            (s) => typeof s.display_path === 'string' && normalizeSlashPath(s.display_path).toLowerCase() === relNorm
+          );
+          if (byDisp.length === 1) matched = byDisp[0];
+        }
+      }
+      if (matched && typeof matched.path === 'string' && matched.path) {
+        verified.push({ ...item, sdPath: matched.path });
+      } else {
+        const msg = `sd-server가 LoRA를 인식하지 못해 제외했습니다: ${item.entry.relativePath} (요청 경로: ${item.sdPath})`;
+        this.log(`경고: ${msg}`);
+        warnings.push(msg);
+      }
+    }
+    return { items: verified, warnings };
   }
 
   private parseSdProgress(rec: JobRecord, line: string) {
@@ -723,7 +941,7 @@ export class VramManager extends EventEmitter {
       release();
       return;
     }
-    let loraWorkDir: string | null = null;
+    let stagedLoraDir: string | null = null;
     let succeeded = false;
     let outcome: 'done' | 'error' | 'cancelled' = 'done';
     try {
@@ -762,8 +980,8 @@ export class VramManager extends EventEmitter {
         if (autoTok.path) tokenizerPath = autoTok.path;
         if (autoTok.warning) job.warnings.push(autoTok.warning);
       }
-      loraWorkDir = cfg.runtime_dir;
-      const lora = await this.prepareLoraDir(rec, loraWorkDir);
+      const lora = this.prepareLoraMount(rec, cfg.runtime_dir, probe);
+      stagedLoraDir = lora.stagedDir;
       job.warnings.push(...lora.warnings);
       const isCheckpoint = rec.model.category === 'checkpoints';
       const argInput = {
@@ -777,7 +995,8 @@ export class VramManager extends EventEmitter {
         t5xxlPath: rec.t5xxl?.absolutePath,
         llmEncoderPath: rec.llmEncoder?.absolutePath,
         tokenizerPath,
-        loraDir: lora.dir || undefined,
+        loraDir: lora.loraDir || undefined,
+        modelDirs: lora.modelDirs.length > 0 ? lora.modelDirs : undefined,
         preset,
         probe,
       };
@@ -830,11 +1049,13 @@ export class VramManager extends EventEmitter {
       sdProc.lineListeners.add(onLine);
       let body: Record<string, unknown>;
       try {
-        const loraTags = rec.loras
-          .map((l, i) => (lora.names[i] ? `<lora:${lora.names[i]}:${l.weight}>` : ''))
-          .filter(Boolean)
-          .join(' ');
-        const prompt = loraTags ? `${rec.req.prompt.trim()} ${loraTags}` : rec.req.prompt.trim();
+        const verifiedLoras = await this.verifyLorasWithSdServer(sdProc, lora, signal);
+        job.warnings.push(...verifiedLoras.warnings);
+        const activeLoras = verifiedLoras.items;
+        const prompt = stripRedundantLoraTags(
+          rec.req.prompt.trim(),
+          activeLoras.map((l) => l.entry)
+        );
         body = {
           prompt,
           negative_prompt: rec.req.negative_prompt || '',
@@ -845,6 +1066,27 @@ export class VramManager extends EventEmitter {
           seed: job.seed,
           batch_size: 1,
         };
+        if (activeLoras.length > 0) {
+          body.lora = activeLoras.map((l) => ({
+            path: l.sdPath,
+            multiplier: l.weight,
+            is_high_noise: false,
+          }));
+          const appliedSummary: SdAppliedLora[] = activeLoras.map((l) => ({
+            id: l.entry.id,
+            name: l.entry.displayName,
+            path: l.sdPath,
+            relativePath: l.entry.relativePath,
+            weight: l.weight,
+          }));
+          job.loras = appliedSummary;
+          const dirDesc = lora.loraDir
+            ? `--lora-model-dir=${lora.loraDir}`
+            : lora.modelDirs.map((d) => `--model-dir=${d}`).join(' ');
+          this.log(
+            `SD LoRA 적용 (${activeLoras.length}개, ${dirDesc}): ${activeLoras.map((l) => `${l.sdPath}=${l.weight}`).join(', ')}`
+          );
+        }
         if (rec.req.sampler) body.sampler_name = rec.req.sampler;
         if (rec.req.scheduler) body.scheduler = rec.req.scheduler;
         if (typeof rec.req.clip_skip === 'number' && rec.req.clip_skip > 0) body.clip_skip = rec.req.clip_skip;
@@ -854,6 +1096,7 @@ export class VramManager extends EventEmitter {
           body.init_images = [String(rec.req.init_image).replace(/^data:image\/[a-z]+;base64,/i, '')];
           body.denoising_strength = typeof rec.req.denoising_strength === 'number' ? rec.req.denoising_strength : 0.65;
         }
+        const logStartIdx = sdProc.logs.length;
         const res = await httpRequest({ port: sdProc.port, method: 'POST', path: endpoint, body, signal });
         if (res.status < 200 || res.status >= 300) {
           const errDetail = sdProc.logs
@@ -862,6 +1105,10 @@ export class VramManager extends EventEmitter {
             .pop();
           const detailSuffix = errDetail ? ` (${errDetail.replace(/^\[E\]\s*/i, '').replace(/\s*---\s*[\w./\\-]+:\d+$/, '').trim()})` : '';
           throw new Error(`이미지 생성 서버 오류(${res.status}): ${res.text.slice(0, 300)}${detailSuffix}`);
+        }
+        if (activeLoras.length > 0) {
+          const loraLogs = sdProc.logs.slice(logStartIdx).filter((l) => /lora/i.test(l));
+          for (const line of loraLogs.slice(0, 10)) this.log(`sd-server: ${line}`);
         }
         const parsed = JSON.parse(res.text) as { images?: string[] };
         const b64 = parsed.images?.[0];
@@ -885,6 +1132,7 @@ export class VramManager extends EventEmitter {
               sampler: rec.req.sampler || '',
               scheduler: rec.req.scheduler || '',
               model: rec.model.displayName,
+              ...(job.loras && job.loras.length > 0 ? { loras: job.loras } : {}),
               createdAt: new Date().toISOString(),
             },
             null,
@@ -927,7 +1175,7 @@ export class VramManager extends EventEmitter {
       } catch (e) {
         this.log(`SD 정리 중 오류: ${e instanceof Error ? e.message : String(e)}`);
       }
-      if (loraWorkDir) rmSync(path.join(loraWorkDir, 'lora-links', rec.job.id), { recursive: true, force: true });
+      if (stagedLoraDir) rmSync(stagedLoraDir, { recursive: true, force: true });
       job.status = outcome;
       job.finishedAt = Date.now();
       if (job.startedAt) job.elapsedMs = job.finishedAt - job.startedAt;

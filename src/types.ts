@@ -215,6 +215,15 @@ export interface SdLoraRef {
   name?: string;
   path?: string;
   weight?: number;
+  enabled?: boolean;
+}
+
+export interface SdAppliedLora {
+  id: string;
+  name: string;
+  path: string;
+  relativePath: string;
+  weight: number;
 }
 
 export interface SdGenerateRequest {
@@ -261,4 +270,5 @@ export interface SdJob {
   model: string;
   outputFile: string | null;
   warnings: string[];
+  loras?: SdAppliedLora[];
 }

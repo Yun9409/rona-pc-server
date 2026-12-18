@@ -118,7 +118,7 @@
     if (!studio.selectedModelId) studio.selectedModelId = studio.serverSelectedModelId;
     var selected = imageModels.filter(function (m) { return m.id === studio.serverSelectedModelId; })[0];
     var vault = [];
-    byCategory(['loras']).forEach(function (m) { vault.push({ path: m.id, name: m.filename, sizeBytes: m.sizeBytes, category: 'loras', displayName: m.displayName }); });
+    byCategory(['loras']).forEach(function (m) { vault.push({ path: m.id, name: m.relativePath || m.filename, sizeBytes: m.sizeBytes, category: 'loras', displayName: m.displayName }); });
     byCategory(['vae']).forEach(function (m) { vault.push({ path: m.id, name: m.filename, sizeBytes: m.sizeBytes, category: 'vae', displayName: m.displayName }); });
     byCategory(['text_encoders']).forEach(function (m) { vault.push({ path: m.id, name: m.filename, sizeBytes: m.sizeBytes, category: 'encoders', displayName: m.displayName }); });
     imageModels.forEach(function (m) { vault.push({ path: m.id, name: m.filename, sizeBytes: m.sizeBytes, category: 'checkpoints', displayName: m.displayName }); });
@@ -386,6 +386,25 @@
     var startedAt = Date.now();
     var signal = req.signal;
     var onProgress = typeof req.onProgress === 'function' ? req.onProgress : null;
+    var sourceLoras = Array.isArray(req.loras) ? req.loras : (studio.activeLoras || []);
+    var payloadLoras = sourceLoras
+      .filter(function (l) {
+        if (!l || typeof l !== 'object' || l.enabled === false) return false;
+        var w = Number(l.weight !== undefined ? l.weight : (l.strength !== undefined ? l.strength : 1));
+        return Number.isFinite(w) && w !== 0;
+      })
+      .map(function (l) {
+        var rawPath = typeof l.path === 'string' ? l.path.trim() : (typeof l.filePath === 'string' ? l.filePath.trim() : '');
+        var rawId = typeof l.id === 'string' ? l.id.trim() : '';
+        var ref = rawPath || (rawId.indexOf('loras:') === 0 ? rawId : '');
+        var w = Number(l.weight !== undefined ? l.weight : (l.strength !== undefined ? l.strength : 1));
+        var out = { name: l.name || '', weight: w, enabled: true };
+        if (ref) {
+          out.id = ref;
+          out.path = ref;
+        }
+        return out;
+      });
     var body = {
       prompt: joinPrompt(req.promptPrefixText, req.prompt),
       negative_prompt: req.negativePrompt || '',
@@ -399,7 +418,7 @@
       clip_g: req.serverClipGId || studio.serverSelectedClipGId || undefined,
       t5xxl: req.serverT5xxlId || studio.serverSelectedT5xxlId || undefined,
       llm_encoder: req.serverLlmEncoderId || studio.serverSelectedLlmEncoderId || undefined,
-      loras: (req.loras || []).filter(function (l) { return l.enabled !== false; }).map(function (l) { return { id: l.path || l.id, name: l.name, weight: l.weight }; }),
+      loras: payloadLoras,
       init_image: req.initImageDataUrl || undefined,
       denoising_strength: req.initImageDataUrl ? req.denoisingStrength : undefined
     };
@@ -418,7 +437,13 @@
               });
             } catch (e) {}
           }
-          if (job.status === 'done') return job;
+          if (job.status === 'done') {
+            if (Array.isArray(job.warnings) && job.warnings.length > 0) {
+              try { console.warn('[RONA PC Server] SD warnings:', job.warnings); } catch (e) {}
+              toast(job.warnings[0], { tone: 'warning', durationMs: 4500 });
+            }
+            return job;
+          }
           if (job.status === 'cancelled') throw new DOMException('Aborted', 'AbortError');
           if (job.status === 'error') throw new Error(job.error || '이미지 생성에 실패했습니다.');
           if (aborted) throw new DOMException('Aborted', 'AbortError');

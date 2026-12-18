@@ -1044,9 +1044,13 @@ function resolveModelRef(catalog, ref, categories) {
   const byId = pool.find((m) => m.id === value);
   if (byId) return byId;
   if (!isSafeRelativePath(value)) return null;
-  const norm = value.replace(/\\/g, "/").toLowerCase();
+  const norm = value.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "").replace(/\/+/g, "/").replace(/\/+$/, "").toLowerCase();
+  if (!norm) return null;
+  const stripExt = (p) => p.replace(/\.[^/.]+$/, "");
   const byRel = pool.find((m) => m.relativePath.toLowerCase() === norm);
   if (byRel) return byRel;
+  const byRelStem = pool.find((m) => stripExt(m.relativePath).toLowerCase() === norm);
+  if (byRelStem) return byRelStem;
   const base = norm.split("/").pop() || norm;
   const byFile = pool.filter((m) => m.filename.toLowerCase() === base);
   if (byFile.length === 1) return byFile[0];
@@ -1059,7 +1063,7 @@ function resolveModelRef(catalog, ref, categories) {
 import { execFile as execFile4, spawn } from "node:child_process";
 import { createHash as createHash3, randomBytes as randomBytes2 } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { existsSync as existsSync5, linkSync, mkdirSync as mkdirSync4, rmSync as rmSync3, symlinkSync, writeFileSync as writeFileSync4 } from "node:fs";
+import { copyFileSync, existsSync as existsSync5, linkSync, mkdirSync as mkdirSync4, rmSync as rmSync3, writeFileSync as writeFileSync4 } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import path5 from "node:path";
@@ -1389,6 +1393,17 @@ function buildSdArgs(input) {
   addPath(["--llm"], input.llmEncoderPath);
   addPath(["--tokenizer"], input.tokenizerPath);
   addPath(["--lora-model-dir"], input.loraDir);
+  if (!input.loraDir && Array.isArray(input.modelDirs) && input.modelDirs.length > 0) {
+    const seen = /* @__PURE__ */ new Set();
+    for (const rawDir of input.modelDirs) {
+      const clean = normalizeFsPath(rawDir);
+      if (!clean) continue;
+      const key = process.platform === "win32" ? clean.toLowerCase() : clean;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      add(["--model-dir"], clean);
+    }
+  }
   if (p.flash_attn) add(["--diffusion-fa", "--fa"]);
   if (p.offload_to_cpu) add(["--offload-to-cpu"]);
   if (p.clip_on_cpu) add(["--clip-on-cpu"]);
@@ -1772,6 +1787,50 @@ var STATE_LABELS = {
   SD_GENERATING: "\uC774\uBBF8\uC9C0 \uC0DD\uC131 \uC911",
   UNLOADING: "\uBA54\uBAA8\uB9AC \uC815\uB9AC \uC911"
 };
+function normalizeSlashPath(p) {
+  return p.replace(/\\/g, "/").replace(/\/+/g, "/").replace(/\/+$/, "");
+}
+function computeSdServerRootId(dirPath) {
+  const norm = normalizeSlashPath(normalizeFsPath(dirPath));
+  const key = process.platform === "win32" ? norm.toLowerCase() : norm;
+  const bytes = Buffer.from(key, "utf8");
+  let hash = 14695981039346656037n;
+  const prime = 1099511628211n;
+  const mask = 0xffffffffffffffffn;
+  for (const b of bytes) {
+    hash ^= BigInt(b);
+    hash = hash * prime & mask;
+  }
+  return `@${hash.toString(16).padStart(16, "0")}`;
+}
+function stripRedundantLoraTags(prompt, entries) {
+  if (!prompt || entries.length === 0 || !/<lora:/i.test(prompt)) return prompt.trim();
+  const keys = /* @__PURE__ */ new Set();
+  const addKey = (raw) => {
+    const clean = normalizeSlashPath(raw.trim()).replace(/^(?:\.\/)+/, "").toLowerCase();
+    if (!clean) return;
+    keys.add(clean);
+    const noExt = clean.replace(/\.[^/.]+$/, "");
+    if (noExt) keys.add(noExt);
+    const base = clean.split("/").pop() || "";
+    if (base) {
+      keys.add(base);
+      const baseNoExt = base.replace(/\.[^/.]+$/, "");
+      if (baseNoExt) keys.add(baseNoExt);
+    }
+  };
+  for (const e of entries) {
+    addKey(e.displayName);
+    addKey(e.filename);
+    addKey(e.relativePath);
+  }
+  const cleaned = prompt.replace(/<lora:([^:>]+):[^>]*>/gi, (full, rawName) => {
+    const norm = normalizeSlashPath(String(rawName || "").trim()).replace(/^(?:\.\/)+/, "").toLowerCase();
+    const normNoExt = norm.replace(/\.[^/.]+$/, "");
+    return keys.has(norm) || keys.has(normNoExt) ? "" : full;
+  });
+  return cleaned.replace(/\s*,\s*,+/g, ", ").replace(/\s{2,}/g, " ").replace(/^,\s*|\s*,$/g, "").trim();
+}
 var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function findFreePort() {
   return new Promise((resolve, reject) => {
@@ -2184,10 +2243,38 @@ ${this.tail(proc)}`);
     const llmEncoder = need(req.llm_encoder, ["text_encoders", "llm"], "LLM \uC778\uCF54\uB354");
     const tokenizer = need(req.tokenizer, ["text_encoders"], "Tokenizer");
     const loras = [];
+    const initialWarnings = [];
     for (const l of req.loras || []) {
-      const ref = l.id || l.path || l.name;
-      const entry = need(ref, ["loras"], "LoRA");
-      if (entry) loras.push({ entry, weight: typeof l.weight === "number" && Number.isFinite(l.weight) ? l.weight : 1 });
+      if (l.enabled === false) continue;
+      const weight = typeof l.weight === "number" && Number.isFinite(l.weight) ? l.weight : 1;
+      if (weight === 0) {
+        const zeroLabel = l.name || l.path || l.id || "(\uC774\uB984 \uC5C6\uC74C)";
+        this.log(`LoRA \uAC00\uC911\uCE58\uAC00 0\uC774\uC5B4\uC11C \uC801\uC6A9\uC744 \uAC74\uB108\uB701\uB2C8\uB2E4: ${zeroLabel}`);
+        continue;
+      }
+      const candidates = [l.id, l.path, l.name].map((v) => typeof v === "string" ? v.trim() : "").filter(Boolean);
+      let entry = null;
+      for (const ref of candidates) {
+        const hit = resolveModelRef(catalog, ref, ["loras"]);
+        if (hit) {
+          entry = hit;
+          break;
+        }
+      }
+      if (!entry) {
+        const label = l.name || l.path || l.id || "(\uC2DD\uBCC4\uC790 \uC5C6\uC74C)";
+        const msg = `\uD65C\uC131 LoRA\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC5B4 \uC801\uC6A9\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4: ${label}`;
+        this.log(`\uACBD\uACE0: ${msg}`);
+        initialWarnings.push(msg);
+        continue;
+      }
+      if (!existsSync5(entry.absolutePath)) {
+        const msg = `\uD65C\uC131 LoRA \uD30C\uC77C\uC774 \uB514\uC2A4\uD06C\uC5D0 \uC5C6\uC5B4 \uC801\uC6A9\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4: ${entry.relativePath}`;
+        this.log(`\uACBD\uACE0: ${msg}`);
+        initialWarnings.push(msg);
+        continue;
+      }
+      loras.push({ entry, weight });
     }
     const clampInt = (v, d, lo, hi) => {
       const n = Number(v);
@@ -2215,7 +2302,8 @@ ${this.tail(proc)}`);
       height: clampInt(req.height, 1024, 64, 4096),
       model: model.displayName,
       outputFile: null,
-      warnings: []
+      warnings: [...initialWarnings],
+      loras: []
     };
     const rec = {
       job,
@@ -2269,54 +2357,153 @@ ${this.tail(proc)}`);
     }
     return rec.job;
   }
-  async prepareLoraDir(rec, workDir) {
+  prepareLoraMount(rec, workDir, probe) {
     const warnings = [];
-    if (rec.loras.length === 0) return { dir: null, names: [], warnings };
-    const dir = path5.join(workDir, "lora-links", rec.job.id);
-    mkdirSync4(dir, { recursive: true });
-    const names = [];
-    const usedStems = /* @__PURE__ */ new Set();
-    let linked = 0;
-    for (const { entry } of rec.loras) {
-      let stem = path5.basename(entry.filename, path5.extname(entry.filename));
-      let n = 1;
-      while (usedStems.has(stem.toLowerCase())) {
-        n += 1;
-        stem = `${path5.basename(entry.filename, path5.extname(entry.filename))}_${n}`;
+    if (rec.loras.length === 0) {
+      return { loraDir: null, modelDirs: [], stagedDir: null, items: [], warnings };
+    }
+    const valid = [];
+    for (const item of rec.loras) {
+      if (!existsSync5(item.entry.absolutePath)) {
+        const msg = `\uD65C\uC131 LoRA \uD30C\uC77C\uC774 \uB514\uC2A4\uD06C\uC5D0 \uC5C6\uC5B4 \uC801\uC6A9\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4: ${item.entry.relativePath}`;
+        this.log(`\uACBD\uACE0: ${msg}`);
+        warnings.push(msg);
+        continue;
       }
-      usedStems.add(stem.toLowerCase());
-      const dest = path5.join(dir, `${stem}${path5.extname(entry.filename)}`);
+      valid.push(item);
+    }
+    if (valid.length === 0) {
+      return { loraDir: null, modelDirs: [], stagedDir: null, items: [], warnings };
+    }
+    const normKey = (p) => {
+      const n = normalizeFsPath(p);
+      return process.platform === "win32" ? n.toLowerCase() : n;
+    };
+    const uniqueRoots = [];
+    const seenRoots = /* @__PURE__ */ new Set();
+    for (const { entry } of valid) {
+      const root = normalizeFsPath(entry.rootPath || path5.dirname(entry.absolutePath));
+      const key = normKey(root);
+      if (!seenRoots.has(key)) {
+        seenRoots.add(key);
+        uniqueRoots.push(root);
+      }
+    }
+    if (uniqueRoots.length === 1) {
+      const loraDir = uniqueRoots[0];
+      const items2 = valid.map(({ entry, weight }) => {
+        const rel = normalizeSlashPath(path5.relative(loraDir, normalizeFsPath(entry.absolutePath)));
+        return { entry, weight, sdPath: rel, relativePath: rel };
+      });
+      return { loraDir, modelDirs: [], stagedDir: null, items: items2, warnings };
+    }
+    const canUseMultiModelDir = (!probe || !probe.ok || probe.flags.has("--model-dir")) && uniqueRoots.every((r) => {
+      const base = path5.basename(r).toLowerCase();
+      const parent = normalizeFsPath(path5.dirname(r));
+      return (base === "loras" || base === "lora") && parent !== "" && normKey(parent) !== normKey(r);
+    });
+    if (canUseMultiModelDir) {
+      const modelDirs = [];
+      const seenParents = /* @__PURE__ */ new Set();
+      for (const r of uniqueRoots) {
+        const parent = normalizeFsPath(path5.dirname(r));
+        const pk = normKey(parent);
+        if (!seenParents.has(pk)) {
+          seenParents.add(pk);
+          modelDirs.push(parent);
+        }
+      }
+      const primaryParentKey = normKey(modelDirs[0]);
+      const items2 = valid.map(({ entry, weight }) => {
+        const root = normalizeFsPath(entry.rootPath || path5.dirname(entry.absolutePath));
+        const rel = normalizeSlashPath(path5.relative(root, normalizeFsPath(entry.absolutePath)));
+        const isPrimary = normKey(path5.dirname(root)) === primaryParentKey && path5.basename(root).toLowerCase() === "loras";
+        const sdPath = isPrimary ? rel : `${computeSdServerRootId(root)}/${rel}`;
+        return { entry, weight, sdPath, relativePath: rel };
+      });
+      return { loraDir: null, modelDirs, stagedDir: null, items: items2, warnings };
+    }
+    const stagedDir = normalizeFsPath(path5.join(workDir, "lora-links", rec.job.id));
+    mkdirSync4(stagedDir, { recursive: true });
+    const items = [];
+    const usedNames = /* @__PURE__ */ new Set();
+    for (const { entry, weight } of valid) {
+      const ext = path5.extname(entry.filename);
+      const baseStem = path5.basename(entry.filename, ext);
+      let stem = baseStem;
+      let n = 1;
+      while (usedNames.has(`${stem}${ext}`.toLowerCase())) {
+        n += 1;
+        stem = `${baseStem}_${n}`;
+      }
+      const fileName = `${stem}${ext}`;
+      usedNames.add(fileName.toLowerCase());
+      const dest = path5.join(stagedDir, fileName);
       let ok = false;
       try {
-        symlinkSync(entry.absolutePath, dest, "file");
+        linkSync(entry.absolutePath, dest);
         ok = true;
       } catch {
         try {
-          linkSync(entry.absolutePath, dest);
+          copyFileSync(entry.absolutePath, dest);
           ok = true;
-        } catch {
-          ok = false;
+        } catch (err) {
+          const msg = `LoRA \uD30C\uC77C \uC900\uBE44\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4: ${entry.relativePath} (${err instanceof Error ? err.message : String(err)})`;
+          this.log(`\uACBD\uACE0: ${msg}`);
+          warnings.push(msg);
         }
       }
       if (ok) {
-        linked += 1;
-        names.push(stem);
-      } else {
-        names.push("");
-        warnings.push(`LoRA \uC5F0\uACB0\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4: ${entry.filename}`);
+        items.push({ entry, weight, sdPath: fileName, relativePath: entry.relativePath });
       }
     }
-    if (linked === 0) {
-      const first = rec.loras[0].entry;
-      const sameDir = rec.loras.map((l) => path5.dirname(l.entry.absolutePath) === path5.dirname(first.absolutePath));
-      rmSync3(dir, { recursive: true, force: true });
-      rec.loras.forEach((l, i) => {
-        names[i] = sameDir[i] ? path5.basename(l.entry.filename, path5.extname(l.entry.filename)) : "";
-      });
-      if (sameDir.some((s) => !s)) warnings.push("\uC11C\uB85C \uB2E4\uB978 \uD3F4\uB354\uC758 LoRA \uC77C\uBD80\uB294 \uC5F0\uACB0\uD560 \uC218 \uC5C6\uC5B4 \uC81C\uC678\uD588\uC2B5\uB2C8\uB2E4.");
-      return { dir: path5.dirname(first.absolutePath), names, warnings };
+    return { loraDir: items.length > 0 ? stagedDir : null, modelDirs: [], stagedDir, items, warnings };
+  }
+  async verifyLorasWithSdServer(sdProc, mount, signal) {
+    const warnings = [];
+    if (mount.items.length === 0) return { items: [], warnings };
+    let serverLoras = null;
+    try {
+      const res = await httpRequest({ port: sdProc.port, method: "GET", path: "/sdapi/v1/loras", signal, timeoutMs: 5e3 });
+      if (res.status >= 200 && res.status < 300) {
+        const parsed = JSON.parse(res.text);
+        if (Array.isArray(parsed)) {
+          serverLoras = parsed.filter((x) => Boolean(x && typeof x === "object"));
+        }
+      }
+    } catch {
+      serverLoras = null;
     }
-    return { dir, names, warnings };
+    if (!serverLoras) {
+      return { items: mount.items, warnings };
+    }
+    const verified = [];
+    for (const item of mount.items) {
+      const targetNorm = normalizeSlashPath(item.sdPath).toLowerCase();
+      const absNorm = normalizeSlashPath(item.entry.absolutePath).toLowerCase();
+      const relNorm = normalizeSlashPath(item.relativePath).toLowerCase();
+      let matched = serverLoras.find((s) => typeof s.path === "string" && s.path === item.sdPath) || serverLoras.find((s) => typeof s.path === "string" && normalizeSlashPath(s.path).toLowerCase() === targetNorm) || serverLoras.find((s) => typeof s.display_path === "string" && normalizeSlashPath(s.display_path).toLowerCase() === absNorm);
+      if (!matched && mount.modelDirs.length > 0) {
+        const bySuffix = serverLoras.filter(
+          (s) => typeof s.path === "string" && (normalizeSlashPath(s.path).toLowerCase() === relNorm || normalizeSlashPath(s.path).toLowerCase().endsWith(`/${relNorm}`))
+        );
+        if (bySuffix.length === 1) matched = bySuffix[0];
+        else {
+          const byDisp = serverLoras.filter(
+            (s) => typeof s.display_path === "string" && normalizeSlashPath(s.display_path).toLowerCase() === relNorm
+          );
+          if (byDisp.length === 1) matched = byDisp[0];
+        }
+      }
+      if (matched && typeof matched.path === "string" && matched.path) {
+        verified.push({ ...item, sdPath: matched.path });
+      } else {
+        const msg = `sd-server\uAC00 LoRA\uB97C \uC778\uC2DD\uD558\uC9C0 \uBABB\uD574 \uC81C\uC678\uD588\uC2B5\uB2C8\uB2E4: ${item.entry.relativePath} (\uC694\uCCAD \uACBD\uB85C: ${item.sdPath})`;
+        this.log(`\uACBD\uACE0: ${msg}`);
+        warnings.push(msg);
+      }
+    }
+    return { items: verified, warnings };
   }
   parseSdProgress(rec, line) {
     const m = line.match(/(\d+)\s*\/\s*(\d+)\s*-\s*[\d.]+\s*(?:s\/it|it\/s)/);
@@ -2344,7 +2531,7 @@ ${this.tail(proc)}`);
       release();
       return;
     }
-    let loraWorkDir = null;
+    let stagedLoraDir = null;
     let succeeded = false;
     let outcome = "done";
     try {
@@ -2379,8 +2566,8 @@ ${this.tail(proc)}`);
         if (autoTok.path) tokenizerPath = autoTok.path;
         if (autoTok.warning) job.warnings.push(autoTok.warning);
       }
-      loraWorkDir = cfg.runtime_dir;
-      const lora = await this.prepareLoraDir(rec, loraWorkDir);
+      const lora = this.prepareLoraMount(rec, cfg.runtime_dir, probe);
+      stagedLoraDir = lora.stagedDir;
       job.warnings.push(...lora.warnings);
       const isCheckpoint = rec.model.category === "checkpoints";
       const argInput = {
@@ -2394,7 +2581,8 @@ ${this.tail(proc)}`);
         t5xxlPath: rec.t5xxl?.absolutePath,
         llmEncoderPath: rec.llmEncoder?.absolutePath,
         tokenizerPath,
-        loraDir: lora.dir || void 0,
+        loraDir: lora.loraDir || void 0,
+        modelDirs: lora.modelDirs.length > 0 ? lora.modelDirs : void 0,
         preset,
         probe
       };
@@ -2444,8 +2632,13 @@ ${this.tail(proc)}`);
       sdProc.lineListeners.add(onLine);
       let body;
       try {
-        const loraTags = rec.loras.map((l, i) => lora.names[i] ? `<lora:${lora.names[i]}:${l.weight}>` : "").filter(Boolean).join(" ");
-        const prompt = loraTags ? `${rec.req.prompt.trim()} ${loraTags}` : rec.req.prompt.trim();
+        const verifiedLoras = await this.verifyLorasWithSdServer(sdProc, lora, signal);
+        job.warnings.push(...verifiedLoras.warnings);
+        const activeLoras = verifiedLoras.items;
+        const prompt = stripRedundantLoraTags(
+          rec.req.prompt.trim(),
+          activeLoras.map((l) => l.entry)
+        );
         body = {
           prompt,
           negative_prompt: rec.req.negative_prompt || "",
@@ -2456,6 +2649,25 @@ ${this.tail(proc)}`);
           seed: job.seed,
           batch_size: 1
         };
+        if (activeLoras.length > 0) {
+          body.lora = activeLoras.map((l) => ({
+            path: l.sdPath,
+            multiplier: l.weight,
+            is_high_noise: false
+          }));
+          const appliedSummary = activeLoras.map((l) => ({
+            id: l.entry.id,
+            name: l.entry.displayName,
+            path: l.sdPath,
+            relativePath: l.entry.relativePath,
+            weight: l.weight
+          }));
+          job.loras = appliedSummary;
+          const dirDesc = lora.loraDir ? `--lora-model-dir=${lora.loraDir}` : lora.modelDirs.map((d) => `--model-dir=${d}`).join(" ");
+          this.log(
+            `SD LoRA \uC801\uC6A9 (${activeLoras.length}\uAC1C, ${dirDesc}): ${activeLoras.map((l) => `${l.sdPath}=${l.weight}`).join(", ")}`
+          );
+        }
         if (rec.req.sampler) body.sampler_name = rec.req.sampler;
         if (rec.req.scheduler) body.scheduler = rec.req.scheduler;
         if (typeof rec.req.clip_skip === "number" && rec.req.clip_skip > 0) body.clip_skip = rec.req.clip_skip;
@@ -2465,11 +2677,16 @@ ${this.tail(proc)}`);
           body.init_images = [String(rec.req.init_image).replace(/^data:image\/[a-z]+;base64,/i, "")];
           body.denoising_strength = typeof rec.req.denoising_strength === "number" ? rec.req.denoising_strength : 0.65;
         }
+        const logStartIdx = sdProc.logs.length;
         const res = await httpRequest({ port: sdProc.port, method: "POST", path: endpoint, body, signal });
         if (res.status < 200 || res.status >= 300) {
           const errDetail = sdProc.logs.slice(-20).filter((l) => /\[E\]/i.test(l) && !/generate failed:/i.test(l)).pop();
           const detailSuffix = errDetail ? ` (${errDetail.replace(/^\[E\]\s*/i, "").replace(/\s*---\s*[\w./\\-]+:\d+$/, "").trim()})` : "";
           throw new Error(`\uC774\uBBF8\uC9C0 \uC0DD\uC131 \uC11C\uBC84 \uC624\uB958(${res.status}): ${res.text.slice(0, 300)}${detailSuffix}`);
+        }
+        if (activeLoras.length > 0) {
+          const loraLogs = sdProc.logs.slice(logStartIdx).filter((l) => /lora/i.test(l));
+          for (const line of loraLogs.slice(0, 10)) this.log(`sd-server: ${line}`);
         }
         const parsed = JSON.parse(res.text);
         const b64 = parsed.images?.[0];
@@ -2493,6 +2710,7 @@ ${this.tail(proc)}`);
               sampler: rec.req.sampler || "",
               scheduler: rec.req.scheduler || "",
               model: rec.model.displayName,
+              ...job.loras && job.loras.length > 0 ? { loras: job.loras } : {},
               createdAt: (/* @__PURE__ */ new Date()).toISOString()
             },
             null,
@@ -2534,7 +2752,7 @@ ${this.tail(proc)}`);
       } catch (e) {
         this.log(`SD \uC815\uB9AC \uC911 \uC624\uB958: ${e instanceof Error ? e.message : String(e)}`);
       }
-      if (loraWorkDir) rmSync3(path5.join(loraWorkDir, "lora-links", rec.job.id), { recursive: true, force: true });
+      if (stagedLoraDir) rmSync3(stagedLoraDir, { recursive: true, force: true });
       job.status = outcome;
       job.finishedAt = Date.now();
       if (job.startedAt) job.elapsedMs = job.finishedAt - job.startedAt;
@@ -2620,7 +2838,7 @@ ${this.tail(proc)}`);
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.2";
+var SERVER_VERSION = "1.0.3";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path6.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path6.dirname(fileURLToPath(import.meta.url));
@@ -2814,8 +3032,9 @@ function normalizeSdBody(body) {
     loras: lorasRaw.filter((l) => Boolean(l) && typeof l === "object").map((l) => ({
       id: pickString(l, "id"),
       name: pickString(l, "name"),
-      path: pickString(l, "path"),
-      weight: pickNumber(l, "weight")
+      path: pickString(l, "path", "filePath", "relativePath", "filename"),
+      weight: pickNumber(l, "weight", "strength", "multiplier"),
+      enabled: typeof l.enabled === "boolean" ? l.enabled : void 0
     })),
     init_image: pickString(body, "init_image", "initImage", "init_image_data_url"),
     denoising_strength: pickNumber(body, "denoising_strength", "denoisingStrength"),

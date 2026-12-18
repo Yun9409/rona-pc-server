@@ -71,6 +71,7 @@ async function waitFor(fn, timeoutMs = 8000, step = 50) {
 let ctx;
 let server;
 let port;
+const serverLogs = [];
 const modelsRoot = path.join(home, 'models');
 
 before(async () => {
@@ -88,6 +89,8 @@ before(async () => {
   touch('comfy/diffusion_models/flux-dev.safetensors');
   touch('comfy/unet/z-image.safetensors');
   touch('comfy/loras/style-a.safetensors');
+  touch('comfy/loras/sub/nested/detail-b.safetensors');
+  touch('comfy/loras/off-c.safetensors');
   touch('comfy/vae/sdxl-vae.safetensors');
   touch('comfy/clip/clip_l.safetensors');
   touch('comfy/text_encoders/t5xxl.safetensors');
@@ -95,7 +98,7 @@ before(async () => {
   writeFileSync(path.join(modelsRoot, 'secret.gguf'), 'secret');
 
   ctx = await lib.createContext({
-    logger: () => {},
+    logger: (msg) => serverLogs.push(msg),
     configOverride: {
       host: '127.0.0.1',
       port: 0,
@@ -215,7 +218,7 @@ describe('모델 폴더 (무복사 스캔)', () => {
     assert.equal(cat.counts.draft_mtp, 1);
     assert.equal(cat.counts.checkpoints, 2);
     assert.equal(cat.counts.diffusion_models, 2); // diffusion_models + unet
-    assert.equal(cat.counts.loras, 1);
+    assert.equal(cat.counts.loras, 3);
     assert.equal(cat.counts.vae, 1);
     assert.equal(cat.counts.text_encoders, 2); // clip + text_encoders
     for (const m of cat.models) {
@@ -379,6 +382,47 @@ describe('실제 번들 런타임 (있을 때만 실행)', () => {
     const fa = built.args.findIndex((a) => a === '--flash-attn' || a === '-fa');
     assert.equal(built.args[fa + 1], 'on'); // V 캐시 양자화 가드
     assert.ok(built.args.includes('--fit'));
+  });
+
+  it('실제 sd-server.exe가 정규화된 --lora-model-dir의 루트·하위폴더 LoRA를 /sdapi/v1/loras로 인식', { skip: !has }, async () => {
+    const { spawn } = await import('node:child_process');
+    const net = await import('node:net');
+    const gpu = await lib.detectGpu();
+    const rt = lib.probeRuntime(rtDir, gpu.backend);
+    const env = lib.buildRuntimeEnv(process.env, rt, rt.sdServerPath);
+    const probeLoraRoot = path.join(home, 'real-sd-loras');
+    mkdirSync(path.join(probeLoraRoot, 'anime', 'sub'), { recursive: true });
+    writeFileSync(path.join(probeLoraRoot, 'root-style.safetensors'), Buffer.alloc(64));
+    writeFileSync(path.join(probeLoraRoot, 'anime', 'sub', 'nested-style.safetensors'), Buffer.alloc(64));
+    const freePort = await new Promise((resolve, reject) => {
+      const s = net.createServer();
+      s.once('error', reject);
+      s.listen(0, '127.0.0.1', () => {
+        const p = s.address().port;
+        s.close(() => resolve(p));
+      });
+    });
+    const normLoraDir = lib.normalizeFsPath(probeLoraRoot);
+    assert.ok(!normLoraDir.includes('\\\\'), `중복 역슬래시 없음: ${normLoraDir}`);
+    const child = spawn(
+      rt.sdServerPath,
+      ['--listen-ip', '127.0.0.1', '--listen-port', String(freePort), '--lora-model-dir', normLoraDir],
+      { env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    try {
+      const lorasRes = await waitFor(async () => {
+        try {
+          const r = await req(freePort, 'GET', '/sdapi/v1/loras');
+          return r.status === 200 ? r.json : null;
+        } catch {
+          return null;
+        }
+      }, 10000, 150);
+      const paths = lorasRes.map((x) => x.path).sort();
+      assert.deepEqual(paths, ['anime/sub/nested-style.safetensors', 'root-style.safetensors']);
+    } finally {
+      child.kill();
+    }
   });
 });
 
@@ -577,10 +621,17 @@ describe('VRAM 상호배타 수명주기', () => {
     const sdArgs = JSON.parse(readFileSync(path.join(logDir, 'sd-args.json'), 'utf8'));
     assert.ok(sdArgs.includes('--vae-tiling'));
     assert.ok(sdArgs.includes('--offload-to-cpu'));
-    assert.ok(sdArgs.includes('--lora-model-dir'));
+    const loraDirIdx = sdArgs.indexOf('--lora-model-dir');
+    assert.ok(loraDirIdx >= 0);
+    assert.ok(!sdArgs[loraDirIdx + 1].includes('\\\\'), `중복 역슬래시 없음: ${sdArgs[loraDirIdx + 1]}`);
     assert.ok(sdArgs.some((x) => x.endsWith('sdxl-base.safetensors')));
     const body = JSON.parse(readFileSync(path.join(logDir, 'sd-last-body.json'), 'utf8'));
-    assert.ok(body.prompt.includes('<lora:style-a:0.8>'));
+    assert.deepEqual(body.lora, [{ path: 'style-a.safetensors', multiplier: 0.8, is_high_noise: false }]);
+    assert.ok(!body.prompt.includes('<lora:'), 'sd-server 프롬프트에는 <lora:...> 태그를 주입하지 않음');
+    assert.deepEqual(
+      job.loras.map((x) => ({ path: x.path, weight: x.weight })),
+      [{ path: 'style-a.safetensors', weight: 0.8 }]
+    );
     const st = (await req(port, 'GET', '/api/status', { headers: auth })).json;
     assert.equal(st.engine.sd.running, false);
     assert.equal(st.engine.llm.running, false);
@@ -631,5 +682,156 @@ describe('VRAM 상호배타 수명주기', () => {
     assert.equal(r.status, 404);
     const g = await req(port, 'POST', '/api/sd/generate', { headers: auth, body: { prompt: 'x' } });
     assert.equal(g.status, 400);
+  });
+
+  it('다중 LoRA(하위 폴더·음수·소수점 가중치) ON + OFF 혼합 시 ON만 순서대로 적용되고 중복 <lora:...> 정리됨', async () => {
+    const ckpt = ctx.catalog.models.find((m) => m.filename === 'sdxl-base.safetensors');
+    const loraRoot = ctx.catalog.models.find((m) => m.filename === 'style-a.safetensors');
+    const loraOff = ctx.catalog.models.find((m) => m.filename === 'off-c.safetensors');
+    const gen = await req(port, 'POST', '/api/sd/generate', {
+      headers: auth,
+      body: {
+        prompt: '1girl, <lora:style-a:0.5>, masterpiece',
+        steps: 2,
+        model: ckpt.id,
+        loras: [
+          { id: 'ui-random-1', path: './sub\\nested//detail-b.safetensors', name: 'detail-b', weight: -0.35, enabled: true },
+          { id: loraOff.id, path: loraOff.id, name: 'off-c', weight: 1.0, enabled: false },
+          { id: loraRoot.id, path: loraRoot.id, name: 'style-a', weight: 0.75, enabled: true },
+        ],
+      },
+    });
+    assert.equal(gen.status, 202);
+    const job = await waitFor(async () => {
+      const j = (await req(port, 'GET', `/api/sd/jobs/${gen.json.id}`, { headers: auth })).json;
+      return j.status === 'done' || j.status === 'error' ? j : null;
+    }, 10000, 30);
+    assert.equal(job.status, 'done', job.error || '');
+    assert.deepEqual(job.warnings, []);
+    const sdArgs = JSON.parse(readFileSync(path.join(logDir, 'sd-args.json'), 'utf8'));
+    const loraDirIdx = sdArgs.indexOf('--lora-model-dir');
+    assert.ok(loraDirIdx >= 0);
+    assert.equal(sdArgs[loraDirIdx + 1], lib.normalizeFsPath(path.join(modelsRoot, 'comfy', 'loras')));
+    const body = JSON.parse(readFileSync(path.join(logDir, 'sd-last-body.json'), 'utf8'));
+    assert.deepEqual(body.lora, [
+      { path: 'sub/nested/detail-b.safetensors', multiplier: -0.35, is_high_noise: false },
+      { path: 'style-a.safetensors', multiplier: 0.75, is_high_noise: false },
+    ]);
+    assert.equal(body.prompt, '1girl, masterpiece');
+    assert.deepEqual(
+      job.loras.map((x) => ({ path: x.path, weight: x.weight })),
+      [
+        { path: 'sub/nested/detail-b.safetensors', weight: -0.35 },
+        { path: 'style-a.safetensors', weight: 0.75 },
+      ]
+    );
+  });
+
+  it('활성 LoRA를 찾지 못하면 조용히 무시하지 않고 경고 로그와 Job warnings에 기록(OFF LoRA는 무시)', async () => {
+    const ckpt = ctx.catalog.models.find((m) => m.filename === 'sdxl-base.safetensors');
+    const loraRoot = ctx.catalog.models.find((m) => m.filename === 'style-a.safetensors');
+    const beforeLogCount = serverLogs.length;
+    const gen = await req(port, 'POST', '/api/sd/generate', {
+      headers: auth,
+      body: {
+        prompt: '1girl, warning test',
+        steps: 2,
+        model: ckpt.id,
+        loras: [
+          { id: 'loras:nonexistent', path: 'missing/ghost.safetensors', name: 'ghost-lora', weight: 0.9, enabled: true },
+          { id: 'loras:off-missing', path: 'missing/off.safetensors', name: 'off-ghost', weight: 1.0, enabled: false },
+          { id: loraRoot.id, path: loraRoot.id, name: 'style-a', weight: 0.6, enabled: true },
+        ],
+      },
+    });
+    assert.equal(gen.status, 202);
+    assert.ok(gen.json.job.warnings.some((w) => w.includes('ghost-lora')));
+    assert.equal(gen.json.job.warnings.some((w) => w.includes('off-ghost')), false);
+    const job = await waitFor(async () => {
+      const j = (await req(port, 'GET', `/api/sd/jobs/${gen.json.id}`, { headers: auth })).json;
+      return j.status === 'done' || j.status === 'error' ? j : null;
+    }, 10000, 30);
+    assert.equal(job.status, 'done', job.error || '');
+    assert.ok(job.warnings.some((w) => w.includes('ghost-lora')));
+    const newLogs = serverLogs.slice(beforeLogCount);
+    assert.ok(newLogs.some((l) => l.includes('ghost-lora') && l.includes('경고')));
+    const body = JSON.parse(readFileSync(path.join(logDir, 'sd-last-body.json'), 'utf8'));
+    assert.deepEqual(body.lora, [{ path: 'style-a.safetensors', multiplier: 0.6, is_high_noise: false }]);
+  });
+
+  it('서로 다른 LoRA 폴더 2개(하위 폴더 포함)의 활성 LoRA를 외부 심볼릭 링크 없이 동시 적용', async () => {
+    const extraDirA = path.join(modelsRoot, 'extra-adapters-a');
+    const extraDirB = path.join(modelsRoot, 'extra-adapters-b', 'nested');
+    mkdirSync(extraDirA, { recursive: true });
+    mkdirSync(extraDirB, { recursive: true });
+    writeFileSync(path.join(extraDirA, 'multi-1.safetensors'), Buffer.alloc(32, 2));
+    writeFileSync(path.join(extraDirB, 'multi-2.safetensors'), Buffer.alloc(32, 3));
+    ctx.applyConfig({ lora_dirs: [extraDirA, path.join(modelsRoot, 'extra-adapters-b')] });
+    const ckpt = ctx.catalog.models.find((m) => m.filename === 'sdxl-base.safetensors');
+    const m1 = ctx.catalog.models.find((m) => m.filename === 'multi-1.safetensors');
+    const m2 = ctx.catalog.models.find((m) => m.filename === 'multi-2.safetensors');
+    assert.ok(m1 && m2);
+    const gen = await req(port, 'POST', '/api/sd/generate', {
+      headers: auth,
+      body: {
+        prompt: '1girl, multi dir lora',
+        steps: 2,
+        model: ckpt.id,
+        loras: [
+          { id: m1.id, weight: 0.5, enabled: true },
+          { id: m2.id, weight: -0.25, enabled: true },
+        ],
+      },
+    });
+    assert.equal(gen.status, 202);
+    const job = await waitFor(async () => {
+      const j = (await req(port, 'GET', `/api/sd/jobs/${gen.json.id}`, { headers: auth })).json;
+      return j.status === 'done' || j.status === 'error' ? j : null;
+    }, 10000, 30);
+    assert.equal(job.status, 'done', job.error || '');
+    assert.deepEqual(job.warnings, []);
+    const body = JSON.parse(readFileSync(path.join(logDir, 'sd-last-body.json'), 'utf8'));
+    assert.deepEqual(body.lora, [
+      { path: 'multi-1.safetensors', multiplier: 0.5, is_high_noise: false },
+      { path: 'multi-2.safetensors', multiplier: -0.25, is_high_noise: false },
+    ]);
+
+    // 서로 다른 표준 loras/ 루트 2개는 반복 --model-dir 무복사 경로로 동시 적용
+    const root2Loras = path.join(modelsRoot, 'comfy2', 'loras', 'char');
+    mkdirSync(root2Loras, { recursive: true });
+    writeFileSync(path.join(root2Loras, 'second-root.safetensors'), Buffer.alloc(32, 4));
+    ctx.applyConfig({ lora_dirs: [path.join(modelsRoot, 'comfy2', 'loras')] });
+    const l1 = ctx.catalog.models.find((m) => m.filename === 'style-a.safetensors');
+    const l2 = ctx.catalog.models.find((m) => m.filename === 'second-root.safetensors');
+    assert.ok(l1 && l2);
+    const gen2 = await req(port, 'POST', '/api/sd/generate', {
+      headers: auth,
+      body: {
+        prompt: '1girl, two standard roots',
+        steps: 2,
+        model: ckpt.id,
+        loras: [
+          { id: l1.id, weight: 0.85, enabled: true },
+          { id: l2.id, weight: -0.4, enabled: true },
+        ],
+      },
+    });
+    assert.equal(gen2.status, 202);
+    const job2 = await waitFor(async () => {
+      const j = (await req(port, 'GET', `/api/sd/jobs/${gen2.json.id}`, { headers: auth })).json;
+      return j.status === 'done' || j.status === 'error' ? j : null;
+    }, 10000, 30);
+    assert.equal(job2.status, 'done', job2.error || '');
+    assert.deepEqual(job2.warnings, []);
+    const sdArgs2 = JSON.parse(readFileSync(path.join(logDir, 'sd-args.json'), 'utf8'));
+    assert.equal(sdArgs2.filter((a) => a === '--model-dir').length, 2);
+    assert.equal(sdArgs2.includes('--lora-model-dir'), false);
+    const body2 = JSON.parse(readFileSync(path.join(logDir, 'sd-last-body.json'), 'utf8'));
+    assert.equal(body2.lora.length, 2);
+    assert.equal(body2.lora[0].path, 'style-a.safetensors');
+    assert.equal(body2.lora[0].multiplier, 0.85);
+    assert.ok(body2.lora[1].path.endsWith('/char/second-root.safetensors'));
+    assert.equal(body2.lora[1].multiplier, -0.4);
+    ctx.applyConfig({ lora_dirs: [] });
   });
 });

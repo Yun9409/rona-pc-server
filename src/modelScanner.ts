@@ -213,9 +213,18 @@ export function resolveModelRef(
   const byId = pool.find((m) => m.id === value);
   if (byId) return byId;
   if (!isSafeRelativePath(value)) return null;
-  const norm = value.replace(/\\/g, '/').toLowerCase();
+  const norm = value
+    .replace(/\\/g, '/')
+    .replace(/^(?:\.\/)+/, '')
+    .replace(/\/+/g, '/')
+    .replace(/\/+$/, '')
+    .toLowerCase();
+  if (!norm) return null;
+  const stripExt = (p: string) => p.replace(/\.[^/.]+$/, '');
   const byRel = pool.find((m) => m.relativePath.toLowerCase() === norm);
   if (byRel) return byRel;
+  const byRelStem = pool.find((m) => stripExt(m.relativePath).toLowerCase() === norm);
+  if (byRelStem) return byRelStem;
   const base = norm.split('/').pop() || norm;
   const byFile = pool.filter((m) => m.filename.toLowerCase() === base);
   if (byFile.length === 1) return byFile[0];

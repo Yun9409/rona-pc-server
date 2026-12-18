@@ -14,6 +14,7 @@ export interface SdArgsInput {
   llmEncoderPath?: string;
   tokenizerPath?: string;
   loraDir?: string;
+  modelDirs?: string[];
   preset: SdPreset;
   probe: HelpProbe | null;
 }
@@ -50,6 +51,17 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
   addPath(['--llm'], input.llmEncoderPath);
   addPath(['--tokenizer'], input.tokenizerPath);
   addPath(['--lora-model-dir'], input.loraDir);
+  if (!input.loraDir && Array.isArray(input.modelDirs) && input.modelDirs.length > 0) {
+    const seen = new Set<string>();
+    for (const rawDir of input.modelDirs) {
+      const clean = normalizeFsPath(rawDir);
+      if (!clean) continue;
+      const key = process.platform === 'win32' ? clean.toLowerCase() : clean;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      add(['--model-dir'], clean);
+    }
+  }
 
   if (p.flash_attn) add(['--diffusion-fa', '--fa']);
   if (p.offload_to_cpu) add(['--offload-to-cpu']);

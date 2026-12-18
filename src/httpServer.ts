@@ -144,8 +144,9 @@ function normalizeSdBody(body: Record<string, unknown>): SdGenerateRequest {
       .map((l) => ({
         id: pickString(l, 'id'),
         name: pickString(l, 'name'),
-        path: pickString(l, 'path'),
-        weight: pickNumber(l, 'weight'),
+        path: pickString(l, 'path', 'filePath', 'relativePath', 'filename'),
+        weight: pickNumber(l, 'weight', 'strength', 'multiplier'),
+        enabled: typeof l.enabled === 'boolean' ? l.enabled : undefined,
       })),
     init_image: pickString(body, 'init_image', 'initImage', 'init_image_data_url'),
     denoising_strength: pickNumber(body, 'denoising_strength', 'denoisingStrength'),
