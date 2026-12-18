@@ -2121,7 +2121,7 @@ ${this.tail(proc)}`);
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.0";
+var SERVER_VERSION = "1.0.1";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path5.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path5.dirname(fileURLToPath(import.meta.url));

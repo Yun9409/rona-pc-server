@@ -8,7 +8,7 @@ import { scanModels } from './modelScanner';
 import type { CpuInfo, GpuInfo, ModelCatalog, PresetStore, ServerConfig } from './types';
 import { VramManager } from './vramManager';
 
-export const SERVER_VERSION = '1.0.0';
+export const SERVER_VERSION = '1.0.1';
 
 export interface AppContext {
   config: ServerConfig;
