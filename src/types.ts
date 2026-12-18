@@ -1,0 +1,263 @@
+export type EngineState =
+  | 'IDLE'
+  | 'LLM_LOADING'
+  | 'LLM_READY'
+  | 'LLM_GENERATING'
+  | 'SD_LOADING'
+  | 'SD_GENERATING'
+  | 'UNLOADING';
+
+export type ModelCategory =
+  | 'llm'
+  | 'checkpoints'
+  | 'diffusion_models'
+  | 'loras'
+  | 'vae'
+  | 'text_encoders'
+  | 'draft_mtp';
+
+export const MODEL_CATEGORIES: ModelCategory[] = [
+  'llm',
+  'checkpoints',
+  'diffusion_models',
+  'loras',
+  'vae',
+  'text_encoders',
+  'draft_mtp',
+];
+
+export interface ModelEntry {
+  id: string;
+  filename: string;
+  displayName: string;
+  category: ModelCategory;
+  relativePath: string;
+  sizeBytes: number;
+  modifiedAt: number;
+  /** 서버 내부 전용. 공개 JSON에는 포함하지 않습니다. */
+  absolutePath: string;
+  /** 서버 내부 전용. 스캔 루트 폴더 */
+  rootPath: string;
+}
+
+export type PublicModelEntry = Omit<ModelEntry, 'absolutePath' | 'rootPath'>;
+
+export interface ModelCatalog {
+  scannedAt: number;
+  models: ModelEntry[];
+  warnings: string[];
+}
+
+export type KvCacheType =
+  | 'f32'
+  | 'f16'
+  | 'bf16'
+  | 'q8_0'
+  | 'q4_0'
+  | 'q4_1'
+  | 'q5_0'
+  | 'q5_1'
+  | 'iq4_nl'
+  | 'f8_e4m3';
+
+export const KV_CACHE_TYPES: KvCacheType[] = [
+  'f32',
+  'f16',
+  'bf16',
+  'q8_0',
+  'q4_0',
+  'q4_1',
+  'q5_0',
+  'q5_1',
+  'iq4_nl',
+  'f8_e4m3',
+];
+
+export interface LlmPreset {
+  // 오프로드 / 메모리 배치
+  fit: 'on' | 'off';
+  fit_ctx: number;
+  n_gpu_layers: 'auto' | number;
+  cpu_moe: boolean;
+  n_cpu_moe: number;
+  override_tensor: string[];
+  kv_offload: boolean;
+  load_mode: 'mmap' | 'no-mmap' | 'mlock';
+  split_mode: 'none' | 'layer' | 'row' | 'tensor';
+  main_gpu: number;
+  // 어텐션 / KV 캐시
+  flash_attn: 'auto' | 'on' | 'off';
+  cache_type_k: KvCacheType;
+  cache_type_v: KvCacheType;
+  swa_full: boolean;
+  // 컨텍스트 / 배치 / 스레드
+  ctx_size: number;
+  batch_size: number;
+  ubatch_size: number;
+  parallel: number;
+  threads: number;
+  threads_batch: number;
+  prio: number;
+  // MTP / 투기적 디코딩
+  speculative_mode: 'none' | 'draft-mtp' | 'draft-model';
+  draft_model_id: string;
+  spec_draft_n_max: number;
+  spec_draft_p_min: number;
+  // 템플릿 / 샘플링 / 고급
+  jinja: boolean;
+  enable_thinking: 'auto' | 'on' | 'off';
+  temperature: number;
+  top_p: number;
+  top_k: number;
+  min_p: number;
+  repeat_penalty: number;
+  presence_penalty: number;
+  frequency_penalty: number;
+  seed: number;
+  max_tokens: number;
+  extra_args: string;
+}
+
+export interface SdPreset {
+  flash_attn: boolean;
+  offload_to_cpu: boolean;
+  clip_on_cpu: boolean;
+  vae_on_cpu: boolean;
+  vae_tiling: boolean;
+  vae_tile_size: number;
+  weight_type: string;
+  threads: number;
+  extra_args: string;
+}
+
+export interface PresetStore {
+  llm_default: LlmPreset;
+  sd_default: SdPreset;
+  llm: Record<string, LlmPreset>;
+  sd: Record<string, SdPreset>;
+}
+
+export interface ServerConfig {
+  host: string;
+  port: number;
+  auth_enabled: boolean;
+  auth_token: string;
+  allow_localhost_without_auth: boolean;
+  llm_idle_timeout_sec: number;
+  sd_unload_grace_sec: number;
+  comfyui_models_root: string;
+  llm_dirs: string[];
+  checkpoint_dirs: string[];
+  diffusion_dirs: string[];
+  lora_dirs: string[];
+  vae_dirs: string[];
+  text_encoder_dirs: string[];
+  draft_mtp_dirs: string[];
+  outputs_dir: string;
+  runtime_dir: string;
+  llama_binary_path: string;
+  sd_binary_path: string;
+  /** 고급: 실행 파일 앞에 붙는 인자(래퍼 스크립트용) */
+  llama_binary_prefix_args: string[];
+  sd_binary_prefix_args: string[];
+  llm_load_timeout_sec: number;
+  sd_load_timeout_sec: number;
+}
+
+export type GpuBackend = 'cuda' | 'rocm' | 'vulkan' | 'cpu';
+
+export interface GpuInfo {
+  backend: GpuBackend;
+  deviceName: string;
+  vramTotalMb: number;
+  vramFreeMb: number;
+  vramUsedMb: number;
+  driverVersion: string;
+  computeCap: string;
+  smArch: string;
+  detectedBy: string;
+}
+
+export interface CpuInfo {
+  model: string;
+  logicalCores: number;
+  performanceCores: number;
+  efficiencyCores: number;
+  hybrid: boolean;
+  recommendedThreads: number;
+  recommendedThreadsBatch: number;
+  totalRamMb: number;
+}
+
+export type SdJobStage =
+  | 'queued'
+  | 'unloading_llm'
+  | 'loading_sd'
+  | 'generating'
+  | 'cleanup'
+  | 'done'
+  | 'error'
+  | 'cancelled';
+
+export const SD_STAGE_LABELS: Record<SdJobStage, string> = {
+  queued: '대기 중',
+  unloading_llm: 'LLM 종료 중',
+  loading_sd: '이미지 모델 로드 중',
+  generating: '생성 중',
+  cleanup: '메모리 정리 중',
+  done: '완료',
+  error: '오류',
+  cancelled: '취소됨',
+};
+
+export interface SdLoraRef {
+  id?: string;
+  name?: string;
+  path?: string;
+  weight?: number;
+}
+
+export interface SdGenerateRequest {
+  prompt: string;
+  negative_prompt?: string;
+  width?: number;
+  height?: number;
+  steps?: number;
+  cfg_scale?: number;
+  seed?: number;
+  sampler?: string;
+  scheduler?: string;
+  clip_skip?: number;
+  model?: string;
+  vae?: string;
+  clip_l?: string;
+  clip_g?: string;
+  t5xxl?: string;
+  llm_encoder?: string;
+  loras?: SdLoraRef[];
+  init_image?: string;
+  denoising_strength?: number;
+  sd?: Partial<SdPreset>;
+}
+
+export interface SdJob {
+  id: string;
+  status: 'queued' | 'running' | 'done' | 'error' | 'cancelled';
+  stage: SdJobStage;
+  stageLabel: string;
+  percent: number;
+  step: number;
+  totalSteps: number;
+  phase: string;
+  createdAt: number;
+  startedAt: number | null;
+  finishedAt: number | null;
+  elapsedMs: number;
+  error: string | null;
+  seed: number;
+  width: number;
+  height: number;
+  model: string;
+  outputFile: string | null;
+  warnings: string[];
+}

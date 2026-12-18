@@ -1,0 +1,636 @@
+import { timingSafeEqual } from 'node:crypto';
+import { createReadStream, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import path from 'node:path';
+import { SERVER_VERSION, type AppContext } from './app';
+import { mergePresetPayload } from './config';
+import { ensureRuntimeBinaries, installState, runtimeDirSize } from './cudaRuntime';
+import { applyLlmSafetyGuards } from './flagGuard';
+import { mergeSamplingBody } from './llmArgs';
+import { publicCatalog, toPublic } from './modelScanner';
+import { SD_STAGE_LABELS, type SdGenerateRequest } from './types';
+import { HttpError, STATE_LABELS } from './vramManager';
+
+const MAX_BODY = 96 * 1024 * 1024;
+
+const MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.map': 'application/json',
+  '.txt': 'text/plain; charset=utf-8',
+};
+
+function setCors(res: ServerResponse) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+  res.setHeader('Access-Control-Allow-Private-Network', 'true');
+  res.setHeader('Access-Control-Max-Age', '600');
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown) {
+  if (res.headersSent) return;
+  const text = JSON.stringify(body);
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(text), 'Cache-Control': 'no-store' });
+  res.end(text);
+}
+
+function sendError(res: ServerResponse, status: number, message: string) {
+  sendJson(res, status, { error: { message, type: status >= 500 ? 'server_error' : 'invalid_request_error' } });
+}
+
+function readBody(req: IncomingMessage): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on('data', (c: Buffer) => {
+      size += c.length;
+      if (size > MAX_BODY) {
+        reject(new HttpError(413, '요청이 너무 큽니다.'));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const buf = await readBody(req);
+  if (buf.length === 0) return {};
+  try {
+    const parsed = JSON.parse(buf.toString('utf8')) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+    throw new Error('object expected');
+  } catch {
+    throw new HttpError(400, 'JSON 형식이 올바르지 않습니다.');
+  }
+}
+
+function isLocalRequest(req: IncomingMessage): boolean {
+  const addr = req.socket.remoteAddress || '';
+  const local = addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+  return local && !req.headers['x-forwarded-for'];
+}
+
+function tokenEquals(a: string, b: string): boolean {
+  const ab = Buffer.from(a);
+  const bb = Buffer.from(b);
+  return ab.length === bb.length && timingSafeEqual(ab, bb);
+}
+
+function isAuthorized(ctx: AppContext, req: IncomingMessage, url: URL): boolean {
+  const cfg = ctx.config;
+  if (!cfg.auth_enabled) return true;
+  if (cfg.allow_localhost_without_auth && isLocalRequest(req)) return true;
+  const header = String(req.headers.authorization || '');
+  const m = header.match(/^Bearer\s+(.+)$/i);
+  const provided = m ? m[1].trim() : url.searchParams.get('token') || '';
+  return Boolean(provided) && tokenEquals(provided, cfg.auth_token);
+}
+
+function pickString(obj: Record<string, unknown>, ...keys: string[]): string | undefined {
+  for (const k of keys) {
+    const v = obj[k];
+    if (typeof v === 'string' && v.trim()) return v;
+  }
+  return undefined;
+}
+
+function pickNumber(obj: Record<string, unknown>, ...keys: string[]): number | undefined {
+  for (const k of keys) {
+    const v = obj[k];
+    if (typeof v === 'number' && Number.isFinite(v)) return v;
+    if (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v))) return Number(v);
+  }
+  return undefined;
+}
+
+function normalizeSdBody(body: Record<string, unknown>): SdGenerateRequest {
+  const lorasRaw = Array.isArray(body.loras) ? (body.loras as unknown[]) : [];
+  return {
+    prompt: pickString(body, 'prompt') || '',
+    negative_prompt: pickString(body, 'negative_prompt', 'negativePrompt'),
+    width: pickNumber(body, 'width'),
+    height: pickNumber(body, 'height'),
+    steps: pickNumber(body, 'steps'),
+    cfg_scale: pickNumber(body, 'cfg_scale', 'cfgScale'),
+    seed: pickNumber(body, 'seed'),
+    sampler: pickString(body, 'sampler', 'sampler_name'),
+    scheduler: pickString(body, 'scheduler'),
+    clip_skip: pickNumber(body, 'clip_skip', 'clipSkip'),
+    model: pickString(body, 'model', 'model_id', 'modelId'),
+    vae: pickString(body, 'vae', 'vae_id', 'vaeId'),
+    clip_l: pickString(body, 'clip_l', 'clipL', 'clip_l_id'),
+    clip_g: pickString(body, 'clip_g', 'clipG', 'clip_g_id'),
+    t5xxl: pickString(body, 't5xxl', 't5xxl_id'),
+    llm_encoder: pickString(body, 'llm_encoder', 'llmEncoder', 'llm_encoder_id'),
+    loras: lorasRaw
+      .filter((l): l is Record<string, unknown> => Boolean(l) && typeof l === 'object')
+      .map((l) => ({
+        id: pickString(l, 'id'),
+        name: pickString(l, 'name'),
+        path: pickString(l, 'path'),
+        weight: pickNumber(l, 'weight'),
+      })),
+    init_image: pickString(body, 'init_image', 'initImage', 'init_image_data_url'),
+    denoising_strength: pickNumber(body, 'denoising_strength', 'denoisingStrength'),
+    sd: body.sd && typeof body.sd === 'object' ? (body.sd as SdGenerateRequest['sd']) : undefined,
+  };
+}
+
+// ───────────── 상태 ─────────────
+
+async function buildStatus(ctx: AppContext, withLogs: boolean) {
+  const gpu = await ctx.refreshGpu();
+  const rt = ctx.runtime;
+  const counts: Record<string, number> = {};
+  for (const m of ctx.catalog.models) counts[m.category] = (counts[m.category] || 0) + 1;
+  const snap = ctx.manager.snapshot(withLogs);
+  return {
+    ok: true,
+    name: 'rona-pc-server',
+    version: SERVER_VERSION,
+    uptimeSec: Math.round((Date.now() - ctx.startedAt) / 1000),
+    state: snap.state,
+    stateLabel: snap.stateLabel,
+    gpu: {
+      backend: gpu.backend,
+      deviceName: gpu.deviceName,
+      vramTotalMb: gpu.vramTotalMb,
+      vramFreeMb: gpu.vramFreeMb,
+      vramUsedMb: gpu.vramUsedMb,
+      driverVersion: gpu.driverVersion,
+      computeCap: gpu.computeCap,
+      smArch: gpu.smArch,
+      detectedBy: gpu.detectedBy,
+    },
+    cuda: {
+      source: rt.cuda.source,
+      path: rt.cuda.path,
+      version: rt.cuda.version,
+      dlls: rt.cuda.dlls,
+      notes: rt.cuda.notes,
+    },
+    runtime: {
+      dir: rt.runtimeDir,
+      llamaServer: rt.llamaServerPath,
+      sdServer: rt.sdServerPath,
+      llamaReady: Boolean(ctx.config.llama_binary_path || rt.llamaServerPath),
+      sdReady: Boolean(ctx.config.sd_binary_path || rt.sdServerPath),
+      manifest: rt.manifest,
+      sizeBytes: withLogs ? runtimeDirSize(rt.runtimeDir) : undefined,
+      notes: rt.notes,
+      install: { ...installState },
+    },
+    cpu: ctx.cpu,
+    engine: { llm: snap.llm, sd: snap.sd, queue: snap.queue },
+    models: { counts, scannedAt: ctx.catalog.scannedAt, warnings: ctx.catalog.warnings },
+    settings: {
+      llmIdleTimeoutSec: ctx.config.llm_idle_timeout_sec,
+      sdUnloadGraceSec: ctx.config.sd_unload_grace_sec,
+      authEnabled: ctx.config.auth_enabled,
+    },
+  };
+}
+
+// ───────────── 채팅 프록시 ─────────────
+
+function writeSseHeaders(res: ServerResponse) {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+}
+
+async function handleChat(ctx: AppContext, req: IncomingMessage, res: ServerResponse) {
+  const body = await readJson(req);
+  const stream = body.stream === true;
+  const modelRef = typeof body.model === 'string' ? body.model : undefined;
+  const clientAbort = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) clientAbort.abort();
+  });
+  let keepAlive: NodeJS.Timeout | null = null;
+  if (stream) {
+    writeSseHeaders(res);
+    res.write(': 연결됨\n\n');
+    keepAlive = setInterval(() => {
+      if (!res.writableEnded) res.write(': 대기 중\n\n');
+    }, 5000);
+  }
+  try {
+    await ctx.manager.withLlm({ modelRef, signal: clientAbort.signal }, async ({ port, preset, model, signal }) => {
+      const payload = mergeSamplingBody({ ...body, model: model.displayName }, preset);
+      const data = Buffer.from(JSON.stringify(payload));
+      await new Promise<void>((resolve, reject) => {
+        const up = http.request(
+          {
+            host: '127.0.0.1',
+            port,
+            method: 'POST',
+            path: '/v1/chat/completions',
+            headers: { 'Content-Type': 'application/json', 'Content-Length': data.length },
+          },
+          (upRes) => {
+            if (keepAlive) {
+              clearInterval(keepAlive);
+              keepAlive = null;
+            }
+            if (stream) {
+              if ((upRes.statusCode || 200) >= 400) {
+                const errChunks: Buffer[] = [];
+                upRes.on('data', (c: Buffer) => errChunks.push(c));
+                upRes.on('end', () => {
+                  const msg = Buffer.concat(errChunks).toString('utf8').slice(0, 500);
+                  res.write(`data: ${JSON.stringify({ error: { message: msg || 'LLM 서버 오류', code: upRes.statusCode } })}\n\n`);
+                  res.write('data: [DONE]\n\n');
+                  resolve();
+                });
+                return;
+              }
+              upRes.on('data', (c: Buffer) => {
+                if (!res.writableEnded) res.write(c);
+              });
+              upRes.on('end', () => resolve());
+              upRes.on('error', reject);
+            } else {
+              const chunks: Buffer[] = [];
+              upRes.on('data', (c: Buffer) => chunks.push(c));
+              upRes.on('end', () => {
+                const buf = Buffer.concat(chunks);
+                res.writeHead(upRes.statusCode || 200, {
+                  'Content-Type': String(upRes.headers['content-type'] || 'application/json'),
+                  'Content-Length': buf.length,
+                });
+                res.end(buf);
+                resolve();
+              });
+              upRes.on('error', reject);
+            }
+          }
+        );
+        const onAbort = () => up.destroy(new DOMException('Aborted', 'AbortError'));
+        signal.addEventListener('abort', onAbort, { once: true });
+        up.on('error', (e) => {
+          signal.removeEventListener('abort', onAbort);
+          reject(e);
+        });
+        up.on('close', () => signal.removeEventListener('abort', onAbort));
+        up.write(data);
+        up.end();
+      });
+    });
+    if (stream && !res.writableEnded) res.end();
+  } catch (err) {
+    if (keepAlive) clearInterval(keepAlive);
+    const aborted = err instanceof DOMException && err.name === 'AbortError';
+    if (aborted) {
+      if (!res.writableEnded) res.end();
+      return;
+    }
+    const status = err instanceof HttpError ? err.status : 502;
+    const message = err instanceof Error ? err.message : String(err);
+    if (res.headersSent) {
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify({ error: { message, code: status } })}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+      }
+    } else {
+      sendError(res, status, message);
+    }
+  }
+}
+
+// ───────────── 정적 파일 ─────────────
+
+function safeJoin(root: string, rel: string): string | null {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(rel);
+  } catch {
+    return null;
+  }
+  if (decoded.includes('\0')) return null;
+  const target = path.resolve(root, `.${decoded.startsWith('/') ? decoded : `/${decoded}`}`);
+  const base = path.resolve(root);
+  if (target !== base && !target.startsWith(base + path.sep)) return null;
+  return target;
+}
+
+function serveFile(res: ServerResponse, file: string, extraHeaders: Record<string, string> = {}) {
+  const ext = path.extname(file).toLowerCase();
+  const st = statSync(file);
+  res.writeHead(200, {
+    'Content-Type': MIME[ext] || 'application/octet-stream',
+    'Content-Length': st.size,
+    'Cache-Control': ext === '.html' ? 'no-store' : 'public, max-age=300',
+    ...extraHeaders,
+  });
+  createReadStream(file).pipe(res);
+}
+
+const BRIDGE_TAG = '<script src="/bridge/pc-rona-bridge.js"></script>';
+
+function serveLanaIndex(res: ServerResponse, file: string) {
+  let html = readFileSync(file, 'utf8');
+  if (!html.includes('pc-rona-bridge.js')) {
+    html = /<head[^>]*>/i.test(html) ? html.replace(/<head[^>]*>/i, (m) => `${m}\n    ${BRIDGE_TAG}`) : `${BRIDGE_TAG}\n${html}`;
+  }
+  const buf = Buffer.from(html, 'utf8');
+  res.writeHead(200, { 'Content-Type': MIME['.html'], 'Content-Length': buf.length, 'Cache-Control': 'no-store' });
+  res.end(buf);
+}
+
+function serveStatic(ctx: AppContext, url: URL, res: ServerResponse): boolean {
+  const pathname = url.pathname;
+  if (pathname === '/settings' || pathname === '/settings/') {
+    const f = path.join(ctx.publicDir, 'settings', 'index.html');
+    if (existsSync(f)) {
+      serveFile(res, f);
+      return true;
+    }
+    return false;
+  }
+  if (pathname.startsWith('/bridge/')) {
+    const f = safeJoin(path.join(ctx.publicDir, 'bridge'), pathname.slice('/bridge'.length));
+    if (f && existsSync(f) && statSync(f).isFile()) {
+      serveFile(res, f, { 'Cache-Control': 'no-store' });
+      return true;
+    }
+    return false;
+  }
+  const lanaRoot = path.join(ctx.publicDir, 'lana');
+  if (pathname === '/' || pathname === '/index.html') {
+    const f = path.join(lanaRoot, 'index.html');
+    if (existsSync(f)) {
+      serveLanaIndex(res, f);
+      return true;
+    }
+    const page = Buffer.from(
+      '<!doctype html><meta charset="utf-8"><title>RONA PC 서버</title><body style="font-family:sans-serif;padding:24px"><h2>라나 화면이 아직 준비되지 않았습니다.</h2><p><code>npm run sync:lana</code> 로 라나 빌드를 가져온 뒤 다시 열어 주세요.</p><p><a href="/settings">서버 설정 열기</a></p>',
+      'utf8'
+    );
+    res.writeHead(200, { 'Content-Type': MIME['.html'], 'Content-Length': page.length });
+    res.end(page);
+    return true;
+  }
+  const f = safeJoin(lanaRoot, pathname);
+  if (f && existsSync(f) && statSync(f).isFile()) {
+    serveFile(res, f);
+    return true;
+  }
+  return false;
+}
+
+// ───────────── 출력 폴더 ─────────────
+
+const OUTPUT_NAME = /^[A-Za-z0-9._ \-()\uAC00-\uD7A3]+\.(png|jpg|jpeg|webp)$/i;
+
+function listOutputs(ctx: AppContext, limit: number, offset: number) {
+  const dir = ctx.config.outputs_dir;
+  if (!existsSync(dir)) return { total: 0, items: [] as unknown[] };
+  const files = readdirSync(dir)
+    .filter((n) => OUTPUT_NAME.test(n))
+    .map((n) => {
+      const st = statSync(path.join(dir, n));
+      return { name: n, mtime: st.mtimeMs, size: st.size };
+    })
+    .sort((a, b) => b.mtime - a.mtime);
+  const items = files.slice(offset, offset + limit).map((f) => {
+    let meta: Record<string, unknown> = {};
+    try {
+      meta = JSON.parse(readFileSync(path.join(dir, `${f.name}.json`), 'utf8')) as Record<string, unknown>;
+    } catch {
+      /* 메타 없음 */
+    }
+    return { file: f.name, url: `/outputs/${encodeURIComponent(f.name)}`, sizeBytes: f.size, createdAt: new Date(f.mtime).toISOString(), ...meta };
+  });
+  return { total: files.length, items };
+}
+
+// ───────────── 라우터 ─────────────
+
+async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse) {
+  const url = new URL(req.url || '/', 'http://localhost');
+  const method = (req.method || 'GET').toUpperCase();
+  const p = url.pathname;
+  setCors(res);
+
+  if (method === 'OPTIONS') {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  if (p === '/api/ping') {
+    sendJson(res, 200, { ok: true, name: 'rona-pc-server', version: SERVER_VERSION, authRequired: ctx.config.auth_enabled });
+    return;
+  }
+
+  const protectedPath = p.startsWith('/api/') || p.startsWith('/v1/') || p.startsWith('/outputs/');
+  if (protectedPath && !isAuthorized(ctx, req, url)) {
+    res.setHeader('WWW-Authenticate', 'Bearer realm="rona-pc-server"');
+    sendError(res, 401, '인증이 필요합니다. 서버 토큰을 확인해 주세요.');
+    return;
+  }
+
+  if (method === 'GET' && p === '/api/status') {
+    sendJson(res, 200, await buildStatus(ctx, url.searchParams.get('logs') === '1'));
+    return;
+  }
+  if (method === 'GET' && p === '/api/models') {
+    const cat = url.searchParams.get('category');
+    const pub = publicCatalog(ctx.catalog);
+    sendJson(res, 200, cat ? { ...pub, models: pub.models.filter((m) => m.category === cat) } : pub);
+    return;
+  }
+  if (method === 'POST' && p === '/api/models/rescan') {
+    ctx.rescan();
+    sendJson(res, 200, publicCatalog(ctx.catalog));
+    return;
+  }
+  if (p === '/api/config') {
+    if (method === 'GET') {
+      sendJson(res, 200, ctx.config);
+      return;
+    }
+    if (method === 'PUT') {
+      const body = await readJson(req);
+      const out = ctx.applyConfig(body as never);
+      sendJson(res, 200, { config: out.config, restartRequired: out.restartRequired, models: publicCatalog(ctx.catalog).counts });
+      return;
+    }
+  }
+  if (p === '/api/presets') {
+    if (method === 'GET') {
+      sendJson(res, 200, { ...ctx.presets, recommended: ctx.recommended(), cpu: ctx.cpu });
+      return;
+    }
+    if (method === 'PUT') {
+      const body = await readJson(req);
+      const merged = mergePresetPayload(ctx.presets, body).store;
+      const warnings: Record<string, string[]> = {};
+      const guardedLlm: Record<string, (typeof merged.llm)[string]> = {};
+      const touched = body.llm && typeof body.llm === 'object' ? Object.keys(body.llm as Record<string, unknown>) : [];
+      for (const [id, preset] of Object.entries(merged.llm)) {
+        if (!touched.includes(id)) {
+          guardedLlm[id] = preset;
+          continue;
+        }
+        const g = applyLlmSafetyGuards(preset);
+        guardedLlm[id] = g.preset;
+        if (g.warnings.length > 0) warnings[id] = g.warnings;
+      }
+      let llmDefault = merged.llm_default;
+      if (body.llm_default) {
+        const g = applyLlmSafetyGuards(llmDefault);
+        llmDefault = g.preset;
+        if (g.warnings.length > 0) warnings.llm_default = g.warnings;
+      }
+      const finalStore = { ...merged, llm: guardedLlm, llm_default: llmDefault };
+      ctx.applyPresets(finalStore);
+      sendJson(res, 200, { ...finalStore, warnings });
+      return;
+    }
+  }
+  if (method === 'POST' && p === '/api/engine/unload') {
+    await ctx.manager.unloadAll();
+    sendJson(res, 200, { ok: true, ...ctx.manager.snapshot() });
+    return;
+  }
+  if (p === '/api/runtime') {
+    sendJson(res, 200, {
+      runtime: { ...ctx.runtime, manifest: ctx.runtime.manifest },
+      install: { ...installState },
+    });
+    return;
+  }
+  if (method === 'POST' && p === '/api/runtime/ensure') {
+    if (installState.running) {
+      sendJson(res, 202, { ok: true, install: { ...installState } });
+      return;
+    }
+    const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
+    void ensureRuntimeBinaries(ctx.config.runtime_dir, ctx.gpu.backend, { force: body.force === true })
+      .then(() => ctx.refreshRuntime())
+      .catch((e) => ctx.logger(`런타임 준비 실패: ${e instanceof Error ? e.message : String(e)}`));
+    sendJson(res, 202, { ok: true, install: { ...installState, running: true } });
+    return;
+  }
+
+  if (method === 'GET' && p === '/v1/models') {
+    const llms = ctx.catalog.models.filter((m) => m.category === 'llm').map(toPublic);
+    sendJson(res, 200, {
+      object: 'list',
+      data: llms.map((m) => ({
+        id: m.id,
+        object: 'model',
+        created: Math.floor(m.modifiedAt / 1000),
+        owned_by: 'rona-pc-server',
+        name: m.displayName,
+        filename: m.filename,
+        size: m.sizeBytes,
+      })),
+    });
+    return;
+  }
+  if (method === 'POST' && p === '/v1/chat/completions') {
+    await handleChat(ctx, req, res);
+    return;
+  }
+
+  if (method === 'POST' && p === '/api/sd/generate') {
+    const body = await readJson(req);
+    const job = ctx.manager.createSdJob(normalizeSdBody(body));
+    sendJson(res, 202, { id: job.id, job });
+    return;
+  }
+  const jobMatch = p.match(/^\/api\/sd\/jobs\/([\w-]+)(?:\/(image|cancel))?$/);
+  if (jobMatch) {
+    const rec = ctx.manager.getJob(jobMatch[1]);
+    if (!rec) {
+      sendError(res, 404, '작업을 찾을 수 없습니다.');
+      return;
+    }
+    const action = jobMatch[2];
+    if (!action && method === 'GET') {
+      sendJson(res, 200, { ...rec.job, stageLabels: SD_STAGE_LABELS, engineState: ctx.manager.state, engineStateLabel: STATE_LABELS[ctx.manager.state] });
+      return;
+    }
+    if (action === 'image' && method === 'GET') {
+      if (rec.job.status !== 'done' || !rec.imagePath || !existsSync(rec.imagePath)) {
+        sendError(res, 404, '아직 생성된 이미지가 없습니다.');
+        return;
+      }
+      serveFile(res, rec.imagePath, { 'Cache-Control': 'no-store' });
+      return;
+    }
+    if (action === 'cancel' && method === 'POST') {
+      const job = await ctx.manager.cancelSdJob(rec.job.id);
+      sendJson(res, 200, { ok: true, job });
+      return;
+    }
+  }
+
+  if (method === 'GET' && p === '/api/outputs') {
+    const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit')) || 60));
+    const offset = Math.max(0, Number(url.searchParams.get('offset')) || 0);
+    sendJson(res, 200, listOutputs(ctx, limit, offset));
+    return;
+  }
+  const outMatch = p.match(/^\/outputs\/([^/]+)$/);
+  if (method === 'GET' && outMatch) {
+    let name = '';
+    try {
+      name = decodeURIComponent(outMatch[1]);
+    } catch {
+      name = '';
+    }
+    const full = path.join(ctx.config.outputs_dir, name);
+    if (!OUTPUT_NAME.test(name) || !existsSync(full)) {
+      sendError(res, 404, '파일을 찾을 수 없습니다.');
+      return;
+    }
+    serveFile(res, full, { 'Cache-Control': 'public, max-age=3600' });
+    return;
+  }
+
+  if (method === 'GET' && serveStatic(ctx, url, res)) return;
+
+  sendError(res, 404, '요청한 경로를 찾을 수 없습니다.');
+}
+
+export function createHttpServer(ctx: AppContext): http.Server {
+  const server = http.createServer((req, res) => {
+    route(ctx, req, res).catch((err: unknown) => {
+      if (err instanceof HttpError) {
+        sendError(res, err.status, err.message);
+        return;
+      }
+      ctx.logger(`요청 처리 오류: ${err instanceof Error ? err.message : String(err)}`);
+      if (!res.headersSent) sendError(res, 500, '서버 내부 오류가 발생했습니다.');
+      else if (!res.writableEnded) res.end();
+    });
+  });
+  server.requestTimeout = 0;
+  server.headersTimeout = 60000;
+  server.keepAliveTimeout = 65000;
+  return server;
+}

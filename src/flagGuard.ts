@@ -1,0 +1,163 @@
+import { execFile } from 'node:child_process';
+import { statSync } from 'node:fs';
+import type { LlmPreset } from './types';
+
+export interface GuardResult {
+  preset: LlmPreset;
+  warnings: string[];
+}
+
+const V_CACHE_FA_FREE = new Set(['f16', 'f32', 'bf16']);
+
+/** 로드 실패를 막기 위한 LLM 안전 가드 */
+export function applyLlmSafetyGuards(input: LlmPreset): GuardResult {
+  const preset: LlmPreset = { ...input };
+  const warnings: string[] = [];
+
+  if (!V_CACHE_FA_FREE.has(preset.cache_type_v) && preset.flash_attn === 'off') {
+    preset.flash_attn = 'on';
+    warnings.push('V 캐시 양자화는 Flash Attention이 필요해 Flash Attention을 자동으로 켰습니다.');
+  }
+
+  if (preset.speculative_mode === 'draft-mtp') {
+    if (preset.parallel !== 1) {
+      preset.parallel = 1;
+      warnings.push('MTP 투기적 디코딩 사용 시 병렬 슬롯을 1로 고정합니다.');
+    }
+    warnings.push('MTP 투기적 디코딩을 켜면 추가 VRAM이 필요합니다.');
+  }
+  return { preset, warnings };
+}
+
+export interface HelpProbe {
+  flags: Set<string>;
+  text: string;
+  ok: boolean;
+}
+
+const probeCache = new Map<string, HelpProbe>();
+
+export function parseHelpFlags(text: string): Set<string> {
+  const flags = new Set<string>();
+  const expanded = text.replace(/--\[no-\]([A-Za-z0-9][\w-]*)/g, (_m, name: string) => `--${name} --no-${name}`);
+  const re = /(?:^|[\s,\[|(])(--?[A-Za-z][\w-]*)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(expanded)) !== null) flags.add(m[1]);
+  return flags;
+}
+
+export async function probeSupportedFlags(binary: string, prefixArgs: string[], env: NodeJS.ProcessEnv): Promise<HelpProbe> {
+  let mtime = 0;
+  try {
+    mtime = statSync(binary).mtimeMs;
+  } catch {
+    /* 존재하지 않으면 실행 단계에서 오류 처리 */
+  }
+  const key = `${binary}|${prefixArgs.join(' ')}|${mtime}`;
+  const cached = probeCache.get(key);
+  if (cached) return cached;
+  const result = await new Promise<HelpProbe>((resolve) => {
+    try {
+      execFile(
+        binary,
+        [...prefixArgs, '--help'],
+        { env, timeout: 20000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 },
+        (err, stdout, stderr) => {
+          const text = `${stdout || ''}\n${stderr || ''}`;
+          const flags = parseHelpFlags(text);
+          // --help가 비정상 종료 코드를 반환하는 빌드도 있으므로 출력이 있으면 유효로 간주
+          resolve({ flags, text, ok: flags.size > 3 || !err });
+        }
+      );
+    } catch {
+      resolve({ flags: new Set(), text: '', ok: false });
+    }
+  });
+  if (result.ok) probeCache.set(key, result);
+  return result;
+}
+
+export function clearProbeCache(): void {
+  probeCache.clear();
+}
+
+/** 인자 그룹: 첫 항목이 플래그, 나머지는 값 */
+export type ArgGroup = string[];
+
+export interface FilterResult {
+  args: string[];
+  droppedFlags: string[];
+}
+
+export function filterArgsByHelp(groups: ArgGroup[], probe: HelpProbe | null): FilterResult {
+  const args: string[] = [];
+  const droppedFlags: string[] = [];
+  for (const g of groups) {
+    if (g.length === 0) continue;
+    const flag = g[0];
+    if (probe && probe.ok && flag.startsWith('-') && !probe.flags.has(flag)) {
+      droppedFlags.push(flag);
+      continue;
+    }
+    args.push(...g);
+  }
+  return { args, droppedFlags };
+}
+
+/** 지원되는 첫 번째 별칭을 고릅니다. 정보가 없으면 첫 항목을 사용합니다. */
+export function pickFlag(probe: HelpProbe | null, aliases: string[]): string | null {
+  if (!probe || !probe.ok) return aliases[0] ?? null;
+  for (const a of aliases) if (probe.flags.has(a)) return a;
+  return null;
+}
+
+/** 따옴표를 인식하는 안전한 인자 분리기 (셸을 거치지 않음) */
+export function tokenizeArgs(input: string): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  let has = false;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else if (ch === '\\' && quote === '"' && i + 1 < input.length && (input[i + 1] === '"' || input[i + 1] === '\\')) {
+        cur += input[i + 1];
+        i += 1;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      has = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (has || cur) out.push(cur);
+      cur = '';
+      has = false;
+      continue;
+    }
+    cur += ch;
+    has = true;
+  }
+  if (has || cur) out.push(cur);
+  return out;
+}
+
+const NEGATIVE_NUMBER = /^-\d+(\.\d+)?$/;
+
+/** 추가 인자를 `[플래그, 값...]` 그룹으로 나눕니다. */
+export function groupExtraArgs(extra: string): ArgGroup[] {
+  const tokens = tokenizeArgs(extra || '');
+  const groups: ArgGroup[] = [];
+  for (const t of tokens) {
+    const isFlag = t.startsWith('-') && !NEGATIVE_NUMBER.test(t) && t.length > 1;
+    if (isFlag || groups.length === 0) groups.push([t]);
+    else groups[groups.length - 1].push(t);
+  }
+  return groups;
+}

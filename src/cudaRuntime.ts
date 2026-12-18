@@ -1,0 +1,408 @@
+import { createHash } from 'node:crypto';
+import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import path from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import type { GpuBackend } from './types';
+
+const IS_WIN = process.platform === 'win32';
+export const CUDA_MAJOR = 12;
+export const CUDA_DLLS = [`cudart64_${CUDA_MAJOR}.dll`, `cublas64_${CUDA_MAJOR}.dll`, `cublasLt64_${CUDA_MAJOR}.dll`];
+
+export interface CudaProbe {
+  source: 'system' | 'bundled' | 'none';
+  path: string;
+  version: string;
+  dlls: string[];
+  notes: string[];
+}
+
+export interface RuntimeInfo {
+  backend: GpuBackend;
+  runtimeDir: string;
+  cuda: CudaProbe;
+  llamaServerPath: string;
+  sdServerPath: string;
+  manifest: RuntimeManifest | null;
+  notes: string[];
+}
+
+export interface RuntimeManifest {
+  createdAt: string;
+  backend: GpuBackend;
+  llama?: { tag: string; assets: Array<{ name: string; sha256: string; size: number }> };
+  sd?: { tag: string; assets: Array<{ name: string; sha256: string; size: number }> };
+}
+
+function dirHasAll(dir: string, names: string[]): boolean {
+  return names.every((n) => existsSync(path.join(dir, n)));
+}
+
+function listSystemCudaDirs(env: NodeJS.ProcessEnv): Array<{ dir: string; version: string }> {
+  const out: Array<{ dir: string; version: string }> = [];
+  const push = (dir: string | undefined, version = '') => {
+    if (!dir) return;
+    if (!out.some((o) => o.dir.toLowerCase() === dir.toLowerCase())) out.push({ dir, version });
+  };
+  const versionOf = (p: string) => {
+    const m = p.match(/v?(\d+\.\d+)/i);
+    return m ? m[1] : '';
+  };
+  // 12.x 변수를 우선 확인
+  for (const [k, v] of Object.entries(env)) {
+    if (/^CUDA_PATH_V12_\d+$/i.test(k) && v) push(path.join(v, 'bin'), versionOf(v));
+  }
+  if (env.CUDA_PATH) push(path.join(env.CUDA_PATH, 'bin'), versionOf(env.CUDA_PATH));
+  if (IS_WIN) {
+    const pf = env['ProgramFiles'] || 'C:\\Program Files';
+    const base = path.join(pf, 'NVIDIA GPU Computing Toolkit', 'CUDA');
+    try {
+      for (const name of readdirSync(base)) {
+        if (/^v12\.\d+$/i.test(name)) push(path.join(base, name, 'bin'), versionOf(name));
+      }
+    } catch {
+      /* 설치되지 않음 */
+    }
+  } else {
+    try {
+      for (const name of readdirSync('/usr/local')) {
+        if (/^cuda-12\.\d+$/i.test(name)) push(path.join('/usr/local', name, 'lib64'), versionOf(name));
+      }
+    } catch {
+      /* 설치되지 않음 */
+    }
+    push('/usr/local/cuda/lib64');
+  }
+  for (const entry of String(env.PATH || env.Path || '').split(path.delimiter)) {
+    if (entry) push(entry);
+  }
+  return out;
+}
+
+/**
+ * 호환 CUDA 런타임 선택: PC에 설치된 12.x → 없거나 불일치하면 번들(runtime/cuda).
+ */
+export function probeCuda(runtimeDir: string, env: NodeJS.ProcessEnv = process.env): CudaProbe {
+  const notes: string[] = [];
+  if (!IS_WIN) {
+    // 리눅스는 라이브러리 이름이 다르므로 번들 폴더만 PATH 대상으로 사용
+    const bundledLinux = path.join(runtimeDir, 'cuda');
+    return existsSync(bundledLinux)
+      ? { source: 'bundled', path: bundledLinux, version: '', dlls: [], notes }
+      : { source: 'none', path: '', version: '', dlls: [], notes };
+  }
+  for (const cand of listSystemCudaDirs(env)) {
+    if (existsSync(cand.dir) && dirHasAll(cand.dir, CUDA_DLLS)) {
+      return { source: 'system', path: cand.dir, version: cand.version || `${CUDA_MAJOR}.x`, dlls: CUDA_DLLS, notes };
+    }
+  }
+  notes.push(`시스템에 호환 CUDA ${CUDA_MAJOR}.x 런타임이 없어 번들 런타임을 사용합니다.`);
+  const bundleDirs = [path.join(runtimeDir, 'cuda'), path.join(runtimeDir, 'llama'), path.join(runtimeDir, 'sd')];
+  for (const dir of bundleDirs) {
+    if (existsSync(dir) && dirHasAll(dir, CUDA_DLLS)) {
+      return { source: 'bundled', path: dir, version: `${CUDA_MAJOR}.x`, dlls: CUDA_DLLS, notes };
+    }
+    const nested = findDirContaining(dir, CUDA_DLLS, 3);
+    if (nested) return { source: 'bundled', path: nested, version: `${CUDA_MAJOR}.x`, dlls: CUDA_DLLS, notes };
+  }
+  notes.push('번들 CUDA 런타임도 찾지 못했습니다. [런타임 준비]를 실행해 주세요.');
+  return { source: 'none', path: '', version: '', dlls: [], notes };
+}
+
+function findDirContaining(root: string, names: string[], depth: number): string | null {
+  if (!existsSync(root)) return null;
+  if (dirHasAll(root, names)) return root;
+  if (depth <= 0) return null;
+  let entries;
+  try {
+    entries = readdirSync(root, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  for (const e of entries) {
+    if (e.isDirectory()) {
+      const hit = findDirContaining(path.join(root, e.name), names, depth - 1);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+export function findBinary(root: string, baseName: string, depth = 3): string {
+  const exe = IS_WIN ? `${baseName}.exe` : baseName;
+  const walk = (dir: string, d: number): string => {
+    if (!existsSync(dir)) return '';
+    const direct = path.join(dir, exe);
+    if (existsSync(direct)) return direct;
+    if (d <= 0) return '';
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return '';
+    }
+    for (const e of entries) {
+      if (e.isDirectory()) {
+        const hit = walk(path.join(dir, e.name), d - 1);
+        if (hit) return hit;
+      }
+    }
+    return '';
+  };
+  return walk(root, depth);
+}
+
+export function readManifest(runtimeDir: string): RuntimeManifest | null {
+  try {
+    return JSON.parse(readFileSync(path.join(runtimeDir, 'manifest.json'), 'utf8')) as RuntimeManifest;
+  } catch {
+    return null;
+  }
+}
+
+export function probeRuntime(
+  runtimeDir: string,
+  backend: GpuBackend,
+  overrides: { llama?: string; sd?: string } = {},
+  env: NodeJS.ProcessEnv = process.env
+): RuntimeInfo {
+  const cuda = backend === 'cuda' ? probeCuda(runtimeDir, env) : { source: 'none' as const, path: '', version: '', dlls: [], notes: [] };
+  const llamaServerPath =
+    overrides.llama && existsSync(overrides.llama) ? overrides.llama : findBinary(path.join(runtimeDir, 'llama'), 'llama-server');
+  const sdServerPath =
+    overrides.sd && existsSync(overrides.sd) ? overrides.sd : findBinary(path.join(runtimeDir, 'sd'), 'sd-server');
+  const notes = [...cuda.notes];
+  if (!llamaServerPath) notes.push('llama-server 실행 파일이 없습니다.');
+  if (!sdServerPath) notes.push('sd-server 실행 파일이 없습니다.');
+  return {
+    backend,
+    runtimeDir,
+    cuda,
+    llamaServerPath,
+    sdServerPath,
+    manifest: readManifest(runtimeDir),
+    notes,
+  };
+}
+
+/** 하위 프로세스가 번들 CUDA DLL을 먼저 찾도록 PATH를 구성합니다. */
+export function buildRuntimeEnv(base: NodeJS.ProcessEnv, info: RuntimeInfo, binary: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base };
+  const pathKey = IS_WIN ? Object.keys(env).find((k) => k.toLowerCase() === 'path') || 'Path' : 'PATH';
+  const extras: string[] = [];
+  if (binary) extras.push(path.dirname(binary));
+  if (info.cuda.source !== 'none' && info.cuda.path) extras.push(info.cuda.path);
+  const current = env[pathKey] || '';
+  env[pathKey] = [...extras, current].filter(Boolean).join(path.delimiter);
+  if (!IS_WIN && info.cuda.path) {
+    env.LD_LIBRARY_PATH = [info.cuda.path, path.dirname(binary), env.LD_LIBRARY_PATH || ''].filter(Boolean).join(':');
+  }
+  return env;
+}
+
+// ───────────────────────── 런타임 내려받기 / 번들 ─────────────────────────
+
+interface GhAsset {
+  name: string;
+  size: number;
+  browser_download_url: string;
+  digest?: string | null;
+}
+interface GhRelease {
+  tag_name: string;
+  draft: boolean;
+  prerelease: boolean;
+  assets: GhAsset[];
+}
+
+export interface AssetPick {
+  repo: 'llama' | 'sd';
+  tag: string;
+  asset: GhAsset;
+}
+
+export function pickLlamaAssets(releases: GhRelease[], backend: GpuBackend, platform = process.platform): AssetPick[] {
+  const patterns: RegExp[] = [];
+  const extra: RegExp[] = [];
+  if (platform === 'win32') {
+    if (backend === 'cuda') {
+      patterns.push(/^llama-.*-bin-win-cuda-12\.\d+-x64\.zip$/);
+      extra.push(/^cudart-llama-bin-win-cuda-12\.\d+-x64\.zip$/);
+    } else if (backend === 'cpu') {
+      patterns.push(/^llama-.*-bin-win-cpu-x64\.zip$/);
+    } else {
+      patterns.push(/^llama-.*-bin-win-vulkan-x64\.zip$/);
+    }
+  } else {
+    patterns.push(backend === 'cpu' ? /^llama-.*-bin-ubuntu-x64\.(zip|tar\.gz)$/ : /^llama-.*-bin-ubuntu-vulkan-x64\.(zip|tar\.gz)$/);
+  }
+  for (const rel of releases) {
+    if (rel.draft || !/^b\d+$/.test(rel.tag_name)) continue;
+    const main = patterns.map((re) => rel.assets.find((a) => re.test(a.name)));
+    const sup = extra.map((re) => rel.assets.find((a) => re.test(a.name)));
+    if (main.every(Boolean) && sup.every(Boolean)) {
+      return [...main, ...sup].map((asset) => ({ repo: 'llama' as const, tag: rel.tag_name, asset: asset as GhAsset }));
+    }
+  }
+  return [];
+}
+
+export function pickSdAssets(releases: GhRelease[], backend: GpuBackend, platform = process.platform): AssetPick[] {
+  let re: RegExp;
+  if (platform === 'win32') {
+    re = backend === 'cuda' ? /^sd-.*-bin-win-cuda12-x64\.zip$/ : backend === 'cpu' ? /^sd-.*-bin-win-(avx2|noavx|avx512)-x64\.zip$/ : /^sd-.*-bin-win-vulkan-x64\.zip$/;
+    if (backend === 'cpu') re = /^sd-.*-bin-win-avx2-x64\.zip$/;
+  } else {
+    re = backend === 'cpu' ? /^sd-.*-bin-Linux-Ubuntu-[\d.]+-x86_64\.zip$/ : /^sd-.*-bin-Linux-Ubuntu-[\d.]+-x86_64-vulkan\.zip$/;
+  }
+  for (const rel of releases) {
+    if (rel.draft) continue;
+    const asset = rel.assets.find((a) => re.test(a.name));
+    if (asset) return [{ repo: 'sd', tag: rel.tag_name, asset }];
+  }
+  return [];
+}
+
+export interface InstallState {
+  running: boolean;
+  step: string;
+  percent: number;
+  message: string;
+  error: string | null;
+  finishedAt: number | null;
+}
+
+export const installState: InstallState = { running: false, step: '', percent: 0, message: '', error: null, finishedAt: null };
+
+async function ghJson<T>(url: string): Promise<T> {
+  const res = await fetch(url, { headers: { 'User-Agent': 'rona-pc-server', Accept: 'application/vnd.github+json' } });
+  if (!res.ok) throw new Error(`GitHub 응답 오류 ${res.status}: ${url}`);
+  return (await res.json()) as T;
+}
+
+async function sha256File(file: string): Promise<string> {
+  const hash = createHash('sha256');
+  await pipeline(createReadStream(file), hash);
+  return hash.digest('hex');
+}
+
+async function downloadVerified(
+  asset: GhAsset,
+  destFile: string,
+  onProgress: (pct: number) => void
+): Promise<string> {
+  const res = await fetch(asset.browser_download_url, { headers: { 'User-Agent': 'rona-pc-server' }, redirect: 'follow' });
+  if (!res.ok || !res.body) throw new Error(`내려받기 실패 ${res.status}: ${asset.name}`);
+  const total = Number(res.headers.get('content-length') || asset.size || 0);
+  let received = 0;
+  const hash = createHash('sha256');
+  const out = createWriteStream(destFile);
+  const nodeStream = Readable.fromWeb(res.body as unknown as import('node:stream/web').ReadableStream<Uint8Array>);
+  nodeStream.on('data', (chunk: Buffer) => {
+    received += chunk.length;
+    hash.update(chunk);
+    if (total > 0) onProgress(Math.min(100, Math.round((received / total) * 100)));
+  });
+  await pipeline(nodeStream, out);
+  const digest = hash.digest('hex');
+  const expected = (asset.digest || '').replace(/^sha256:/i, '').toLowerCase();
+  if (expected && expected !== digest) {
+    rmSync(destFile, { force: true });
+    throw new Error(`SHA256 검증 실패: ${asset.name}`);
+  }
+  if (!expected) throw new Error(`SHA256 정보를 확인할 수 없어 설치를 중단합니다: ${asset.name}`);
+  return digest;
+}
+
+function extractArchive(archive: string, dest: string): Promise<void> {
+  mkdirSync(dest, { recursive: true });
+  return new Promise((resolve, reject) => {
+    const isTar = /\.tar\.gz$/i.test(archive);
+    const [cmd, args] = IS_WIN || isTar ? ['tar', ['-xf', archive, '-C', dest]] : ['unzip', ['-o', archive, '-d', dest]];
+    execFile(cmd, args, { windowsHide: true, maxBuffer: 16 * 1024 * 1024 }, (err, _o, stderr) => {
+      if (err) reject(new Error(`압축 해제 실패: ${stderr || err.message}`));
+      else resolve();
+    });
+  });
+}
+
+/** 런타임(llama-server, sd-server, CUDA DLL)을 내려받아 SHA256 검증 후 runtime/ 에 보관합니다. */
+export async function ensureRuntimeBinaries(
+  runtimeDir: string,
+  backend: GpuBackend,
+  opts: { force?: boolean } = {}
+): Promise<RuntimeManifest> {
+  if (installState.running) throw new Error('이미 런타임을 준비하는 중입니다.');
+  Object.assign(installState, { running: true, step: 'query', percent: 0, message: '릴리스 정보를 확인하는 중', error: null });
+  try {
+    mkdirSync(runtimeDir, { recursive: true });
+    const dl = path.join(runtimeDir, '_downloads');
+    mkdirSync(dl, { recursive: true });
+    const [llamaRels, sdRels] = await Promise.all([
+      ghJson<GhRelease[]>('https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=12'),
+      ghJson<GhRelease[]>('https://api.github.com/repos/leejet/stable-diffusion.cpp/releases?per_page=12'),
+    ]);
+    const llamaPicks = pickLlamaAssets(llamaRels, backend);
+    const sdPicks = pickSdAssets(sdRels, backend);
+    if (llamaPicks.length === 0) throw new Error('내려받을 수 있는 llama-server 빌드를 찾지 못했습니다.');
+    if (sdPicks.length === 0) throw new Error('내려받을 수 있는 sd-server 빌드를 찾지 못했습니다.');
+
+    const manifest: RuntimeManifest = { createdAt: new Date().toISOString(), backend };
+    const jobs = [...llamaPicks, ...sdPicks];
+    let idx = 0;
+    for (const pick of jobs) {
+      idx += 1;
+      const isCudart = pick.asset.name.startsWith('cudart-');
+      const targetDir = path.join(runtimeDir, pick.repo === 'sd' ? 'sd' : isCudart ? 'cuda' : 'llama');
+      const file = path.join(dl, pick.asset.name);
+      Object.assign(installState, { step: 'download', message: `${pick.asset.name} 내려받는 중 (${idx}/${jobs.length})` });
+      const digest = await downloadVerified(pick.asset, file, (pct) => {
+        installState.percent = Math.round(((idx - 1 + pct / 100) / jobs.length) * 90);
+      });
+      Object.assign(installState, { step: 'extract', message: `${pick.asset.name} 압축 해제 중` });
+      if (opts.force) rmSync(targetDir, { recursive: true, force: true });
+      await extractArchive(file, targetDir);
+      rmSync(file, { force: true });
+      const rec = { name: pick.asset.name, sha256: digest, size: pick.asset.size };
+      const key = pick.repo === 'sd' ? 'sd' : 'llama';
+      const slot = (manifest[key] ||= { tag: pick.tag, assets: [] });
+      slot.assets.push(rec);
+    }
+    writeFileSync(path.join(runtimeDir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
+    rmSync(dl, { recursive: true, force: true });
+    Object.assign(installState, { step: 'done', percent: 100, message: '런타임 준비가 끝났습니다.', finishedAt: Date.now() });
+    return manifest;
+  } catch (err) {
+    installState.error = err instanceof Error ? err.message : String(err);
+    installState.message = installState.error;
+    throw err;
+  } finally {
+    installState.running = false;
+  }
+}
+
+export function runtimeDirSize(dir: string): number {
+  let total = 0;
+  const walk = (d: string) => {
+    let entries;
+    try {
+      entries = readdirSync(d, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) walk(p);
+      else {
+        try {
+          total += statSync(p).size;
+        } catch {
+          /* 무시 */
+        }
+      }
+    }
+  };
+  walk(dir);
+  return total;
+}

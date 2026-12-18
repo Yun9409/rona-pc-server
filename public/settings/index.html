@@ -1,0 +1,559 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>RONA PC 서버 설정</title>
+<style>
+  :root { --bg:#F4F9FD; --card:#FFFFFF; --text:#1E293B; --muted:#64748B; --line:#E2E8F0; --accent:#29B6F6; --accent-text:#0EA5E9; --warn:#D97706; --err:#E11D48; --ok:#059669; --input:#F8FAFC; color-scheme: light; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#0F1117; --card:#181B24; --text:#F1F5F9; --muted:#94A3B8; --line:rgba(255,255,255,.1); --accent:#F472B6; --accent-text:#F472B6; --input:#0F1117; color-scheme: dark; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.5 system-ui, -apple-system, "Segoe UI", "Malgun Gothic", sans-serif; }
+  header { position:sticky; top:0; z-index:5; background:var(--bg); border-bottom:1px solid var(--line); padding:12px 16px; display:flex; flex-wrap:wrap; align-items:center; gap:10px; justify-content:space-between; }
+  header h1 { margin:0; font-size:17px; }
+  header .sub { color:var(--muted); font-size:12px; }
+  main { max-width:1040px; margin:0 auto; padding:14px 14px 80px; }
+  nav { display:grid; grid-template-columns:repeat(5, minmax(0,1fr)); gap:6px; margin:12px 0; padding:4px; background:var(--card); border:1px solid var(--line); border-radius:16px; }
+  nav button { min-width:0; height:40px; border:1px solid transparent; border-radius:12px; background:transparent; color:var(--muted); font:600 13px inherit; cursor:pointer; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; padding:0 6px; }
+  nav button.on { background:var(--bg); color:var(--accent-text); border-color:var(--accent); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:14px; margin-bottom:12px; min-width:0; }
+  .card h2 { margin:0 0 4px; font-size:15px; }
+  .card .desc { color:var(--muted); font-size:12px; margin:0 0 10px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(240px, 1fr)); gap:10px; }
+  .field { display:flex; flex-direction:column; gap:4px; min-width:0; }
+  .field > label { font-weight:600; font-size:12px; }
+  .field .hint { color:var(--muted); font-size:11px; }
+  input[type=text], input[type=number], input[type=password], select, textarea { width:100%; min-width:0; height:38px; padding:0 10px; border-radius:10px; border:1px solid var(--line); background:var(--input); color:var(--text); font:inherit; }
+  textarea { height:auto; min-height:76px; padding:8px 10px; font-family:ui-monospace, Consolas, monospace; font-size:12px; resize:vertical; }
+  .check { display:flex; align-items:center; gap:8px; min-height:38px; }
+  .check input { width:18px; height:18px; accent-color:var(--accent); }
+  .btn { height:38px; padding:0 14px; border-radius:12px; border:1px solid var(--line); background:var(--card); color:var(--text); font:600 13px inherit; cursor:pointer; white-space:nowrap; }
+  .btn.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  .btn.danger { color:var(--err); border-color:var(--err); }
+  .btn:disabled { opacity:.5; cursor:default; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  .chips { display:flex; flex-wrap:wrap; gap:6px; margin-top:4px; }
+  .chip { height:28px; padding:0 10px; border-radius:999px; border:1px solid var(--line); background:transparent; color:var(--muted); font:600 11px inherit; cursor:pointer; }
+  .chip:hover { border-color:var(--accent); color:var(--accent-text); }
+  .banner { border-radius:12px; padding:9px 12px; font-size:12px; margin:6px 0; border:1px solid; }
+  .banner.warn { color:var(--warn); border-color:var(--warn); background:rgba(217,119,6,.08); }
+  .banner.err { color:var(--err); border-color:var(--err); background:rgba(225,29,72,.08); }
+  .banner.ok { color:var(--ok); border-color:var(--ok); background:rgba(5,150,105,.08); }
+  .kv { display:grid; grid-template-columns:110px minmax(0,1fr); gap:4px 10px; font-size:13px; }
+  .kv dt { color:var(--muted); } .kv dd { margin:0; word-break:break-all; }
+  .bar { height:10px; border-radius:999px; background:var(--line); overflow:hidden; margin:6px 0; }
+  .bar > i { display:block; height:100%; background:var(--accent); }
+  .pill { display:inline-block; padding:2px 10px; border-radius:999px; background:var(--accent); color:#fff; font-size:12px; font-weight:700; }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; word-break:break-all; }
+  th { color:var(--muted); font-weight:600; }
+  .hidden { display:none !important; }
+  .sec-title { margin:14px 0 6px; font-size:13px; font-weight:700; color:var(--accent-text); }
+  @media (max-width:560px) { nav button { font-size:11.5px; } }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>RONA PC 서버</h1>
+    <div class="sub" id="hdrSub">연결 중...</div>
+  </div>
+  <div class="row">
+    <a class="btn" href="/" style="display:inline-flex;align-items:center;text-decoration:none">라나 열기</a>
+    <button class="btn" id="btnToken">토큰 입력</button>
+  </div>
+</header>
+<main>
+  <nav id="tabs">
+    <button data-tab="status" class="on">상태</button>
+    <button data-tab="folders">모델 폴더</button>
+    <button data-tab="llm">LLM 설정</button>
+    <button data-tab="sd">이미지 설정</button>
+    <button data-tab="server">서버 설정</button>
+  </nav>
+  <div id="msg"></div>
+
+  <section id="tab-status"></section>
+  <section id="tab-folders" class="hidden"></section>
+  <section id="tab-llm" class="hidden"></section>
+  <section id="tab-sd" class="hidden"></section>
+  <section id="tab-server" class="hidden"></section>
+</main>
+
+<script>
+(function () {
+  'use strict';
+  var TOKEN_KEY = 'rona_pc_server_token';
+  var $ = function (s, r) { return (r || document).querySelector(s); };
+  var state = { status: null, models: null, config: null, presets: null, llmSel: '__default__', sdSel: '__default__', llm: null, sd: null, tab: 'status' };
+
+  // ───────── 공통 ─────────
+  function el(tag, attrs, children) {
+    var n = document.createElement(tag);
+    Object.keys(attrs || {}).forEach(function (k) {
+      if (k === 'class') n.className = attrs[k];
+      else if (k === 'text') n.textContent = attrs[k];
+      else if (k.slice(0, 2) === 'on') n.addEventListener(k.slice(2), attrs[k]);
+      else if (attrs[k] !== undefined && attrs[k] !== null) n.setAttribute(k, attrs[k]);
+    });
+    (children || []).forEach(function (c) { if (c) n.appendChild(typeof c === 'string' ? document.createTextNode(c) : c); });
+    return n;
+  }
+  function getToken() { return localStorage.getItem(TOKEN_KEY) || ''; }
+  function api(path, init, retried) {
+    init = init || {};
+    var headers = Object.assign({}, init.headers || {});
+    if (getToken()) headers.Authorization = 'Bearer ' + getToken();
+    if (init.body && typeof init.body !== 'string') { init.body = JSON.stringify(init.body); headers['Content-Type'] = 'application/json'; }
+    return fetch(path, Object.assign({}, init, { headers: headers })).then(function (res) {
+      if (res.status === 401 && !retried) {
+        var t = window.prompt('서버 토큰을 입력해 주세요. (PC 서버 콘솔에 표시됩니다)');
+        if (t) { localStorage.setItem(TOKEN_KEY, t.trim()); return api(path, init, true); }
+      }
+      return res.text().then(function (text) {
+        var data = null; try { data = text ? JSON.parse(text) : null; } catch (e) {}
+        if (!res.ok) throw new Error((data && data.error && data.error.message) || ('요청 실패 (' + res.status + ')'));
+        return data;
+      });
+    });
+  }
+  function toast(text, kind) {
+    var box = $('#msg'); box.textContent = '';
+    if (!text) return;
+    var b = el('div', { class: 'banner ' + (kind || 'ok'), text: text });
+    box.appendChild(b);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    setTimeout(function () { if (b.parentNode) b.remove(); }, 6000);
+  }
+  function fmtBytes(n) {
+    if (!n) return '-';
+    var u = ['B', 'KB', 'MB', 'GB', 'TB']; var i = 0; var v = n;
+    while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+    return v.toFixed(i >= 3 ? 2 : 0) + ' ' + u[i];
+  }
+  function fmtMb(mb) { return mb >= 1024 ? (mb / 1024).toFixed(1) + ' GB' : mb + ' MB'; }
+
+  // ───────── 폼 스키마 ─────────
+  var KV_TYPES = ['f32', 'f16', 'bf16', 'q8_0', 'q4_0', 'q4_1', 'q5_0', 'q5_1', 'iq4_nl', 'f8_e4m3'].map(function (v) { return [v, v]; });
+  var LLM_SECTIONS = [
+    { title: '오프로드 · 메모리 배치', fields: [
+      { k: 'fit', label: '자동 적합 (--fit)', type: 'select', opts: [['on', '켬'], ['off', '끔']], hint: 'VRAM에 맞게 레이어와 컨텍스트를 자동 조정합니다.' },
+      { k: 'fit_ctx', label: '최소 컨텍스트 하한 (--fitc)', type: 'number', min: 256, step: 256 },
+      { k: 'n_gpu_layers', label: 'GPU 레이어 수 (-ngl)', type: 'ngl', hint: 'auto 또는 0~999' },
+      { k: 'cpu_moe', label: 'MoE 전문가 전체를 CPU로 (--cpu-moe)', type: 'bool' },
+      { k: 'n_cpu_moe', label: 'MoE 앞쪽 N개 레이어만 CPU로 (--n-cpu-moe)', type: 'number', min: 0, max: 999 },
+      { k: 'override_tensor', label: '텐서 단위 배치 (--override-tensor)', type: 'lines', hint: '한 줄에 하나. 예: .ffn_.*_exps.=CPU',
+        chips: [['MoE 전문가 → CPU', '.ffn_.*_exps.=CPU'], ['FFN 전체 → CPU', '.ffn_.*=CPU'], ['어텐션 유지 · 전문가 일부 CPU', 'blk\\.(1[0-9]|2[0-9])\\.ffn_.*_exps.=CPU']] },
+      { k: 'kv_offload', label: 'KV 캐시를 GPU에 배치', type: 'bool', hint: '끄면 KV 캐시가 시스템 메모리로 이동합니다.' },
+      { k: 'load_mode', label: '로딩 방식', type: 'select', opts: [['mmap', 'mmap'], ['no-mmap', 'no-mmap'], ['mlock', 'mlock']] },
+      { k: 'split_mode', label: '멀티 GPU 분할 (--split-mode)', type: 'select', opts: [['layer', 'layer'], ['row', 'row'], ['tensor', 'tensor'], ['none', 'none']] },
+      { k: 'main_gpu', label: '주 GPU 번호 (--main-gpu)', type: 'number', min: 0, max: 63 }
+    ] },
+    { title: '어텐션 · KV 캐시', fields: [
+      { k: 'flash_attn', label: 'Flash Attention', type: 'select', opts: [['auto', '자동'], ['on', '켬'], ['off', '끔']] },
+      { k: 'cache_type_k', label: 'K 캐시 양자화', type: 'select', opts: KV_TYPES },
+      { k: 'cache_type_v', label: 'V 캐시 양자화', type: 'select', opts: KV_TYPES, hint: 'V 캐시를 양자화하면 Flash Attention이 필요합니다.' },
+      { k: 'swa_full', label: 'SWA 전체 확장 (--swa-full)', type: 'bool' }
+    ] },
+    { title: '컨텍스트 · 배치 · 스레드', fields: [
+      { k: 'ctx_size', label: '컨텍스트 길이 (--ctx-size)', type: 'number', min: 256, step: 256, chips: [['2K', 2048], ['4K', 4096], ['8K', 8192], ['16K', 16384], ['32K', 32768], ['64K', 65536], ['128K', 131072], ['256K', 262144]] },
+      { k: 'batch_size', label: '배치 크기 (--batch-size)', type: 'number', min: 1 },
+      { k: 'ubatch_size', label: '마이크로배치 (--ubatch-size)', type: 'number', min: 1, chips: [['256 (8GB 권장)', 256], ['512', 512]] },
+      { k: 'parallel', label: '병렬 슬롯 (--parallel)', type: 'number', min: 1, max: 64 },
+      { k: 'threads', label: 'CPU 스레드 (--threads)', type: 'number', min: 0, hint: '0이면 자동', recKey: 'threads' },
+      { k: 'threads_batch', label: '배치 스레드 (--threads-batch)', type: 'number', min: 0, hint: '0이면 자동', recKey: 'threads_batch' },
+      { k: 'prio', label: '프로세스 우선순위 (--prio)', type: 'select', opts: [['-1', '낮음'], ['0', '보통'], ['1', '중간'], ['2', '높음'], ['3', '실시간']], num: true }
+    ] },
+    { title: 'MTP · 투기적 디코딩', fields: [
+      { k: 'speculative_mode', label: '방식', type: 'select', opts: [['none', '사용 안 함'], ['draft-mtp', 'draft-mtp'], ['draft-model', '드래프트 모델']] },
+      { k: 'draft_model_id', label: '드래프트 · MTP 모델', type: 'model', cats: ['draft_mtp', 'llm'], hint: '모델 폴더의 드래프트 폴더와 LLM 폴더에서 고릅니다.' },
+      { k: 'spec_draft_n_max', label: '최대 초안 토큰 (--spec-draft-n-max)', type: 'number', min: 1, max: 256 },
+      { k: 'spec_draft_p_min', label: '최소 확률 (--spec-draft-p-min)', type: 'number', min: 0, max: 1, step: 0.05 }
+    ] },
+    { title: '템플릿 · 샘플링 · 고급', fields: [
+      { k: 'jinja', label: 'Jinja 템플릿 (--jinja)', type: 'bool' },
+      { k: 'enable_thinking', label: '추론(Thinking) 모드', type: 'select', opts: [['auto', '모델 기본'], ['on', '켬'], ['off', '끔']] },
+      { k: 'temperature', label: 'temperature', type: 'number', min: 0, max: 5, step: 0.05 },
+      { k: 'top_p', label: 'top_p', type: 'number', min: 0, max: 1, step: 0.01 },
+      { k: 'top_k', label: 'top_k', type: 'number', min: 0 },
+      { k: 'min_p', label: 'min_p', type: 'number', min: 0, max: 1, step: 0.01 },
+      { k: 'repeat_penalty', label: 'repeat_penalty', type: 'number', min: 0, max: 5, step: 0.01 },
+      { k: 'presence_penalty', label: 'presence_penalty', type: 'number', min: -5, max: 5, step: 0.1 },
+      { k: 'frequency_penalty', label: 'frequency_penalty', type: 'number', min: -5, max: 5, step: 0.1 },
+      { k: 'seed', label: 'seed', type: 'number', min: -1, hint: '-1이면 매번 무작위' },
+      { k: 'max_tokens', label: 'max_tokens', type: 'number', min: -1, hint: '-1이면 제한 없음' },
+      { k: 'extra_args', label: '추가 CLI 인자', type: 'text', hint: '현재 llama-server가 지원하는 옵션만 전달됩니다.' }
+    ] }
+  ];
+  var SD_SECTIONS = [
+    { title: '메모리 · 속도 (8GB VRAM 최적화)', fields: [
+      { k: 'flash_attn', label: 'Flash Attention', type: 'bool' },
+      { k: 'offload_to_cpu', label: '가중치 CPU 오프로드 (--offload-to-cpu)', type: 'bool' },
+      { k: 'clip_on_cpu', label: '텍스트 인코더(CLIP) CPU 유지', type: 'bool' },
+      { k: 'vae_on_cpu', label: 'VAE CPU 유지', type: 'bool' },
+      { k: 'vae_tiling', label: 'VAE 타일링 (--vae-tiling)', type: 'bool' },
+      { k: 'vae_tile_size', label: 'VAE 타일 크기(px)', type: 'number', min: 0, max: 4096, step: 64 },
+      { k: 'weight_type', label: '가중치 양자화 타입 (--type)', type: 'text', hint: '비우면 모델 기본값. 예: q8_0, q4_0, f16' },
+      { k: 'threads', label: 'CPU 스레드', type: 'number', min: 0, hint: '0이면 자동', recKey: 'threads' },
+      { k: 'extra_args', label: '추가 CLI 인자', type: 'text' }
+    ] }
+  ];
+
+  // ───────── 폼 렌더러 ─────────
+  function renderSections(container, sections, values, rec, onChange) {
+    container.textContent = '';
+    sections.forEach(function (sec) {
+      container.appendChild(el('div', { class: 'sec-title', text: sec.title }));
+      var grid = el('div', { class: 'grid' });
+      sec.fields.forEach(function (f) { grid.appendChild(renderField(f, values, rec, onChange)); });
+      container.appendChild(grid);
+    });
+  }
+  function renderField(f, values, rec, onChange) {
+    var wrap = el('div', { class: 'field' });
+    var cur = values[f.k];
+    var input;
+    function set(v) { values[f.k] = v; onChange(f.k); }
+    if (f.type === 'bool') {
+      input = el('input', { type: 'checkbox' }); input.checked = !!cur;
+      input.addEventListener('change', function () { set(input.checked); });
+      wrap.appendChild(el('label', { class: 'check' }, [input, f.label]));
+    } else {
+      wrap.appendChild(el('label', { text: f.label }));
+      if (f.type === 'select') {
+        input = el('select');
+        f.opts.forEach(function (o) { var op = el('option', { value: o[0], text: o[1] }); if (String(cur) === String(o[0])) op.selected = true; input.appendChild(op); });
+        input.addEventListener('change', function () { set(f.num ? Number(input.value) : input.value); });
+      } else if (f.type === 'number') {
+        input = el('input', { type: 'number', min: f.min, max: f.max, step: f.step || 1 }); input.value = cur;
+        input.addEventListener('change', function () { var n = Number(input.value); set(Number.isFinite(n) ? n : 0); });
+      } else if (f.type === 'ngl') {
+        input = el('input', { type: 'text', placeholder: 'auto' }); input.value = cur === 'auto' ? 'auto' : String(cur);
+        input.addEventListener('change', function () { var t = input.value.trim().toLowerCase(); set(t === '' || t === 'auto' ? 'auto' : Math.max(0, Math.min(999, Math.round(Number(t)) || 0))); });
+      } else if (f.type === 'lines') {
+        input = el('textarea'); input.value = (cur || []).join('\n');
+        input.addEventListener('change', function () { set(input.value.split(/\r?\n/).map(function (s) { return s.trim(); }).filter(Boolean)); });
+      } else if (f.type === 'model') {
+        input = el('select');
+        input.appendChild(el('option', { value: '', text: '선택 안 함' }));
+        ((state.models && state.models.models) || []).filter(function (m) { return f.cats.indexOf(m.category) >= 0; }).forEach(function (m) {
+          var op = el('option', { value: m.id, text: m.displayName + ' (' + fmtBytes(m.sizeBytes) + ')' }); if (cur === m.id) op.selected = true; input.appendChild(op);
+        });
+        input.addEventListener('change', function () { set(input.value); });
+      } else {
+        input = el('input', { type: 'text' }); input.value = cur || '';
+        input.addEventListener('change', function () { set(input.value); });
+      }
+      wrap.appendChild(input);
+      if (f.chips || f.recKey) {
+        var chips = el('div', { class: 'chips' });
+        (f.chips || []).forEach(function (c) {
+          chips.appendChild(el('button', { class: 'chip', type: 'button', text: c[0], onclick: function () {
+            if (f.type === 'lines') { var arr = (values[f.k] || []).slice(); if (arr.indexOf(c[1]) < 0) arr.push(c[1]); set(arr); input.value = arr.join('\n'); }
+            else { set(c[1]); input.value = c[1]; }
+          } }));
+        });
+        if (f.recKey && rec && rec[f.recKey]) {
+          chips.appendChild(el('button', { class: 'chip', type: 'button', text: '이 PC 권장값 ' + rec[f.recKey], onclick: function () { set(rec[f.recKey]); input.value = rec[f.recKey]; } }));
+        }
+        wrap.appendChild(chips);
+      }
+    }
+    if (f.hint) wrap.appendChild(el('div', { class: 'hint', text: f.hint }));
+    return wrap;
+  }
+
+  // ───────── 가드 (서버와 동일 규칙) ─────────
+  function applyGuards(p) {
+    var notes = [];
+    if (['f16', 'f32', 'bf16'].indexOf(p.cache_type_v) < 0 && p.flash_attn === 'off') {
+      p.flash_attn = 'on'; notes.push('V 캐시 양자화는 Flash Attention이 필요해 Flash Attention을 자동으로 켰습니다.');
+    }
+    if (p.speculative_mode === 'draft-mtp') {
+      if (p.parallel !== 1) { p.parallel = 1; notes.push('MTP 투기적 디코딩 사용 시 병렬 슬롯을 1로 고정합니다.'); }
+      notes.push('MTP 투기적 디코딩을 켜면 추가 VRAM이 필요합니다.');
+    }
+    return notes;
+  }
+
+  // ───────── 상태 탭 ─────────
+  function renderStatus() {
+    var root = $('#tab-status'); var s = state.status; root.textContent = '';
+    if (!s) { root.appendChild(el('div', { class: 'banner warn', text: '서버 상태를 불러오는 중입니다.' })); return; }
+    var g = s.gpu; var used = g.vramTotalMb ? Math.round(((g.vramTotalMb - g.vramFreeMb) / g.vramTotalMb) * 100) : 0;
+    var gpuCard = el('div', { class: 'card' }, [
+      el('h2', { text: 'GPU · VRAM' }),
+      el('dl', { class: 'kv' }, [
+        el('dt', { text: '장치' }), el('dd', { text: g.deviceName }),
+        el('dt', { text: '백엔드' }), el('dd', { text: g.backend.toUpperCase() + (g.smArch ? ' · ' + g.smArch : '') + (g.driverVersion ? ' · 드라이버 ' + g.driverVersion : '') }),
+        el('dt', { text: 'VRAM' }), el('dd', { text: g.vramTotalMb ? '전체 ' + fmtMb(g.vramTotalMb) + ' · 사용 가능 ' + fmtMb(g.vramFreeMb) : '정보 없음' }),
+        el('dt', { text: 'CPU' }), el('dd', { text: s.cpu.model + ' · 권장 스레드 ' + s.cpu.recommendedThreads + '/' + s.cpu.recommendedThreadsBatch })
+      ]),
+      g.vramTotalMb ? el('div', { class: 'bar' }, [el('i', { style: 'width:' + used + '%' })]) : null
+    ]);
+    var c = s.cuda;
+    var cudaText = c.source === 'system' ? '시스템에 설치된 CUDA ' + c.version : c.source === 'bundled' ? '번들 CUDA 런타임' : '없음';
+    var rt = s.runtime; var inst = rt.install;
+    var runtimeCard = el('div', { class: 'card' }, [
+      el('h2', { text: 'CUDA · 실행 파일' }),
+      el('p', { class: 'desc', text: '수동 CUDA Toolkit 설치 없이 번들 런타임으로 동작합니다. PC에 호환 CUDA 12.x가 있으면 먼저 사용합니다.' }),
+      el('dl', { class: 'kv' }, [
+        el('dt', { text: 'CUDA' }), el('dd', { text: cudaText + (c.path ? ' · ' + c.path : '') }),
+        el('dt', { text: 'llama-server' }), el('dd', { text: rt.llamaServer || (rt.llamaReady ? '사용자 지정 경로' : '없음') }),
+        el('dt', { text: 'sd-server' }), el('dd', { text: rt.sdServer || (rt.sdReady ? '사용자 지정 경로' : '없음') })
+      ]),
+      (c.notes || []).concat(rt.notes || []).filter(function (v, i, a) { return a.indexOf(v) === i; }).map(function (n) { return el('div', { class: 'banner warn', text: n }); })[0] || null,
+      inst && inst.running ? el('div', { class: 'banner ok', text: inst.message + ' (' + inst.percent + '%)' }) : null,
+      inst && inst.error ? el('div', { class: 'banner err', text: inst.error }) : null,
+      el('div', { class: 'row' }, [
+        el('button', { class: 'btn primary', text: '런타임 준비', disabled: inst && inst.running ? 'disabled' : null, onclick: function () {
+          api('/api/runtime/ensure', { method: 'POST', body: {} }).then(function () { toast('런타임 내려받기를 시작했습니다. 진행률은 이 화면에서 확인할 수 있습니다.'); loadStatus(); }).catch(function (e) { toast(e.message, 'err'); });
+        } })
+      ])
+    ]);
+    var e = s.engine;
+    var engineCard = el('div', { class: 'card' }, [
+      el('h2', { text: '엔진 상태' }),
+      el('div', { class: 'row' }, [el('span', { class: 'pill', text: s.stateLabel }), el('span', { class: 'sub', text: '가동 ' + Math.round(s.uptimeSec / 60) + '분' })]),
+      el('dl', { class: 'kv', style: 'margin-top:10px' }, [
+        el('dt', { text: 'LLM' }), el('dd', { text: e.llm.running ? e.llm.modelName + (e.llm.idleRemainingSec !== null ? ' · ' + e.llm.idleRemainingSec + '초 후 자동 종료' : '') : '꺼짐 (요청 시 자동 로드)' }),
+        el('dt', { text: '이미지' }), el('dd', { text: e.sd.running ? e.sd.modelName : '꺼짐 (생성 요청 시 자동 로드)' }),
+        el('dt', { text: '이미지 대기열' }), el('dd', { text: '대기 ' + e.queue.sdQueued + ' · 진행 ' + e.queue.sdRunning })
+      ]),
+      (e.llm.warnings || []).concat(e.sd.warnings || []).map(function (w) { return el('div', { class: 'banner warn', text: w }); })[0] || null,
+      el('div', { class: 'row', style: 'margin-top:8px' }, [
+        el('button', { class: 'btn danger', text: 'VRAM 해제', onclick: function () { api('/api/engine/unload', { method: 'POST', body: {} }).then(function () { toast('모든 엔진을 종료하고 VRAM을 반환했습니다.'); loadStatus(); }).catch(function (er) { toast(er.message, 'err'); }); } }),
+        el('button', { class: 'btn', text: '새로고침', onclick: loadStatus })
+      ])
+    ]);
+    var counts = s.models.counts;
+    var modelCard = el('div', { class: 'card' }, [
+      el('h2', { text: '인식한 모델' }),
+      el('dl', { class: 'kv' }, [
+        el('dt', { text: 'LLM' }), el('dd', { text: (counts.llm || 0) + '개' }),
+        el('dt', { text: '이미지 본체' }), el('dd', { text: ((counts.checkpoints || 0) + (counts.diffusion_models || 0)) + '개' }),
+        el('dt', { text: 'LoRA · VAE' }), el('dd', { text: (counts.loras || 0) + '개 · ' + (counts.vae || 0) + '개' }),
+        el('dt', { text: '텍스트 인코더' }), el('dd', { text: (counts.text_encoders || 0) + '개' }),
+        el('dt', { text: '드래프트 · MTP' }), el('dd', { text: (counts.draft_mtp || 0) + '개' })
+      ]),
+      (s.models.warnings || []).map(function (w) { return el('div', { class: 'banner warn', text: w }); })[0] || null
+    ]);
+    [gpuCard, runtimeCard, engineCard, modelCard].forEach(function (n) { root.appendChild(n); });
+  }
+
+  // ───────── 모델 폴더 탭 ─────────
+  var DIR_FIELDS = [
+    ['llm_dirs', 'LLM 폴더'], ['checkpoint_dirs', '체크포인트 폴더'], ['diffusion_dirs', '디퓨전 모델 폴더'], ['lora_dirs', 'LoRA 폴더'],
+    ['vae_dirs', 'VAE 폴더'], ['text_encoder_dirs', '텍스트 인코더 폴더'], ['draft_mtp_dirs', '드래프트 · MTP 폴더']
+  ];
+  function renderFolders() {
+    var root = $('#tab-folders'); root.textContent = ''; var cfg = state.config; if (!cfg) return;
+    var work = {};
+    var card = el('div', { class: 'card' }, [
+      el('h2', { text: '모델 폴더 공유' }),
+      el('p', { class: 'desc', text: '모델 파일은 복사하지 않고 지정한 폴더를 그대로 읽습니다. 공유 모델 루트 폴더를 지정하면 checkpoints, diffusion_models, unet, loras, vae, clip, text_encoders 하위 폴더를 자동으로 인식합니다.' })
+    ]);
+    var rootInput = el('input', { type: 'text', placeholder: '예: D:\\ComfyUI\\models' }); rootInput.value = cfg.comfyui_models_root || '';
+    card.appendChild(el('div', { class: 'field' }, [el('label', { text: '공유 모델 루트 폴더' }), rootInput]));
+    var grid = el('div', { class: 'grid', style: 'margin-top:10px' });
+    var areas = {};
+    DIR_FIELDS.forEach(function (d) {
+      var ta = el('textarea', { placeholder: '한 줄에 폴더 하나' }); ta.value = (cfg[d[0]] || []).join('\n'); areas[d[0]] = ta;
+      grid.appendChild(el('div', { class: 'field' }, [el('label', { text: d[1] }), ta]));
+    });
+    card.appendChild(grid);
+    card.appendChild(el('div', { class: 'row', style: 'margin-top:10px' }, [
+      el('button', { class: 'btn primary', text: '저장 후 재스캔', onclick: function () {
+        var body = { comfyui_models_root: rootInput.value.trim() };
+        DIR_FIELDS.forEach(function (d) { body[d[0]] = areas[d[0]].value.split(/\r?\n/).map(function (s) { return s.trim(); }).filter(Boolean); });
+        api('/api/config', { method: 'PUT', body: body }).then(function (r) { state.config = r.config; toast('저장했고 모델 폴더를 다시 읽었습니다.'); return loadModels(); }).then(function () { renderFolders(); loadStatus(); }).catch(function (e) { toast(e.message, 'err'); });
+      } }),
+      el('button', { class: 'btn', text: '폴더 재스캔', onclick: function () { api('/api/models/rescan', { method: 'POST', body: {} }).then(function (m) { state.models = m; toast('다시 읽었습니다. 모델 ' + m.models.length + '개'); renderFolders(); }).catch(function (e) { toast(e.message, 'err'); }); } })
+    ]));
+    root.appendChild(card);
+    var m = state.models; if (!m) return;
+    (m.warnings || []).forEach(function (w) { root.appendChild(el('div', { class: 'banner warn', text: w })); });
+    var tbl = el('table'); tbl.appendChild(el('tr', {}, ['분류', '이름', '상대 경로', '크기'].map(function (h) { return el('th', { text: h }); })));
+    var LABEL = { llm: 'LLM', checkpoints: '체크포인트', diffusion_models: '디퓨전', loras: 'LoRA', vae: 'VAE', text_encoders: '인코더', draft_mtp: '드래프트·MTP' };
+    m.models.slice(0, 600).forEach(function (x) { tbl.appendChild(el('tr', {}, [LABEL[x.category] || x.category, x.displayName, x.relativePath, fmtBytes(x.sizeBytes)].map(function (t) { return el('td', { text: t }); }))); });
+    root.appendChild(el('div', { class: 'card', style: 'overflow-x:auto' }, [el('h2', { text: '모델 목록 (' + m.models.length + '개)' }), tbl]));
+  }
+
+  // ───────── LLM 탭 ─────────
+  function llmModels() { return ((state.models && state.models.models) || []).filter(function (m) { return m.category === 'llm'; }); }
+  function currentLlmPreset() {
+    var p = state.presets; var sel = state.llmSel;
+    var src = sel === '__default__' ? p.llm_default : (p.llm[sel] || p.llm_default);
+    return JSON.parse(JSON.stringify(src));
+  }
+  function renderLlm() {
+    var root = $('#tab-llm'); root.textContent = ''; if (!state.presets) return;
+    if (!state.llm) state.llm = currentlyLoaded('llm');
+    var rec = state.presets.recommended; var cpu = state.presets.cpu;
+    var sel = el('select');
+    sel.appendChild(el('option', { value: '__default__', text: '기본값 (모델별 설정이 없는 모든 모델)' }));
+    llmModels().forEach(function (m) { var o = el('option', { value: m.id, text: m.displayName + (state.presets.llm[m.id] ? ' ✓' : '') }); if (state.llmSel === m.id) o.selected = true; sel.appendChild(o); });
+    sel.addEventListener('change', function () { state.llmSel = sel.value; state.llm = currentlyLoaded('llm'); renderLlm(); });
+    var head = el('div', { class: 'card' }, [
+      el('h2', { text: 'LLM 설정 (llama-server)' }),
+      el('p', { class: 'desc', text: '모델마다 설정을 따로 저장할 수 있습니다. 저장한 설정은 다음 로드부터 적용되며, 이미 켜진 모델은 설정이 바뀌면 다시 로드됩니다.' }),
+      el('div', { class: 'field' }, [el('label', { text: '적용 대상 모델' }), sel])
+    ]);
+    root.appendChild(head);
+    var formBox = el('div', { class: 'card' }); var guardBox = el('div');
+    function refreshGuards() {
+      guardBox.textContent = '';
+      var copy = JSON.parse(JSON.stringify(state.llm)); var notes = applyGuards(copy);
+      notes.forEach(function (n) { guardBox.appendChild(el('div', { class: 'banner warn', text: n })); });
+    }
+    renderSections(formBox, LLM_SECTIONS, state.llm, cpu, function (k) {
+      var notes = applyGuards(state.llm);
+      if (notes.length && (k === 'cache_type_v' || k === 'flash_attn' || k === 'speculative_mode' || k === 'parallel')) { renderLlm(); return; }
+      refreshGuards();
+    });
+    formBox.insertBefore(guardBox, formBox.firstChild);
+    root.appendChild(formBox);
+    refreshGuards();
+    root.appendChild(el('div', { class: 'row' }, [
+      el('button', { class: 'btn', text: '8GB VRAM 추천 프리셋 적용', onclick: function () { state.llm = JSON.parse(JSON.stringify(rec.llm)); renderLlm(); toast('8GB VRAM 추천값을 채웠습니다. 저장해야 적용됩니다.'); } }),
+      el('button', { class: 'btn primary', text: '설정 저장', onclick: saveLlm }),
+      state.llmSel !== '__default__' && state.presets.llm[state.llmSel] ? el('button', { class: 'btn danger', text: '이 모델 설정 삭제', onclick: function () {
+        var body = { llm: {} }; body.llm[state.llmSel] = null;
+        api('/api/presets', { method: 'PUT', body: body }).then(function (p) { state.presets = Object.assign(state.presets, p); state.llm = null; toast('삭제했습니다. 기본값이 적용됩니다.'); renderLlm(); }).catch(function (e) { toast(e.message, 'err'); });
+      } }) : null
+    ]));
+  }
+  function currentlyLoaded(kind) { return kind === 'llm' ? currentLlmPreset() : currentSdPreset(); }
+  function saveLlm() {
+    var preset = JSON.parse(JSON.stringify(state.llm)); applyGuards(preset);
+    var body = {};
+    if (state.llmSel === '__default__') body.llm_default = preset; else { body.llm = {}; body.llm[state.llmSel] = preset; }
+    api('/api/presets', { method: 'PUT', body: body }).then(function (p) {
+      var w = p.warnings || {}; var key = state.llmSel === '__default__' ? 'llm_default' : state.llmSel;
+      state.presets.llm_default = p.llm_default; state.presets.llm = p.llm; state.presets.sd_default = p.sd_default; state.presets.sd = p.sd;
+      state.llm = null;
+      toast('저장했습니다.' + ((w[key] || []).length ? ' ' + w[key].join(' ') : ''), (w[key] || []).length ? 'warn' : 'ok');
+      renderLlm();
+    }).catch(function (e) { toast(e.message, 'err'); });
+  }
+
+  // ───────── 이미지 탭 ─────────
+  function sdModels() { return ((state.models && state.models.models) || []).filter(function (m) { return m.category === 'checkpoints' || m.category === 'diffusion_models'; }); }
+  function currentSdPreset() {
+    var p = state.presets; var sel = state.sdSel;
+    var src = sel === '__default__' ? p.sd_default : (p.sd[sel] || p.sd_default);
+    return JSON.parse(JSON.stringify(src));
+  }
+  function renderSd() {
+    var root = $('#tab-sd'); root.textContent = ''; if (!state.presets) return;
+    if (!state.sd) state.sd = currentSdPreset();
+    var sel = el('select');
+    sel.appendChild(el('option', { value: '__default__', text: '기본값 (모델별 설정이 없는 모든 이미지 모델)' }));
+    sdModels().forEach(function (m) { var o = el('option', { value: m.id, text: m.displayName + (state.presets.sd[m.id] ? ' ✓' : '') }); if (state.sdSel === m.id) o.selected = true; sel.appendChild(o); });
+    sel.addEventListener('change', function () { state.sdSel = sel.value; state.sd = currentSdPreset(); renderSd(); });
+    root.appendChild(el('div', { class: 'card' }, [
+      el('h2', { text: '이미지 설정 (sd-server)' }),
+      el('p', { class: 'desc', text: '이미지 생성은 요청이 들어올 때만 모델을 올리고, 끝나면 바로 종료해 VRAM을 돌려줍니다.' }),
+      el('div', { class: 'field' }, [el('label', { text: '적용 대상 모델' }), sel])
+    ]));
+    var formBox = el('div', { class: 'card' });
+    renderSections(formBox, SD_SECTIONS, state.sd, state.presets.cpu, function () {});
+    root.appendChild(formBox);
+    root.appendChild(el('div', { class: 'row' }, [
+      el('button', { class: 'btn', text: '8GB VRAM 추천 프리셋 적용', onclick: function () { state.sd = JSON.parse(JSON.stringify(state.presets.recommended.sd)); renderSd(); toast('8GB VRAM 추천값을 채웠습니다. 저장해야 적용됩니다.'); } }),
+      el('button', { class: 'btn primary', text: '설정 저장', onclick: function () {
+        var body = {}; if (state.sdSel === '__default__') body.sd_default = state.sd; else { body.sd = {}; body.sd[state.sdSel] = state.sd; }
+        api('/api/presets', { method: 'PUT', body: body }).then(function (p) { state.presets.sd_default = p.sd_default; state.presets.sd = p.sd; state.sd = null; toast('저장했습니다.'); renderSd(); }).catch(function (e) { toast(e.message, 'err'); });
+      } }),
+      state.sdSel !== '__default__' && state.presets.sd[state.sdSel] ? el('button', { class: 'btn danger', text: '이 모델 설정 삭제', onclick: function () {
+        var body = { sd: {} }; body.sd[state.sdSel] = null;
+        api('/api/presets', { method: 'PUT', body: body }).then(function (p) { state.presets.sd = p.sd; state.sd = null; toast('삭제했습니다.'); renderSd(); }).catch(function (e) { toast(e.message, 'err'); });
+      } }) : null
+    ]));
+  }
+
+  // ───────── 서버 설정 탭 ─────────
+  function renderServer() {
+    var root = $('#tab-server'); root.textContent = ''; var cfg = state.config; if (!cfg) return;
+    var w = JSON.parse(JSON.stringify(cfg));
+    var fields = [
+      { k: 'auth_enabled', label: 'API 토큰 인증 사용', type: 'bool', hint: 'LAN·Tailscale 등 다른 기기에서 접속할 때는 켜 두세요.' },
+      { k: 'auth_token', label: 'API 토큰', type: 'text' },
+      { k: 'allow_localhost_without_auth', label: '이 PC에서는 토큰 없이 허용', type: 'bool' },
+      { k: 'llm_idle_timeout_sec', label: 'LLM 미사용 종료 시간(초)', type: 'number', min: -1, hint: '기본 300초. 0이면 응답 직후, -1이면 계속 유지합니다.', chips: [['1분', 60], ['5분', 300], ['15분', 900], ['항상 유지', -1]] },
+      { k: 'sd_unload_grace_sec', label: '이미지 모델 종료 유예(초)', type: 'number', min: 0, hint: '기본 0초(생성 직후 종료). LoRA를 쓰지 않을 때만 유예가 적용됩니다.' },
+      { k: 'host', label: '바인딩 주소', type: 'text', hint: '변경하면 서버를 다시 시작해야 합니다.' },
+      { k: 'port', label: '포트', type: 'number', min: 1, max: 65535, hint: '변경하면 서버를 다시 시작해야 합니다.' },
+      { k: 'outputs_dir', label: '이미지 출력 폴더', type: 'text' },
+      { k: 'runtime_dir', label: '런타임 폴더', type: 'text' },
+      { k: 'llama_binary_path', label: 'llama-server 직접 지정 경로', type: 'text', hint: '비우면 런타임 폴더의 파일을 사용합니다.' },
+      { k: 'sd_binary_path', label: 'sd-server 직접 지정 경로', type: 'text' }
+    ];
+    var box = el('div', { class: 'card' }, [el('h2', { text: '서버 설정' })]);
+    var grid = el('div', { class: 'grid' });
+    fields.forEach(function (f) { grid.appendChild(renderField(f, w, null, function () {})); });
+    box.appendChild(grid);
+    box.appendChild(el('div', { class: 'row', style: 'margin-top:10px' }, [
+      el('button', { class: 'btn primary', text: '저장', onclick: function () {
+        api('/api/config', { method: 'PUT', body: w }).then(function (r) {
+          state.config = r.config;
+          if (r.config.auth_token) localStorage.setItem(TOKEN_KEY, r.config.auth_token);
+          toast(r.restartRequired ? '저장했습니다. 주소 또는 포트 변경은 서버를 다시 시작해야 적용됩니다.' : '저장했습니다.', r.restartRequired ? 'warn' : 'ok');
+          loadStatus();
+        }).catch(function (e) { toast(e.message, 'err'); });
+      } }),
+      el('button', { class: 'btn', text: '새 토큰 만들기', onclick: function () {
+        var a = new Uint8Array(16); crypto.getRandomValues(a);
+        w.auth_token = Array.prototype.map.call(a, function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
+        renderServerWith(w);
+      } })
+    ]));
+    root.appendChild(box);
+    root.appendChild(el('div', { class: 'card' }, [
+      el('h2', { text: '접속 안내' }),
+      el('dl', { class: 'kv' }, [
+        el('dt', { text: 'API 주소' }), el('dd', { text: location.origin }),
+        el('dt', { text: 'OpenAI 호환' }), el('dd', { text: location.origin + '/v1' }),
+        el('dt', { text: '라나 화면' }), el('dd', { text: location.origin + '/' })
+      ])
+    ]));
+  }
+  function renderServerWith(w) { state.config = w; renderServer(); }
+
+  // ───────── 로딩 ─────────
+  function loadStatus() {
+    return api('/api/status').then(function (s) {
+      state.status = s;
+      $('#hdrSub').textContent = s.gpu.deviceName + ' · ' + s.stateLabel + ' · v' + s.version;
+      if (state.tab === 'status') renderStatus();
+    }).catch(function (e) { $('#hdrSub').textContent = '연결 실패: ' + e.message; });
+  }
+  function loadModels() { return api('/api/models').then(function (m) { state.models = m; }); }
+  function loadConfig() { return api('/api/config').then(function (c) { state.config = c; }); }
+  function loadPresets() { return api('/api/presets').then(function (p) { state.presets = p; }); }
+
+  function showTab(t) {
+    state.tab = t;
+    document.querySelectorAll('#tabs button').forEach(function (b) { b.classList.toggle('on', b.dataset.tab === t); });
+    ['status', 'folders', 'llm', 'sd', 'server'].forEach(function (id) { $('#tab-' + id).classList.toggle('hidden', id !== t); });
+    if (t === 'status') renderStatus();
+    if (t === 'folders') renderFolders();
+    if (t === 'llm') { state.llm = null; renderLlm(); }
+    if (t === 'sd') { state.sd = null; renderSd(); }
+    if (t === 'server') renderServer();
+  }
+  document.querySelectorAll('#tabs button').forEach(function (b) { b.addEventListener('click', function () { showTab(b.dataset.tab); }); });
+  $('#btnToken').addEventListener('click', function () {
+    var t = window.prompt('서버 토큰을 입력해 주세요.', getToken());
+    if (t !== null) { localStorage.setItem(TOKEN_KEY, t.trim()); init(); }
+  });
+
+  function init() {
+    Promise.all([loadStatus(), loadModels(), loadConfig(), loadPresets()]).then(function () { showTab(state.tab); }).catch(function (e) { toast(e.message, 'err'); });
+  }
+  init();
+  setInterval(function () { if (state.tab === 'status' && !document.hidden) loadStatus(); }, 3000);
+})();
+</script>
+</body>
+</html>

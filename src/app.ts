@@ -1,0 +1,102 @@
+import { existsSync, mkdirSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { appRoot, loadConfig, loadPresets, saveConfig, savePresets, sanitizeConfig } from './config';
+import { probeRuntime, type RuntimeInfo } from './cudaRuntime';
+import { detectCpu, detectGpu, recommendedLlmPreset8gb, recommendedSdPreset8gb, refreshVram } from './gpu';
+import { scanModels } from './modelScanner';
+import type { CpuInfo, GpuInfo, ModelCatalog, PresetStore, ServerConfig } from './types';
+import { VramManager } from './vramManager';
+
+export const SERVER_VERSION = '1.0.0';
+
+export interface AppContext {
+  config: ServerConfig;
+  presets: PresetStore;
+  catalog: ModelCatalog;
+  gpu: GpuInfo;
+  cpu: CpuInfo;
+  runtime: RuntimeInfo;
+  manager: VramManager;
+  startedAt: number;
+  publicDir: string;
+  logger: (msg: string) => void;
+  rescan(): ModelCatalog;
+  refreshRuntime(): RuntimeInfo;
+  refreshGpu(): Promise<GpuInfo>;
+  applyConfig(next: Partial<ServerConfig>): { config: ServerConfig; restartRequired: boolean };
+  applyPresets(next: PresetStore): void;
+  recommended(): { llm: ReturnType<typeof recommendedLlmPreset8gb>; sd: ReturnType<typeof recommendedSdPreset8gb> };
+}
+
+export function resolvePublicDir(): string {
+  if (process.env.RONA_PC_SERVER_PUBLIC) return path.resolve(process.env.RONA_PC_SERVER_PUBLIC);
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [path.resolve(here, '..', 'public'), path.resolve(here, 'public'), path.join(appRoot(), 'public')];
+  return candidates.find((c) => existsSync(c)) || candidates[0];
+}
+
+export async function createContext(opts: { logger?: (msg: string) => void; configOverride?: Partial<ServerConfig> } = {}): Promise<AppContext> {
+  const logger = opts.logger ?? ((m: string) => console.log(`[rona-pc-server] ${m}`));
+  let config = loadConfig();
+  if (opts.configOverride) config = sanitizeConfig({ ...config, ...opts.configOverride }, config);
+  const presets = loadPresets();
+  const gpu = await detectGpu();
+  const cpu = detectCpu();
+  mkdirSync(config.outputs_dir, { recursive: true });
+
+  const ctx: AppContext = {
+    config,
+    presets,
+    catalog: scanModels(config),
+    gpu,
+    cpu,
+    runtime: probeRuntime(config.runtime_dir, gpu.backend, { llama: config.llama_binary_path, sd: config.sd_binary_path }),
+    manager: undefined as unknown as VramManager,
+    startedAt: Date.now(),
+    publicDir: resolvePublicDir(),
+    logger,
+    rescan() {
+      ctx.catalog = scanModels(ctx.config);
+      return ctx.catalog;
+    },
+    refreshRuntime() {
+      ctx.runtime = probeRuntime(ctx.config.runtime_dir, ctx.gpu.backend, {
+        llama: ctx.config.llama_binary_path,
+        sd: ctx.config.sd_binary_path,
+      });
+      return ctx.runtime;
+    },
+    async refreshGpu() {
+      ctx.gpu = await refreshVram(ctx.gpu);
+      return ctx.gpu;
+    },
+    applyConfig(next) {
+      const prev = ctx.config;
+      const merged = sanitizeConfig({ ...prev, ...next }, prev);
+      ctx.config = merged;
+      saveConfig(merged);
+      mkdirSync(merged.outputs_dir, { recursive: true });
+      ctx.rescan();
+      ctx.refreshRuntime();
+      ctx.manager.rescheduleIdle();
+      return { config: merged, restartRequired: merged.host !== prev.host || merged.port !== prev.port };
+    },
+    applyPresets(nextStore) {
+      ctx.presets = nextStore;
+      savePresets(nextStore);
+    },
+    recommended() {
+      return { llm: recommendedLlmPreset8gb(ctx.cpu), sd: recommendedSdPreset8gb(ctx.cpu) };
+    },
+  };
+
+  ctx.manager = new VramManager({
+    getConfig: () => ctx.config,
+    getCatalog: () => ctx.catalog,
+    getPresets: () => ctx.presets,
+    getRuntime: () => ctx.runtime,
+    log: (m) => logger(m),
+  });
+  return ctx;
+}

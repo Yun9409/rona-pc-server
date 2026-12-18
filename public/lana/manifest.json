@@ -1,0 +1,15 @@
+{
+  "schemaVersion": "1.0",
+  "id": "rona-mod-lana",
+  "name": "Lana",
+  "version": "1.0.9",
+  "description": "Lana 3탭 이미지 생성 스튜디오 · 프리셋 · LoRA · 모델 피커 · 소요 시간 제어 모듈",
+  "icon": "sparkles",
+  "accent": "#29B6F6",
+  "entry": "index.html",
+  "mode": "slot-override",
+  "slot": "lana",
+  "repo": "Yun9409/rona-mod-lana",
+  "minBridgeVersion": "1.2.0",
+  "permissions": ["images", "models", "gallery", "llm", "storage.shared", "ui"]
+}

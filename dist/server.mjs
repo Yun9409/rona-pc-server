@@ -1,0 +1,2844 @@
+import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);
+
+// src/app.ts
+import { existsSync as existsSync5, mkdirSync as mkdirSync4 } from "node:fs";
+import path5 from "node:path";
+import { fileURLToPath } from "node:url";
+
+// src/config.ts
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import path from "node:path";
+
+// src/types.ts
+var KV_CACHE_TYPES = [
+  "f32",
+  "f16",
+  "bf16",
+  "q8_0",
+  "q4_0",
+  "q4_1",
+  "q5_0",
+  "q5_1",
+  "iq4_nl",
+  "f8_e4m3"
+];
+var SD_STAGE_LABELS = {
+  queued: "\uB300\uAE30 \uC911",
+  unloading_llm: "LLM \uC885\uB8CC \uC911",
+  loading_sd: "\uC774\uBBF8\uC9C0 \uBAA8\uB378 \uB85C\uB4DC \uC911",
+  generating: "\uC0DD\uC131 \uC911",
+  cleanup: "\uBA54\uBAA8\uB9AC \uC815\uB9AC \uC911",
+  done: "\uC644\uB8CC",
+  error: "\uC624\uB958",
+  cancelled: "\uCDE8\uC18C\uB428"
+};
+
+// src/config.ts
+function appRoot() {
+  return path.resolve(process.env.RONA_PC_SERVER_HOME || process.cwd());
+}
+function defaultLlmPreset() {
+  return {
+    fit: "on",
+    fit_ctx: 4096,
+    n_gpu_layers: "auto",
+    cpu_moe: false,
+    n_cpu_moe: 0,
+    override_tensor: [],
+    kv_offload: true,
+    load_mode: "mmap",
+    split_mode: "layer",
+    main_gpu: 0,
+    flash_attn: "auto",
+    cache_type_k: "f16",
+    cache_type_v: "f16",
+    swa_full: false,
+    ctx_size: 8192,
+    batch_size: 2048,
+    ubatch_size: 512,
+    parallel: 1,
+    threads: 0,
+    threads_batch: 0,
+    prio: 0,
+    speculative_mode: "none",
+    draft_model_id: "",
+    spec_draft_n_max: 16,
+    spec_draft_p_min: 0.75,
+    jinja: true,
+    enable_thinking: "auto",
+    temperature: 0.7,
+    top_p: 0.95,
+    top_k: 40,
+    min_p: 0.05,
+    repeat_penalty: 1,
+    presence_penalty: 0,
+    frequency_penalty: 0,
+    seed: -1,
+    max_tokens: -1,
+    extra_args: ""
+  };
+}
+function defaultSdPreset() {
+  return {
+    flash_attn: false,
+    offload_to_cpu: false,
+    clip_on_cpu: false,
+    vae_on_cpu: false,
+    vae_tiling: false,
+    vae_tile_size: 512,
+    weight_type: "",
+    threads: 0,
+    extra_args: ""
+  };
+}
+function defaultConfig() {
+  const root = appRoot();
+  return {
+    host: "0.0.0.0",
+    port: 8787,
+    auth_enabled: true,
+    auth_token: randomBytes(16).toString("hex"),
+    allow_localhost_without_auth: true,
+    llm_idle_timeout_sec: 300,
+    sd_unload_grace_sec: 0,
+    comfyui_models_root: "",
+    llm_dirs: [],
+    checkpoint_dirs: [],
+    diffusion_dirs: [],
+    lora_dirs: [],
+    vae_dirs: [],
+    text_encoder_dirs: [],
+    draft_mtp_dirs: [],
+    outputs_dir: path.join(root, "outputs"),
+    runtime_dir: path.join(root, "runtime"),
+    llama_binary_path: "",
+    sd_binary_path: "",
+    llama_binary_prefix_args: [],
+    sd_binary_prefix_args: [],
+    llm_load_timeout_sec: 600,
+    sd_load_timeout_sec: 600
+  };
+}
+function num(v, fallback, min, max) {
+  const n = typeof v === "string" && v.trim() !== "" ? Number(v) : v;
+  if (typeof n !== "number" || !Number.isFinite(n)) return fallback;
+  let out = n;
+  if (min !== void 0 && out < min) out = min;
+  if (max !== void 0 && out > max) out = max;
+  return out;
+}
+function bool(v, fallback) {
+  if (typeof v === "boolean") return v;
+  if (v === "true" || v === 1 || v === "1") return true;
+  if (v === "false" || v === 0 || v === "0") return false;
+  return fallback;
+}
+function str(v, fallback) {
+  return typeof v === "string" ? v : fallback;
+}
+function oneOf(v, allowed, fallback) {
+  return typeof v === "string" && allowed.includes(v) ? v : fallback;
+}
+function strArray(v, fallback) {
+  if (!Array.isArray(v)) {
+    if (typeof v === "string") {
+      return v.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    }
+    return fallback;
+  }
+  return v.filter((s) => typeof s === "string").map((s) => s.trim()).filter(Boolean);
+}
+function sanitizeLlmPreset(input, base = defaultLlmPreset()) {
+  const src = input && typeof input === "object" ? input : {};
+  const ngl = src.n_gpu_layers;
+  let n_gpu_layers = base.n_gpu_layers;
+  if (ngl === "auto" || ngl === "" || ngl === "AUTO") n_gpu_layers = "auto";
+  else if (ngl !== void 0) n_gpu_layers = Math.round(num(ngl, typeof base.n_gpu_layers === "number" ? base.n_gpu_layers : 0, 0, 999));
+  return {
+    fit: oneOf(src.fit, ["on", "off"], base.fit),
+    fit_ctx: Math.round(num(src.fit_ctx, base.fit_ctx, 256, 1048576)),
+    n_gpu_layers,
+    cpu_moe: bool(src.cpu_moe, base.cpu_moe),
+    n_cpu_moe: Math.round(num(src.n_cpu_moe, base.n_cpu_moe, 0, 999)),
+    override_tensor: strArray(src.override_tensor, base.override_tensor),
+    kv_offload: bool(src.kv_offload, base.kv_offload),
+    load_mode: oneOf(src.load_mode, ["mmap", "no-mmap", "mlock"], base.load_mode),
+    split_mode: oneOf(src.split_mode, ["none", "layer", "row", "tensor"], base.split_mode),
+    main_gpu: Math.round(num(src.main_gpu, base.main_gpu, 0, 63)),
+    flash_attn: oneOf(src.flash_attn, ["auto", "on", "off"], base.flash_attn),
+    cache_type_k: oneOf(src.cache_type_k, KV_CACHE_TYPES, base.cache_type_k),
+    cache_type_v: oneOf(src.cache_type_v, KV_CACHE_TYPES, base.cache_type_v),
+    swa_full: bool(src.swa_full, base.swa_full),
+    ctx_size: Math.round(num(src.ctx_size, base.ctx_size, 256, 4194304)),
+    batch_size: Math.round(num(src.batch_size, base.batch_size, 1, 65536)),
+    ubatch_size: Math.round(num(src.ubatch_size, base.ubatch_size, 1, 65536)),
+    parallel: Math.round(num(src.parallel, base.parallel, 1, 64)),
+    threads: Math.round(num(src.threads, base.threads, 0, 512)),
+    threads_batch: Math.round(num(src.threads_batch, base.threads_batch, 0, 512)),
+    prio: Math.round(num(src.prio, base.prio, -1, 3)),
+    speculative_mode: oneOf(src.speculative_mode, ["none", "draft-mtp", "draft-model"], base.speculative_mode),
+    draft_model_id: str(src.draft_model_id, base.draft_model_id),
+    spec_draft_n_max: Math.round(num(src.spec_draft_n_max, base.spec_draft_n_max, 1, 256)),
+    spec_draft_p_min: num(src.spec_draft_p_min, base.spec_draft_p_min, 0, 1),
+    jinja: bool(src.jinja, base.jinja),
+    enable_thinking: oneOf(src.enable_thinking, ["auto", "on", "off"], base.enable_thinking),
+    temperature: num(src.temperature, base.temperature, 0, 5),
+    top_p: num(src.top_p, base.top_p, 0, 1),
+    top_k: Math.round(num(src.top_k, base.top_k, 0, 1e5)),
+    min_p: num(src.min_p, base.min_p, 0, 1),
+    repeat_penalty: num(src.repeat_penalty, base.repeat_penalty, 0, 5),
+    presence_penalty: num(src.presence_penalty, base.presence_penalty, -5, 5),
+    frequency_penalty: num(src.frequency_penalty, base.frequency_penalty, -5, 5),
+    seed: Math.round(num(src.seed, base.seed, -1, 4294967295)),
+    max_tokens: Math.round(num(src.max_tokens, base.max_tokens, -1, 4194304)),
+    extra_args: str(src.extra_args, base.extra_args)
+  };
+}
+function sanitizeSdPreset(input, base = defaultSdPreset()) {
+  const src = input && typeof input === "object" ? input : {};
+  return {
+    flash_attn: bool(src.flash_attn, base.flash_attn),
+    offload_to_cpu: bool(src.offload_to_cpu, base.offload_to_cpu),
+    clip_on_cpu: bool(src.clip_on_cpu, base.clip_on_cpu),
+    vae_on_cpu: bool(src.vae_on_cpu, base.vae_on_cpu),
+    vae_tiling: bool(src.vae_tiling, base.vae_tiling),
+    vae_tile_size: Math.round(num(src.vae_tile_size, base.vae_tile_size, 0, 4096)),
+    weight_type: str(src.weight_type, base.weight_type).trim(),
+    threads: Math.round(num(src.threads, base.threads, 0, 512)),
+    extra_args: str(src.extra_args, base.extra_args)
+  };
+}
+function sanitizeConfig(input, base) {
+  const src = input && typeof input === "object" ? input : {};
+  const token = str(src.auth_token, base.auth_token).trim();
+  return {
+    host: str(src.host, base.host).trim() || base.host,
+    port: Math.round(num(src.port, base.port, 1, 65535)),
+    auth_enabled: bool(src.auth_enabled, base.auth_enabled),
+    auth_token: token || base.auth_token,
+    allow_localhost_without_auth: bool(src.allow_localhost_without_auth, base.allow_localhost_without_auth),
+    llm_idle_timeout_sec: num(src.llm_idle_timeout_sec, base.llm_idle_timeout_sec, -1, 86400),
+    sd_unload_grace_sec: num(src.sd_unload_grace_sec, base.sd_unload_grace_sec, 0, 3600),
+    comfyui_models_root: str(src.comfyui_models_root, base.comfyui_models_root).trim(),
+    llm_dirs: strArray(src.llm_dirs, base.llm_dirs),
+    checkpoint_dirs: strArray(src.checkpoint_dirs, base.checkpoint_dirs),
+    diffusion_dirs: strArray(src.diffusion_dirs, base.diffusion_dirs),
+    lora_dirs: strArray(src.lora_dirs, base.lora_dirs),
+    vae_dirs: strArray(src.vae_dirs, base.vae_dirs),
+    text_encoder_dirs: strArray(src.text_encoder_dirs, base.text_encoder_dirs),
+    draft_mtp_dirs: strArray(src.draft_mtp_dirs, base.draft_mtp_dirs),
+    outputs_dir: str(src.outputs_dir, base.outputs_dir).trim() || base.outputs_dir,
+    runtime_dir: str(src.runtime_dir, base.runtime_dir).trim() || base.runtime_dir,
+    llama_binary_path: str(src.llama_binary_path, base.llama_binary_path).trim(),
+    sd_binary_path: str(src.sd_binary_path, base.sd_binary_path).trim(),
+    llama_binary_prefix_args: strArray(src.llama_binary_prefix_args, base.llama_binary_prefix_args),
+    sd_binary_prefix_args: strArray(src.sd_binary_prefix_args, base.sd_binary_prefix_args),
+    llm_load_timeout_sec: Math.round(num(src.llm_load_timeout_sec, base.llm_load_timeout_sec, 10, 7200)),
+    sd_load_timeout_sec: Math.round(num(src.sd_load_timeout_sec, base.sd_load_timeout_sec, 10, 7200))
+  };
+}
+function atomicWriteJson(file, data) {
+  mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp`;
+  writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8");
+  renameSync(tmp, file);
+}
+function configFilePath() {
+  return path.join(appRoot(), "config.json");
+}
+function presetsFilePath() {
+  return path.join(appRoot(), "presets.json");
+}
+function loadConfig() {
+  const base = defaultConfig();
+  const file = configFilePath();
+  if (!existsSync(file)) {
+    atomicWriteJson(file, base);
+    return base;
+  }
+  try {
+    const raw = JSON.parse(readFileSync(file, "utf8"));
+    const merged = sanitizeConfig(raw, base);
+    atomicWriteJson(file, merged);
+    return merged;
+  } catch {
+    return base;
+  }
+}
+function saveConfig(cfg) {
+  atomicWriteJson(configFilePath(), cfg);
+}
+function loadPresets() {
+  const file = presetsFilePath();
+  const store = {
+    llm_default: defaultLlmPreset(),
+    sd_default: defaultSdPreset(),
+    llm: {},
+    sd: {}
+  };
+  if (!existsSync(file)) return store;
+  try {
+    const raw = JSON.parse(readFileSync(file, "utf8"));
+    return mergePresetPayload(store, raw).store;
+  } catch {
+    return store;
+  }
+}
+function savePresets(store) {
+  atomicWriteJson(presetsFilePath(), store);
+}
+function mergePresetPayload(current, payload) {
+  const next = {
+    llm_default: current.llm_default,
+    sd_default: current.sd_default,
+    llm: { ...current.llm },
+    sd: { ...current.sd }
+  };
+  if (payload.llm_default && typeof payload.llm_default === "object") {
+    next.llm_default = sanitizeLlmPreset(payload.llm_default, current.llm_default);
+  }
+  if (payload.sd_default && typeof payload.sd_default === "object") {
+    next.sd_default = sanitizeSdPreset(payload.sd_default, current.sd_default);
+  }
+  if (payload.llm && typeof payload.llm === "object") {
+    for (const [id, value] of Object.entries(payload.llm)) {
+      if (value === null) {
+        delete next.llm[id];
+        continue;
+      }
+      next.llm[id] = sanitizeLlmPreset(value, next.llm[id] ?? next.llm_default);
+    }
+  }
+  if (payload.sd && typeof payload.sd === "object") {
+    for (const [id, value] of Object.entries(payload.sd)) {
+      if (value === null) {
+        delete next.sd[id];
+        continue;
+      }
+      next.sd[id] = sanitizeSdPreset(value, next.sd[id] ?? next.sd_default);
+    }
+  }
+  return { store: next };
+}
+
+// src/cudaRuntime.ts
+import { createHash } from "node:crypto";
+import { createReadStream, createWriteStream, existsSync as existsSync2, mkdirSync as mkdirSync2, readdirSync, readFileSync as readFileSync2, rmSync, statSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { execFile } from "node:child_process";
+import path2 from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+var IS_WIN = process.platform === "win32";
+var CUDA_MAJOR = 12;
+var CUDA_DLLS = [`cudart64_${CUDA_MAJOR}.dll`, `cublas64_${CUDA_MAJOR}.dll`, `cublasLt64_${CUDA_MAJOR}.dll`];
+function dirHasAll(dir, names) {
+  return names.every((n) => existsSync2(path2.join(dir, n)));
+}
+function listSystemCudaDirs(env) {
+  const out = [];
+  const push = (dir, version = "") => {
+    if (!dir) return;
+    if (!out.some((o) => o.dir.toLowerCase() === dir.toLowerCase())) out.push({ dir, version });
+  };
+  const versionOf = (p) => {
+    const m = p.match(/v?(\d+\.\d+)/i);
+    return m ? m[1] : "";
+  };
+  for (const [k, v] of Object.entries(env)) {
+    if (/^CUDA_PATH_V12_\d+$/i.test(k) && v) push(path2.join(v, "bin"), versionOf(v));
+  }
+  if (env.CUDA_PATH) push(path2.join(env.CUDA_PATH, "bin"), versionOf(env.CUDA_PATH));
+  if (IS_WIN) {
+    const pf = env["ProgramFiles"] || "C:\\Program Files";
+    const base = path2.join(pf, "NVIDIA GPU Computing Toolkit", "CUDA");
+    try {
+      for (const name of readdirSync(base)) {
+        if (/^v12\.\d+$/i.test(name)) push(path2.join(base, name, "bin"), versionOf(name));
+      }
+    } catch {
+    }
+  } else {
+    try {
+      for (const name of readdirSync("/usr/local")) {
+        if (/^cuda-12\.\d+$/i.test(name)) push(path2.join("/usr/local", name, "lib64"), versionOf(name));
+      }
+    } catch {
+    }
+    push("/usr/local/cuda/lib64");
+  }
+  for (const entry of String(env.PATH || env.Path || "").split(path2.delimiter)) {
+    if (entry) push(entry);
+  }
+  return out;
+}
+function probeCuda(runtimeDir, env = process.env) {
+  const notes = [];
+  if (!IS_WIN) {
+    const bundledLinux = path2.join(runtimeDir, "cuda");
+    return existsSync2(bundledLinux) ? { source: "bundled", path: bundledLinux, version: "", dlls: [], notes } : { source: "none", path: "", version: "", dlls: [], notes };
+  }
+  for (const cand of listSystemCudaDirs(env)) {
+    if (existsSync2(cand.dir) && dirHasAll(cand.dir, CUDA_DLLS)) {
+      return { source: "system", path: cand.dir, version: cand.version || `${CUDA_MAJOR}.x`, dlls: CUDA_DLLS, notes };
+    }
+  }
+  notes.push(`\uC2DC\uC2A4\uD15C\uC5D0 \uD638\uD658 CUDA ${CUDA_MAJOR}.x \uB7F0\uD0C0\uC784\uC774 \uC5C6\uC5B4 \uBC88\uB4E4 \uB7F0\uD0C0\uC784\uC744 \uC0AC\uC6A9\uD569\uB2C8\uB2E4.`);
+  const bundleDirs = [path2.join(runtimeDir, "cuda"), path2.join(runtimeDir, "llama"), path2.join(runtimeDir, "sd")];
+  for (const dir of bundleDirs) {
+    if (existsSync2(dir) && dirHasAll(dir, CUDA_DLLS)) {
+      return { source: "bundled", path: dir, version: `${CUDA_MAJOR}.x`, dlls: CUDA_DLLS, notes };
+    }
+    const nested = findDirContaining(dir, CUDA_DLLS, 3);
+    if (nested) return { source: "bundled", path: nested, version: `${CUDA_MAJOR}.x`, dlls: CUDA_DLLS, notes };
+  }
+  notes.push("\uBC88\uB4E4 CUDA \uB7F0\uD0C0\uC784\uB3C4 \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4. [\uB7F0\uD0C0\uC784 \uC900\uBE44]\uB97C \uC2E4\uD589\uD574 \uC8FC\uC138\uC694.");
+  return { source: "none", path: "", version: "", dlls: [], notes };
+}
+function findDirContaining(root, names, depth) {
+  if (!existsSync2(root)) return null;
+  if (dirHasAll(root, names)) return root;
+  if (depth <= 0) return null;
+  let entries;
+  try {
+    entries = readdirSync(root, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  for (const e of entries) {
+    if (e.isDirectory()) {
+      const hit = findDirContaining(path2.join(root, e.name), names, depth - 1);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+function findBinary(root, baseName, depth = 3) {
+  const exe = IS_WIN ? `${baseName}.exe` : baseName;
+  const walk = (dir, d) => {
+    if (!existsSync2(dir)) return "";
+    const direct = path2.join(dir, exe);
+    if (existsSync2(direct)) return direct;
+    if (d <= 0) return "";
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return "";
+    }
+    for (const e of entries) {
+      if (e.isDirectory()) {
+        const hit = walk(path2.join(dir, e.name), d - 1);
+        if (hit) return hit;
+      }
+    }
+    return "";
+  };
+  return walk(root, depth);
+}
+function readManifest(runtimeDir) {
+  try {
+    return JSON.parse(readFileSync2(path2.join(runtimeDir, "manifest.json"), "utf8"));
+  } catch {
+    return null;
+  }
+}
+function probeRuntime(runtimeDir, backend, overrides = {}, env = process.env) {
+  const cuda = backend === "cuda" ? probeCuda(runtimeDir, env) : { source: "none", path: "", version: "", dlls: [], notes: [] };
+  const llamaServerPath = overrides.llama && existsSync2(overrides.llama) ? overrides.llama : findBinary(path2.join(runtimeDir, "llama"), "llama-server");
+  const sdServerPath = overrides.sd && existsSync2(overrides.sd) ? overrides.sd : findBinary(path2.join(runtimeDir, "sd"), "sd-server");
+  const notes = [...cuda.notes];
+  if (!llamaServerPath) notes.push("llama-server \uC2E4\uD589 \uD30C\uC77C\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.");
+  if (!sdServerPath) notes.push("sd-server \uC2E4\uD589 \uD30C\uC77C\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.");
+  return {
+    backend,
+    runtimeDir,
+    cuda,
+    llamaServerPath,
+    sdServerPath,
+    manifest: readManifest(runtimeDir),
+    notes
+  };
+}
+function buildRuntimeEnv(base, info, binary) {
+  const env = { ...base };
+  const pathKey = IS_WIN ? Object.keys(env).find((k) => k.toLowerCase() === "path") || "Path" : "PATH";
+  const extras = [];
+  if (binary) extras.push(path2.dirname(binary));
+  if (info.cuda.source !== "none" && info.cuda.path) extras.push(info.cuda.path);
+  const current = env[pathKey] || "";
+  env[pathKey] = [...extras, current].filter(Boolean).join(path2.delimiter);
+  if (!IS_WIN && info.cuda.path) {
+    env.LD_LIBRARY_PATH = [info.cuda.path, path2.dirname(binary), env.LD_LIBRARY_PATH || ""].filter(Boolean).join(":");
+  }
+  return env;
+}
+function pickLlamaAssets(releases, backend, platform = process.platform) {
+  const patterns = [];
+  const extra = [];
+  if (platform === "win32") {
+    if (backend === "cuda") {
+      patterns.push(/^llama-.*-bin-win-cuda-12\.\d+-x64\.zip$/);
+      extra.push(/^cudart-llama-bin-win-cuda-12\.\d+-x64\.zip$/);
+    } else if (backend === "cpu") {
+      patterns.push(/^llama-.*-bin-win-cpu-x64\.zip$/);
+    } else {
+      patterns.push(/^llama-.*-bin-win-vulkan-x64\.zip$/);
+    }
+  } else {
+    patterns.push(backend === "cpu" ? /^llama-.*-bin-ubuntu-x64\.(zip|tar\.gz)$/ : /^llama-.*-bin-ubuntu-vulkan-x64\.(zip|tar\.gz)$/);
+  }
+  for (const rel of releases) {
+    if (rel.draft || !/^b\d+$/.test(rel.tag_name)) continue;
+    const main2 = patterns.map((re) => rel.assets.find((a) => re.test(a.name)));
+    const sup = extra.map((re) => rel.assets.find((a) => re.test(a.name)));
+    if (main2.every(Boolean) && sup.every(Boolean)) {
+      return [...main2, ...sup].map((asset) => ({ repo: "llama", tag: rel.tag_name, asset }));
+    }
+  }
+  return [];
+}
+function pickSdAssets(releases, backend, platform = process.platform) {
+  let re;
+  if (platform === "win32") {
+    re = backend === "cuda" ? /^sd-.*-bin-win-cuda12-x64\.zip$/ : backend === "cpu" ? /^sd-.*-bin-win-(avx2|noavx|avx512)-x64\.zip$/ : /^sd-.*-bin-win-vulkan-x64\.zip$/;
+    if (backend === "cpu") re = /^sd-.*-bin-win-avx2-x64\.zip$/;
+  } else {
+    re = backend === "cpu" ? /^sd-.*-bin-Linux-Ubuntu-[\d.]+-x86_64\.zip$/ : /^sd-.*-bin-Linux-Ubuntu-[\d.]+-x86_64-vulkan\.zip$/;
+  }
+  for (const rel of releases) {
+    if (rel.draft) continue;
+    const asset = rel.assets.find((a) => re.test(a.name));
+    if (asset) return [{ repo: "sd", tag: rel.tag_name, asset }];
+  }
+  return [];
+}
+var installState = { running: false, step: "", percent: 0, message: "", error: null, finishedAt: null };
+async function ghJson(url) {
+  const res = await fetch(url, { headers: { "User-Agent": "rona-pc-server", Accept: "application/vnd.github+json" } });
+  if (!res.ok) throw new Error(`GitHub \uC751\uB2F5 \uC624\uB958 ${res.status}: ${url}`);
+  return await res.json();
+}
+async function downloadVerified(asset, destFile, onProgress) {
+  const res = await fetch(asset.browser_download_url, { headers: { "User-Agent": "rona-pc-server" }, redirect: "follow" });
+  if (!res.ok || !res.body) throw new Error(`\uB0B4\uB824\uBC1B\uAE30 \uC2E4\uD328 ${res.status}: ${asset.name}`);
+  const total = Number(res.headers.get("content-length") || asset.size || 0);
+  let received = 0;
+  const hash = createHash("sha256");
+  const out = createWriteStream(destFile);
+  const nodeStream = Readable.fromWeb(res.body);
+  nodeStream.on("data", (chunk) => {
+    received += chunk.length;
+    hash.update(chunk);
+    if (total > 0) onProgress(Math.min(100, Math.round(received / total * 100)));
+  });
+  await pipeline(nodeStream, out);
+  const digest = hash.digest("hex");
+  const expected = (asset.digest || "").replace(/^sha256:/i, "").toLowerCase();
+  if (expected && expected !== digest) {
+    rmSync(destFile, { force: true });
+    throw new Error(`SHA256 \uAC80\uC99D \uC2E4\uD328: ${asset.name}`);
+  }
+  if (!expected) throw new Error(`SHA256 \uC815\uBCF4\uB97C \uD655\uC778\uD560 \uC218 \uC5C6\uC5B4 \uC124\uCE58\uB97C \uC911\uB2E8\uD569\uB2C8\uB2E4: ${asset.name}`);
+  return digest;
+}
+function extractArchive(archive, dest) {
+  mkdirSync2(dest, { recursive: true });
+  return new Promise((resolve, reject) => {
+    const isTar = /\.tar\.gz$/i.test(archive);
+    const [cmd, args] = IS_WIN || isTar ? ["tar", ["-xf", archive, "-C", dest]] : ["unzip", ["-o", archive, "-d", dest]];
+    execFile(cmd, args, { windowsHide: true, maxBuffer: 16 * 1024 * 1024 }, (err, _o, stderr) => {
+      if (err) reject(new Error(`\uC555\uCD95 \uD574\uC81C \uC2E4\uD328: ${stderr || err.message}`));
+      else resolve();
+    });
+  });
+}
+async function ensureRuntimeBinaries(runtimeDir, backend, opts = {}) {
+  if (installState.running) throw new Error("\uC774\uBBF8 \uB7F0\uD0C0\uC784\uC744 \uC900\uBE44\uD558\uB294 \uC911\uC785\uB2C8\uB2E4.");
+  Object.assign(installState, { running: true, step: "query", percent: 0, message: "\uB9B4\uB9AC\uC2A4 \uC815\uBCF4\uB97C \uD655\uC778\uD558\uB294 \uC911", error: null });
+  try {
+    mkdirSync2(runtimeDir, { recursive: true });
+    const dl = path2.join(runtimeDir, "_downloads");
+    mkdirSync2(dl, { recursive: true });
+    const [llamaRels, sdRels] = await Promise.all([
+      ghJson("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=12"),
+      ghJson("https://api.github.com/repos/leejet/stable-diffusion.cpp/releases?per_page=12")
+    ]);
+    const llamaPicks = pickLlamaAssets(llamaRels, backend);
+    const sdPicks = pickSdAssets(sdRels, backend);
+    if (llamaPicks.length === 0) throw new Error("\uB0B4\uB824\uBC1B\uC744 \uC218 \uC788\uB294 llama-server \uBE4C\uB4DC\uB97C \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.");
+    if (sdPicks.length === 0) throw new Error("\uB0B4\uB824\uBC1B\uC744 \uC218 \uC788\uB294 sd-server \uBE4C\uB4DC\uB97C \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.");
+    const manifest = { createdAt: (/* @__PURE__ */ new Date()).toISOString(), backend };
+    const jobs = [...llamaPicks, ...sdPicks];
+    let idx = 0;
+    for (const pick of jobs) {
+      idx += 1;
+      const isCudart = pick.asset.name.startsWith("cudart-");
+      const targetDir = path2.join(runtimeDir, pick.repo === "sd" ? "sd" : isCudart ? "cuda" : "llama");
+      const file = path2.join(dl, pick.asset.name);
+      Object.assign(installState, { step: "download", message: `${pick.asset.name} \uB0B4\uB824\uBC1B\uB294 \uC911 (${idx}/${jobs.length})` });
+      const digest = await downloadVerified(pick.asset, file, (pct) => {
+        installState.percent = Math.round((idx - 1 + pct / 100) / jobs.length * 90);
+      });
+      Object.assign(installState, { step: "extract", message: `${pick.asset.name} \uC555\uCD95 \uD574\uC81C \uC911` });
+      if (opts.force) rmSync(targetDir, { recursive: true, force: true });
+      await extractArchive(file, targetDir);
+      rmSync(file, { force: true });
+      const rec = { name: pick.asset.name, sha256: digest, size: pick.asset.size };
+      const key = pick.repo === "sd" ? "sd" : "llama";
+      const slot = manifest[key] ||= { tag: pick.tag, assets: [] };
+      slot.assets.push(rec);
+    }
+    writeFileSync2(path2.join(runtimeDir, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
+    rmSync(dl, { recursive: true, force: true });
+    Object.assign(installState, { step: "done", percent: 100, message: "\uB7F0\uD0C0\uC784 \uC900\uBE44\uAC00 \uB05D\uB0AC\uC2B5\uB2C8\uB2E4.", finishedAt: Date.now() });
+    return manifest;
+  } catch (err) {
+    installState.error = err instanceof Error ? err.message : String(err);
+    installState.message = installState.error;
+    throw err;
+  } finally {
+    installState.running = false;
+  }
+}
+function runtimeDirSize(dir) {
+  let total = 0;
+  const walk = (d) => {
+    let entries;
+    try {
+      entries = readdirSync(d, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      const p = path2.join(d, e.name);
+      if (e.isDirectory()) walk(p);
+      else {
+        try {
+          total += statSync(p).size;
+        } catch {
+        }
+      }
+    }
+  };
+  walk(dir);
+  return total;
+}
+
+// src/gpu.ts
+import { execFile as execFile2 } from "node:child_process";
+import os from "node:os";
+function run(cmd, args, timeoutMs = 6e3) {
+  return new Promise((resolve) => {
+    try {
+      execFile2(cmd, args, { timeout: timeoutMs, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+        resolve({ ok: !err, stdout: String(stdout || ""), stderr: String(stderr || "") });
+      });
+    } catch {
+      resolve({ ok: false, stdout: "", stderr: "" });
+    }
+  });
+}
+function smFromCompute(cap) {
+  const m = cap.trim().match(/^(\d+)\.(\d+)$/);
+  return m ? `sm_${m[1]}${m[2]}` : "";
+}
+function parseNvidiaSmiCsv(text) {
+  const line2 = text.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
+  if (!line2) return null;
+  const parts = line2.split(",").map((p) => p.trim());
+  if (parts.length < 4) return null;
+  const [name, total, free, used, driver = "", cap = ""] = parts;
+  const totalMb = Number(total);
+  if (!name || !Number.isFinite(totalMb)) return null;
+  return {
+    backend: "cuda",
+    deviceName: name,
+    vramTotalMb: Math.round(totalMb),
+    vramFreeMb: Math.round(Number(free) || 0),
+    vramUsedMb: Math.round(Number(used) || 0),
+    driverVersion: driver,
+    computeCap: cap,
+    smArch: smFromCompute(cap),
+    detectedBy: "nvidia-smi"
+  };
+}
+var NVIDIA_QUERY = "name,memory.total,memory.free,memory.used,driver_version,compute_cap";
+async function detectGpu() {
+  const nv = await run("nvidia-smi", [`--query-gpu=${NVIDIA_QUERY}`, "--format=csv,noheader,nounits"]);
+  if (nv.ok) {
+    const parsed = parseNvidiaSmiCsv(nv.stdout);
+    if (parsed) return parsed;
+  }
+  const nv2 = await run("nvidia-smi", ["--query-gpu=name,memory.total,memory.free,memory.used,driver_version", "--format=csv,noheader,nounits"]);
+  if (nv2.ok) {
+    const parsed = parseNvidiaSmiCsv(nv2.stdout);
+    if (parsed) return parsed;
+  }
+  const rocm = await run("rocm-smi", ["--showproductname", "--showmeminfo", "vram", "--json"]);
+  if (rocm.ok && rocm.stdout.trim().startsWith("{")) {
+    try {
+      const json = JSON.parse(rocm.stdout);
+      const card = Object.values(json)[0] || {};
+      const total = Number(card["VRAM Total Memory (B)"] || 0) / 1048576;
+      const used = Number(card["VRAM Total Used Memory (B)"] || 0) / 1048576;
+      return {
+        backend: "rocm",
+        deviceName: card["Card Series"] || card["Card series"] || "AMD GPU",
+        vramTotalMb: Math.round(total),
+        vramFreeMb: Math.max(0, Math.round(total - used)),
+        vramUsedMb: Math.round(used),
+        driverVersion: "",
+        computeCap: "",
+        smArch: "",
+        detectedBy: "rocm-smi"
+      };
+    } catch {
+    }
+  }
+  const vk = await run("vulkaninfo", ["--summary"]);
+  if (vk.ok) {
+    const m = vk.stdout.match(/deviceName\s*=\s*(.+)/);
+    if (m) {
+      return {
+        backend: "vulkan",
+        deviceName: m[1].trim(),
+        vramTotalMb: 0,
+        vramFreeMb: 0,
+        vramUsedMb: 0,
+        driverVersion: "",
+        computeCap: "",
+        smArch: "",
+        detectedBy: "vulkaninfo"
+      };
+    }
+  }
+  return {
+    backend: "cpu",
+    deviceName: "CPU",
+    vramTotalMb: 0,
+    vramFreeMb: 0,
+    vramUsedMb: 0,
+    driverVersion: "",
+    computeCap: "",
+    smArch: "",
+    detectedBy: "fallback"
+  };
+}
+async function refreshVram(gpu) {
+  if (gpu.backend !== "cuda") return gpu;
+  const nv = await run("nvidia-smi", ["--query-gpu=memory.total,memory.free,memory.used", "--format=csv,noheader,nounits"]);
+  if (!nv.ok) return gpu;
+  const line2 = nv.stdout.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
+  if (!line2) return gpu;
+  const [total, free, used] = line2.split(",").map((p) => Number(p.trim()));
+  if (!Number.isFinite(total)) return gpu;
+  return { ...gpu, vramTotalMb: Math.round(total), vramFreeMb: Math.round(free || 0), vramUsedMb: Math.round(used || 0) };
+}
+var KNOWN_HYBRID = [
+  { re: /i9-13900H(?!X)/i, p: 6, e: 8 },
+  { re: /i7-13700H(?!X)/i, p: 6, e: 8 },
+  { re: /i5-13500H(?!X)/i, p: 4, e: 8 },
+  { re: /i9-13900HX/i, p: 8, e: 16 },
+  { re: /i9-13900K/i, p: 8, e: 16 },
+  { re: /i7-13700K/i, p: 8, e: 8 },
+  { re: /i5-13600K/i, p: 6, e: 8 },
+  { re: /i9-14900K/i, p: 8, e: 16 },
+  { re: /i7-14700K/i, p: 8, e: 12 },
+  { re: /i9-12900H(?!X)/i, p: 6, e: 8 },
+  { re: /i7-12700H(?!X)/i, p: 6, e: 8 },
+  { re: /i9-12900K/i, p: 8, e: 8 },
+  { re: /Ultra 9 185H/i, p: 6, e: 10 },
+  { re: /Ultra 7 155H/i, p: 6, e: 10 }
+];
+function detectCpu() {
+  const cpus = os.cpus();
+  const model = (cpus[0]?.model || "CPU").replace(/\s+/g, " ").trim();
+  const logical = cpus.length || 4;
+  const totalRamMb = Math.round(os.totalmem() / 1048576);
+  const known = KNOWN_HYBRID.find((k) => k.re.test(model));
+  if (known) {
+    return {
+      model,
+      logicalCores: logical,
+      performanceCores: known.p,
+      efficiencyCores: known.e,
+      hybrid: true,
+      recommendedThreads: known.p,
+      recommendedThreadsBatch: known.p + Math.floor(known.e / 2),
+      totalRamMb
+    };
+  }
+  const hybridGuess = /Core\(TM\)\s+(i[3579]-1[2-9]\d{3}|Ultra)/i.test(model);
+  if (hybridGuess) {
+    const p = Math.max(4, Math.round(logical / 3));
+    const e = Math.max(0, logical - p * 2);
+    return {
+      model,
+      logicalCores: logical,
+      performanceCores: p,
+      efficiencyCores: e,
+      hybrid: true,
+      recommendedThreads: p,
+      recommendedThreadsBatch: p + Math.floor(e / 2),
+      totalRamMb
+    };
+  }
+  const physical = Math.max(2, Math.floor(logical / 2));
+  return {
+    model,
+    logicalCores: logical,
+    performanceCores: physical,
+    efficiencyCores: 0,
+    hybrid: false,
+    recommendedThreads: physical,
+    recommendedThreadsBatch: Math.max(4, logical - 2),
+    totalRamMb
+  };
+}
+function recommendedLlmPreset8gb(cpu) {
+  return {
+    ...defaultLlmPreset(),
+    fit: "on",
+    fit_ctx: 4096,
+    n_gpu_layers: "auto",
+    flash_attn: "on",
+    cache_type_k: "q8_0",
+    cache_type_v: "q8_0",
+    ctx_size: 8192,
+    batch_size: 512,
+    ubatch_size: 256,
+    parallel: 1,
+    kv_offload: true,
+    load_mode: "mmap",
+    jinja: true,
+    threads: cpu.recommendedThreads,
+    threads_batch: cpu.recommendedThreadsBatch
+  };
+}
+function recommendedSdPreset8gb(cpu) {
+  return {
+    ...defaultSdPreset(),
+    flash_attn: true,
+    offload_to_cpu: true,
+    clip_on_cpu: true,
+    vae_on_cpu: false,
+    vae_tiling: true,
+    vae_tile_size: 512,
+    threads: cpu.recommendedThreads
+  };
+}
+
+// src/modelScanner.ts
+import { createHash as createHash2 } from "node:crypto";
+import { existsSync as existsSync3, readdirSync as readdirSync2, realpathSync, statSync as statSync2 } from "node:fs";
+import path3 from "node:path";
+var ALL_EXTS = /* @__PURE__ */ new Set([".gguf", ".safetensors", ".ckpt", ".pt"]);
+var GGUF_ONLY = ["llm", "draft_mtp"];
+var MAX_DEPTH = 6;
+var MAX_FILES = 2e4;
+var COMFY_SUBDIRS = [
+  { dir: "checkpoints", category: "checkpoints" },
+  { dir: "diffusion_models", category: "diffusion_models" },
+  { dir: "unet", category: "diffusion_models" },
+  { dir: "loras", category: "loras" },
+  { dir: "vae", category: "vae" },
+  { dir: "clip", category: "text_encoders" },
+  { dir: "text_encoders", category: "text_encoders" },
+  { dir: "llm", category: "llm" },
+  { dir: "LLM", category: "llm" }
+];
+function isSafeRelativePath(rel) {
+  if (typeof rel !== "string" || rel.length === 0 || rel.length > 1024) return false;
+  if (rel.includes("\0")) return false;
+  const norm = rel.replace(/\\/g, "/");
+  if (norm.startsWith("/") || /^[a-zA-Z]:/.test(norm)) return false;
+  return !norm.split("/").some((seg) => seg === "..");
+}
+function isInside(root, target) {
+  const rel = path3.relative(root, target);
+  return rel !== "" && !rel.startsWith("..") && !path3.isAbsolute(rel);
+}
+function makeModelId(category, realPath) {
+  const key = process.platform === "win32" ? realPath.toLowerCase() : realPath;
+  return `${category}:${createHash2("sha256").update(key).digest("hex").slice(0, 12)}`;
+}
+function collectRoots(config) {
+  const roots = [];
+  const warnings = [];
+  const add = (dir, category) => {
+    const d = dir.trim();
+    if (!d) return;
+    roots.push({ root: d, category });
+  };
+  const comfy = config.comfyui_models_root.trim();
+  if (comfy) {
+    if (!existsSync3(comfy)) {
+      warnings.push(`\uACF5\uC720 \uBAA8\uB378 \uB8E8\uD2B8 \uD3F4\uB354\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4: ${comfy}`);
+    } else {
+      for (const { dir, category } of COMFY_SUBDIRS) add(path3.join(comfy, dir), category);
+    }
+  }
+  config.llm_dirs.forEach((d) => add(d, "llm"));
+  config.checkpoint_dirs.forEach((d) => add(d, "checkpoints"));
+  config.diffusion_dirs.forEach((d) => add(d, "diffusion_models"));
+  config.lora_dirs.forEach((d) => add(d, "loras"));
+  config.vae_dirs.forEach((d) => add(d, "vae"));
+  config.text_encoder_dirs.forEach((d) => add(d, "text_encoders"));
+  config.draft_mtp_dirs.forEach((d) => add(d, "draft_mtp"));
+  return { roots, warnings };
+}
+function scanModels(config) {
+  const { roots, warnings } = collectRoots(config);
+  const models = [];
+  const seen = /* @__PURE__ */ new Set();
+  let fileCount = 0;
+  for (const { root, category } of roots) {
+    let realRoot;
+    try {
+      if (!existsSync3(root) || !statSync2(root).isDirectory()) continue;
+      realRoot = realpathSync(root);
+    } catch {
+      warnings.push(`\uD3F4\uB354\uB97C \uC77D\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4: ${root}`);
+      continue;
+    }
+    const visitedDirs = /* @__PURE__ */ new Set();
+    const walk = (dir, depth) => {
+      if (depth > MAX_DEPTH || fileCount > MAX_FILES) return;
+      let realDir;
+      try {
+        realDir = realpathSync(dir);
+      } catch {
+        return;
+      }
+      if (realDir !== realRoot && !isInside(realRoot, realDir)) return;
+      if (visitedDirs.has(realDir)) return;
+      visitedDirs.add(realDir);
+      let entries;
+      try {
+        entries = readdirSync2(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of entries) {
+        if (ent.name.startsWith(".") || ent.name === "node_modules") continue;
+        const full = path3.join(dir, ent.name);
+        if (ent.isDirectory() || ent.isSymbolicLink()) {
+          let isDir = ent.isDirectory();
+          if (ent.isSymbolicLink()) {
+            try {
+              isDir = statSync2(full).isDirectory();
+            } catch {
+              continue;
+            }
+          }
+          if (isDir) {
+            walk(full, depth + 1);
+            continue;
+          }
+        }
+        const ext = path3.extname(ent.name).toLowerCase();
+        if (!ALL_EXTS.has(ext)) continue;
+        if (GGUF_ONLY.includes(category) && ext !== ".gguf") continue;
+        let real;
+        try {
+          real = realpathSync(full);
+        } catch {
+          continue;
+        }
+        if (!isInside(realRoot, real)) continue;
+        let st;
+        try {
+          st = statSync2(real);
+        } catch {
+          continue;
+        }
+        if (!st.isFile()) continue;
+        const key = `${category}|${process.platform === "win32" ? real.toLowerCase() : real}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        fileCount += 1;
+        const relativePath = path3.relative(realRoot, path3.join(realDir, ent.name)).replace(/\\/g, "/");
+        models.push({
+          id: makeModelId(category, real),
+          filename: ent.name,
+          displayName: path3.basename(ent.name, ext),
+          category,
+          relativePath,
+          sizeBytes: st.size,
+          modifiedAt: Math.round(st.mtimeMs),
+          absolutePath: real,
+          rootPath: realRoot
+        });
+      }
+    };
+    walk(root, 0);
+  }
+  models.sort((a, b) => a.category.localeCompare(b.category) || a.displayName.localeCompare(b.displayName));
+  return { scannedAt: Date.now(), models, warnings };
+}
+function toPublic(entry) {
+  const { absolutePath: _abs, rootPath: _root, ...rest } = entry;
+  return rest;
+}
+function publicCatalog(catalog) {
+  const counts = {};
+  for (const m of catalog.models) counts[m.category] = (counts[m.category] || 0) + 1;
+  return {
+    scannedAt: catalog.scannedAt,
+    warnings: catalog.warnings,
+    counts,
+    models: catalog.models.map(toPublic)
+  };
+}
+function resolveModelRef(catalog, ref, categories) {
+  if (!ref || typeof ref !== "string") return null;
+  const value = ref.trim();
+  if (!value || value.includes("\0")) return null;
+  const pool = catalog.models.filter((m) => categories.includes(m.category));
+  const byId = pool.find((m) => m.id === value);
+  if (byId) return byId;
+  if (!isSafeRelativePath(value)) return null;
+  const norm = value.replace(/\\/g, "/").toLowerCase();
+  const byRel = pool.find((m) => m.relativePath.toLowerCase() === norm);
+  if (byRel) return byRel;
+  const base = norm.split("/").pop() || norm;
+  const byFile = pool.filter((m) => m.filename.toLowerCase() === base);
+  if (byFile.length === 1) return byFile[0];
+  const byDisplay = pool.filter((m) => m.displayName.toLowerCase() === norm || m.displayName.toLowerCase() === base);
+  if (byDisplay.length >= 1) return byDisplay[0];
+  return null;
+}
+
+// src/vramManager.ts
+import { execFile as execFile4, spawn } from "node:child_process";
+import { createHash as createHash3, randomBytes as randomBytes2 } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { existsSync as existsSync4, linkSync, mkdirSync as mkdirSync3, rmSync as rmSync2, symlinkSync, writeFileSync as writeFileSync3 } from "node:fs";
+import http from "node:http";
+import net from "node:net";
+import path4 from "node:path";
+
+// src/flagGuard.ts
+import { execFile as execFile3 } from "node:child_process";
+import { statSync as statSync3 } from "node:fs";
+var V_CACHE_FA_FREE = /* @__PURE__ */ new Set(["f16", "f32", "bf16"]);
+function applyLlmSafetyGuards(input) {
+  const preset = { ...input };
+  const warnings = [];
+  if (!V_CACHE_FA_FREE.has(preset.cache_type_v) && preset.flash_attn === "off") {
+    preset.flash_attn = "on";
+    warnings.push("V \uCE90\uC2DC \uC591\uC790\uD654\uB294 Flash Attention\uC774 \uD544\uC694\uD574 Flash Attention\uC744 \uC790\uB3D9\uC73C\uB85C \uCF30\uC2B5\uB2C8\uB2E4.");
+  }
+  if (preset.speculative_mode === "draft-mtp") {
+    if (preset.parallel !== 1) {
+      preset.parallel = 1;
+      warnings.push("MTP \uD22C\uAE30\uC801 \uB514\uCF54\uB529 \uC0AC\uC6A9 \uC2DC \uBCD1\uB82C \uC2AC\uB86F\uC744 1\uB85C \uACE0\uC815\uD569\uB2C8\uB2E4.");
+    }
+    warnings.push("MTP \uD22C\uAE30\uC801 \uB514\uCF54\uB529\uC744 \uCF1C\uBA74 \uCD94\uAC00 VRAM\uC774 \uD544\uC694\uD569\uB2C8\uB2E4.");
+  }
+  return { preset, warnings };
+}
+var probeCache = /* @__PURE__ */ new Map();
+function parseHelpFlags(text) {
+  const flags = /* @__PURE__ */ new Set();
+  const expanded = text.replace(/--\[no-\]([A-Za-z0-9][\w-]*)/g, (_m, name) => `--${name} --no-${name}`);
+  const re = /(?:^|[\s,\[|(])(--?[A-Za-z][\w-]*)/g;
+  let m;
+  while ((m = re.exec(expanded)) !== null) flags.add(m[1]);
+  return flags;
+}
+async function probeSupportedFlags(binary, prefixArgs, env) {
+  let mtime = 0;
+  try {
+    mtime = statSync3(binary).mtimeMs;
+  } catch {
+  }
+  const key = `${binary}|${prefixArgs.join(" ")}|${mtime}`;
+  const cached = probeCache.get(key);
+  if (cached) return cached;
+  const result = await new Promise((resolve) => {
+    try {
+      execFile3(
+        binary,
+        [...prefixArgs, "--help"],
+        { env, timeout: 2e4, windowsHide: true, maxBuffer: 8 * 1024 * 1024 },
+        (err, stdout, stderr) => {
+          const text = `${stdout || ""}
+${stderr || ""}`;
+          const flags = parseHelpFlags(text);
+          resolve({ flags, text, ok: flags.size > 3 || !err });
+        }
+      );
+    } catch {
+      resolve({ flags: /* @__PURE__ */ new Set(), text: "", ok: false });
+    }
+  });
+  if (result.ok) probeCache.set(key, result);
+  return result;
+}
+function filterArgsByHelp(groups, probe) {
+  const args = [];
+  const droppedFlags = [];
+  for (const g of groups) {
+    if (g.length === 0) continue;
+    const flag = g[0];
+    if (probe && probe.ok && flag.startsWith("-") && !probe.flags.has(flag)) {
+      droppedFlags.push(flag);
+      continue;
+    }
+    args.push(...g);
+  }
+  return { args, droppedFlags };
+}
+function pickFlag(probe, aliases) {
+  if (!probe || !probe.ok) return aliases[0] ?? null;
+  for (const a of aliases) if (probe.flags.has(a)) return a;
+  return null;
+}
+function tokenizeArgs(input) {
+  const out = [];
+  let cur = "";
+  let quote = null;
+  let has = false;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else if (ch === "\\" && quote === '"' && i + 1 < input.length && (input[i + 1] === '"' || input[i + 1] === "\\")) {
+        cur += input[i + 1];
+        i += 1;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      has = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (has || cur) out.push(cur);
+      cur = "";
+      has = false;
+      continue;
+    }
+    cur += ch;
+    has = true;
+  }
+  if (has || cur) out.push(cur);
+  return out;
+}
+var NEGATIVE_NUMBER = /^-\d+(\.\d+)?$/;
+function groupExtraArgs(extra) {
+  const tokens = tokenizeArgs(extra || "");
+  const groups = [];
+  for (const t of tokens) {
+    const isFlag = t.startsWith("-") && !NEGATIVE_NUMBER.test(t) && t.length > 1;
+    if (isFlag || groups.length === 0) groups.push([t]);
+    else groups[groups.length - 1].push(t);
+  }
+  return groups;
+}
+
+// src/llmArgs.ts
+function flashAttnValueStyle(probe) {
+  if (!probe || !probe.ok) return true;
+  return /--flash-attn[^\n]*\[?\s*on\s*\|\s*off\s*\|\s*auto/i.test(probe.text) || /--flash-attn\s+\[on/i.test(probe.text);
+}
+function buildLlamaArgs(input) {
+  const { preset: guarded, warnings } = applyLlmSafetyGuards(input.preset);
+  const p = guarded;
+  const probe = input.probe;
+  const g = [];
+  const unsupported = [];
+  const add = (aliases, ...values) => {
+    const flag = pickFlag(probe, aliases);
+    if (flag) g.push([flag, ...values.map(String)]);
+    else unsupported.push(aliases[0]);
+  };
+  g.push(["-m", input.modelPath]);
+  g.push(["--host", input.host]);
+  g.push(["--port", String(input.port)]);
+  add(["--no-webui"]);
+  add(["--fit"], p.fit);
+  if (p.fit === "on") add(["--fitc", "--fit-ctx"], p.fit_ctx);
+  if (typeof p.n_gpu_layers === "number") add(["-ngl", "--gpu-layers", "--n-gpu-layers"], p.n_gpu_layers);
+  if (p.cpu_moe) add(["--cpu-moe", "-cmoe"]);
+  else if (p.n_cpu_moe > 0) add(["--n-cpu-moe", "-ncmoe"], p.n_cpu_moe);
+  for (const ot of p.override_tensor) {
+    if (ot.trim()) add(["--override-tensor", "-ot"], ot.trim());
+  }
+  if (!p.kv_offload) add(["--no-kv-offload", "-nkvo"]);
+  else add(["--kv-offload", "-kvo"]);
+  const hasLoadMode = !probe || !probe.ok || probe.flags.has("--load-mode") || probe.flags.has("-lm");
+  if (hasLoadMode) {
+    add(["--load-mode", "-lm"], p.load_mode === "no-mmap" ? "none" : p.load_mode);
+  } else if (p.load_mode === "no-mmap") {
+    add(["--no-mmap"]);
+  } else if (p.load_mode === "mlock") {
+    add(["--mlock"]);
+  } else {
+    add(["--mmap"]);
+  }
+  add(["--split-mode", "-sm"], p.split_mode);
+  add(["--main-gpu", "-mg"], p.main_gpu);
+  const faFlag = pickFlag(probe, ["--flash-attn", "-fa"]);
+  if (faFlag) {
+    if (flashAttnValueStyle(probe)) g.push([faFlag, p.flash_attn]);
+    else if (p.flash_attn === "on") g.push([faFlag]);
+  }
+  add(["--cache-type-k", "-ctk"], p.cache_type_k);
+  add(["--cache-type-v", "-ctv"], p.cache_type_v);
+  if (p.swa_full) add(["--swa-full"]);
+  add(["--ctx-size", "-c"], p.ctx_size);
+  add(["--batch-size", "-b"], p.batch_size);
+  add(["--ubatch-size", "-ub"], p.ubatch_size);
+  add(["--parallel", "-np"], p.parallel);
+  if (p.threads > 0) add(["--threads", "-t"], p.threads);
+  if (p.threads_batch > 0) add(["--threads-batch", "-tb"], p.threads_batch);
+  if (p.prio !== 0) add(["--prio"], p.prio);
+  if (p.speculative_mode === "draft-mtp") {
+    add(["--spec-type"], "draft-mtp");
+  }
+  if (p.speculative_mode !== "none") {
+    if (input.draftModelPath) add(["--model-draft", "-md"], input.draftModelPath);
+    add(["--spec-draft-n-max", "--draft-max", "--draft", "--draft-n"], p.spec_draft_n_max);
+    add(["--spec-draft-p-min", "--draft-p-min"], p.spec_draft_p_min);
+  }
+  if (p.jinja) add(["--jinja"]);
+  else add(["--no-jinja"]);
+  if (p.enable_thinking === "on" || p.enable_thinking === "off") {
+    add(["--chat-template-kwargs"], JSON.stringify({ enable_thinking: p.enable_thinking === "on" }));
+  }
+  for (const group of groupExtraArgs(p.extra_args)) g.push(group);
+  const filtered = filterArgsByHelp(g, probe);
+  const args = filtered.args;
+  const droppedFlags = [...unsupported, ...filtered.droppedFlags];
+  if (droppedFlags.length > 0) {
+    warnings.push(`\uD604\uC7AC llama-server\uAC00 \uC9C0\uC6D0\uD558\uC9C0 \uC54A\uC544 \uC81C\uC678\uD55C \uC635\uC158: ${[...new Set(droppedFlags)].join(", ")}`);
+  }
+  return { args, warnings, droppedFlags, preset: p };
+}
+function mergeSamplingBody(body, preset) {
+  const out = { ...body };
+  const fill = (key, value) => {
+    if (out[key] === void 0 || out[key] === null) out[key] = value;
+  };
+  fill("temperature", preset.temperature);
+  fill("top_p", preset.top_p);
+  fill("top_k", preset.top_k);
+  fill("min_p", preset.min_p);
+  fill("repeat_penalty", preset.repeat_penalty);
+  fill("presence_penalty", preset.presence_penalty);
+  fill("frequency_penalty", preset.frequency_penalty);
+  if (preset.seed >= 0) fill("seed", preset.seed);
+  if (preset.max_tokens > 0 && out.max_tokens === void 0 && out.max_completion_tokens === void 0) {
+    out.max_tokens = preset.max_tokens;
+  }
+  if (preset.enable_thinking !== "auto" && out.chat_template_kwargs === void 0) {
+    out.chat_template_kwargs = { enable_thinking: preset.enable_thinking === "on" };
+  }
+  return out;
+}
+
+// src/sdArgs.ts
+function buildSdArgs(input) {
+  const p = input.preset;
+  const probe = input.probe;
+  const g = [];
+  const unsupported = [];
+  const add = (aliases, ...values) => {
+    const flag = pickFlag(probe, aliases);
+    if (flag) g.push([flag, ...values.map(String)]);
+    else unsupported.push(aliases[0]);
+  };
+  add(["--listen-ip"], input.host);
+  add(["--listen-port"], input.port);
+  if (input.checkpointPath) add(["-m", "--model"], input.checkpointPath);
+  if (input.diffusionModelPath) add(["--diffusion-model"], input.diffusionModelPath);
+  if (input.vaePath) add(["--vae"], input.vaePath);
+  if (input.clipLPath) add(["--clip_l"], input.clipLPath);
+  if (input.clipGPath) add(["--clip_g"], input.clipGPath);
+  if (input.t5xxlPath) add(["--t5xxl"], input.t5xxlPath);
+  if (input.llmEncoderPath) add(["--llm"], input.llmEncoderPath);
+  if (input.loraDir) add(["--lora-model-dir"], input.loraDir);
+  if (p.flash_attn) add(["--diffusion-fa", "--fa"]);
+  if (p.offload_to_cpu) add(["--offload-to-cpu"]);
+  if (p.clip_on_cpu) add(["--clip-on-cpu"]);
+  if (p.vae_on_cpu) add(["--vae-on-cpu"]);
+  if (p.vae_tiling) {
+    add(["--vae-tiling"]);
+    if (p.vae_tile_size > 0) add(["--vae-tile-size"], `${p.vae_tile_size}x${p.vae_tile_size}`);
+  }
+  if (p.weight_type) add(["--type"], p.weight_type);
+  if (p.threads > 0) add(["--threads", "-t"], p.threads);
+  for (const group of groupExtraArgs(p.extra_args)) g.push(group);
+  const filtered = filterArgsByHelp(g, probe);
+  const args = filtered.args;
+  const droppedFlags = [...unsupported, ...filtered.droppedFlags];
+  const warnings = [];
+  if (droppedFlags.length > 0) {
+    warnings.push(`\uD604\uC7AC sd-server\uAC00 \uC9C0\uC6D0\uD558\uC9C0 \uC54A\uC544 \uC81C\uC678\uD55C \uC635\uC158: ${[...new Set(droppedFlags)].join(", ")}`);
+  }
+  return { args, warnings, droppedFlags };
+}
+
+// src/vramManager.ts
+var HttpError = class extends Error {
+  status;
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+};
+var STATE_LABELS = {
+  IDLE: "\uB300\uAE30 \uC911",
+  LLM_LOADING: "LLM \uB85C\uB4DC \uC911",
+  LLM_READY: "LLM \uC900\uBE44\uB428",
+  LLM_GENERATING: "LLM \uC751\uB2F5 \uC911",
+  SD_LOADING: "\uC774\uBBF8\uC9C0 \uBAA8\uB378 \uB85C\uB4DC \uC911",
+  SD_GENERATING: "\uC774\uBBF8\uC9C0 \uC0DD\uC131 \uC911",
+  UNLOADING: "\uBA54\uBAA8\uB9AC \uC815\uB9AC \uC911"
+};
+var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function findFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+function httpRequest(opts) {
+  return new Promise((resolve, reject) => {
+    if (opts.signal?.aborted) {
+      reject(new DOMException("Aborted", "AbortError"));
+      return;
+    }
+    const payload = opts.body === void 0 ? void 0 : Buffer.from(JSON.stringify(opts.body));
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port: opts.port,
+        method: opts.method,
+        path: opts.path,
+        headers: payload ? { "Content-Type": "application/json", "Content-Length": payload.length } : {},
+        timeout: opts.timeoutMs
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => resolve({ status: res.statusCode || 0, text: Buffer.concat(chunks).toString("utf8") }));
+        res.on("error", reject);
+      }
+    );
+    const onAbort = () => req.destroy(new DOMException("Aborted", "AbortError"));
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
+    req.on("timeout", () => req.destroy(new Error("\uC694\uCCAD \uC2DC\uAC04\uC774 \uCD08\uACFC\uB418\uC5C8\uC2B5\uB2C8\uB2E4.")));
+    req.on("error", (err) => {
+      opts.signal?.removeEventListener("abort", onAbort);
+      reject(err);
+    });
+    req.on("close", () => opts.signal?.removeEventListener("abort", onAbort));
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+function tcpReady(port) {
+  return new Promise((resolve) => {
+    const s = net.connect({ host: "127.0.0.1", port });
+    s.once("connect", () => {
+      s.destroy();
+      resolve(true);
+    });
+    s.once("error", () => resolve(false));
+    s.setTimeout(1500, () => {
+      s.destroy();
+      resolve(false);
+    });
+  });
+}
+var VramManager = class extends EventEmitter {
+  constructor(deps) {
+    super();
+    this.deps = deps;
+  }
+  state = "IDLE";
+  mutexTail = Promise.resolve();
+  llm = null;
+  sd = null;
+  sdTimer = null;
+  sdResidentUntil = 0;
+  idleTimer = null;
+  idleDeadline = 0;
+  current = null;
+  activeRequests = 0;
+  lastLlmWarnings = [];
+  lastSdWarnings = [];
+  jobs = /* @__PURE__ */ new Map();
+  // ───────────── 기본 유틸 ─────────────
+  log(msg) {
+    this.deps.log?.(msg);
+  }
+  setState(next) {
+    if (this.state === next) return;
+    this.state = next;
+    this.emit("state", next);
+    this.log(`\uC0C1\uD0DC: ${next} (${STATE_LABELS[next]})`);
+  }
+  acquire() {
+    let release;
+    const next = new Promise((r) => {
+      release = r;
+    });
+    const prev = this.mutexTail;
+    this.mutexTail = prev.then(() => next);
+    return prev.then(() => release);
+  }
+  spawnManaged(opts) {
+    const child = spawn(opts.binary, [...opts.prefixArgs, ...opts.args], {
+      env: opts.env,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+      cwd: path4.dirname(opts.binary)
+    });
+    let resolveExit;
+    const exitPromise = new Promise((r) => {
+      resolveExit = r;
+    });
+    const proc = {
+      kind: opts.kind,
+      child,
+      pid: child.pid || 0,
+      port: opts.port,
+      key: opts.key,
+      modelId: opts.modelId,
+      modelName: opts.modelName,
+      startedAt: Date.now(),
+      logs: [],
+      exited: false,
+      exitPromise,
+      lineListeners: /* @__PURE__ */ new Set()
+    };
+    const onData = (buf) => {
+      for (const line2 of buf.toString("utf8").split(/[\r\n]+/)) {
+        const t = line2.trim();
+        if (!t) continue;
+        proc.logs.push(t);
+        if (proc.logs.length > 300) proc.logs.shift();
+        for (const l of proc.lineListeners) l(t);
+      }
+    };
+    child.stdout?.on("data", onData);
+    child.stderr?.on("data", onData);
+    child.once("error", (err) => {
+      proc.logs.push(`\uD504\uB85C\uC138\uC2A4 \uC624\uB958: ${err.message}`);
+      if (!proc.exited) {
+        proc.exited = true;
+        resolveExit();
+      }
+    });
+    child.once("exit", () => {
+      proc.exited = true;
+      resolveExit();
+    });
+    return proc;
+  }
+  async stopProc(proc) {
+    if (!proc || proc.exited) return;
+    const waitExit = async (ms) => {
+      await Promise.race([proc.exitPromise, sleep(ms)]);
+      return proc.exited;
+    };
+    if (process.platform === "win32" && proc.pid) {
+      await new Promise((resolve) => {
+        execFile4("taskkill", ["/PID", String(proc.pid), "/T", "/F"], { windowsHide: true }, () => resolve());
+      });
+      if (await waitExit(3e3)) return;
+      try {
+        proc.child.kill();
+      } catch {
+      }
+      await waitExit(5e3);
+      return;
+    }
+    try {
+      proc.child.kill("SIGTERM");
+    } catch {
+    }
+    if (await waitExit(3e3)) return;
+    try {
+      proc.child.kill("SIGKILL");
+    } catch {
+    }
+    await waitExit(5e3);
+  }
+  tail(proc, n = 8) {
+    return proc.logs.slice(-n).join("\n");
+  }
+  async waitReady(proc, check, timeoutMs, signal, label) {
+    const start = Date.now();
+    for (; ; ) {
+      if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+      if (proc.exited) throw new Error(`${label} \uD504\uB85C\uC138\uC2A4\uAC00 \uC2DC\uC791 \uC911 \uC885\uB8CC\uB418\uC5C8\uC2B5\uB2C8\uB2E4.
+${this.tail(proc)}`);
+      if (await check()) return;
+      if (Date.now() - start > timeoutMs) throw new Error(`${label} \uB85C\uB4DC \uC2DC\uAC04\uC774 \uCD08\uACFC\uB418\uC5C8\uC2B5\uB2C8\uB2E4.`);
+      await sleep(250);
+    }
+  }
+  llmBinary() {
+    const cfg = this.deps.getConfig();
+    const rt = this.deps.getRuntime();
+    const binary = cfg.llama_binary_path || rt.llamaServerPath;
+    if (!binary || !existsSync4(binary)) {
+      throw new HttpError(503, "llama-server\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4. \uC124\uC815 \uD654\uBA74\uC5D0\uC11C [\uB7F0\uD0C0\uC784 \uC900\uBE44]\uB97C \uBA3C\uC800 \uC2E4\uD589\uD574 \uC8FC\uC138\uC694.");
+    }
+    return { binary, prefix: cfg.llama_binary_prefix_args, env: buildRuntimeEnv(process.env, rt, binary) };
+  }
+  sdBinary() {
+    const cfg = this.deps.getConfig();
+    const rt = this.deps.getRuntime();
+    const binary = cfg.sd_binary_path || rt.sdServerPath;
+    if (!binary || !existsSync4(binary)) {
+      throw new HttpError(503, "sd-server\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4. \uC124\uC815 \uD654\uBA74\uC5D0\uC11C [\uB7F0\uD0C0\uC784 \uC900\uBE44]\uB97C \uBA3C\uC800 \uC2E4\uD589\uD574 \uC8FC\uC138\uC694.");
+    }
+    return { binary, prefix: cfg.sd_binary_prefix_args, env: buildRuntimeEnv(process.env, rt, binary) };
+  }
+  // ───────────── LLM ─────────────
+  resolveLlmModel(ref) {
+    const catalog = this.deps.getCatalog();
+    if (ref && ref.trim()) {
+      const hit = resolveModelRef(catalog, ref, ["llm"]);
+      if (!hit) throw new HttpError(404, `LLM \uBAA8\uB378\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4: ${ref}`);
+      return hit;
+    }
+    if (this.llm && !this.llm.exited) {
+      const resident = catalog.models.find((m) => m.id === this.llm?.modelId);
+      if (resident) return resident;
+    }
+    const first = catalog.models.find((m) => m.category === "llm");
+    if (!first) throw new HttpError(404, "\uC0AC\uC6A9\uD560 \uC218 \uC788\uB294 LLM \uBAA8\uB378\uC774 \uC5C6\uC2B5\uB2C8\uB2E4. \uBAA8\uB378 \uD3F4\uB354\uB97C \uC124\uC815\uD574 \uC8FC\uC138\uC694.");
+    return first;
+  }
+  llmPresetFor(model) {
+    const store = this.deps.getPresets();
+    return store.llm[model.id] ?? store.llm_default;
+  }
+  clearIdleTimer() {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = null;
+    this.idleDeadline = 0;
+  }
+  scheduleIdle() {
+    this.clearIdleTimer();
+    const sec = this.deps.getConfig().llm_idle_timeout_sec;
+    if (sec < 0 || !this.llm) return;
+    const ms = sec * 1e3;
+    this.idleDeadline = Date.now() + ms;
+    this.idleTimer = setTimeout(() => void this.idleUnload(), ms);
+  }
+  /** 설정 변경 후 남은 대기 시간을 다시 계산합니다. */
+  rescheduleIdle() {
+    if (this.llm && this.state === "LLM_READY") this.scheduleIdle();
+  }
+  async idleUnload() {
+    const release = await this.acquire();
+    try {
+      if (!this.llm || this.state !== "LLM_READY") return;
+      const remain = this.idleDeadline - Date.now();
+      if (remain > 50) {
+        this.idleTimer = setTimeout(() => void this.idleUnload(), remain);
+        return;
+      }
+      this.setState("UNLOADING");
+      const proc = this.llm;
+      this.llm = null;
+      this.idleDeadline = 0;
+      await this.stopProc(proc);
+      this.setState("IDLE");
+    } finally {
+      release();
+    }
+  }
+  async ensureLlm(model, preset, signal) {
+    const cfg = this.deps.getConfig();
+    const catalog = this.deps.getCatalog();
+    const { binary, prefix, env } = this.llmBinary();
+    const probe = await probeSupportedFlags(binary, prefix, env);
+    const draft = preset.speculative_mode !== "none" && preset.draft_model_id ? resolveModelRef(catalog, preset.draft_model_id, ["draft_mtp", "llm"]) : null;
+    if (preset.speculative_mode !== "none" && preset.draft_model_id && !draft) {
+      throw new HttpError(404, `\uB4DC\uB798\uD504\uD2B8/MTP \uBAA8\uB378\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4: ${preset.draft_model_id}`);
+    }
+    const probeArgs = buildLlamaArgs({
+      modelPath: model.absolutePath,
+      draftModelPath: draft?.absolutePath,
+      host: "127.0.0.1",
+      port: 0,
+      preset,
+      probe
+    });
+    const key = createHash3("sha1").update(JSON.stringify(probeArgs.args)).digest("hex");
+    this.lastLlmWarnings = probeArgs.warnings;
+    if (this.llm && !this.llm.exited && this.llm.key === key) {
+      return { port: this.llm.port, preset: probeArgs.preset };
+    }
+    if (this.llm) {
+      this.setState("UNLOADING");
+      const old = this.llm;
+      this.llm = null;
+      await this.stopProc(old);
+    }
+    if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+    this.setState("LLM_LOADING");
+    const port = await findFreePort();
+    const built = buildLlamaArgs({
+      modelPath: model.absolutePath,
+      draftModelPath: draft?.absolutePath,
+      host: "127.0.0.1",
+      port,
+      preset,
+      probe
+    });
+    const proc = this.spawnManaged({
+      kind: "llm",
+      binary,
+      prefixArgs: prefix,
+      args: built.args,
+      env,
+      port,
+      key,
+      modelId: model.id,
+      modelName: model.displayName
+    });
+    this.llm = proc;
+    try {
+      await this.waitReady(
+        proc,
+        async () => {
+          try {
+            const r = await httpRequest({ port, method: "GET", path: "/health", timeoutMs: 3e3 });
+            return r.status === 200;
+          } catch {
+            return false;
+          }
+        },
+        cfg.llm_load_timeout_sec * 1e3,
+        signal,
+        "LLM"
+      );
+    } catch (err) {
+      await this.stopProc(proc);
+      if (this.llm === proc) this.llm = null;
+      throw err;
+    }
+    return { port, preset: built.preset };
+  }
+  /** LLM 요청 실행: SD가 떠 있으면 먼저 종료하고, 모델이 바뀌면 재기동합니다. */
+  async withLlm(opts, fn) {
+    const model = this.resolveLlmModel(opts.modelRef);
+    const ac = new AbortController();
+    const onExternalAbort = () => ac.abort();
+    if (opts.signal?.aborted) ac.abort();
+    else opts.signal?.addEventListener("abort", onExternalAbort, { once: true });
+    this.activeRequests += 1;
+    const release = await this.acquire();
+    try {
+      if (ac.signal.aborted) throw new DOMException("Aborted", "AbortError");
+      this.current = { kind: "llm", abort: () => ac.abort() };
+      this.clearIdleTimer();
+      if (this.sd) {
+        this.clearSdTimer();
+        this.setState("UNLOADING");
+        const sdProc = this.sd;
+        this.sd = null;
+        await this.stopProc(sdProc);
+      }
+      const preset = this.llmPresetFor(model);
+      const { port, preset: effective } = await this.ensureLlm(model, preset, ac.signal);
+      this.setState("LLM_GENERATING");
+      return await fn({ port, preset: effective, model, signal: ac.signal, warnings: this.lastLlmWarnings });
+    } finally {
+      this.current = null;
+      this.activeRequests -= 1;
+      opts.signal?.removeEventListener("abort", onExternalAbort);
+      if (this.llm && !this.llm.exited) {
+        this.setState("LLM_READY");
+        this.scheduleIdle();
+      } else {
+        this.llm = null;
+        this.setState("IDLE");
+      }
+      release();
+    }
+  }
+  // ───────────── 이미지(SD) ─────────────
+  clearSdTimer() {
+    if (this.sdTimer) clearTimeout(this.sdTimer);
+    this.sdTimer = null;
+    this.sdResidentUntil = 0;
+  }
+  sdPresetFor(model, override) {
+    const store = this.deps.getPresets();
+    const base = store.sd[model.id] ?? store.sd_default ?? defaultSdPreset();
+    return override ? sanitizeSdPreset({ ...base, ...override }, base) : base;
+  }
+  createSdJob(req) {
+    if (!req || typeof req.prompt !== "string" || !req.prompt.trim()) {
+      throw new HttpError(400, "\uD504\uB86C\uD504\uD2B8\uAC00 \uBE44\uC5B4 \uC788\uC2B5\uB2C8\uB2E4.");
+    }
+    const catalog = this.deps.getCatalog();
+    const need = (ref, cats, label, required = false) => {
+      if (!ref || !String(ref).trim()) {
+        if (required) throw new HttpError(400, `${label}\uC744(\uB97C) \uC120\uD0DD\uD574 \uC8FC\uC138\uC694.`);
+        return null;
+      }
+      const hit = resolveModelRef(catalog, ref, cats);
+      if (!hit) throw new HttpError(404, `${label}\uC744(\uB97C) \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4: ${ref}`);
+      return hit;
+    };
+    const model = need(req.model, ["checkpoints", "diffusion_models"], "\uC774\uBBF8\uC9C0 \uBAA8\uB378", true);
+    const vae = need(req.vae, ["vae"], "VAE");
+    const clipL = need(req.clip_l, ["text_encoders"], "CLIP-L");
+    const clipG = need(req.clip_g, ["text_encoders"], "CLIP-G");
+    const t5xxl = need(req.t5xxl, ["text_encoders"], "T5-XXL");
+    const llmEncoder = need(req.llm_encoder, ["text_encoders", "llm"], "LLM \uC778\uCF54\uB354");
+    const loras = [];
+    for (const l of req.loras || []) {
+      const ref = l.id || l.path || l.name;
+      const entry = need(ref, ["loras"], "LoRA");
+      if (entry) loras.push({ entry, weight: typeof l.weight === "number" && Number.isFinite(l.weight) ? l.weight : 1 });
+    }
+    const clampInt = (v, d, lo, hi) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? Math.min(hi, Math.max(lo, Math.round(n))) : d;
+    };
+    const seedIn = Number(req.seed);
+    const seed = Number.isFinite(seedIn) && seedIn >= 0 ? Math.floor(seedIn) : Math.floor(Math.random() * 2 ** 31);
+    const id = `sd-${Date.now().toString(36)}-${randomBytes2(3).toString("hex")}`;
+    const job = {
+      id,
+      status: "queued",
+      stage: "queued",
+      stageLabel: SD_STAGE_LABELS.queued,
+      percent: 0,
+      step: 0,
+      totalSteps: clampInt(req.steps, 28, 1, 300),
+      phase: SD_STAGE_LABELS.queued,
+      createdAt: Date.now(),
+      startedAt: null,
+      finishedAt: null,
+      elapsedMs: 0,
+      error: null,
+      seed,
+      width: clampInt(req.width, 1024, 64, 4096),
+      height: clampInt(req.height, 1024, 64, 4096),
+      model: model.displayName,
+      outputFile: null,
+      warnings: []
+    };
+    const rec = {
+      job,
+      req,
+      ac: new AbortController(),
+      cancelled: false,
+      model,
+      vae,
+      clipL,
+      clipG,
+      t5xxl,
+      llmEncoder,
+      loras,
+      imagePath: null
+    };
+    this.jobs.set(id, rec);
+    this.pruneJobs();
+    void this.processSdJob(rec);
+    return job;
+  }
+  pruneJobs() {
+    if (this.jobs.size <= 120) return;
+    for (const [id, rec] of this.jobs) {
+      if (this.jobs.size <= 100) break;
+      if (rec.job.status === "done" || rec.job.status === "error" || rec.job.status === "cancelled") this.jobs.delete(id);
+    }
+  }
+  getJob(id) {
+    return this.jobs.get(id) ?? null;
+  }
+  setStage(rec, stage, percent) {
+    rec.job.stage = stage;
+    rec.job.stageLabel = SD_STAGE_LABELS[stage];
+    rec.job.phase = SD_STAGE_LABELS[stage];
+    if (percent !== void 0) rec.job.percent = percent;
+    if (rec.job.startedAt) rec.job.elapsedMs = Date.now() - rec.job.startedAt;
+    this.emit("job", rec.job);
+  }
+  async cancelSdJob(id) {
+    const rec = this.jobs.get(id);
+    if (!rec) return null;
+    const st = rec.job.status;
+    if (st === "done" || st === "error" || st === "cancelled") return rec.job;
+    rec.cancelled = true;
+    rec.ac.abort();
+    if (st === "queued") {
+      rec.job.status = "cancelled";
+      rec.job.finishedAt = Date.now();
+      this.setStage(rec, "cancelled", 0);
+    }
+    return rec.job;
+  }
+  async prepareLoraDir(rec, workDir) {
+    const warnings = [];
+    if (rec.loras.length === 0) return { dir: null, names: [], warnings };
+    const dir = path4.join(workDir, "lora-links", rec.job.id);
+    mkdirSync3(dir, { recursive: true });
+    const names = [];
+    const usedStems = /* @__PURE__ */ new Set();
+    let linked = 0;
+    for (const { entry } of rec.loras) {
+      let stem = path4.basename(entry.filename, path4.extname(entry.filename));
+      let n = 1;
+      while (usedStems.has(stem.toLowerCase())) {
+        n += 1;
+        stem = `${path4.basename(entry.filename, path4.extname(entry.filename))}_${n}`;
+      }
+      usedStems.add(stem.toLowerCase());
+      const dest = path4.join(dir, `${stem}${path4.extname(entry.filename)}`);
+      let ok = false;
+      try {
+        symlinkSync(entry.absolutePath, dest, "file");
+        ok = true;
+      } catch {
+        try {
+          linkSync(entry.absolutePath, dest);
+          ok = true;
+        } catch {
+          ok = false;
+        }
+      }
+      if (ok) {
+        linked += 1;
+        names.push(stem);
+      } else {
+        names.push("");
+        warnings.push(`LoRA \uC5F0\uACB0\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4: ${entry.filename}`);
+      }
+    }
+    if (linked === 0) {
+      const first = rec.loras[0].entry;
+      const sameDir = rec.loras.map((l) => path4.dirname(l.entry.absolutePath) === path4.dirname(first.absolutePath));
+      rmSync2(dir, { recursive: true, force: true });
+      rec.loras.forEach((l, i) => {
+        names[i] = sameDir[i] ? path4.basename(l.entry.filename, path4.extname(l.entry.filename)) : "";
+      });
+      if (sameDir.some((s) => !s)) warnings.push("\uC11C\uB85C \uB2E4\uB978 \uD3F4\uB354\uC758 LoRA \uC77C\uBD80\uB294 \uC5F0\uACB0\uD560 \uC218 \uC5C6\uC5B4 \uC81C\uC678\uD588\uC2B5\uB2C8\uB2E4.");
+      return { dir: path4.dirname(first.absolutePath), names, warnings };
+    }
+    return { dir, names, warnings };
+  }
+  parseSdProgress(rec, line2) {
+    const m = line2.match(/(\d+)\s*\/\s*(\d+)\s*-\s*[\d.]+\s*(?:s\/it|it\/s)/);
+    if (!m) return;
+    const step = Number(m[1]);
+    const total = Number(m[2]);
+    if (!(total > 0)) return;
+    rec.job.step = step;
+    rec.job.totalSteps = total;
+    rec.job.percent = Math.max(rec.job.percent, 25 + Math.round(step / total * 70));
+    rec.job.phase = `\uC0D8\uD50C\uB9C1 \uC911 (${step}/${total})`;
+    if (rec.job.startedAt) rec.job.elapsedMs = Date.now() - rec.job.startedAt;
+    this.emit("job", rec.job);
+  }
+  async processSdJob(rec) {
+    const release = await this.acquire();
+    const job = rec.job;
+    const cfg = this.deps.getConfig();
+    if (rec.cancelled) {
+      if (job.status !== "cancelled") {
+        job.status = "cancelled";
+        job.finishedAt = Date.now();
+        this.setStage(rec, "cancelled", 0);
+      }
+      release();
+      return;
+    }
+    let loraWorkDir = null;
+    let succeeded = false;
+    let outcome = "done";
+    try {
+      this.current = { kind: "sd", abort: () => rec.ac.abort() };
+      job.status = "running";
+      job.startedAt = Date.now();
+      const signal = rec.ac.signal;
+      if (this.llm) {
+        this.setStage(rec, "unloading_llm", 3);
+        this.clearIdleTimer();
+        this.setState("UNLOADING");
+        const proc = this.llm;
+        this.llm = null;
+        await this.stopProc(proc);
+      }
+      if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+      const { binary, prefix, env } = this.sdBinary();
+      const probe = await probeSupportedFlags(binary, prefix, env);
+      const preset = this.sdPresetFor(rec.model, rec.req.sd);
+      loraWorkDir = cfg.runtime_dir;
+      const lora = await this.prepareLoraDir(rec, loraWorkDir);
+      job.warnings.push(...lora.warnings);
+      const isCheckpoint = rec.model.category === "checkpoints";
+      const argInput = {
+        host: "127.0.0.1",
+        port: 0,
+        checkpointPath: isCheckpoint ? rec.model.absolutePath : void 0,
+        diffusionModelPath: isCheckpoint ? void 0 : rec.model.absolutePath,
+        vaePath: rec.vae?.absolutePath,
+        clipLPath: rec.clipL?.absolutePath,
+        clipGPath: rec.clipG?.absolutePath,
+        t5xxlPath: rec.t5xxl?.absolutePath,
+        llmEncoderPath: rec.llmEncoder?.absolutePath,
+        loraDir: lora.dir || void 0,
+        preset,
+        probe
+      };
+      const keyArgs = buildSdArgs(argInput);
+      const key = createHash3("sha1").update(JSON.stringify(keyArgs.args)).digest("hex");
+      this.lastSdWarnings = keyArgs.warnings;
+      job.warnings.push(...keyArgs.warnings);
+      if (this.sd && !this.sd.exited && this.sd.key === key) {
+        this.clearSdTimer();
+      } else {
+        if (this.sd) {
+          this.clearSdTimer();
+          this.setState("UNLOADING");
+          const old = this.sd;
+          this.sd = null;
+          await this.stopProc(old);
+        }
+        this.setStage(rec, "loading_sd", 10);
+        this.setState("SD_LOADING");
+        const port = await findFreePort();
+        const built = buildSdArgs({ ...argInput, port });
+        const proc = this.spawnManaged({
+          kind: "sd",
+          binary,
+          prefixArgs: prefix,
+          args: built.args,
+          env,
+          port,
+          key,
+          modelId: rec.model.id,
+          modelName: rec.model.displayName
+        });
+        this.sd = proc;
+        try {
+          await this.waitReady(proc, () => tcpReady(port), cfg.sd_load_timeout_sec * 1e3, signal, "\uC774\uBBF8\uC9C0 \uBAA8\uB378");
+        } catch (err) {
+          await this.stopProc(proc);
+          if (this.sd === proc) this.sd = null;
+          throw err;
+        }
+      }
+      const sdProc = this.sd;
+      if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+      this.setStage(rec, "generating", 25);
+      this.setState("SD_GENERATING");
+      const onLine = (line2) => this.parseSdProgress(rec, line2);
+      sdProc.lineListeners.add(onLine);
+      let body;
+      try {
+        const loraTags = rec.loras.map((l, i) => lora.names[i] ? `<lora:${lora.names[i]}:${l.weight}>` : "").filter(Boolean).join(" ");
+        const prompt = loraTags ? `${rec.req.prompt.trim()} ${loraTags}` : rec.req.prompt.trim();
+        body = {
+          prompt,
+          negative_prompt: rec.req.negative_prompt || "",
+          width: job.width,
+          height: job.height,
+          steps: job.totalSteps,
+          cfg_scale: typeof rec.req.cfg_scale === "number" ? rec.req.cfg_scale : 6.5,
+          seed: job.seed,
+          batch_size: 1
+        };
+        if (rec.req.sampler) body.sampler_name = rec.req.sampler;
+        if (rec.req.scheduler) body.scheduler = rec.req.scheduler;
+        if (typeof rec.req.clip_skip === "number" && rec.req.clip_skip > 0) body.clip_skip = rec.req.clip_skip;
+        let endpoint = "/sdapi/v1/txt2img";
+        if (rec.req.init_image) {
+          endpoint = "/sdapi/v1/img2img";
+          body.init_images = [String(rec.req.init_image).replace(/^data:image\/[a-z]+;base64,/i, "")];
+          body.denoising_strength = typeof rec.req.denoising_strength === "number" ? rec.req.denoising_strength : 0.65;
+        }
+        const res = await httpRequest({ port: sdProc.port, method: "POST", path: endpoint, body, signal });
+        if (res.status < 200 || res.status >= 300) {
+          throw new Error(`\uC774\uBBF8\uC9C0 \uC0DD\uC131 \uC11C\uBC84 \uC624\uB958(${res.status}): ${res.text.slice(0, 300)}`);
+        }
+        const parsed = JSON.parse(res.text);
+        const b64 = parsed.images?.[0];
+        if (!b64) throw new Error("\uC774\uBBF8\uC9C0 \uC0DD\uC131 \uACB0\uACFC\uAC00 \uBE44\uC5B4 \uC788\uC2B5\uB2C8\uB2E4.");
+        mkdirSync3(cfg.outputs_dir, { recursive: true });
+        const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[-:T]/g, "").slice(0, 14);
+        const file = `rona-${stamp}-${job.id.slice(-6)}.png`;
+        const full = path4.join(cfg.outputs_dir, file);
+        writeFileSync3(full, Buffer.from(b64, "base64"));
+        writeFileSync3(
+          `${full}.json`,
+          JSON.stringify(
+            {
+              prompt: rec.req.prompt,
+              negative_prompt: rec.req.negative_prompt || "",
+              seed: job.seed,
+              width: job.width,
+              height: job.height,
+              steps: job.totalSteps,
+              cfg_scale: body.cfg_scale,
+              sampler: rec.req.sampler || "",
+              scheduler: rec.req.scheduler || "",
+              model: rec.model.displayName,
+              createdAt: (/* @__PURE__ */ new Date()).toISOString()
+            },
+            null,
+            2
+          ),
+          "utf8"
+        );
+        rec.imagePath = full;
+        job.outputFile = file;
+        job.step = job.totalSteps;
+        succeeded = true;
+      } finally {
+        sdProc.lineListeners.delete(onLine);
+      }
+    } catch (err) {
+      const aborted = rec.cancelled || err instanceof DOMException && err.name === "AbortError" || rec.ac.signal.aborted;
+      if (aborted) {
+        outcome = "cancelled";
+      } else {
+        outcome = "error";
+        job.error = err instanceof Error ? err.message : String(err);
+        this.log(`\uC774\uBBF8\uC9C0 \uC791\uC5C5 \uC2E4\uD328: ${job.error}`);
+      }
+    } finally {
+      try {
+        const grace = cfg.sd_unload_grace_sec;
+        const keepResident = succeeded && grace > 0 && this.sd && !this.sd.exited && rec.loras.length === 0;
+        if (this.sd && !keepResident) {
+          this.setStage(rec, "cleanup", 97);
+          this.setState("UNLOADING");
+          const proc = this.sd;
+          this.sd = null;
+          this.clearSdTimer();
+          await this.stopProc(proc);
+        } else if (keepResident) {
+          this.sdResidentUntil = Date.now() + grace * 1e3;
+          this.sdTimer = setTimeout(() => void this.sdGraceUnload(), grace * 1e3);
+        }
+      } catch (e) {
+        this.log(`SD \uC815\uB9AC \uC911 \uC624\uB958: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      if (loraWorkDir) rmSync2(path4.join(loraWorkDir, "lora-links", rec.job.id), { recursive: true, force: true });
+      job.status = outcome;
+      job.finishedAt = Date.now();
+      if (job.startedAt) job.elapsedMs = job.finishedAt - job.startedAt;
+      if (outcome === "done") this.setStage(rec, "done", 100);
+      else if (outcome === "error") this.setStage(rec, "error", job.percent);
+      else this.setStage(rec, "cancelled", job.percent);
+      this.current = null;
+      if (this.llm && !this.llm.exited) this.setState("LLM_READY");
+      else this.setState("IDLE");
+      release();
+    }
+  }
+  async sdGraceUnload() {
+    const release = await this.acquire();
+    try {
+      if (!this.sd) return;
+      if (Date.now() < this.sdResidentUntil - 50) return;
+      this.setState("UNLOADING");
+      const proc = this.sd;
+      this.sd = null;
+      this.sdResidentUntil = 0;
+      await this.stopProc(proc);
+      this.setState("IDLE");
+    } finally {
+      release();
+    }
+  }
+  // ───────────── 수동 제어 / 상태 ─────────────
+  /** 진행 중인 작업을 중단하고 LLM·SD 프로세스를 모두 종료합니다. */
+  async unloadAll() {
+    this.current?.abort();
+    const release = await this.acquire();
+    try {
+      this.clearIdleTimer();
+      this.clearSdTimer();
+      if (this.llm || this.sd) this.setState("UNLOADING");
+      const procs = [this.llm, this.sd];
+      this.llm = null;
+      this.sd = null;
+      await Promise.all(procs.map((p) => this.stopProc(p)));
+      this.setState("IDLE");
+    } finally {
+      release();
+    }
+  }
+  snapshot(withLogs = false) {
+    const now = Date.now();
+    const llm = this.llm && !this.llm.exited ? this.llm : null;
+    const sd = this.sd && !this.sd.exited ? this.sd : null;
+    const queued = [...this.jobs.values()].filter((r) => r.job.status === "queued").length;
+    const running = [...this.jobs.values()].filter((r) => r.job.status === "running").length;
+    return {
+      state: this.state,
+      stateLabel: STATE_LABELS[this.state],
+      llm: {
+        running: Boolean(llm),
+        modelId: llm?.modelId ?? "",
+        modelName: llm?.modelName ?? "",
+        pid: llm?.pid ?? 0,
+        startedAt: llm?.startedAt ?? 0,
+        activeRequests: this.activeRequests,
+        idleRemainingSec: llm && this.idleDeadline > 0 ? Math.max(0, Math.ceil((this.idleDeadline - now) / 1e3)) : null,
+        warnings: this.lastLlmWarnings,
+        ...withLogs && llm ? { logs: llm.logs.slice(-60) } : {}
+      },
+      sd: {
+        running: Boolean(sd),
+        modelName: sd?.modelName ?? "",
+        pid: sd?.pid ?? 0,
+        residentRemainingSec: sd && this.sdResidentUntil > 0 ? Math.max(0, Math.ceil((this.sdResidentUntil - now) / 1e3)) : null,
+        warnings: this.lastSdWarnings,
+        ...withLogs && sd ? { logs: sd.logs.slice(-60) } : {}
+      },
+      queue: { sdQueued: queued, sdRunning: running }
+    };
+  }
+};
+
+// src/app.ts
+var SERVER_VERSION = "1.0.0";
+function resolvePublicDir() {
+  if (process.env.RONA_PC_SERVER_PUBLIC) return path5.resolve(process.env.RONA_PC_SERVER_PUBLIC);
+  const here = path5.dirname(fileURLToPath(import.meta.url));
+  const candidates = [path5.resolve(here, "..", "public"), path5.resolve(here, "public"), path5.join(appRoot(), "public")];
+  return candidates.find((c) => existsSync5(c)) || candidates[0];
+}
+async function createContext(opts = {}) {
+  const logger = opts.logger ?? ((m) => console.log(`[rona-pc-server] ${m}`));
+  let config = loadConfig();
+  if (opts.configOverride) config = sanitizeConfig({ ...config, ...opts.configOverride }, config);
+  const presets = loadPresets();
+  const gpu = await detectGpu();
+  const cpu = detectCpu();
+  mkdirSync4(config.outputs_dir, { recursive: true });
+  const ctx = {
+    config,
+    presets,
+    catalog: scanModels(config),
+    gpu,
+    cpu,
+    runtime: probeRuntime(config.runtime_dir, gpu.backend, { llama: config.llama_binary_path, sd: config.sd_binary_path }),
+    manager: void 0,
+    startedAt: Date.now(),
+    publicDir: resolvePublicDir(),
+    logger,
+    rescan() {
+      ctx.catalog = scanModels(ctx.config);
+      return ctx.catalog;
+    },
+    refreshRuntime() {
+      ctx.runtime = probeRuntime(ctx.config.runtime_dir, ctx.gpu.backend, {
+        llama: ctx.config.llama_binary_path,
+        sd: ctx.config.sd_binary_path
+      });
+      return ctx.runtime;
+    },
+    async refreshGpu() {
+      ctx.gpu = await refreshVram(ctx.gpu);
+      return ctx.gpu;
+    },
+    applyConfig(next) {
+      const prev = ctx.config;
+      const merged = sanitizeConfig({ ...prev, ...next }, prev);
+      ctx.config = merged;
+      saveConfig(merged);
+      mkdirSync4(merged.outputs_dir, { recursive: true });
+      ctx.rescan();
+      ctx.refreshRuntime();
+      ctx.manager.rescheduleIdle();
+      return { config: merged, restartRequired: merged.host !== prev.host || merged.port !== prev.port };
+    },
+    applyPresets(nextStore) {
+      ctx.presets = nextStore;
+      savePresets(nextStore);
+    },
+    recommended() {
+      return { llm: recommendedLlmPreset8gb(ctx.cpu), sd: recommendedSdPreset8gb(ctx.cpu) };
+    }
+  };
+  ctx.manager = new VramManager({
+    getConfig: () => ctx.config,
+    getCatalog: () => ctx.catalog,
+    getPresets: () => ctx.presets,
+    getRuntime: () => ctx.runtime,
+    log: (m) => logger(m)
+  });
+  return ctx;
+}
+
+// src/httpServer.ts
+import { timingSafeEqual } from "node:crypto";
+import { createReadStream as createReadStream2, existsSync as existsSync6, readdirSync as readdirSync3, readFileSync as readFileSync3, statSync as statSync4 } from "node:fs";
+import http2 from "node:http";
+import path6 from "node:path";
+var MAX_BODY = 96 * 1024 * 1024;
+var MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".svg": "image/svg+xml",
+  ".ico": "image/x-icon",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".map": "application/json",
+  ".txt": "text/plain; charset=utf-8"
+};
+function setCors(res) {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type");
+  res.setHeader("Access-Control-Allow-Private-Network", "true");
+  res.setHeader("Access-Control-Max-Age", "600");
+}
+function sendJson(res, status, body) {
+  if (res.headersSent) return;
+  const text = JSON.stringify(body);
+  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Content-Length": Buffer.byteLength(text), "Cache-Control": "no-store" });
+  res.end(text);
+}
+function sendError(res, status, message) {
+  sendJson(res, status, { error: { message, type: status >= 500 ? "server_error" : "invalid_request_error" } });
+}
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on("data", (c) => {
+      size += c.length;
+      if (size > MAX_BODY) {
+        reject(new HttpError(413, "\uC694\uCCAD\uC774 \uB108\uBB34 \uD07D\uB2C8\uB2E4."));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+async function readJson(req) {
+  const buf = await readBody(req);
+  if (buf.length === 0) return {};
+  try {
+    const parsed = JSON.parse(buf.toString("utf8"));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+    throw new Error("object expected");
+  } catch {
+    throw new HttpError(400, "JSON \uD615\uC2DD\uC774 \uC62C\uBC14\uB974\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.");
+  }
+}
+function isLocalRequest(req) {
+  const addr = req.socket.remoteAddress || "";
+  const local = addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
+  return local && !req.headers["x-forwarded-for"];
+}
+function tokenEquals(a, b) {
+  const ab = Buffer.from(a);
+  const bb = Buffer.from(b);
+  return ab.length === bb.length && timingSafeEqual(ab, bb);
+}
+function isAuthorized(ctx, req, url) {
+  const cfg = ctx.config;
+  if (!cfg.auth_enabled) return true;
+  if (cfg.allow_localhost_without_auth && isLocalRequest(req)) return true;
+  const header = String(req.headers.authorization || "");
+  const m = header.match(/^Bearer\s+(.+)$/i);
+  const provided = m ? m[1].trim() : url.searchParams.get("token") || "";
+  return Boolean(provided) && tokenEquals(provided, cfg.auth_token);
+}
+function pickString(obj, ...keys) {
+  for (const k of keys) {
+    const v = obj[k];
+    if (typeof v === "string" && v.trim()) return v;
+  }
+  return void 0;
+}
+function pickNumber(obj, ...keys) {
+  for (const k of keys) {
+    const v = obj[k];
+    if (typeof v === "number" && Number.isFinite(v)) return v;
+    if (typeof v === "string" && v.trim() !== "" && Number.isFinite(Number(v))) return Number(v);
+  }
+  return void 0;
+}
+function normalizeSdBody(body) {
+  const lorasRaw = Array.isArray(body.loras) ? body.loras : [];
+  return {
+    prompt: pickString(body, "prompt") || "",
+    negative_prompt: pickString(body, "negative_prompt", "negativePrompt"),
+    width: pickNumber(body, "width"),
+    height: pickNumber(body, "height"),
+    steps: pickNumber(body, "steps"),
+    cfg_scale: pickNumber(body, "cfg_scale", "cfgScale"),
+    seed: pickNumber(body, "seed"),
+    sampler: pickString(body, "sampler", "sampler_name"),
+    scheduler: pickString(body, "scheduler"),
+    clip_skip: pickNumber(body, "clip_skip", "clipSkip"),
+    model: pickString(body, "model", "model_id", "modelId"),
+    vae: pickString(body, "vae", "vae_id", "vaeId"),
+    clip_l: pickString(body, "clip_l", "clipL", "clip_l_id"),
+    clip_g: pickString(body, "clip_g", "clipG", "clip_g_id"),
+    t5xxl: pickString(body, "t5xxl", "t5xxl_id"),
+    llm_encoder: pickString(body, "llm_encoder", "llmEncoder", "llm_encoder_id"),
+    loras: lorasRaw.filter((l) => Boolean(l) && typeof l === "object").map((l) => ({
+      id: pickString(l, "id"),
+      name: pickString(l, "name"),
+      path: pickString(l, "path"),
+      weight: pickNumber(l, "weight")
+    })),
+    init_image: pickString(body, "init_image", "initImage", "init_image_data_url"),
+    denoising_strength: pickNumber(body, "denoising_strength", "denoisingStrength"),
+    sd: body.sd && typeof body.sd === "object" ? body.sd : void 0
+  };
+}
+async function buildStatus(ctx, withLogs) {
+  const gpu = await ctx.refreshGpu();
+  const rt = ctx.runtime;
+  const counts = {};
+  for (const m of ctx.catalog.models) counts[m.category] = (counts[m.category] || 0) + 1;
+  const snap = ctx.manager.snapshot(withLogs);
+  return {
+    ok: true,
+    name: "rona-pc-server",
+    version: SERVER_VERSION,
+    uptimeSec: Math.round((Date.now() - ctx.startedAt) / 1e3),
+    state: snap.state,
+    stateLabel: snap.stateLabel,
+    gpu: {
+      backend: gpu.backend,
+      deviceName: gpu.deviceName,
+      vramTotalMb: gpu.vramTotalMb,
+      vramFreeMb: gpu.vramFreeMb,
+      vramUsedMb: gpu.vramUsedMb,
+      driverVersion: gpu.driverVersion,
+      computeCap: gpu.computeCap,
+      smArch: gpu.smArch,
+      detectedBy: gpu.detectedBy
+    },
+    cuda: {
+      source: rt.cuda.source,
+      path: rt.cuda.path,
+      version: rt.cuda.version,
+      dlls: rt.cuda.dlls,
+      notes: rt.cuda.notes
+    },
+    runtime: {
+      dir: rt.runtimeDir,
+      llamaServer: rt.llamaServerPath,
+      sdServer: rt.sdServerPath,
+      llamaReady: Boolean(ctx.config.llama_binary_path || rt.llamaServerPath),
+      sdReady: Boolean(ctx.config.sd_binary_path || rt.sdServerPath),
+      manifest: rt.manifest,
+      sizeBytes: withLogs ? runtimeDirSize(rt.runtimeDir) : void 0,
+      notes: rt.notes,
+      install: { ...installState }
+    },
+    cpu: ctx.cpu,
+    engine: { llm: snap.llm, sd: snap.sd, queue: snap.queue },
+    models: { counts, scannedAt: ctx.catalog.scannedAt, warnings: ctx.catalog.warnings },
+    settings: {
+      llmIdleTimeoutSec: ctx.config.llm_idle_timeout_sec,
+      sdUnloadGraceSec: ctx.config.sd_unload_grace_sec,
+      authEnabled: ctx.config.auth_enabled
+    }
+  };
+}
+function writeSseHeaders(res) {
+  res.writeHead(200, {
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-cache, no-transform",
+    Connection: "keep-alive",
+    "X-Accel-Buffering": "no"
+  });
+}
+async function handleChat(ctx, req, res) {
+  const body = await readJson(req);
+  const stream = body.stream === true;
+  const modelRef = typeof body.model === "string" ? body.model : void 0;
+  const clientAbort = new AbortController();
+  res.on("close", () => {
+    if (!res.writableEnded) clientAbort.abort();
+  });
+  let keepAlive = null;
+  if (stream) {
+    writeSseHeaders(res);
+    res.write(": \uC5F0\uACB0\uB428\n\n");
+    keepAlive = setInterval(() => {
+      if (!res.writableEnded) res.write(": \uB300\uAE30 \uC911\n\n");
+    }, 5e3);
+  }
+  try {
+    await ctx.manager.withLlm({ modelRef, signal: clientAbort.signal }, async ({ port, preset, model, signal }) => {
+      const payload = mergeSamplingBody({ ...body, model: model.displayName }, preset);
+      const data = Buffer.from(JSON.stringify(payload));
+      await new Promise((resolve, reject) => {
+        const up = http2.request(
+          {
+            host: "127.0.0.1",
+            port,
+            method: "POST",
+            path: "/v1/chat/completions",
+            headers: { "Content-Type": "application/json", "Content-Length": data.length }
+          },
+          (upRes) => {
+            if (keepAlive) {
+              clearInterval(keepAlive);
+              keepAlive = null;
+            }
+            if (stream) {
+              if ((upRes.statusCode || 200) >= 400) {
+                const errChunks = [];
+                upRes.on("data", (c) => errChunks.push(c));
+                upRes.on("end", () => {
+                  const msg = Buffer.concat(errChunks).toString("utf8").slice(0, 500);
+                  res.write(`data: ${JSON.stringify({ error: { message: msg || "LLM \uC11C\uBC84 \uC624\uB958", code: upRes.statusCode } })}
+
+`);
+                  res.write("data: [DONE]\n\n");
+                  resolve();
+                });
+                return;
+              }
+              upRes.on("data", (c) => {
+                if (!res.writableEnded) res.write(c);
+              });
+              upRes.on("end", () => resolve());
+              upRes.on("error", reject);
+            } else {
+              const chunks = [];
+              upRes.on("data", (c) => chunks.push(c));
+              upRes.on("end", () => {
+                const buf = Buffer.concat(chunks);
+                res.writeHead(upRes.statusCode || 200, {
+                  "Content-Type": String(upRes.headers["content-type"] || "application/json"),
+                  "Content-Length": buf.length
+                });
+                res.end(buf);
+                resolve();
+              });
+              upRes.on("error", reject);
+            }
+          }
+        );
+        const onAbort = () => up.destroy(new DOMException("Aborted", "AbortError"));
+        signal.addEventListener("abort", onAbort, { once: true });
+        up.on("error", (e) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(e);
+        });
+        up.on("close", () => signal.removeEventListener("abort", onAbort));
+        up.write(data);
+        up.end();
+      });
+    });
+    if (stream && !res.writableEnded) res.end();
+  } catch (err) {
+    if (keepAlive) clearInterval(keepAlive);
+    const aborted = err instanceof DOMException && err.name === "AbortError";
+    if (aborted) {
+      if (!res.writableEnded) res.end();
+      return;
+    }
+    const status = err instanceof HttpError ? err.status : 502;
+    const message = err instanceof Error ? err.message : String(err);
+    if (res.headersSent) {
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify({ error: { message, code: status } })}
+
+`);
+        res.write("data: [DONE]\n\n");
+        res.end();
+      }
+    } else {
+      sendError(res, status, message);
+    }
+  }
+}
+function safeJoin(root, rel) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(rel);
+  } catch {
+    return null;
+  }
+  if (decoded.includes("\0")) return null;
+  const target = path6.resolve(root, `.${decoded.startsWith("/") ? decoded : `/${decoded}`}`);
+  const base = path6.resolve(root);
+  if (target !== base && !target.startsWith(base + path6.sep)) return null;
+  return target;
+}
+function serveFile(res, file, extraHeaders = {}) {
+  const ext = path6.extname(file).toLowerCase();
+  const st = statSync4(file);
+  res.writeHead(200, {
+    "Content-Type": MIME[ext] || "application/octet-stream",
+    "Content-Length": st.size,
+    "Cache-Control": ext === ".html" ? "no-store" : "public, max-age=300",
+    ...extraHeaders
+  });
+  createReadStream2(file).pipe(res);
+}
+var BRIDGE_TAG = '<script src="/bridge/pc-rona-bridge.js"></script>';
+function serveLanaIndex(res, file) {
+  let html = readFileSync3(file, "utf8");
+  if (!html.includes("pc-rona-bridge.js")) {
+    html = /<head[^>]*>/i.test(html) ? html.replace(/<head[^>]*>/i, (m) => `${m}
+    ${BRIDGE_TAG}`) : `${BRIDGE_TAG}
+${html}`;
+  }
+  const buf = Buffer.from(html, "utf8");
+  res.writeHead(200, { "Content-Type": MIME[".html"], "Content-Length": buf.length, "Cache-Control": "no-store" });
+  res.end(buf);
+}
+function serveStatic(ctx, url, res) {
+  const pathname = url.pathname;
+  if (pathname === "/settings" || pathname === "/settings/") {
+    const f2 = path6.join(ctx.publicDir, "settings", "index.html");
+    if (existsSync6(f2)) {
+      serveFile(res, f2);
+      return true;
+    }
+    return false;
+  }
+  if (pathname.startsWith("/bridge/")) {
+    const f2 = safeJoin(path6.join(ctx.publicDir, "bridge"), pathname.slice("/bridge".length));
+    if (f2 && existsSync6(f2) && statSync4(f2).isFile()) {
+      serveFile(res, f2, { "Cache-Control": "no-store" });
+      return true;
+    }
+    return false;
+  }
+  const lanaRoot = path6.join(ctx.publicDir, "lana");
+  if (pathname === "/" || pathname === "/index.html") {
+    const f2 = path6.join(lanaRoot, "index.html");
+    if (existsSync6(f2)) {
+      serveLanaIndex(res, f2);
+      return true;
+    }
+    const page = Buffer.from(
+      '<!doctype html><meta charset="utf-8"><title>RONA PC \uC11C\uBC84</title><body style="font-family:sans-serif;padding:24px"><h2>\uB77C\uB098 \uD654\uBA74\uC774 \uC544\uC9C1 \uC900\uBE44\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4.</h2><p><code>npm run sync:lana</code> \uB85C \uB77C\uB098 \uBE4C\uB4DC\uB97C \uAC00\uC838\uC628 \uB4A4 \uB2E4\uC2DC \uC5F4\uC5B4 \uC8FC\uC138\uC694.</p><p><a href="/settings">\uC11C\uBC84 \uC124\uC815 \uC5F4\uAE30</a></p>',
+      "utf8"
+    );
+    res.writeHead(200, { "Content-Type": MIME[".html"], "Content-Length": page.length });
+    res.end(page);
+    return true;
+  }
+  const f = safeJoin(lanaRoot, pathname);
+  if (f && existsSync6(f) && statSync4(f).isFile()) {
+    serveFile(res, f);
+    return true;
+  }
+  return false;
+}
+var OUTPUT_NAME = /^[A-Za-z0-9._ \-()\uAC00-\uD7A3]+\.(png|jpg|jpeg|webp)$/i;
+function listOutputs(ctx, limit, offset) {
+  const dir = ctx.config.outputs_dir;
+  if (!existsSync6(dir)) return { total: 0, items: [] };
+  const files = readdirSync3(dir).filter((n) => OUTPUT_NAME.test(n)).map((n) => {
+    const st = statSync4(path6.join(dir, n));
+    return { name: n, mtime: st.mtimeMs, size: st.size };
+  }).sort((a, b) => b.mtime - a.mtime);
+  const items = files.slice(offset, offset + limit).map((f) => {
+    let meta = {};
+    try {
+      meta = JSON.parse(readFileSync3(path6.join(dir, `${f.name}.json`), "utf8"));
+    } catch {
+    }
+    return { file: f.name, url: `/outputs/${encodeURIComponent(f.name)}`, sizeBytes: f.size, createdAt: new Date(f.mtime).toISOString(), ...meta };
+  });
+  return { total: files.length, items };
+}
+async function route(ctx, req, res) {
+  const url = new URL(req.url || "/", "http://localhost");
+  const method = (req.method || "GET").toUpperCase();
+  const p = url.pathname;
+  setCors(res);
+  if (method === "OPTIONS") {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+  if (p === "/api/ping") {
+    sendJson(res, 200, { ok: true, name: "rona-pc-server", version: SERVER_VERSION, authRequired: ctx.config.auth_enabled });
+    return;
+  }
+  const protectedPath = p.startsWith("/api/") || p.startsWith("/v1/") || p.startsWith("/outputs/");
+  if (protectedPath && !isAuthorized(ctx, req, url)) {
+    res.setHeader("WWW-Authenticate", 'Bearer realm="rona-pc-server"');
+    sendError(res, 401, "\uC778\uC99D\uC774 \uD544\uC694\uD569\uB2C8\uB2E4. \uC11C\uBC84 \uD1A0\uD070\uC744 \uD655\uC778\uD574 \uC8FC\uC138\uC694.");
+    return;
+  }
+  if (method === "GET" && p === "/api/status") {
+    sendJson(res, 200, await buildStatus(ctx, url.searchParams.get("logs") === "1"));
+    return;
+  }
+  if (method === "GET" && p === "/api/models") {
+    const cat = url.searchParams.get("category");
+    const pub = publicCatalog(ctx.catalog);
+    sendJson(res, 200, cat ? { ...pub, models: pub.models.filter((m) => m.category === cat) } : pub);
+    return;
+  }
+  if (method === "POST" && p === "/api/models/rescan") {
+    ctx.rescan();
+    sendJson(res, 200, publicCatalog(ctx.catalog));
+    return;
+  }
+  if (p === "/api/config") {
+    if (method === "GET") {
+      sendJson(res, 200, ctx.config);
+      return;
+    }
+    if (method === "PUT") {
+      const body = await readJson(req);
+      const out = ctx.applyConfig(body);
+      sendJson(res, 200, { config: out.config, restartRequired: out.restartRequired, models: publicCatalog(ctx.catalog).counts });
+      return;
+    }
+  }
+  if (p === "/api/presets") {
+    if (method === "GET") {
+      sendJson(res, 200, { ...ctx.presets, recommended: ctx.recommended(), cpu: ctx.cpu });
+      return;
+    }
+    if (method === "PUT") {
+      const body = await readJson(req);
+      const merged = mergePresetPayload(ctx.presets, body).store;
+      const warnings = {};
+      const guardedLlm = {};
+      const touched = body.llm && typeof body.llm === "object" ? Object.keys(body.llm) : [];
+      for (const [id, preset] of Object.entries(merged.llm)) {
+        if (!touched.includes(id)) {
+          guardedLlm[id] = preset;
+          continue;
+        }
+        const g = applyLlmSafetyGuards(preset);
+        guardedLlm[id] = g.preset;
+        if (g.warnings.length > 0) warnings[id] = g.warnings;
+      }
+      let llmDefault = merged.llm_default;
+      if (body.llm_default) {
+        const g = applyLlmSafetyGuards(llmDefault);
+        llmDefault = g.preset;
+        if (g.warnings.length > 0) warnings.llm_default = g.warnings;
+      }
+      const finalStore = { ...merged, llm: guardedLlm, llm_default: llmDefault };
+      ctx.applyPresets(finalStore);
+      sendJson(res, 200, { ...finalStore, warnings });
+      return;
+    }
+  }
+  if (method === "POST" && p === "/api/engine/unload") {
+    await ctx.manager.unloadAll();
+    sendJson(res, 200, { ok: true, ...ctx.manager.snapshot() });
+    return;
+  }
+  if (p === "/api/runtime") {
+    sendJson(res, 200, {
+      runtime: { ...ctx.runtime, manifest: ctx.runtime.manifest },
+      install: { ...installState }
+    });
+    return;
+  }
+  if (method === "POST" && p === "/api/runtime/ensure") {
+    if (installState.running) {
+      sendJson(res, 202, { ok: true, install: { ...installState } });
+      return;
+    }
+    const body = await readJson(req).catch(() => ({}));
+    void ensureRuntimeBinaries(ctx.config.runtime_dir, ctx.gpu.backend, { force: body.force === true }).then(() => ctx.refreshRuntime()).catch((e) => ctx.logger(`\uB7F0\uD0C0\uC784 \uC900\uBE44 \uC2E4\uD328: ${e instanceof Error ? e.message : String(e)}`));
+    sendJson(res, 202, { ok: true, install: { ...installState, running: true } });
+    return;
+  }
+  if (method === "GET" && p === "/v1/models") {
+    const llms = ctx.catalog.models.filter((m) => m.category === "llm").map(toPublic);
+    sendJson(res, 200, {
+      object: "list",
+      data: llms.map((m) => ({
+        id: m.id,
+        object: "model",
+        created: Math.floor(m.modifiedAt / 1e3),
+        owned_by: "rona-pc-server",
+        name: m.displayName,
+        filename: m.filename,
+        size: m.sizeBytes
+      }))
+    });
+    return;
+  }
+  if (method === "POST" && p === "/v1/chat/completions") {
+    await handleChat(ctx, req, res);
+    return;
+  }
+  if (method === "POST" && p === "/api/sd/generate") {
+    const body = await readJson(req);
+    const job = ctx.manager.createSdJob(normalizeSdBody(body));
+    sendJson(res, 202, { id: job.id, job });
+    return;
+  }
+  const jobMatch = p.match(/^\/api\/sd\/jobs\/([\w-]+)(?:\/(image|cancel))?$/);
+  if (jobMatch) {
+    const rec = ctx.manager.getJob(jobMatch[1]);
+    if (!rec) {
+      sendError(res, 404, "\uC791\uC5C5\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+      return;
+    }
+    const action = jobMatch[2];
+    if (!action && method === "GET") {
+      sendJson(res, 200, { ...rec.job, stageLabels: SD_STAGE_LABELS, engineState: ctx.manager.state, engineStateLabel: STATE_LABELS[ctx.manager.state] });
+      return;
+    }
+    if (action === "image" && method === "GET") {
+      if (rec.job.status !== "done" || !rec.imagePath || !existsSync6(rec.imagePath)) {
+        sendError(res, 404, "\uC544\uC9C1 \uC0DD\uC131\uB41C \uC774\uBBF8\uC9C0\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4.");
+        return;
+      }
+      serveFile(res, rec.imagePath, { "Cache-Control": "no-store" });
+      return;
+    }
+    if (action === "cancel" && method === "POST") {
+      const job = await ctx.manager.cancelSdJob(rec.job.id);
+      sendJson(res, 200, { ok: true, job });
+      return;
+    }
+  }
+  if (method === "GET" && p === "/api/outputs") {
+    const limit = Math.min(200, Math.max(1, Number(url.searchParams.get("limit")) || 60));
+    const offset = Math.max(0, Number(url.searchParams.get("offset")) || 0);
+    sendJson(res, 200, listOutputs(ctx, limit, offset));
+    return;
+  }
+  const outMatch = p.match(/^\/outputs\/([^/]+)$/);
+  if (method === "GET" && outMatch) {
+    let name = "";
+    try {
+      name = decodeURIComponent(outMatch[1]);
+    } catch {
+      name = "";
+    }
+    const full = path6.join(ctx.config.outputs_dir, name);
+    if (!OUTPUT_NAME.test(name) || !existsSync6(full)) {
+      sendError(res, 404, "\uD30C\uC77C\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+      return;
+    }
+    serveFile(res, full, { "Cache-Control": "public, max-age=3600" });
+    return;
+  }
+  if (method === "GET" && serveStatic(ctx, url, res)) return;
+  sendError(res, 404, "\uC694\uCCAD\uD55C \uACBD\uB85C\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+}
+function createHttpServer(ctx) {
+  const server = http2.createServer((req, res) => {
+    route(ctx, req, res).catch((err) => {
+      if (err instanceof HttpError) {
+        sendError(res, err.status, err.message);
+        return;
+      }
+      ctx.logger(`\uC694\uCCAD \uCC98\uB9AC \uC624\uB958: ${err instanceof Error ? err.message : String(err)}`);
+      if (!res.headersSent) sendError(res, 500, "\uC11C\uBC84 \uB0B4\uBD80 \uC624\uB958\uAC00 \uBC1C\uC0DD\uD588\uC2B5\uB2C8\uB2E4.");
+      else if (!res.writableEnded) res.end();
+    });
+  });
+  server.requestTimeout = 0;
+  server.headersTimeout = 6e4;
+  server.keepAliveTimeout = 65e3;
+  return server;
+}
+
+// src/index.ts
+function line(label, value) {
+  console.log(`  ${label.padEnd(14)} ${value}`);
+}
+async function main() {
+  const ctx = await createContext();
+  const server = createHttpServer(ctx);
+  const { host, port } = ctx.config;
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, host, () => resolve());
+  });
+  const gpu = ctx.gpu;
+  const rt = ctx.runtime;
+  console.log("");
+  console.log(`RONA PC \uC11C\uBC84 v${SERVER_VERSION}`);
+  console.log("\u2500".repeat(52));
+  line("GPU", `${gpu.deviceName} (${gpu.backend.toUpperCase()}${gpu.smArch ? `, ${gpu.smArch}` : ""})`);
+  if (gpu.vramTotalMb > 0) line("VRAM", `\uC804\uCCB4 ${gpu.vramTotalMb}MB / \uC0AC\uC6A9 \uAC00\uB2A5 ${gpu.vramFreeMb}MB`);
+  line("CPU", `${ctx.cpu.model} \xB7 \uAD8C\uC7A5 \uC2A4\uB808\uB4DC ${ctx.cpu.recommendedThreads}/${ctx.cpu.recommendedThreadsBatch}`);
+  if (gpu.backend === "cuda") {
+    const src = rt.cuda.source === "system" ? "\uC2DC\uC2A4\uD15C CUDA" : rt.cuda.source === "bundled" ? "\uBC88\uB4E4 CUDA" : "\uC5C6\uC74C";
+    line("CUDA \uB7F0\uD0C0\uC784", `${src}${rt.cuda.path ? ` \xB7 ${rt.cuda.path}` : ""}`);
+  }
+  line("llama-server", rt.llamaServerPath || ctx.config.llama_binary_path || "\uC5C6\uC74C (\uC124\uC815 \uD654\uBA74\uC5D0\uC11C \uB7F0\uD0C0\uC784 \uC900\uBE44)");
+  line("sd-server", rt.sdServerPath || ctx.config.sd_binary_path || "\uC5C6\uC74C (\uC124\uC815 \uD654\uBA74\uC5D0\uC11C \uB7F0\uD0C0\uC784 \uC900\uBE44)");
+  line("\uBAA8\uB378", `${ctx.catalog.models.length}\uAC1C \uC778\uC2DD`);
+  line("\uC8FC\uC18C", `http://127.0.0.1:${port}/  (\uC124\uC815: /settings)`);
+  if (ctx.config.auth_enabled) line("API \uD1A0\uD070", ctx.config.auth_token);
+  console.log("\u2500".repeat(52));
+  for (const w of [...ctx.catalog.warnings, ...rt.notes]) console.log(`  ! ${w}`);
+  const autoRuntime = process.argv.includes("--auto-runtime") || process.env.RONA_AUTO_RUNTIME === "1";
+  const missing = !(ctx.config.llama_binary_path || rt.llamaServerPath) || !(ctx.config.sd_binary_path || rt.sdServerPath);
+  if (autoRuntime && missing) {
+    console.log("  \uB7F0\uD0C0\uC784(llama-server \xB7 sd-server \xB7 CUDA)\uC744 \uB0B4\uB824\uBC1B\uB294 \uC911\uC785\uB2C8\uB2E4. \uC124\uC815 \uD654\uBA74\uC5D0\uC11C \uC9C4\uD589\uB960\uC744 \uBCFC \uC218 \uC788\uC2B5\uB2C8\uB2E4.");
+    let lastPct = -10;
+    const watcher = setInterval(() => {
+      if (installState.running && installState.percent - lastPct >= 10) {
+        lastPct = installState.percent;
+        console.log(`  [${String(installState.percent).padStart(3)}%] ${installState.message}`);
+      }
+    }, 1500);
+    ensureRuntimeBinaries(ctx.config.runtime_dir, ctx.gpu.backend === "rocm" ? "vulkan" : ctx.gpu.backend).then(() => {
+      const next = ctx.refreshRuntime();
+      console.log(`  \uB7F0\uD0C0\uC784 \uC900\uBE44 \uC644\uB8CC (CUDA: ${next.cuda.source === "system" ? "\uC2DC\uC2A4\uD15C" : next.cuda.source === "bundled" ? "\uBC88\uB4E4" : "\uC5C6\uC74C"})`);
+    }).catch((e) => console.log(`  ! \uB7F0\uD0C0\uC784 \uC900\uBE44 \uC2E4\uD328: ${e instanceof Error ? e.message : e}`)).finally(() => clearInterval(watcher));
+  }
+  let closing = false;
+  const shutdown = async (signal) => {
+    if (closing) return;
+    closing = true;
+    console.log(`
+${signal} \uC218\uC2E0: \uC5D4\uC9C4\uC744 \uC885\uB8CC\uD558\uACE0 VRAM\uC744 \uBC18\uD658\uD569\uB2C8\uB2E4.`);
+    try {
+      await ctx.manager.unloadAll();
+    } catch {
+    }
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2e3).unref();
+  };
+  process.on("SIGINT", () => void shutdown("SIGINT"));
+  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+}
+main().catch((err) => {
+  console.error("\uC11C\uBC84\uB97C \uC2DC\uC791\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4:", err instanceof Error ? err.message : err);
+  process.exit(1);
+});

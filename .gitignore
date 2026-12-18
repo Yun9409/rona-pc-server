@@ -1,0 +1,8 @@
+node_modules/
+runtime/
+outputs/
+release/
+config.json
+presets.json
+*.log
+.rona_pc_server_progress.md
