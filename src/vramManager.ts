@@ -10,6 +10,7 @@ import { probeSupportedFlags } from './flagGuard';
 import { buildLlamaArgs } from './llmArgs';
 import { resolveModelRef } from './modelScanner';
 import { buildSdArgs } from './sdArgs';
+import { resolveAutoSdTokenizer } from './sdTokenizer';
 import {
   SD_STAGE_LABELS,
   type EngineState,
@@ -77,6 +78,7 @@ interface JobRecord {
   clipG: ModelEntry | null;
   t5xxl: ModelEntry | null;
   llmEncoder: ModelEntry | null;
+  tokenizer: ModelEntry | null;
   loras: Array<{ entry: ModelEntry; weight: number }>;
   imagePath: string | null;
 }
@@ -115,8 +117,9 @@ function httpRequest(opts: {
         port: opts.port,
         method: opts.method,
         path: opts.path,
+        agent: false,
         headers: payload ? { 'Content-Type': 'application/json', 'Content-Length': payload.length } : {},
-        timeout: opts.timeoutMs,
+        ...(opts.timeoutMs !== undefined ? { timeout: opts.timeoutMs } : {}),
       },
       (res) => {
         const chunks: Buffer[] = [];
@@ -125,6 +128,7 @@ function httpRequest(opts: {
         res.on('error', reject);
       }
     );
+    req.setTimeout(opts.timeoutMs ?? 0);
     const onAbort = () => req.destroy(new DOMException('Aborted', 'AbortError'));
     opts.signal?.addEventListener('abort', onAbort, { once: true });
     req.on('timeout', () => req.destroy(new Error('요청 시간이 초과되었습니다.')));
@@ -384,6 +388,7 @@ export class VramManager extends EventEmitter {
       this.setState('UNLOADING');
       const proc = this.llm;
       this.llm = null;
+      this.lastLlmWarnings = [];
       this.idleDeadline = 0;
       await this.stopProc(proc);
       this.setState('IDLE');
@@ -505,6 +510,7 @@ export class VramManager extends EventEmitter {
         this.scheduleIdle();
       } else {
         this.llm = null;
+        this.lastLlmWarnings = [];
         this.setState('IDLE');
       }
       release();
@@ -545,6 +551,7 @@ export class VramManager extends EventEmitter {
     const clipG = need(req.clip_g, ['text_encoders'], 'CLIP-G');
     const t5xxl = need(req.t5xxl, ['text_encoders'], 'T5-XXL');
     const llmEncoder = need(req.llm_encoder, ['text_encoders', 'llm'], 'LLM 인코더');
+    const tokenizer = need(req.tokenizer, ['text_encoders'], 'Tokenizer');
     const loras: JobRecord['loras'] = [];
     for (const l of req.loras || []) {
       const ref = l.id || l.path || l.name;
@@ -591,6 +598,7 @@ export class VramManager extends EventEmitter {
       clipG,
       t5xxl,
       llmEncoder,
+      tokenizer,
       loras,
       imagePath: null,
     };
@@ -731,6 +739,7 @@ export class VramManager extends EventEmitter {
         this.setState('UNLOADING');
         const proc = this.llm;
         this.llm = null;
+        this.lastLlmWarnings = [];
         await this.stopProc(proc);
       }
       if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
@@ -739,6 +748,20 @@ export class VramManager extends EventEmitter {
       const { binary, prefix, env } = this.sdBinary();
       const probe = await probeSupportedFlags(binary, prefix, env);
       const preset = this.sdPresetFor(rec.model, rec.req.sd);
+      let tokenizerPath = rec.tokenizer?.absolutePath;
+      if (!tokenizerPath) {
+        const autoTok = await resolveAutoSdTokenizer({
+          model: rec.model,
+          llmEncoder: rec.llmEncoder,
+          catalog: this.deps.getCatalog(),
+          runtimeDir: cfg.runtime_dir,
+          extraArgs: preset.extra_args,
+          signal,
+          log: (m) => this.log(m),
+        });
+        if (autoTok.path) tokenizerPath = autoTok.path;
+        if (autoTok.warning) job.warnings.push(autoTok.warning);
+      }
       loraWorkDir = cfg.runtime_dir;
       const lora = await this.prepareLoraDir(rec, loraWorkDir);
       job.warnings.push(...lora.warnings);
@@ -753,6 +776,7 @@ export class VramManager extends EventEmitter {
         clipGPath: rec.clipG?.absolutePath,
         t5xxlPath: rec.t5xxl?.absolutePath,
         llmEncoderPath: rec.llmEncoder?.absolutePath,
+        tokenizerPath,
         loraDir: lora.dir || undefined,
         preset,
         probe,
@@ -832,7 +856,12 @@ export class VramManager extends EventEmitter {
         }
         const res = await httpRequest({ port: sdProc.port, method: 'POST', path: endpoint, body, signal });
         if (res.status < 200 || res.status >= 300) {
-          throw new Error(`이미지 생성 서버 오류(${res.status}): ${res.text.slice(0, 300)}`);
+          const errDetail = sdProc.logs
+            .slice(-20)
+            .filter((l) => /\[E\]/i.test(l) && !/generate failed:/i.test(l))
+            .pop();
+          const detailSuffix = errDetail ? ` (${errDetail.replace(/^\[E\]\s*/i, '').replace(/\s*---\s*[\w./\\-]+:\d+$/, '').trim()})` : '';
+          throw new Error(`이미지 생성 서버 오류(${res.status}): ${res.text.slice(0, 300)}${detailSuffix}`);
         }
         const parsed = JSON.parse(res.text) as { images?: string[] };
         const b64 = parsed.images?.[0];
@@ -941,6 +970,8 @@ export class VramManager extends EventEmitter {
       const procs = [this.llm, this.sd];
       this.llm = null;
       this.sd = null;
+      this.lastLlmWarnings = [];
+      this.lastSdWarnings = [];
       await Promise.all(procs.map((p) => this.stopProc(p)));
       this.setState('IDLE');
     } finally {
@@ -954,6 +985,12 @@ export class VramManager extends EventEmitter {
     const sd = this.sd && !this.sd.exited ? this.sd : null;
     const queued = [...this.jobs.values()].filter((r) => r.job.status === 'queued').length;
     const running = [...this.jobs.values()].filter((r) => r.job.status === 'running').length;
+    const presets = this.deps.getPresets();
+    const activeLlmPreset = llm ? (presets.llm[llm.modelId] ?? presets.llm_default) : null;
+    const llmWarnings = llm
+      ? this.lastLlmWarnings.filter((w) => activeLlmPreset?.speculative_mode === 'draft-mtp' || !w.includes('MTP 투기적 디코딩'))
+      : [];
+    const sdWarnings = sd ? this.lastSdWarnings : [];
     return {
       state: this.state,
       stateLabel: STATE_LABELS[this.state],
@@ -966,7 +1003,7 @@ export class VramManager extends EventEmitter {
         activeRequests: this.activeRequests,
         idleRemainingSec:
           llm && this.idleDeadline > 0 ? Math.max(0, Math.ceil((this.idleDeadline - now) / 1000)) : null,
-        warnings: this.lastLlmWarnings,
+        warnings: llmWarnings,
         ...(withLogs && llm ? { logs: llm.logs.slice(-60) } : {}),
       },
       sd: {
@@ -974,7 +1011,7 @@ export class VramManager extends EventEmitter {
         modelName: sd?.modelName ?? '',
         pid: sd?.pid ?? 0,
         residentRemainingSec: sd && this.sdResidentUntil > 0 ? Math.max(0, Math.ceil((this.sdResidentUntil - now) / 1000)) : null,
-        warnings: this.lastSdWarnings,
+        warnings: sdWarnings,
         ...(withLogs && sd ? { logs: sd.logs.slice(-60) } : {}),
       },
       queue: { sdQueued: queued, sdRunning: running },

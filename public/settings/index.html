@@ -36,6 +36,8 @@
   .chip { height:28px; padding:0 10px; border-radius:999px; border:1px solid var(--line); background:transparent; color:var(--muted); font:600 11px inherit; cursor:pointer; }
   .chip:hover { border-color:var(--accent); color:var(--accent-text); }
   .banner { border-radius:12px; padding:9px 12px; font-size:12px; margin:6px 0; border:1px solid; }
+  .banner.info { color:var(--accent-text); border-color:rgba(41,182,246,.35); background:rgba(41,182,246,.08); }
+  @media (prefers-color-scheme: dark) { .banner.info { border-color:rgba(244,114,182,.35); background:rgba(244,114,182,.09); } }
   .banner.warn { color:var(--warn); border-color:var(--warn); background:rgba(217,119,6,.08); }
   .banner.err { color:var(--err); border-color:var(--err); background:rgba(225,29,72,.08); }
   .banner.ok { color:var(--ok); border-color:var(--ok); background:rgba(5,150,105,.08); }
@@ -45,8 +47,11 @@
   .bar > i { display:block; height:100%; background:var(--accent); }
   .pill { display:inline-block; padding:2px 10px; border-radius:999px; background:var(--accent); color:#fff; font-size:12px; font-weight:700; }
   table { width:100%; border-collapse:collapse; font-size:12px; }
-  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; word-break:break-all; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
   th { color:var(--muted); font-weight:600; }
+  th.col-cat, td.col-cat { white-space:nowrap; min-width:88px; width:1%; word-break:keep-all; }
+  th.col-size, td.col-size { white-space:nowrap; min-width:82px; width:1%; text-align:right; font-variant-numeric:tabular-nums; word-break:keep-all; }
+  td.col-name, td.col-path { word-break:break-word; overflow-wrap:anywhere; }
   .hidden { display:none !important; }
   .sec-title { margin:14px 0 6px; font-size:13px; font-weight:700; color:var(--accent-text); }
   @media (max-width:560px) { nav button { font-size:11.5px; } }
@@ -132,6 +137,16 @@
     return v.toFixed(i >= 3 ? 2 : 0) + ' ' + u[i];
   }
   function fmtMb(mb) { return mb >= 1024 ? (mb / 1024).toFixed(1) + ' GB' : mb + ' MB'; }
+  function normPath(raw) {
+    var s = String(raw || '').trim();
+    if ((s[0] === '"' && s[s.length - 1] === '"') || (s[0] === "'" && s[s.length - 1] === "'")) s = s.slice(1, -1).trim();
+    if (!s) return '';
+    var isUnc = /^\\\\[^\\]/.test(s);
+    if (isUnc) s = '\\\\' + s.slice(2).replace(/\\+/g, '\\');
+    else if (/^[A-Za-z]:/.test(s) || s.indexOf('\\') >= 0) s = s.replace(/\\+/g, '\\');
+    if (s.length > 3 && /[\\/]$/.test(s)) s = s.replace(/[\\/]+$/, '');
+    return s;
+  }
 
   // ───────── 폼 스키마 ─────────
   var KV_TYPES = ['f32', 'f16', 'bf16', 'q8_0', 'q4_0', 'q4_1', 'q5_0', 'q5_1', 'iq4_nl', 'f8_e4m3'].map(function (v) { return [v, v]; });
@@ -292,8 +307,9 @@
       g.vramTotalMb ? el('div', { class: 'bar' }, [el('i', { style: 'width:' + used + '%' })]) : null
     ]);
     var c = s.cuda;
-    var cudaText = c.source === 'system' ? '시스템에 설치된 CUDA ' + c.version : c.source === 'bundled' ? '번들 CUDA 런타임' : '없음';
+    var cudaText = c.source === 'system' ? '시스템에 설치된 CUDA ' + c.version : c.source === 'bundled' ? '번들 CUDA ' + (c.version || '12.x') + ' 런타임' : '없음';
     var rt = s.runtime; var inst = rt.install;
+    var runtimeWarnings = (c.notes || []).concat(rt.notes || []).filter(function (v, i, a) { return v && a.indexOf(v) === i; });
     var runtimeCard = el('div', { class: 'card' }, [
       el('h2', { text: 'CUDA · 실행 파일' }),
       el('p', { class: 'desc', text: '수동 CUDA Toolkit 설치 없이 번들 런타임으로 동작합니다. PC에 호환 CUDA 12.x가 있으면 먼저 사용합니다.' }),
@@ -302,7 +318,8 @@
         el('dt', { text: 'llama-server' }), el('dd', { text: rt.llamaServer || (rt.llamaReady ? '사용자 지정 경로' : '없음') }),
         el('dt', { text: 'sd-server' }), el('dd', { text: rt.sdServer || (rt.sdReady ? '사용자 지정 경로' : '없음') })
       ]),
-      (c.notes || []).concat(rt.notes || []).filter(function (v, i, a) { return a.indexOf(v) === i; }).map(function (n) { return el('div', { class: 'banner warn', text: n }); })[0] || null,
+      c.source === 'bundled' ? el('div', { class: 'banner info', text: '번들 CUDA ' + (c.version || '12.x') + ' 런타임 사용 중 · 시스템 CUDA와 독립 실행' }) : null,
+      runtimeWarnings.map(function (n) { return el('div', { class: 'banner warn', text: n }); })[0] || null,
       inst && inst.running ? el('div', { class: 'banner ok', text: inst.message + ' (' + inst.percent + '%)' }) : null,
       inst && inst.error ? el('div', { class: 'banner err', text: inst.error }) : null,
       el('div', { class: 'row' }, [
@@ -312,6 +329,9 @@
       ])
     ]);
     var e = s.engine;
+    var activeLlmPreset = e.llm.running && state.presets ? ((state.presets.llm && state.presets.llm[e.llm.modelId]) || state.presets.llm_default) : null;
+    var mtpOn = !!(activeLlmPreset && activeLlmPreset.speculative_mode === 'draft-mtp');
+    var engineWarnings = (e.llm.warnings || []).filter(function (w) { return mtpOn || w.indexOf('MTP 투기적 디코딩') < 0; }).concat(e.sd.warnings || []);
     var engineCard = el('div', { class: 'card' }, [
       el('h2', { text: '엔진 상태' }),
       el('div', { class: 'row' }, [el('span', { class: 'pill', text: s.stateLabel }), el('span', { class: 'sub', text: '가동 ' + Math.round(s.uptimeSec / 60) + '분' })]),
@@ -320,7 +340,7 @@
         el('dt', { text: '이미지' }), el('dd', { text: e.sd.running ? e.sd.modelName : '꺼짐 (생성 요청 시 자동 로드)' }),
         el('dt', { text: '이미지 대기열' }), el('dd', { text: '대기 ' + e.queue.sdQueued + ' · 진행 ' + e.queue.sdRunning })
       ]),
-      (e.llm.warnings || []).concat(e.sd.warnings || []).map(function (w) { return el('div', { class: 'banner warn', text: w }); })[0] || null,
+      engineWarnings.map(function (w) { return el('div', { class: 'banner warn', text: w }); })[0] || null,
       el('div', { class: 'row', style: 'margin-top:8px' }, [
         el('button', { class: 'btn danger', text: 'VRAM 해제', onclick: function () { api('/api/engine/unload', { method: 'POST', body: {} }).then(function () { toast('모든 엔진을 종료하고 VRAM을 반환했습니다.'); loadStatus(); }).catch(function (er) { toast(er.message, 'err'); }); } }),
         el('button', { class: 'btn', text: '새로고침', onclick: loadStatus })
@@ -353,19 +373,19 @@
       el('h2', { text: '모델 폴더 공유' }),
       el('p', { class: 'desc', text: '모델 파일은 복사하지 않고 지정한 폴더를 그대로 읽습니다. 공유 모델 루트 폴더를 지정하면 checkpoints, diffusion_models, unet, loras, vae, clip, text_encoders 하위 폴더를 자동으로 인식합니다.' })
     ]);
-    var rootInput = el('input', { type: 'text', placeholder: '예: D:\\ComfyUI\\models' }); rootInput.value = cfg.comfyui_models_root || '';
+    var rootInput = el('input', { type: 'text', placeholder: '예: D:\\ComfyUI\\models' }); rootInput.value = normPath(cfg.comfyui_models_root || '');
     card.appendChild(el('div', { class: 'field' }, [el('label', { text: '공유 모델 루트 폴더' }), rootInput]));
     var grid = el('div', { class: 'grid', style: 'margin-top:10px' });
     var areas = {};
     DIR_FIELDS.forEach(function (d) {
-      var ta = el('textarea', { placeholder: '한 줄에 폴더 하나' }); ta.value = (cfg[d[0]] || []).join('\n'); areas[d[0]] = ta;
+      var ta = el('textarea', { placeholder: '한 줄에 폴더 하나' }); ta.value = (cfg[d[0]] || []).map(normPath).join('\n'); areas[d[0]] = ta;
       grid.appendChild(el('div', { class: 'field' }, [el('label', { text: d[1] }), ta]));
     });
     card.appendChild(grid);
     card.appendChild(el('div', { class: 'row', style: 'margin-top:10px' }, [
       el('button', { class: 'btn primary', text: '저장 후 재스캔', onclick: function () {
-        var body = { comfyui_models_root: rootInput.value.trim() };
-        DIR_FIELDS.forEach(function (d) { body[d[0]] = areas[d[0]].value.split(/\r?\n/).map(function (s) { return s.trim(); }).filter(Boolean); });
+        var body = { comfyui_models_root: normPath(rootInput.value) };
+        DIR_FIELDS.forEach(function (d) { body[d[0]] = areas[d[0]].value.split(/\r?\n/).map(normPath).filter(Boolean); });
         api('/api/config', { method: 'PUT', body: body }).then(function (r) { state.config = r.config; toast('저장했고 모델 폴더를 다시 읽었습니다.'); return loadModels(); }).then(function () { renderFolders(); loadStatus(); }).catch(function (e) { toast(e.message, 'err'); });
       } }),
       el('button', { class: 'btn', text: '폴더 재스캔', onclick: function () { api('/api/models/rescan', { method: 'POST', body: {} }).then(function (m) { state.models = m; toast('다시 읽었습니다. 모델 ' + m.models.length + '개'); renderFolders(); }).catch(function (e) { toast(e.message, 'err'); }); } })
@@ -373,9 +393,14 @@
     root.appendChild(card);
     var m = state.models; if (!m) return;
     (m.warnings || []).forEach(function (w) { root.appendChild(el('div', { class: 'banner warn', text: w })); });
-    var tbl = el('table'); tbl.appendChild(el('tr', {}, ['분류', '이름', '상대 경로', '크기'].map(function (h) { return el('th', { text: h }); })));
+    var tbl = el('table');
+    var COLS = [['분류', 'col-cat'], ['이름', 'col-name'], ['상대 경로', 'col-path'], ['크기', 'col-size']];
+    tbl.appendChild(el('tr', {}, COLS.map(function (c) { return el('th', { class: c[1], text: c[0] }); })));
     var LABEL = { llm: 'LLM', checkpoints: '체크포인트', diffusion_models: '디퓨전', loras: 'LoRA', vae: 'VAE', text_encoders: '인코더', draft_mtp: '드래프트·MTP' };
-    m.models.slice(0, 600).forEach(function (x) { tbl.appendChild(el('tr', {}, [LABEL[x.category] || x.category, x.displayName, x.relativePath, fmtBytes(x.sizeBytes)].map(function (t) { return el('td', { text: t }); }))); });
+    m.models.slice(0, 600).forEach(function (x) {
+      var vals = [LABEL[x.category] || x.category, x.displayName, x.relativePath, fmtBytes(x.sizeBytes)];
+      tbl.appendChild(el('tr', {}, vals.map(function (t, idx) { return el('td', { class: COLS[idx][1], text: t }); })));
+    });
     root.appendChild(el('div', { class: 'card', style: 'overflow-x:auto' }, [el('h2', { text: '모델 목록 (' + m.models.length + '개)' }), tbl]));
   }
 
@@ -434,6 +459,7 @@
       state.llm = null;
       toast('저장했습니다.' + ((w[key] || []).length ? ' ' + w[key].join(' ') : ''), (w[key] || []).length ? 'warn' : 'ok');
       renderLlm();
+      loadStatus();
     }).catch(function (e) { toast(e.message, 'err'); });
   }
 
@@ -499,6 +525,7 @@
           state.config = r.config;
           if (r.config.auth_token) localStorage.setItem(TOKEN_KEY, r.config.auth_token);
           toast(r.restartRequired ? '저장했습니다. 주소 또는 포트 변경은 서버를 다시 시작해야 적용됩니다.' : '저장했습니다.', r.restartRequired ? 'warn' : 'ok');
+          renderServer();
           loadStatus();
         }).catch(function (e) { toast(e.message, 'err'); });
       } }),

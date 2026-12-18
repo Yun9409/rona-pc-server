@@ -234,6 +234,7 @@ export interface SdGenerateRequest {
   clip_g?: string;
   t5xxl?: string;
   llm_encoder?: string;
+  tokenizer?: string;
   loras?: SdLoraRef[];
   init_image?: string;
   denoising_strength?: number;

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
+import { normalizeFsPath } from './config';
 import type { ModelCatalog, ModelCategory, ModelEntry, PublicModelEntry, ServerConfig } from './types';
 
 const ALL_EXTS = new Set(['.gguf', '.safetensors', '.ckpt', '.pt']);
@@ -17,9 +18,21 @@ const COMFY_SUBDIRS: Array<{ dir: string; category: ModelCategory }> = [
   { dir: 'vae', category: 'vae' },
   { dir: 'clip', category: 'text_encoders' },
   { dir: 'text_encoders', category: 'text_encoders' },
+  { dir: 'tokenizers', category: 'text_encoders' },
   { dir: 'llm', category: 'llm' },
   { dir: 'LLM', category: 'llm' },
 ];
+
+function isAllowedModelFile(category: ModelCategory, filename: string, ext: string): boolean {
+  if (ALL_EXTS.has(ext)) {
+    return !(GGUF_ONLY.includes(category) && ext !== '.gguf');
+  }
+  if (category === 'text_encoders' && ext === '.json') {
+    const lower = filename.toLowerCase();
+    return lower.includes('tokenizer') && !lower.includes('tokenizer_config') && !lower.endsWith('.metadata.json');
+  }
+  return false;
+}
 
 interface ScanRoot {
   root: string;
@@ -48,11 +61,11 @@ function collectRoots(config: ServerConfig): { roots: ScanRoot[]; warnings: stri
   const roots: ScanRoot[] = [];
   const warnings: string[] = [];
   const add = (dir: string, category: ModelCategory) => {
-    const d = dir.trim();
+    const d = normalizeFsPath(dir);
     if (!d) return;
     roots.push({ root: d, category });
   };
-  const comfy = config.comfyui_models_root.trim();
+  const comfy = normalizeFsPath(config.comfyui_models_root);
   if (comfy) {
     if (!existsSync(comfy)) {
       warnings.push(`공유 모델 루트 폴더를 찾을 수 없습니다: ${comfy}`);
@@ -123,8 +136,7 @@ export function scanModels(config: ServerConfig): ModelCatalog {
           }
         }
         const ext = path.extname(ent.name).toLowerCase();
-        if (!ALL_EXTS.has(ext)) continue;
-        if (GGUF_ONLY.includes(category) && ext !== '.gguf') continue;
+        if (!isAllowedModelFile(category, ent.name, ext)) continue;
         let real: string;
         try {
           real = realpathSync(full);

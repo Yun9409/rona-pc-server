@@ -106,7 +106,7 @@ before(async () => {
       llama_binary_prefix_args: [path.join(here, 'mock', 'llama-mock.mjs')],
       sd_binary_path: process.execPath,
       sd_binary_prefix_args: [path.join(here, 'mock', 'sd-mock.mjs')],
-      llm_idle_timeout_sec: 0.6,
+      llm_idle_timeout_sec: 1.8,
       sd_unload_grace_sec: 0,
       outputs_dir: path.join(home, 'outputs'),
       runtime_dir: path.join(home, 'runtime'),
@@ -171,6 +171,7 @@ describe('하드웨어·CUDA 런타임', () => {
     const b = lib.probeCuda(rt, emptyEnv);
     assert.equal(b.source, 'bundled');
     assert.equal(b.path, bundled);
+    assert.deepEqual(b.notes, [], '번들 CUDA 정상 동작 시 경고 notes를 남기지 않음');
 
     const sysRoot = path.join(home, 'CUDA', 'v12.6');
     mkdirSync(path.join(sysRoot, 'bin'), { recursive: true });
@@ -397,7 +398,7 @@ describe('VRAM 상호배타 수명주기', () => {
     const st = (await req(port, 'GET', '/api/status', { headers: auth })).json;
     assert.equal(st.engine.llm.running, true);
     assert.ok(['LLM_READY', 'UNLOADING', 'IDLE'].includes(st.state));
-    await waitFor(() => ctx.manager.state === 'IDLE', 5000);
+    await waitFor(() => ctx.manager.state === 'IDLE', 8000);
     await waitFor(() => !alive(pid), 3000);
     const st2 = (await req(port, 'GET', '/api/status', { headers: auth })).json;
     assert.equal(st2.engine.llm.running, false);
@@ -418,6 +419,91 @@ describe('VRAM 상호배타 수명주기', () => {
     assert.equal(sent.temperature, 0.11); // 요청값 우선
     assert.equal(sent.top_k, 40); // 프리셋 값 병합
     await ctx.manager.unloadAll();
+  });
+
+  it('repeat_last_n: -1 및 음수 센티넬 요청도 400 없이 정상 SSE 스트리밍 응답', async () => {
+    const model = ctx.catalog.models.find((m) => m.filename === 'test-model-q4.gguf');
+    const r = await req(port, 'POST', '/v1/chat/completions', {
+      headers: auth,
+      raw: true,
+      body: {
+        model: model.id,
+        messages: [{ role: 'user', content: 'repeat_last_n 회귀 테스트' }],
+        stream: true,
+        repeat_last_n: -1,
+        dry_penalty_last_n: -1,
+        dry_allowed_length: -1,
+        min_keep: -1,
+        max_tokens: -1,
+        dry_sequence_breakers: [],
+      },
+    });
+    assert.equal(r.status, 200);
+    assert.ok(r.headers['content-type'].includes('text/event-stream'));
+    assert.ok(!r.text.includes('Value must be between'), `400 오류 본문이 스트림에 없어야 함: ${r.text}`);
+    assert.ok(r.text.includes('안녕') && r.text.includes('[DONE]'));
+    const sent = JSON.parse(readFileSync(path.join(logDir, 'llama-last-body.json'), 'utf8'));
+    assert.equal('repeat_last_n' in sent, false);
+    assert.equal('dry_penalty_last_n' in sent, false);
+    assert.equal('dry_allowed_length' in sent, false);
+    assert.equal('min_keep' in sent, false);
+    assert.equal('max_tokens' in sent, false);
+    assert.equal('dry_sequence_breakers' in sent, false);
+
+    // 정상 범위 repeat_last_n 값은 유지되고 상한 클램프됨
+    const ok = await req(port, 'POST', '/v1/chat/completions', {
+      headers: auth,
+      body: { model: model.id, messages: [{ role: 'user', content: 'ok' }], repeat_last_n: 128, dry_penalty_last_n: 64 },
+    });
+    assert.equal(ok.status, 200);
+    const sentOk = JSON.parse(readFileSync(path.join(logDir, 'llama-last-body.json'), 'utf8'));
+    assert.equal(sentOk.repeat_last_n, 128);
+    assert.equal(sentOk.dry_penalty_last_n, 64);
+    await ctx.manager.unloadAll();
+  });
+
+  it('경로 중복 역슬래시 정규화 및 sdArgs --tokenizer 전달', () => {
+    if (process.platform === 'win32') {
+      assert.equal(lib.normalizeFsPath('C:\\\\Users\\\\trace\\\\models\\\\'), 'C:\\Users\\trace\\models');
+      assert.equal(lib.normalizeFsPath('"C:\\\\Users\\\\trace\\\\models\\\\"'), 'C:\\Users\\trace\\models');
+      assert.equal(lib.normalizeFsPath('\\\\server\\share\\models\\'), '\\\\server\\share\\models');
+    }
+    const built = lib.buildSdArgs({
+      host: '127.0.0.1',
+      port: 1234,
+      diffusionModelPath: 'C:\\\\models\\\\[MOSS] test.safetensors',
+      llmEncoderPath: 'C:\\\\models\\\\MOSS-Image-Text-Encoder-Heretic.Q4_K_M.gguf',
+      tokenizerPath: 'C:\\\\models\\\\qwen35-tokenizer.json',
+      preset: lib.defaultSdPreset(),
+      probe: { flags: new Set(['--listen-ip', '--listen-port', '--diffusion-model', '--llm', '--tokenizer']), text: '', ok: true },
+    });
+    const tokIdx = built.args.indexOf('--tokenizer');
+    assert.ok(tokIdx >= 0, '--tokenizer 플래그 포함');
+    if (process.platform === 'win32') {
+      assert.equal(built.args[tokIdx + 1], 'C:\\models\\qwen35-tokenizer.json');
+      assert.equal(built.args[built.args.indexOf('--llm') + 1], 'C:\\models\\MOSS-Image-Text-Encoder-Heretic.Q4_K_M.gguf');
+    }
+  });
+
+  it('MTP 경고는 LLM이 꺼져 있거나 MTP 비활성일 때 /api/status에 노출되지 않음', async () => {
+    const model = ctx.catalog.models.find((m) => m.filename === 'test-model-q4.gguf');
+    await req(port, 'PUT', '/api/presets', {
+      headers: auth,
+      body: { llm: { [model.id]: { speculative_mode: 'draft-mtp' } } },
+    });
+    await req(port, 'POST', '/v1/chat/completions', { headers: auth, body: { model: model.id, messages: [{ role: 'user', content: 'mtp' }] } });
+    const stOn = (await req(port, 'GET', '/api/status', { headers: auth })).json;
+    assert.ok(stOn.engine.llm.warnings.some((w) => w.includes('MTP 투기적 디코딩')));
+    await req(port, 'PUT', '/api/presets', {
+      headers: auth,
+      body: { llm: { [model.id]: { speculative_mode: 'none' } } },
+    });
+    const stOff = (await req(port, 'GET', '/api/status', { headers: auth })).json;
+    assert.equal(stOff.engine.llm.warnings.some((w) => w.includes('MTP 투기적 디코딩')), false);
+    await ctx.manager.unloadAll();
+    const stIdle = (await req(port, 'GET', '/api/status', { headers: auth })).json;
+    assert.deepEqual(stIdle.engine.llm.warnings, []);
+    await req(port, 'PUT', '/api/presets', { headers: auth, body: { llm: { [model.id]: null } } });
   });
 
   it('모델이 바뀌면 기존 프로세스를 종료하고 재기동', async () => {
@@ -504,7 +590,7 @@ describe('VRAM 상호배타 수명주기', () => {
     const file = await req(port, 'GET', `/outputs/${encodeURIComponent(job.outputFile)}?token=test-token-1234`, { raw: true, headers: { 'X-Forwarded-For': '10.0.0.7' } });
     assert.equal(file.status, 200);
     delete process.env.MOCK_SD_STEP_MS;
-    ctx.applyConfig({ llm_idle_timeout_sec: 0.6 });
+    ctx.applyConfig({ llm_idle_timeout_sec: 1.8 });
   });
 
   it('취소: POST /api/sd/jobs/{id}/cancel 이 SD 프로세스를 종료하고 IDLE로 복귀', async () => {
@@ -537,7 +623,7 @@ describe('VRAM 상호배타 수명주기', () => {
     assert.equal(r.status, 200);
     assert.ok(!alive(pid));
     assert.equal(ctx.manager.state, 'IDLE');
-    ctx.applyConfig({ llm_idle_timeout_sec: 0.6 });
+    ctx.applyConfig({ llm_idle_timeout_sec: 1.8 });
   });
 
   it('존재하지 않는 모델 요청은 404, 이미지 모델 누락은 400', async () => {

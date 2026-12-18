@@ -1,3 +1,4 @@
+import { normalizeFsPath } from './config';
 import { filterArgsByHelp, groupExtraArgs, pickFlag, type ArgGroup, type HelpProbe } from './flagGuard';
 import type { SdPreset } from './types';
 
@@ -11,6 +12,7 @@ export interface SdArgsInput {
   clipGPath?: string;
   t5xxlPath?: string;
   llmEncoderPath?: string;
+  tokenizerPath?: string;
   loraDir?: string;
   preset: SdPreset;
   probe: HelpProbe | null;
@@ -32,17 +34,22 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
     if (flag) g.push([flag, ...values.map(String)]);
     else unsupported.push(aliases[0]);
   };
+  const addPath = (aliases: string[], raw?: string) => {
+    const clean = raw ? normalizeFsPath(raw) : '';
+    if (clean) add(aliases, clean);
+  };
 
   add(['--listen-ip'], input.host);
   add(['--listen-port'], input.port);
-  if (input.checkpointPath) add(['-m', '--model'], input.checkpointPath);
-  if (input.diffusionModelPath) add(['--diffusion-model'], input.diffusionModelPath);
-  if (input.vaePath) add(['--vae'], input.vaePath);
-  if (input.clipLPath) add(['--clip_l'], input.clipLPath);
-  if (input.clipGPath) add(['--clip_g'], input.clipGPath);
-  if (input.t5xxlPath) add(['--t5xxl'], input.t5xxlPath);
-  if (input.llmEncoderPath) add(['--llm'], input.llmEncoderPath);
-  if (input.loraDir) add(['--lora-model-dir'], input.loraDir);
+  addPath(['-m', '--model'], input.checkpointPath);
+  addPath(['--diffusion-model'], input.diffusionModelPath);
+  addPath(['--vae'], input.vaePath);
+  addPath(['--clip_l'], input.clipLPath);
+  addPath(['--clip_g'], input.clipGPath);
+  addPath(['--t5xxl'], input.t5xxlPath);
+  addPath(['--llm'], input.llmEncoderPath);
+  addPath(['--tokenizer'], input.tokenizerPath);
+  addPath(['--lora-model-dir'], input.loraDir);
 
   if (p.flash_attn) add(['--diffusion-fa', '--fa']);
   if (p.offload_to_cpu) add(['--offload-to-cpu']);

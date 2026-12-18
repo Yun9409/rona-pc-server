@@ -113,9 +113,110 @@ export function buildLlamaArgs(input: LlamaArgsInput): LlamaArgsResult {
   return { args, warnings, droppedFlags, preset: p };
 }
 
-/** 요청별 샘플링 값 병합 (요청 > 프리셋) */
-export function mergeSamplingBody(body: Record<string, unknown>, preset: LlmPreset): Record<string, unknown> {
+const INT32_MAX = 2147483647;
+const UINT32_MAX = 4294967295;
+
+function toFiniteNumber(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+/**
+ * 최신 llama-server 스키마 제약(server-schema.cpp)에 맞춰 요청 본문의 샘플링·제어 필드를 정규화합니다.
+ * - repeat_last_n / dry_penalty_last_n 등 음수 센티넬(-1 등)을 허용하지 않는 필드는 음수·비정상 값이면 제거해 서버 기본값을 사용합니다.
+ */
+export function sanitizeChatCompletionBody(
+  body: Record<string, unknown>,
+  preset?: Pick<LlmPreset, 'parallel'>
+): Record<string, unknown> {
   const out: Record<string, unknown> = { ...body };
+
+  const clampOrDropInt = (key: string, min: number, max: number) => {
+    if (!(key in out)) return;
+    if (out[key] === undefined || out[key] === null) {
+      delete out[key];
+      return;
+    }
+    const n = toFiniteNumber(out[key]);
+    if (n === null || n < min) {
+      delete out[key];
+      return;
+    }
+    out[key] = Math.min(max, Math.round(n));
+  };
+
+  const clampOrDropFloat = (key: string, min: number, max: number) => {
+    if (!(key in out)) return;
+    if (out[key] === undefined || out[key] === null) {
+      delete out[key];
+      return;
+    }
+    const n = toFiniteNumber(out[key]);
+    if (n === null || n < min) {
+      delete out[key];
+      return;
+    }
+    out[key] = Math.min(max, n);
+  };
+
+  // llama-server hard_limits(0, INT32_MAX): 음수 센티넬(-1 등) 전송 시 400 오류 발생
+  clampOrDropInt('repeat_last_n', 0, INT32_MAX);
+  clampOrDropInt('dry_penalty_last_n', 0, INT32_MAX);
+  clampOrDropInt('dry_allowed_length', 0, INT32_MAX);
+  clampOrDropInt('min_keep', 0, INT32_MAX);
+  clampOrDropInt('n_indent', 0, INT32_MAX);
+  clampOrDropInt('n_discard', 0, INT32_MAX);
+  clampOrDropInt('n_cache_reuse', 0, INT32_MAX);
+
+  // hard_limits(1, n_parallel)
+  const maxParallel = Math.max(1, Math.round(preset?.parallel ?? 1));
+  clampOrDropInt('n_cmpl', 1, maxParallel);
+  clampOrDropInt('n', 1, maxParallel);
+
+  // hard_limits(0.0, 0.99)
+  clampOrDropFloat('adaptive_decay', 0, 0.99);
+
+  // hard_limits(-1, INT32_MAX)
+  clampOrDropInt('n_predict', -1, INT32_MAX);
+  clampOrDropInt('n_keep', -1, INT32_MAX);
+  clampOrDropInt('reasoning_budget_tokens', -1, INT32_MAX);
+  clampOrDropInt('sse_ping_interval', -1, INT32_MAX);
+  clampOrDropInt('t_max_predict_ms', -1, INT32_MAX);
+
+  // OpenAI 호환 max_tokens / max_completion_tokens: 0 이하(-1 포함)는 제거해 무제한 기본값 유지
+  clampOrDropInt('max_tokens', 1, INT32_MAX);
+  clampOrDropInt('max_completion_tokens', 1, INT32_MAX);
+
+  // 기타 샘플링 필드 범위 검증 (음수 센티넬 방어)
+  clampOrDropInt('top_k', 0, INT32_MAX);
+  clampOrDropFloat('top_p', 0, 1);
+  clampOrDropFloat('min_p', 0, 1);
+  clampOrDropFloat('xtc_probability', 0, 1);
+  clampOrDropFloat('xtc_threshold', 0, 1);
+  clampOrDropFloat('temperature', 0, 100);
+  clampOrDropFloat('repeat_penalty', 0, 100);
+  clampOrDropFloat('repetition_penalty', 0, 100);
+  clampOrDropFloat('dynatemp_range', 0, 100);
+  clampOrDropFloat('dry_multiplier', 0, 100);
+  clampOrDropInt('mirostat', 0, 2);
+  clampOrDropInt('seed', -1, UINT32_MAX);
+
+  // dry_sequence_breakers는 빈 배열이면 llama-server가 400 반환
+  if ('dry_sequence_breakers' in out) {
+    const breakers = out.dry_sequence_breakers;
+    if (!Array.isArray(breakers) || breakers.length === 0) delete out.dry_sequence_breakers;
+  }
+
+  return out;
+}
+
+/** 요청별 샘플링 값 병합 (요청 > 프리셋) + llama-server 스키마 정규화 */
+export function mergeSamplingBody(body: Record<string, unknown>, preset: LlmPreset): Record<string, unknown> {
+  const out = sanitizeChatCompletionBody(body, preset);
   const fill = (key: string, value: unknown) => {
     if (out[key] === undefined || out[key] === null) out[key] = value;
   };
@@ -133,5 +234,5 @@ export function mergeSamplingBody(body: Record<string, unknown>, preset: LlmPres
   if (preset.enable_thinking !== 'auto' && out.chat_template_kwargs === undefined) {
     out.chat_template_kwargs = { enable_thinking: preset.enable_thinking === 'on' };
   }
-  return out;
+  return sanitizeChatCompletionBody(out, preset);
 }

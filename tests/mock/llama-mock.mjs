@@ -79,6 +79,24 @@ const server = http.createServer((req, res) => {
     req.on('end', () => {
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
       if (logDir) writeFileSync(`${logDir}/llama-last-body.json`, JSON.stringify(body));
+      for (const field of ['repeat_last_n', 'dry_penalty_last_n', 'dry_allowed_length', 'min_keep']) {
+        if (field in body && body[field] !== null && body[field] !== undefined) {
+          const val = Number(body[field]);
+          if (!Number.isFinite(val) || val < 0 || val > 2147483647) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                error: {
+                  message: `Field '${field}': Value must be between 0 <= value <= 2147483647, but got ${body[field]}`,
+                  type: 'invalid_request_error',
+                  code: 400,
+                },
+              })
+            );
+            return;
+          }
+        }
+      }
       if (body.stream) {
         res.writeHead(200, { 'Content-Type': 'text/event-stream' });
         const words = ['안녕', '하세요', ' 테스트', '입니다'];

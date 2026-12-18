@@ -138,6 +138,7 @@ function normalizeSdBody(body: Record<string, unknown>): SdGenerateRequest {
     clip_g: pickString(body, 'clip_g', 'clipG', 'clip_g_id'),
     t5xxl: pickString(body, 't5xxl', 't5xxl_id'),
     llm_encoder: pickString(body, 'llm_encoder', 'llmEncoder', 'llm_encoder_id'),
+    tokenizer: pickString(body, 'tokenizer', 'tokenizer_id', 'tokenizerId', 'tokenizer_path'),
     loras: lorasRaw
       .filter((l): l is Record<string, unknown> => Boolean(l) && typeof l === 'object')
       .map((l) => ({
@@ -245,6 +246,7 @@ async function handleChat(ctx: AppContext, req: IncomingMessage, res: ServerResp
             port,
             method: 'POST',
             path: '/v1/chat/completions',
+            agent: false,
             headers: { 'Content-Type': 'application/json', 'Content-Length': data.length },
           },
           (upRes) => {
@@ -291,6 +293,7 @@ async function handleChat(ctx: AppContext, req: IncomingMessage, res: ServerResp
           signal.removeEventListener('abort', onAbort);
           reject(e);
         });
+        up.setTimeout(0);
         up.on('close', () => signal.removeEventListener('abort', onAbort));
         up.write(data);
         up.end();

@@ -97,7 +97,6 @@ export function probeCuda(runtimeDir: string, env: NodeJS.ProcessEnv = process.e
       return { source: 'system', path: cand.dir, version: cand.version || `${CUDA_MAJOR}.x`, dlls: CUDA_DLLS, notes };
     }
   }
-  notes.push(`시스템에 호환 CUDA ${CUDA_MAJOR}.x 런타임이 없어 번들 런타임을 사용합니다.`);
   const bundleDirs = [path.join(runtimeDir, 'cuda'), path.join(runtimeDir, 'llama'), path.join(runtimeDir, 'sd')];
   for (const dir of bundleDirs) {
     if (existsSync(dir) && dirHasAll(dir, CUDA_DLLS)) {
@@ -106,7 +105,7 @@ export function probeCuda(runtimeDir: string, env: NodeJS.ProcessEnv = process.e
     const nested = findDirContaining(dir, CUDA_DLLS, 3);
     if (nested) return { source: 'bundled', path: nested, version: `${CUDA_MAJOR}.x`, dlls: CUDA_DLLS, notes };
   }
-  notes.push('번들 CUDA 런타임도 찾지 못했습니다. [런타임 준비]를 실행해 주세요.');
+  notes.push('호환 CUDA 런타임을 찾지 못했습니다. [런타임 준비]를 실행해 주세요.');
   return { source: 'none', path: '', version: '', dlls: [], notes };
 }
 

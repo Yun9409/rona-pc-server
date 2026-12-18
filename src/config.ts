@@ -119,6 +119,46 @@ function str(v: unknown, fallback: string): string {
   return typeof v === 'string' ? v : fallback;
 }
 
+/** 경로 문자열의 중복 역슬래시·따옴표·끝 구분자를 정규화합니다(UNC 접두사 `\\server\share` 보존). */
+export function normalizeFsPath(raw: string): string {
+  let s = raw.trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    s = s.slice(1, -1).trim();
+  }
+  if (!s) return '';
+  if (process.platform === 'win32') {
+    const isUnc = /^\\\\[^\\]/.test(s);
+    const body = isUnc ? s.slice(2) : s;
+    const collapsed = body.replace(/[\\/]+/g, '\\');
+    s = path.normalize(isUnc ? `\\\\${collapsed}` : collapsed);
+    if (s.length > 3 && /[\\/]$/.test(s) && !/^\\\\[^\\]+\\[^\\]+\\?$/.test(s)) {
+      s = s.replace(/[\\/]+$/, '');
+    }
+    return s;
+  }
+  s = path.normalize(s);
+  if (s.length > 1 && s.endsWith('/')) s = s.replace(/\/+$/, '');
+  return s;
+}
+
+function normPathStr(v: unknown, fallback: string): string {
+  return normalizeFsPath(str(v, fallback));
+}
+
+function pathArray(v: unknown, fallback: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of strArray(v, fallback)) {
+    const n = normalizeFsPath(item);
+    if (!n) continue;
+    const key = process.platform === 'win32' ? n.toLowerCase() : n;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(n);
+  }
+  return out;
+}
+
 function oneOf<T extends string>(v: unknown, allowed: readonly T[], fallback: T): T {
   return typeof v === 'string' && (allowed as readonly string[]).includes(v) ? (v as T) : fallback;
 }
@@ -209,18 +249,18 @@ export function sanitizeConfig(input: unknown, base: ServerConfig): ServerConfig
     allow_localhost_without_auth: bool(src.allow_localhost_without_auth, base.allow_localhost_without_auth),
     llm_idle_timeout_sec: num(src.llm_idle_timeout_sec, base.llm_idle_timeout_sec, -1, 86400),
     sd_unload_grace_sec: num(src.sd_unload_grace_sec, base.sd_unload_grace_sec, 0, 3600),
-    comfyui_models_root: str(src.comfyui_models_root, base.comfyui_models_root).trim(),
-    llm_dirs: strArray(src.llm_dirs, base.llm_dirs),
-    checkpoint_dirs: strArray(src.checkpoint_dirs, base.checkpoint_dirs),
-    diffusion_dirs: strArray(src.diffusion_dirs, base.diffusion_dirs),
-    lora_dirs: strArray(src.lora_dirs, base.lora_dirs),
-    vae_dirs: strArray(src.vae_dirs, base.vae_dirs),
-    text_encoder_dirs: strArray(src.text_encoder_dirs, base.text_encoder_dirs),
-    draft_mtp_dirs: strArray(src.draft_mtp_dirs, base.draft_mtp_dirs),
-    outputs_dir: str(src.outputs_dir, base.outputs_dir).trim() || base.outputs_dir,
-    runtime_dir: str(src.runtime_dir, base.runtime_dir).trim() || base.runtime_dir,
-    llama_binary_path: str(src.llama_binary_path, base.llama_binary_path).trim(),
-    sd_binary_path: str(src.sd_binary_path, base.sd_binary_path).trim(),
+    comfyui_models_root: normPathStr(src.comfyui_models_root, base.comfyui_models_root),
+    llm_dirs: pathArray(src.llm_dirs, base.llm_dirs),
+    checkpoint_dirs: pathArray(src.checkpoint_dirs, base.checkpoint_dirs),
+    diffusion_dirs: pathArray(src.diffusion_dirs, base.diffusion_dirs),
+    lora_dirs: pathArray(src.lora_dirs, base.lora_dirs),
+    vae_dirs: pathArray(src.vae_dirs, base.vae_dirs),
+    text_encoder_dirs: pathArray(src.text_encoder_dirs, base.text_encoder_dirs),
+    draft_mtp_dirs: pathArray(src.draft_mtp_dirs, base.draft_mtp_dirs),
+    outputs_dir: normPathStr(src.outputs_dir, base.outputs_dir) || base.outputs_dir,
+    runtime_dir: normPathStr(src.runtime_dir, base.runtime_dir) || base.runtime_dir,
+    llama_binary_path: normPathStr(src.llama_binary_path, base.llama_binary_path),
+    sd_binary_path: normPathStr(src.sd_binary_path, base.sd_binary_path),
     llama_binary_prefix_args: strArray(src.llama_binary_prefix_args, base.llama_binary_prefix_args),
     sd_binary_prefix_args: strArray(src.sd_binary_prefix_args, base.sd_binary_prefix_args),
     llm_load_timeout_sec: Math.round(num(src.llm_load_timeout_sec, base.llm_load_timeout_sec, 10, 7200)),

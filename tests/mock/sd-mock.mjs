@@ -12,6 +12,7 @@ usage: sd-server [options]
   --clip_g PATH
   --t5xxl PATH
   --llm PATH
+  --tokenizer PATH
   --lora-model-dir DIR
   --listen-ip IP
   --listen-port PORT

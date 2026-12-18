@@ -25,7 +25,12 @@ async function main() {
   if (gpu.vramTotalMb > 0) line('VRAM', `전체 ${gpu.vramTotalMb}MB / 사용 가능 ${gpu.vramFreeMb}MB`);
   line('CPU', `${ctx.cpu.model} · 권장 스레드 ${ctx.cpu.recommendedThreads}/${ctx.cpu.recommendedThreadsBatch}`);
   if (gpu.backend === 'cuda') {
-    const src = rt.cuda.source === 'system' ? '시스템 CUDA' : rt.cuda.source === 'bundled' ? '번들 CUDA' : '없음';
+    const src =
+      rt.cuda.source === 'system'
+        ? `시스템 CUDA ${rt.cuda.version || '12.x'}`
+        : rt.cuda.source === 'bundled'
+          ? `번들 CUDA ${rt.cuda.version || '12.x'} 런타임 사용 중 (시스템 CUDA와 독립 실행)`
+          : '없음';
     line('CUDA 런타임', `${src}${rt.cuda.path ? ` · ${rt.cuda.path}` : ''}`);
   }
   line('llama-server', rt.llamaServerPath || ctx.config.llama_binary_path || '없음 (설정 화면에서 런타임 준비)');
