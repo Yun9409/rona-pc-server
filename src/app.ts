@@ -9,7 +9,7 @@ import type { CpuInfo, GpuInfo, ModelCatalog, PresetStore, ServerConfig } from '
 import { ServerUpdater, type UpdaterOptions } from './updater';
 import { VramManager } from './vramManager';
 
-export const SERVER_VERSION = '1.0.5';
+export const SERVER_VERSION = '1.0.6';
 
 export interface AppContext {
   config: ServerConfig;
@@ -113,6 +113,7 @@ export async function createContext(
     getCatalog: () => ctx.catalog,
     getPresets: () => ctx.presets,
     getRuntime: () => ctx.runtime,
+    getGpu: () => ctx.gpu,
     log: (m) => logger(m),
   });
   return ctx;

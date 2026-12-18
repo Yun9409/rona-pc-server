@@ -202,6 +202,7 @@
       else if (patch[k] === 'off') { body[map[k]] = false; any = true; }
     });
     if (typeof patch.vaeTileSize === 'number' && patch.vaeTileSize >= 64) { body.vae_tile_size = patch.vaeTileSize; any = true; }
+    if (typeof patch.vaeTileOverlap === 'number' && patch.vaeTileOverlap >= 0 && patch.vaeTileOverlap <= 0.5) { body.vae_tile_overlap = patch.vaeTileOverlap; any = true; }
     if (!any) return Promise.resolve();
     return json('/api/presets', { method: 'PUT', body: { sd_default: body } }).then(function (p) { sdPreset = p.sd_default; }).catch(function () {});
   }

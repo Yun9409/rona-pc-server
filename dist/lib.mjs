@@ -1219,6 +1219,610 @@ function recommendedSdPreset8gb(cpu) {
 import { createHash as createHash2 } from "node:crypto";
 import { existsSync as existsSync3, readdirSync as readdirSync2, realpathSync, statSync as statSync3 } from "node:fs";
 import path3 from "node:path";
+
+// src/ontology/catalog.json
+var catalog_default = {
+  "@context": {
+    rona: "https://rona.local/ontology/v1#",
+    schema: "https://schema.org/",
+    domain: "rona:domain",
+    tier: "rona:tier",
+    status: "rona:status",
+    class: "@type",
+    compatibleWith: "rona:compatibleWith",
+    requiresAsset: "rona:requiresAsset",
+    conflictsWith: "rona:conflictsWith",
+    recommendsPreset: "rona:recommendsPreset"
+  },
+  "@type": "rona:OntologyCatalog",
+  schemaVersion: "1.0.0",
+  updatedAt: "2026-12-18",
+  domains: [
+    {
+      id: "image-generation",
+      label: "\uC774\uBBF8\uC9C0 \uC0DD\uC131",
+      description: "\uB85C\uCEEC\xB7PC \uC11C\uBC84 \uC774\uBBF8\uC9C0 \uBAA8\uB378, \uD14D\uC2A4\uD2B8 \uC778\uCF54\uB354, VAE, LoRA \uD638\uD658 \uBC0F \uAD8C\uC7A5 \uD30C\uB77C\uBBF8\uD130 \uC815\uC758",
+      tier: "page",
+      status: "published"
+    },
+    {
+      id: "rag-memory",
+      label: "\uC7A5\uAE30\uAE30\uC5B5 \xB7 \uAC80\uC0C9",
+      description: "\uB300\uD654 \uC7A5\uAE30\uAE30\uC5B5 \uBC0F \uB85C\uC5B4\uBD81\uC758 Gold(page) / Bronze(snippet) \uACC4\uCE35\uACFC \uCD9C\uCC98 \uBA54\uD0C0\uB370\uC774\uD130 \uC815\uC758",
+      tier: "page",
+      status: "published"
+    }
+  ],
+  architectures: [
+    {
+      id: "sdxl",
+      class: "Architecture",
+      domain: "image-generation",
+      tier: "page",
+      status: "published",
+      label: "SDXL / Illustrious",
+      aliases: ["sdxl", "illustrious", "pony", "noobai", "animagine", "wai_nsfw", "kohaku"],
+      matchPatterns: [
+        "(?:^|[^a-z0-9])(sdxl|sd_xl|sd-xl|illustrious|ilxl|pony|noobai|animagine)(?:$|[^a-z0-9])"
+      ],
+      requiresAsset: [],
+      recommendedPreset: {
+        steps: 28,
+        cfg_scale: 6,
+        cfg_range: [5, 7.5],
+        sampler: "euler_a",
+        scheduler: "karras",
+        min_vram_gb: 6
+      },
+      notes: "\uD45C\uC900 \uCCB4\uD06C\uD3EC\uC778\uD2B8 \uACC4\uC5F4\uB85C \uB0B4\uC7A5 VAE\uC640 \uD14D\uC2A4\uD2B8 \uC778\uCF54\uB354\uB97C \uAE30\uBCF8 \uC0AC\uC6A9\uD569\uB2C8\uB2E4."
+    },
+    {
+      id: "sd15",
+      class: "Architecture",
+      domain: "image-generation",
+      tier: "page",
+      status: "published",
+      label: "SD 1.5",
+      aliases: ["sd15", "sd1.5", "sd_1_5", "v1-5"],
+      matchPatterns: [
+        "(?:^|[^a-z0-9])(sd15|sd1\\.5|sd_1_5|sd-1\\.5|v1-5)(?:$|[^a-z0-9])"
+      ],
+      requiresAsset: [],
+      recommendedPreset: {
+        steps: 25,
+        cfg_scale: 7,
+        cfg_range: [5.5, 8],
+        sampler: "euler_a",
+        scheduler: "karras",
+        min_vram_gb: 4
+      },
+      notes: "\uACBD\uB7C9 512~768 \uD574\uC0C1\uB3C4 \uAE30\uC900 \uCCB4\uD06C\uD3EC\uC778\uD2B8 \uACC4\uC5F4\uC785\uB2C8\uB2E4."
+    },
+    {
+      id: "flux2",
+      class: "Architecture",
+      domain: "image-generation",
+      tier: "page",
+      status: "published",
+      label: "Flux 2 / Flux",
+      aliases: ["flux2", "flux.2", "flux-2", "flux", "klein"],
+      matchPatterns: [
+        "(?:^|[^a-z0-9])(flux2|flux\\.2|flux-2|flux_2|flux1|flux-dev|flux-schnell|flux_dev|flux_schnell|klein)(?:$|[^a-z0-9])",
+        "(?:^|[^a-z0-9])flux(?:$|[^a-z0-9])"
+      ],
+      requiresAsset: ["Vae", "TextEncoder"],
+      recommendedPreset: {
+        steps: 20,
+        cfg_scale: 1,
+        cfg_range: [1, 1.5],
+        distilled_guidance: 3.5,
+        sampler: "euler",
+        scheduler: "simple",
+        flow_shift: 3,
+        min_vram_gb: 8
+      },
+      notes: "Flow \uAE30\uBC18 DiT \uBAA8\uB378\uB85C \uC678\uBD80 VAE\uC640 \uD14D\uC2A4\uD2B8 \uC778\uCF54\uB354\uAC00 \uD544\uC694\uD569\uB2C8\uB2E4."
+    },
+    {
+      id: "z_image",
+      class: "Architecture",
+      domain: "image-generation",
+      tier: "page",
+      status: "published",
+      label: "Z-Image",
+      aliases: ["z-image", "z_image", "zimage"],
+      matchPatterns: [
+        "(?:^|[^a-z0-9])(z-image|z_image|zimage)(?:$|[^a-z0-9])"
+      ],
+      requiresAsset: ["Vae", "TextEncoder"],
+      recommendedPreset: {
+        steps: 20,
+        cfg_scale: 3.5,
+        cfg_range: [1, 4.5],
+        sampler: "euler",
+        scheduler: "simple",
+        flow_shift: 3,
+        min_vram_gb: 8
+      },
+      turboRecommendedPreset: {
+        steps: 8,
+        cfg_scale: 1,
+        cfg_range: [1, 1.5],
+        sampler: "euler",
+        scheduler: "simple",
+        flow_shift: 3,
+        min_vram_gb: 8
+      },
+      notes: "Z-Image DiT \uACC4\uC5F4\uC774\uBA70 Turbo \uBCC0\uD615\uC740 8\uC2A4\uD15D\xB7\uB0AE\uC740 CFG\uAC00 \uAD8C\uC7A5\uB429\uB2C8\uB2E4."
+    },
+    {
+      id: "qwen_image",
+      class: "Architecture",
+      domain: "image-generation",
+      tier: "page",
+      status: "published",
+      label: "Qwen Image / Anima",
+      aliases: ["qwen-image", "qwen_image", "qwenimage", "anima"],
+      matchPatterns: [
+        "(?:^|[^a-z0-9])(qwen-image|qwen_image|qwenimage|anima)(?:$|[^a-z0-9])"
+      ],
+      requiresAsset: ["Vae", "TextEncoder"],
+      recommendedPreset: {
+        steps: 20,
+        cfg_scale: 4,
+        cfg_range: [3, 5],
+        sampler: "euler",
+        scheduler: "simple",
+        flow_shift: 3,
+        min_vram_gb: 8
+      },
+      notes: "Qwen \uAE30\uBC18 \uD14D\uC2A4\uD2B8 \uC778\uCF54\uB354\uC640 \uC678\uBD80 VAE \uC870\uD569\uC774 \uD544\uC694\uD569\uB2C8\uB2E4."
+    },
+    {
+      id: "moss",
+      class: "Architecture",
+      domain: "image-generation",
+      tier: "page",
+      status: "published",
+      label: "MOSS",
+      aliases: ["moss", "moss-image", "moss_image", "moss-t2i"],
+      matchPatterns: [
+        "(?:^|[^a-z0-9])(moss|moss-image|moss_image|moss-t2i|moss2)(?:$|[^a-z0-9])"
+      ],
+      requiresAsset: ["Vae", "TextEncoder"],
+      largeTextEncoderRisk: true,
+      recommendedPreset: {
+        steps: 20,
+        cfg_scale: 4,
+        cfg_range: [3, 5],
+        sampler: "euler",
+        scheduler: "simple",
+        flow_shift: 3,
+        min_vram_gb: 8
+      },
+      notes: "MOSS DiT \uBAA8\uB378\uC740 \uB300\uC6A9\uB7C9 \uD14D\uC2A4\uD2B8 \uC778\uCF54\uB354\uB97C \uB3D9\uBC18\uD558\uBBC0\uB85C 8GB \uC774\uD558 VRAM\uC5D0\uC11C VAE \uD0C0\uC77C\uB9C1\uACFC CPU \uC624\uD504\uB85C\uB4DC \uD65C\uC6A9\uC744 \uAD8C\uC7A5\uD569\uB2C8\uB2E4."
+    },
+    {
+      id: "wan22",
+      class: "Architecture",
+      domain: "image-generation",
+      tier: "page",
+      status: "published",
+      label: "Wan 2.2",
+      aliases: ["wan2.2", "wan22", "wan_2_2", "wan-2.2", "wan2.1", "wan21"],
+      matchPatterns: [
+        "(?:^|[^a-z0-9])(wan2\\.2|wan22|wan_2_2|wan-2\\.2|wan2\\.1|wan21)(?:$|[^a-z0-9])"
+      ],
+      requiresAsset: ["Vae", "TextEncoder"],
+      largeTextEncoderRisk: true,
+      recommendedPreset: {
+        steps: 20,
+        cfg_scale: 5,
+        cfg_range: [3.5, 6],
+        sampler: "euler",
+        scheduler: "simple",
+        flow_shift: 5,
+        min_vram_gb: 10
+      },
+      notes: "Wan \uACC4\uC5F4\uC740 \uACE0\uD574\uC0C1\uB3C4/Flow Shift \uC124\uC815\uACFC \uCDA9\uBD84\uD55C VRAM \uD655\uBCF4\uAC00 \uC911\uC694\uD569\uB2C8\uB2E4."
+    }
+  ],
+  loraProfiles: [
+    {
+      id: "lora-distilled-4step",
+      class: "Lora",
+      domain: "image-generation",
+      tier: "page",
+      status: "published",
+      roleTag: "turbo",
+      label: "4\uC2A4\uD15D \uACE0\uC18D \uC99D\uB958 LoRA",
+      matchPatterns: [
+        "(?:^|[^a-z0-9])(4-?steps?|4step)(?:$|[^a-z0-9])"
+      ],
+      recommendedPreset: {
+        steps: 4,
+        cfg_scale: 1.5,
+        cfg_range: [1, 2],
+        sampler: "euler",
+        scheduler: "simple"
+      },
+      maxSafeCfg: 2.5
+    },
+    {
+      id: "lora-distilled-dmd2-turbo",
+      class: "Lora",
+      domain: "image-generation",
+      tier: "page",
+      status: "published",
+      roleTag: "turbo",
+      label: "\uD130\uBCF4 \xB7 DMD2 \uC99D\uB958 LoRA",
+      matchPatterns: [
+        "(?:^|[^a-z0-9])(dmd2|8-?steps?|8step|turbo|lightning|hyper-?sd|lcm)(?:$|[^a-z0-9])"
+      ],
+      recommendedPreset: {
+        steps: 8,
+        cfg_scale: 1.5,
+        cfg_range: [1, 2],
+        sampler: "euler",
+        scheduler: "simple"
+      },
+      maxSafeCfg: 2.5
+    }
+  ],
+  relationships: [
+    {
+      type: "requiresAsset",
+      from: "Architecture:moss",
+      to: ["Vae", "TextEncoder"],
+      description: "MOSS DiT \uBAA8\uB378\uC740 \uBCC4\uB3C4 VAE\uC640 \uD14D\uC2A4\uD2B8 \uC778\uCF54\uB354\uAC00 \uD568\uAED8 \uD544\uC694\uD569\uB2C8\uB2E4."
+    },
+    {
+      type: "requiresAsset",
+      from: "Architecture:flux2",
+      to: ["Vae", "TextEncoder"],
+      description: "Flux \uACC4\uC5F4 DiT \uBAA8\uB378\uC740 \uBCC4\uB3C4 VAE\uC640 \uD14D\uC2A4\uD2B8 \uC778\uCF54\uB354\uAC00 \uD544\uC694\uD569\uB2C8\uB2E4."
+    },
+    {
+      type: "requiresAsset",
+      from: "Architecture:z_image",
+      to: ["Vae", "TextEncoder"],
+      description: "Z-Image \uBAA8\uB378\uC740 \uBCC4\uB3C4 VAE\uC640 \uD14D\uC2A4\uD2B8 \uC778\uCF54\uB354\uAC00 \uD544\uC694\uD569\uB2C8\uB2E4."
+    },
+    {
+      type: "requiresAsset",
+      from: "Architecture:qwen_image",
+      to: ["Vae", "TextEncoder"],
+      description: "Qwen Image \uBAA8\uB378\uC740 \uBCC4\uB3C4 VAE\uC640 \uD14D\uC2A4\uD2B8 \uC778\uCF54\uB354\uAC00 \uD544\uC694\uD569\uB2C8\uB2E4."
+    },
+    {
+      type: "requiresAsset",
+      from: "Architecture:wan22",
+      to: ["Vae", "TextEncoder"],
+      description: "Wan 2.2 \uBAA8\uB378\uC740 \uBCC4\uB3C4 VAE\uC640 \uD14D\uC2A4\uD2B8 \uC778\uCF54\uB354\uAC00 \uD544\uC694\uD569\uB2C8\uB2E4."
+    },
+    {
+      type: "recommendsPreset",
+      from: "Lora:turbo",
+      to: "Preset:steps=8,cfg=1~2,euler,simple",
+      description: "\uC99D\uB958/\uD130\uBCF4/DMD2 LoRA\uB294 \uB0AE\uC740 \uC2A4\uD15D(4~8)\uACFC CFG 1~2 \uAD6C\uAC04\uC774 \uAD8C\uC7A5\uB429\uB2C8\uB2E4."
+    },
+    {
+      type: "conflictsWith",
+      from: "Lora:variant-mismatch",
+      to: "Checkpoint:variant",
+      description: "base\uC640 sft \uBCC0\uD615 \uB610\uB294 \uC11C\uB85C \uB2E4\uB978 \uC544\uD0A4\uD14D\uCC98\uC758 LoRA \uC870\uD569\uC740 \uD654\uC9C8 \uC800\uD558\uB098 \uBD95\uAD34\uB97C \uC720\uBC1C\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4."
+    }
+  ],
+  vramRules: {
+    lowVramThresholdMb: 8704,
+    largeTextEncoderBytes: 46e8,
+    recommendedVaeTileOverlap: 0.125,
+    recommendedVaeTileSize: 512
+  }
+};
+
+// src/ontology/matcher.ts
+var CATALOG = catalog_default;
+var COMPILED_ARCHS = CATALOG.architectures.map((arch) => ({
+  rule: arch,
+  regexes: arch.matchPatterns.map((p) => new RegExp(p, "i"))
+}));
+var COMPILED_LORA_PROFILES = CATALOG.loraProfiles.map((prof) => ({
+  rule: prof,
+  regexes: prof.matchPatterns.map((p) => new RegExp(p, "i"))
+}));
+var TURBO_MODEL_RE = /(?:^|[^a-z0-9])(turbo|lightning|dmd2|lcm|4-?steps?|8-?steps?)(?:$|[^a-z0-9])/i;
+var LARGE_ENCODER_NAME_RE = /(?:^|[^a-z0-9])(qwen|t5xxl|t5-xxl|t5_xxl|gemma|llama|mistral|moss)(?:$|[^a-z0-9])/i;
+function categoryToEntityClass(category) {
+  if (category === "loras") return "Lora";
+  if (category === "vae") return "Vae";
+  if (category === "text_encoders") return "TextEncoder";
+  return "Checkpoint";
+}
+function buildSearchText(entry) {
+  const parts = [entry.relativePath, entry.filename, entry.displayName].filter((v) => typeof v === "string" && v.trim().length > 0).map((v) => v.replace(/\.(safetensors|gguf|ckpt|pt|pth|bin|json)$/i, ""));
+  return parts.join(" ");
+}
+function inferVariantTagFromName(text) {
+  if (!text.trim()) return void 0;
+  const hasSft = /(?:^|[\s._\-/(\[])sft(?:$|[\s._\-/)\]]|v?\d)/i.test(text);
+  const hasBase = /(?:^|[\s._\-/(\[])base(?:$|[\s._\-/)\]]|v?\d)/i.test(text);
+  if (hasSft && hasBase) return void 0;
+  if (hasSft) return "sft";
+  if (hasBase) return "base";
+  return void 0;
+}
+function detectArchitectureRule(text) {
+  for (const item of COMPILED_ARCHS) {
+    if (item.regexes.some((re) => re.test(text))) {
+      return item.rule;
+    }
+  }
+  return void 0;
+}
+function detectLoraProfile(text) {
+  for (const item of COMPILED_LORA_PROFILES) {
+    if (item.regexes.some((re) => re.test(text))) {
+      return item.rule;
+    }
+  }
+  return void 0;
+}
+function getOntologyCatalog() {
+  return CATALOG;
+}
+function matchModelOntology(entry) {
+  const entityClass = categoryToEntityClass(entry.category);
+  const text = buildSearchText(entry);
+  const archRule = detectArchitectureRule(text);
+  const variant = inferVariantTagFromName(text);
+  const roleTags = [];
+  if (entry.category === "loras") {
+    const loraProf = detectLoraProfile(text);
+    if (loraProf) {
+      roleTags.push(loraProf.roleTag);
+      if (/dmd2/i.test(text)) roleTags.push("dmd2");
+      if (/8-?steps?/i.test(text)) roleTags.push("8-steps");
+      if (/4-?steps?/i.test(text)) roleTags.push("4-steps");
+      if (/lightning/i.test(text)) roleTags.push("lightning");
+    }
+    const matched = Boolean(archRule || loraProf || variant);
+    return {
+      domain: "image-generation",
+      tier: matched ? "page" : "snippet",
+      status: matched ? "published" : "draft",
+      entityClass,
+      matched,
+      ...archRule ? { architecture: archRule.id, architectureLabel: archRule.label } : {},
+      ...variant ? { variant } : {},
+      roleTags: Array.from(new Set(roleTags)),
+      ...loraProf ? { recommendedPreset: { ...loraProf.recommendedPreset }, notes: loraProf.label } : {}
+    };
+  }
+  if (entry.category === "text_encoders") {
+    const isLarge = entry.sizeBytes >= CATALOG.vramRules.largeTextEncoderBytes || entry.sizeBytes === 0 && LARGE_ENCODER_NAME_RE.test(text);
+    if (isLarge) roleTags.push("large-encoder");
+    const matched = Boolean(archRule || isLarge);
+    return {
+      domain: "image-generation",
+      tier: matched ? "page" : "snippet",
+      status: matched ? "published" : "draft",
+      entityClass,
+      matched,
+      ...archRule ? { architecture: archRule.id, architectureLabel: archRule.label } : {},
+      roleTags,
+      ...isLarge ? { isLargeTextEncoder: true } : {}
+    };
+  }
+  if (entry.category === "vae") {
+    const matched = Boolean(archRule);
+    return {
+      domain: "image-generation",
+      tier: matched ? "page" : "snippet",
+      status: matched ? "published" : "draft",
+      entityClass,
+      matched,
+      ...archRule ? { architecture: archRule.id, architectureLabel: archRule.label } : {},
+      roleTags
+    };
+  }
+  if (entry.category === "llm" || entry.category === "draft_mtp") {
+    return {
+      domain: "image-generation",
+      tier: "snippet",
+      status: "draft",
+      entityClass: "TextEncoder",
+      matched: false,
+      roleTags: entry.category === "draft_mtp" ? ["draft-mtp"] : ["llm"],
+      ...entry.sizeBytes >= CATALOG.vramRules.largeTextEncoderBytes ? { isLargeTextEncoder: true } : {}
+    };
+  }
+  const isTurboModel = TURBO_MODEL_RE.test(text);
+  if (isTurboModel) roleTags.push("turbo");
+  if (entry.category === "diffusion_models") roleTags.push("dit");
+  else roleTags.push("checkpoint");
+  if (!archRule) {
+    return {
+      domain: "image-generation",
+      tier: "snippet",
+      status: "draft",
+      entityClass,
+      matched: false,
+      ...variant ? { variant } : {},
+      roleTags
+    };
+  }
+  const preset = isTurboModel && archRule.turboRecommendedPreset ? { ...archRule.turboRecommendedPreset } : { ...archRule.recommendedPreset };
+  return {
+    domain: "image-generation",
+    tier: "page",
+    status: "published",
+    entityClass,
+    matched: true,
+    architecture: archRule.id,
+    architectureLabel: archRule.label,
+    ...variant ? { variant } : {},
+    roleTags,
+    ...archRule.requiresAsset.length > 0 ? { requiredAssets: [...archRule.requiresAsset] } : {},
+    recommendedPreset: preset,
+    ...archRule.notes ? { notes: archRule.notes } : {}
+  };
+}
+function formatCfgHint(preset) {
+  if (preset.cfg_range) return `${preset.cfg_range[0]}~${preset.cfg_range[1]}`;
+  if (typeof preset.cfg_scale === "number") return String(preset.cfg_scale);
+  return "1~2";
+}
+function evaluateSdGenerationOntology(input) {
+  const modelMeta = input.model.ontology ?? matchModelOntology(input.model);
+  const archRule = modelMeta.architecture ? CATALOG.architectures.find((a) => a.id === modelMeta.architecture) : void 0;
+  const advisories = [];
+  const warnings = [];
+  const pushAdvisory = (adv) => {
+    if (advisories.some((a) => a.code === adv.code && a.message === adv.message)) return;
+    advisories.push(adv);
+    warnings.push(adv.message);
+  };
+  let recommendedPreset = modelMeta.recommendedPreset ? { ...modelMeta.recommendedPreset } : void 0;
+  let recommendedSdPreset;
+  const activeLoras = (input.loras || []).filter((l) => l && l.entry);
+  const loraMetas = activeLoras.map((l) => ({
+    ...l,
+    meta: l.entry.ontology ?? matchModelOntology(l.entry),
+    profile: detectLoraProfile(buildSearchText(l.entry))
+  }));
+  const turboLoras = loraMetas.filter((l) => l.meta.roleTags.includes("turbo") || Boolean(l.profile));
+  const regularLoras = loraMetas.filter((l) => !l.meta.roleTags.includes("turbo") && !l.profile);
+  if (turboLoras.length > 0) {
+    const primaryTurbo = turboLoras[0];
+    const turboPreset = primaryTurbo.profile?.recommendedPreset ?? primaryTurbo.meta.recommendedPreset;
+    if (turboPreset) {
+      recommendedPreset = {
+        ...recommendedPreset || {},
+        ...turboPreset
+      };
+    }
+    const recSteps = turboPreset?.steps ?? 8;
+    const cfgHint = turboPreset ? formatCfgHint(turboPreset) : "1~2";
+    const recSampler = turboPreset?.sampler || recommendedPreset?.sampler || "euler";
+    const recScheduler = turboPreset?.scheduler || recommendedPreset?.scheduler || "simple";
+    const names = turboLoras.map((l) => l.entry.displayName).join(", ");
+    const reqSteps = input.request?.steps;
+    const reqCfg = input.request?.cfg_scale;
+    const maxSafeCfg = primaryTurbo.profile?.maxSafeCfg ?? 2.5;
+    const currentMismatch = typeof reqSteps === "number" && reqSteps > recSteps + 4 || typeof reqCfg === "number" && reqCfg > maxSafeCfg;
+    pushAdvisory({
+      code: "turbo_lora_preset",
+      severity: currentMismatch ? "warn" : "info",
+      relation: "recommendsPreset",
+      title: `\uD130\uBCF4 LoRA \uAC10\uC9C0: \uAD8C\uC7A5 \uC2A4\uD15D ${recSteps} \xB7 CFG ${cfgHint}`,
+      message: `\uC99D\uB958/\uD130\uBCF4 LoRA(${names})\uAC00 \uD65C\uC131\uD654\uB418\uC5B4 \uC788\uC2B5\uB2C8\uB2E4. \uAD8C\uC7A5 \uC2A4\uD15D ${recSteps}, CFG ${cfgHint}, \uC0D8\uD50C\uB7EC ${recSampler} \xB7 \uC2A4\uCF00\uC904\uB7EC ${recScheduler}\uB97C \uAD8C\uC7A5\uD569\uB2C8\uB2E4.` + (typeof reqSteps === "number" || typeof reqCfg === "number" ? ` (\uD604\uC7AC \uC124\uC815: \uC2A4\uD15D ${reqSteps ?? "\uAE30\uBCF8"}, CFG ${reqCfg ?? "\uAE30\uBCF8"})` : "")
+    });
+    if (regularLoras.length > 0 && (typeof reqCfg !== "number" || reqCfg > maxSafeCfg)) {
+      pushAdvisory({
+        code: "turbo_with_regular_lora_cfg",
+        severity: "warn",
+        relation: "conflictsWith",
+        title: `\uD130\uBCF4 LoRA + \uC77C\uBC18 LoRA(${regularLoras.length}\uAC1C) \uBCD1\uC6A9 CFG \uC8FC\uC758`,
+        message: `\uD130\uBCF4 LoRA\uC640 \uC77C\uBC18 LoRA ${regularLoras.length}\uAC1C\uB97C \uD568\uAED8 \uC4F8 \uB54C CFG(${reqCfg ?? "\uAE30\uBCF8"})\uAC00 \uB108\uBB34 \uB192\uC73C\uBA74 \uC0C9 \uBC88\uC9D0\xB7\uACFC\uD3EC\uD654\uAC00 \uC0DD\uAE38 \uC218 \uC788\uC2B5\uB2C8\uB2E4. CFG\uB97C ${cfgHint} \uBC94\uC704\uB85C \uB0AE\uCD94\uB294 \uAC83\uC744 \uAD8C\uC7A5\uD569\uB2C8\uB2E4.`
+      });
+    }
+  }
+  for (const item of loraMetas) {
+    if (modelMeta.architecture && item.meta.architecture && modelMeta.architecture !== item.meta.architecture) {
+      pushAdvisory({
+        code: `arch_mismatch:${item.entry.id}`,
+        severity: "warn",
+        relation: "conflictsWith",
+        title: `LoRA \uC544\uD0A4\uD14D\uCC98 \uBD88\uC77C\uCE58 \uC8FC\uC758 (${item.entry.displayName})`,
+        message: `\uBA54\uC778 \uBAA8\uB378(${modelMeta.architectureLabel || modelMeta.architecture})\uACFC LoRA '${item.entry.displayName}'(${item.meta.architectureLabel || item.meta.architecture})\uC758 \uC544\uD0A4\uD14D\uCC98\uAC00 \uB2E4\uB985\uB2C8\uB2E4. \uC758\uB3C4\uB41C \uC870\uD569\uC774 \uC544\uB2C8\uB77C\uBA74 \uBE44\uD65C\uC131\uD654\uB97C \uAD8C\uC7A5\uD569\uB2C8\uB2E4.`
+      });
+    }
+    if (modelMeta.variant && item.meta.variant && modelMeta.variant !== item.meta.variant) {
+      pushAdvisory({
+        code: `variant_mismatch:${item.entry.id}`,
+        severity: "warn",
+        relation: "conflictsWith",
+        title: `LoRA \uBCC0\uD615(${item.meta.variant.toUpperCase()}) \uBD88\uC77C\uCE58 \uC8FC\uC758`,
+        message: `\uBA54\uC778 \uBAA8\uB378(${modelMeta.variant.toUpperCase()})\uACFC LoRA '${item.entry.displayName}'(${item.meta.variant.toUpperCase()})\uC758 \uBCC0\uD615\uC774 \uB2E4\uB985\uB2C8\uB2E4. \uC801\uC6A9 \uAC15\uB3C4\uB97C \uB0AE\uCD94\uAC70\uB098 \uD638\uD658 \uBCC0\uD615\uC744 \uAD8C\uC7A5\uD569\uB2C8\uB2E4.`
+      });
+    }
+  }
+  const encoders = [input.clipL, input.clipG, input.t5xxl, input.llmEncoder].filter(
+    (e) => Boolean(e)
+  );
+  if (input.model.category === "diffusion_models" && archRule && archRule.requiresAsset.length > 0) {
+    if (archRule.requiresAsset.includes("Vae") && !input.vae) {
+      pushAdvisory({
+        code: "missing_required_vae",
+        severity: "info",
+        relation: "requiresAsset",
+        title: `${archRule.label} \uBAA8\uB378\uC5D0 \uBCC4\uB3C4 VAE \uAD8C\uC7A5`,
+        message: `${archRule.label} DiT \uBAA8\uB378\uC740 \uBCC4\uB3C4 VAE \uC120\uD0DD\uC774 \uD544\uC694\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4. \uC774\uBBF8\uC9C0\uAC00 \uAE68\uC9C0\uAC70\uB098 \uB85C\uB4DC\uC5D0 \uC2E4\uD328\uD558\uBA74 \uD638\uD658 VAE\uB97C \uC9C0\uC815\uD574 \uC8FC\uC138\uC694.`
+      });
+    }
+    if (archRule.requiresAsset.includes("TextEncoder") && encoders.length === 0) {
+      pushAdvisory({
+        code: "missing_required_encoder",
+        severity: "info",
+        relation: "requiresAsset",
+        title: `${archRule.label} \uBAA8\uB378\uC5D0 \uD14D\uC2A4\uD2B8 \uC778\uCF54\uB354 \uAD8C\uC7A5`,
+        message: `${archRule.label} DiT \uBAA8\uB378\uC740 \uD14D\uC2A4\uD2B8 \uC778\uCF54\uB354(CLIP / T5-XXL / LLM \uC778\uCF54\uB354) \uC120\uD0DD\uC774 \uD544\uC694\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4.`
+      });
+    }
+  }
+  const vramTotalMb = input.gpu?.vramTotalMb ?? 0;
+  const isLowVram = vramTotalMb > 0 && vramTotalMb <= CATALOG.vramRules.lowVramThresholdMb;
+  const largeEncoders = encoders.filter((enc) => {
+    const encMeta = enc.ontology ?? matchModelOntology(enc);
+    return Boolean(encMeta.isLargeTextEncoder) || enc.sizeBytes >= CATALOG.vramRules.largeTextEncoderBytes;
+  });
+  const hasLargeEncoderRisk = largeEncoders.length > 0 || Boolean(archRule?.largeTextEncoderRisk) || input.model.sizeBytes >= CATALOG.vramRules.largeTextEncoderBytes;
+  if (isLowVram && hasLargeEncoderRisk) {
+    const overlap = CATALOG.vramRules.recommendedVaeTileOverlap;
+    const tileSize = CATALOG.vramRules.recommendedVaeTileSize;
+    const currentTiling = input.sdPreset?.vae_tiling === true;
+    const currentClipCpu = input.sdPreset?.clip_on_cpu === true;
+    const currentVaeCpu = input.sdPreset?.vae_on_cpu === true;
+    recommendedSdPreset = {
+      vae_tiling: true,
+      vae_tile_size: tileSize,
+      vae_tile_overlap: overlap,
+      clip_on_cpu: true,
+      ...currentVaeCpu ? { vae_on_cpu: true } : {}
+    };
+    const encDesc = largeEncoders.length > 0 ? `\uB300\uC6A9\uB7C9 \uD14D\uC2A4\uD2B8 \uC778\uCF54\uB354(${largeEncoders.map((e) => e.displayName).join(", ")})` : `${modelMeta.architectureLabel || input.model.displayName} \uB300\uC6A9\uB7C9 \uBAA8\uB378`;
+    const vramGb = (vramTotalMb / 1024).toFixed(1);
+    if (!currentTiling) {
+      pushAdvisory({
+        code: "low_vram_vae_tiling",
+        severity: "warn",
+        relation: "recommendsPreset",
+        title: `8GB \uC774\uD558 VRAM \uD658\uACBD\uC5D0\uC11C\uB294 VAE \uD0C0\uC77C\uB9C1(\uACB9\uCE68 ${overlap})\uC744 \uAD8C\uC7A5\uD569\uB2C8\uB2E4`,
+        message: `${encDesc}\uC640 ${vramGb}GB VRAM \uC870\uD569\uC5D0\uC11C\uB294 \uBA54\uBAA8\uB9AC \uBD80\uC871\uC744 \uB9C9\uAE30 \uC704\uD574 VAE \uD0C0\uC77C\uB9C1(\uD0C0\uC77C ${tileSize}, \uACB9\uCE68 ${overlap}) \uD65C\uC131\uD654\uB97C \uAD8C\uC7A5\uD569\uB2C8\uB2E4.${!currentClipCpu ? " \uD544\uC694 \uC2DC \uD14D\uC2A4\uD2B8 \uC778\uCF54\uB354 CPU \uC720\uC9C0(clip_on_cpu) \uB610\uB294 VAE CPU \uC720\uC9C0(vae_on_cpu)\uB3C4 \uD568\uAED8 \uACE0\uB824\uD574 \uC8FC\uC138\uC694." : ""}`
+      });
+    } else if (!currentClipCpu && !currentVaeCpu) {
+      pushAdvisory({
+        code: "low_vram_cpu_offload",
+        severity: "info",
+        relation: "recommendsPreset",
+        title: "8GB \uC774\uD558 VRAM \uC5EC\uC720 \uD655\uBCF4 \uD301 (CPU \uC720\uC9C0 \uC635\uC158)",
+        message: `${encDesc}\uC640 ${vramGb}GB VRAM \uC870\uD569\uC5D0\uC11C \uBA54\uBAA8\uB9AC \uBD80\uC871\uC774 \uBC1C\uC0DD\uD558\uBA74 \uD14D\uC2A4\uD2B8 \uC778\uCF54\uB354 CPU \uC720\uC9C0 \uB610\uB294 VAE CPU \uC720\uC9C0 \uC635\uC158\uC744 \uC120\uD0DD\uC801\uC73C\uB85C \uCF1C \uBCF4\uC138\uC694.`
+      });
+    }
+  }
+  return {
+    domain: "image-generation",
+    ...modelMeta.architecture ? { matchedArchitecture: modelMeta.architecture } : {},
+    ...modelMeta.architectureLabel ? { matchedArchitectureLabel: modelMeta.architectureLabel } : {},
+    warnings,
+    advisories,
+    ...recommendedPreset ? { recommendedPreset } : {},
+    ...recommendedSdPreset ? { recommendedSdPreset } : {}
+  };
+}
+
+// src/modelScanner.ts
 var ALL_EXTS = /* @__PURE__ */ new Set([".gguf", ".safetensors", ".ckpt", ".pt"]);
 var GGUF_ONLY = ["llm", "draft_mtp"];
 var MAX_DEPTH = 6;
@@ -1355,7 +1959,7 @@ function scanModels(config) {
         seen.add(key);
         fileCount += 1;
         const relativePath = path3.relative(realRoot, path3.join(realDir, ent.name)).replace(/\\/g, "/");
-        models.push({
+        const baseEntry = {
           id: makeModelId(category, real),
           filename: ent.name,
           displayName: path3.basename(ent.name, ext),
@@ -1365,6 +1969,10 @@ function scanModels(config) {
           modifiedAt: Math.round(st.mtimeMs),
           absolutePath: real,
           rootPath: realRoot
+        };
+        models.push({
+          ...baseEntry,
+          ontology: matchModelOntology(baseEntry)
         });
       }
     };
@@ -1384,6 +1992,7 @@ function publicCatalog(catalog) {
     scannedAt: catalog.scannedAt,
     warnings: catalog.warnings,
     counts,
+    ontologyVersion: getOntologyCatalog().schemaVersion,
     models: catalog.models.map(toPublic)
   };
 }
@@ -3253,6 +3862,25 @@ ${this.tail(proc)}`);
       }
       loras.push({ entry, weight });
     }
+    const effectiveSdPreset = this.sdPresetFor(model, req.sd);
+    const ontologyEval = evaluateSdGenerationOntology({
+      model,
+      vae,
+      clipL,
+      clipG,
+      t5xxl,
+      llmEncoder,
+      loras,
+      request: req,
+      sdPreset: effectiveSdPreset,
+      gpu: this.deps.getGpu?.() ?? null
+    });
+    for (const w of ontologyEval.warnings) {
+      if (!initialWarnings.includes(w)) {
+        this.log(`\uC628\uD1A8\uB85C\uC9C0 \uC548\uB0B4: ${w}`);
+        initialWarnings.push(w);
+      }
+    }
     const clampInt = (v, d, lo, hi) => {
       const n = Number(v);
       return Number.isFinite(n) ? Math.min(hi, Math.max(lo, Math.round(n))) : d;
@@ -3852,7 +4480,7 @@ ${this.tail(proc)}`);
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.5";
+var SERVER_VERSION = "1.0.6";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path7.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path7.dirname(fileURLToPath(import.meta.url));
@@ -3924,6 +4552,7 @@ async function createContext(opts = {}) {
     getCatalog: () => ctx.catalog,
     getPresets: () => ctx.presets,
     getRuntime: () => ctx.runtime,
+    getGpu: () => ctx.gpu,
     log: (m) => logger(m)
   });
   return ctx;
@@ -4365,6 +4994,18 @@ async function route(ctx, req, res) {
     sendJson(res, 200, publicCatalog(ctx.catalog));
     return;
   }
+  if (method === "GET" && p === "/api/ontology/catalog") {
+    sendJson(res, 200, {
+      ok: true,
+      catalog: getOntologyCatalog(),
+      gpu: {
+        backend: ctx.gpu.backend,
+        deviceName: ctx.gpu.deviceName,
+        vramTotalMb: ctx.gpu.vramTotalMb
+      }
+    });
+    return;
+  }
   if (p === "/api/config") {
     if (method === "GET") {
       sendJson(res, 200, ctx.config);
@@ -4729,9 +5370,12 @@ export {
   detectCpu,
   detectGpu,
   ensureRuntimeBinaries,
+  evaluateSdGenerationOntology,
   extractQwen35TokenizerFromGguf,
   filterArgsByHelp,
+  getOntologyCatalog,
   groupExtraArgs,
+  inferVariantTagFromName,
   installState,
   isQwen35Gguf,
   isSafeRelativePath,
@@ -4739,6 +5383,7 @@ export {
   isValidSdFlashAttnExpr,
   loadConfig,
   loadPresets,
+  matchModelOntology,
   mergeSamplingBody,
   needsQwen35Tokenizer,
   normalizeFsPath,

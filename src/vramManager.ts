@@ -9,11 +9,13 @@ import { buildRuntimeEnv, type RuntimeInfo } from './cudaRuntime';
 import { probeSupportedFlags, type HelpProbe } from './flagGuard';
 import { buildLlamaArgs } from './llmArgs';
 import { resolveModelRef } from './modelScanner';
+import { evaluateSdGenerationOntology } from './ontology/matcher';
 import { buildSdArgs, resolveEffectiveLoraApplyMode } from './sdArgs';
 import { resolveAutoSdTokenizer } from './sdTokenizer';
 import {
   SD_STAGE_LABELS,
   type EngineState,
+  type GpuInfo,
   type LlmPreset,
   type ModelCatalog,
   type ModelEntry,
@@ -50,6 +52,7 @@ export interface ManagerDeps {
   getCatalog(): ModelCatalog;
   getPresets(): PresetStore;
   getRuntime(): RuntimeInfo;
+  getGpu?(): GpuInfo;
   log?(message: string): void;
 }
 
@@ -705,6 +708,26 @@ export class VramManager extends EventEmitter {
         continue;
       }
       loras.push({ entry, weight });
+    }
+
+    const effectiveSdPreset = this.sdPresetFor(model, req.sd);
+    const ontologyEval = evaluateSdGenerationOntology({
+      model,
+      vae,
+      clipL,
+      clipG,
+      t5xxl,
+      llmEncoder,
+      loras,
+      request: req,
+      sdPreset: effectiveSdPreset,
+      gpu: this.deps.getGpu?.() ?? null,
+    });
+    for (const w of ontologyEval.warnings) {
+      if (!initialWarnings.includes(w)) {
+        this.log(`온톨로지 안내: ${w}`);
+        initialWarnings.push(w);
+      }
     }
 
     const clampInt = (v: unknown, d: number, lo: number, hi: number) => {

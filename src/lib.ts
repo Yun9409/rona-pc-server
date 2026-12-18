@@ -7,6 +7,12 @@ export { buildSdArgs, normalizeLoraApplyMode, resolveEffectiveLoraApplyMode } fr
 export { ServerUpdater, compareVersions, parseSha256Text, isTrustedUpdateUrl } from './updater';
 export { extractQwen35TokenizerFromGguf, isQwen35Gguf, needsQwen35Tokenizer, resolveAutoSdTokenizer } from './sdTokenizer';
 export { scanModels, resolveModelRef, isSafeRelativePath, publicCatalog } from './modelScanner';
+export {
+  getOntologyCatalog,
+  matchModelOntology,
+  evaluateSdGenerationOntology,
+  inferVariantTagFromName,
+} from './ontology/matcher';
 export { probeCuda, probeRuntime, buildRuntimeEnv, pickLlamaAssets, pickSdAssets, ensureRuntimeBinaries, installState } from './cudaRuntime';
 export { detectGpu, detectCpu, parseNvidiaSmiCsv, recommendedLlmPreset8gb, recommendedSdPreset8gb } from './gpu';
 export { VramManager, HttpError } from './vramManager';

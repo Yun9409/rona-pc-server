@@ -17,9 +17,11 @@ mkdirSync(dest, { recursive: true });
 cpSync(src, dest, { recursive: true });
 
 let version = '';
+const manifestSrc = path.join(src, '..', 'manifest.json');
 try {
-  const manifest = JSON.parse(readFileSync(path.join(src, '..', 'manifest.json'), 'utf8'));
+  const manifest = JSON.parse(readFileSync(manifestSrc, 'utf8'));
   version = manifest.version || '';
+  cpSync(manifestSrc, path.join(dest, 'manifest.json'));
 } catch {
   /* 매니페스트가 없어도 계속 진행 */
 }

@@ -1,3 +1,5 @@
+import type { ModelOntologyMatch } from './ontology/matcher';
+
 export type EngineState =
   | 'IDLE'
   | 'LLM_LOADING'
@@ -34,6 +36,8 @@ export interface ModelEntry {
   relativePath: string;
   sizeBytes: number;
   modifiedAt: number;
+  /** 경량 온톨로지 매칭 결과(비파괴 선택 필드) */
+  ontology?: ModelOntologyMatch;
   /** 서버 내부 전용. 공개 JSON에는 포함하지 않습니다. */
   absolutePath: string;
   /** 서버 내부 전용. 스캔 루트 폴더 */

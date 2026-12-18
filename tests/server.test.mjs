@@ -1274,3 +1274,153 @@ describe('원격 PC 엔진 설정 API (/api/engine/settings)', () => {
     });
   });
 });
+
+describe('경량 온톨로지 카탈로그 · 호환 안내', () => {
+  it('GET /api/ontology/catalog 및 /api/models 온톨로지 매칭 필드 반환', async () => {
+    const auth = { Authorization: 'Bearer test-token-1234' };
+    const catRes = await req(port, 'GET', '/api/ontology/catalog', { headers: auth });
+    assert.equal(catRes.status, 200);
+    assert.equal(catRes.json.ok, true);
+    assert.equal(catRes.json.catalog['@type'], 'rona:OntologyCatalog');
+    assert.ok(Array.isArray(catRes.json.catalog.architectures));
+    assert.ok(catRes.json.catalog.architectures.some((a) => a.id === 'moss'));
+    assert.ok(catRes.json.catalog.architectures.some((a) => a.id === 'sdxl'));
+
+    const modelsRes = await req(port, 'GET', '/api/models', { headers: auth });
+    assert.equal(modelsRes.status, 200);
+    assert.ok(typeof modelsRes.json.ontologyVersion === 'string');
+    const sdxl = modelsRes.json.models.find((m) => m.displayName === 'sdxl-base');
+    assert.equal(sdxl?.ontology?.architecture, 'sdxl');
+    assert.equal(sdxl?.ontology?.variant, 'base');
+    assert.equal(sdxl?.ontology?.tier, 'page');
+    assert.equal(sdxl?.ontology?.status, 'published');
+  });
+
+  it('MOSS + Lodestones-8-steps-dmd2 + 일반 LoRA 2개 + 8GB VRAM 조건에서 터보 권장값·CFG·vae_tiling 경고 생성 및 정상 생성 통과', async () => {
+    const auth = { Authorization: 'Bearer test-token-1234' };
+    const touch = (rel, size = 16) => {
+      const f = path.join(modelsRoot, rel);
+      mkdirSync(path.dirname(f), { recursive: true });
+      writeFileSync(f, Buffer.alloc(size, 1));
+      return f;
+    };
+    touch('comfy/diffusion_models/moss-image-q8.gguf');
+    touch('comfy/loras/Lodestones-8-steps-dmd2.safetensors');
+    touch('comfy/loras/moss-style-one.safetensors');
+    touch('comfy/loras/moss-detail-two.safetensors');
+    touch('comfy/text_encoders/qwen3-4b-encoder.gguf');
+    touch('comfy/vae/moss-vae.safetensors');
+    ctx.rescan();
+
+    // 1) 순수 단위 평가 (4.6GB+ 인코더 + 8GB VRAM)
+    const mossModel = lib.resolveModelRef(ctx.catalog, 'moss-image-q8.gguf', ['diffusion_models']);
+    const dmd2Lora = lib.resolveModelRef(ctx.catalog, 'Lodestones-8-steps-dmd2.safetensors', ['loras']);
+    const regLora1 = lib.resolveModelRef(ctx.catalog, 'moss-style-one.safetensors', ['loras']);
+    const regLora2 = lib.resolveModelRef(ctx.catalog, 'moss-detail-two.safetensors', ['loras']);
+    const qwenEnc = lib.resolveModelRef(ctx.catalog, 'qwen3-4b-encoder.gguf', ['text_encoders']);
+    const mossVae = lib.resolveModelRef(ctx.catalog, 'moss-vae.safetensors', ['vae']);
+    assert.ok(mossModel && dmd2Lora && regLora1 && regLora2 && qwenEnc && mossVae);
+
+    const evalRes = lib.evaluateSdGenerationOntology({
+      model: mossModel,
+      vae: mossVae,
+      llmEncoder: { ...qwenEnc, sizeBytes: 4_800_000_000 },
+      loras: [
+        { entry: dmd2Lora, weight: 1.0 },
+        { entry: regLora1, weight: 0.7 },
+        { entry: regLora2, weight: 0.5 },
+      ],
+      request: { steps: 28, cfg_scale: 6.5 },
+      sdPreset: { vae_tiling: false, clip_on_cpu: false, vae_on_cpu: false },
+      gpu: { backend: 'cuda', deviceName: 'RTX 4070 Laptop', vramTotalMb: 8188 },
+    });
+    assert.equal(evalRes.matchedArchitecture, 'moss');
+    assert.equal(evalRes.recommendedPreset?.steps, 8);
+    assert.deepEqual(evalRes.recommendedPreset?.cfg_range, [1.0, 2.0]);
+    assert.equal(evalRes.recommendedSdPreset?.vae_tiling, true);
+    assert.equal(evalRes.recommendedSdPreset?.vae_tile_overlap, 0.125);
+    assert.ok(evalRes.advisories.some((a) => a.code === 'turbo_lora_preset'));
+    assert.ok(evalRes.advisories.some((a) => a.code === 'turbo_with_regular_lora_cfg'));
+    assert.ok(evalRes.advisories.some((a) => a.code === 'low_vram_vae_tiling'));
+
+    // 2) HTTP /api/sd/generate 경로에서 하드 차단 없이 job.warnings 포함 후 완료 확인
+    const prevGpu = ctx.gpu;
+    ctx.gpu = { ...prevGpu, backend: 'cuda', deviceName: 'RTX 4070 Laptop', vramTotalMb: 8188 };
+    try {
+      const gen = await req(port, 'POST', '/api/sd/generate', {
+        headers: auth,
+        body: {
+          prompt: 'moss turbo test',
+          model: mossModel.id,
+          vae: mossVae.id,
+          llm_encoder: qwenEnc.id,
+          steps: 28,
+          cfg_scale: 6.5,
+          loras: [
+            { id: dmd2Lora.id, weight: 1.0 },
+            { id: regLora1.id, weight: 0.7 },
+            { id: regLora2.id, weight: 0.5 },
+          ],
+          sd: { vae_tiling: false, clip_on_cpu: false, vae_on_cpu: false },
+        },
+      });
+      assert.equal(gen.status, 202);
+      assert.ok(gen.json.job.warnings.some((w) => w.includes('터보 LoRA')));
+      assert.ok(gen.json.job.warnings.some((w) => w.includes('VAE 타일링') && w.includes('0.125')));
+      const job = await waitFor(async () => {
+        const j = (await req(port, 'GET', `/api/sd/jobs/${gen.json.id}`, { headers: auth })).json;
+        return j.status === 'done' || j.status === 'error' ? j : null;
+      }, 10000, 30);
+      assert.equal(job.status, 'done', job.error || '');
+      assert.ok(job.warnings.some((w) => w.includes('터보 LoRA')));
+      assert.ok(job.warnings.some((w) => w.includes('VAE 타일링')));
+    } finally {
+      ctx.gpu = prevGpu;
+    }
+  });
+
+  it('카탈로그 미등록 커스텀 모델과 LoRA는 에러 없이 기존 경로로 통과', async () => {
+    const auth = { Authorization: 'Bearer test-token-1234' };
+    const touch = (rel) => {
+      const f = path.join(modelsRoot, rel);
+      mkdirSync(path.dirname(f), { recursive: true });
+      writeFileSync(f, Buffer.alloc(16, 1));
+      return f;
+    };
+    touch('comfy/checkpoints/my-custom-brandnew-v9.safetensors');
+    touch('comfy/loras/my-unlisted-character-lora.safetensors');
+    ctx.rescan();
+
+    const customModel = lib.resolveModelRef(ctx.catalog, 'my-custom-brandnew-v9.safetensors', ['checkpoints']);
+    const customLora = lib.resolveModelRef(ctx.catalog, 'my-unlisted-character-lora.safetensors', ['loras']);
+    assert.ok(customModel && customLora);
+    assert.equal(customModel.ontology?.matched, false);
+    assert.equal(customLora.ontology?.matched, false);
+
+    const evalRes = lib.evaluateSdGenerationOntology({
+      model: customModel,
+      loras: [{ entry: customLora, weight: 0.8 }],
+      request: { steps: 24, cfg_scale: 6.0 },
+      gpu: { backend: 'cuda', deviceName: 'RTX 4070 Laptop', vramTotalMb: 8188 },
+    });
+    assert.deepEqual(evalRes.warnings, []);
+    assert.deepEqual(evalRes.advisories, []);
+
+    const gen = await req(port, 'POST', '/api/sd/generate', {
+      headers: auth,
+      body: {
+        prompt: 'unlisted custom model test',
+        model: customModel.id,
+        steps: 24,
+        cfg_scale: 6.0,
+        loras: [{ id: customLora.id, weight: 0.8 }],
+      },
+    });
+    assert.equal(gen.status, 202);
+    const job = await waitFor(async () => {
+      const j = (await req(port, 'GET', `/api/sd/jobs/${gen.json.id}`, { headers: auth })).json;
+      return j.status === 'done' || j.status === 'error' ? j : null;
+    }, 10000, 30);
+    assert.equal(job.status, 'done', job.error || '');
+  });
+});

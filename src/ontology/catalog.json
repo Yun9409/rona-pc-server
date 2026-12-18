@@ -1,0 +1,299 @@
+{
+  "@context": {
+    "rona": "https://rona.local/ontology/v1#",
+    "schema": "https://schema.org/",
+    "domain": "rona:domain",
+    "tier": "rona:tier",
+    "status": "rona:status",
+    "class": "@type",
+    "compatibleWith": "rona:compatibleWith",
+    "requiresAsset": "rona:requiresAsset",
+    "conflictsWith": "rona:conflictsWith",
+    "recommendsPreset": "rona:recommendsPreset"
+  },
+  "@type": "rona:OntologyCatalog",
+  "schemaVersion": "1.0.0",
+  "updatedAt": "2026-12-18",
+  "domains": [
+    {
+      "id": "image-generation",
+      "label": "이미지 생성",
+      "description": "로컬·PC 서버 이미지 모델, 텍스트 인코더, VAE, LoRA 호환 및 권장 파라미터 정의",
+      "tier": "page",
+      "status": "published"
+    },
+    {
+      "id": "rag-memory",
+      "label": "장기기억 · 검색",
+      "description": "대화 장기기억 및 로어북의 Gold(page) / Bronze(snippet) 계층과 출처 메타데이터 정의",
+      "tier": "page",
+      "status": "published"
+    }
+  ],
+  "architectures": [
+    {
+      "id": "sdxl",
+      "class": "Architecture",
+      "domain": "image-generation",
+      "tier": "page",
+      "status": "published",
+      "label": "SDXL / Illustrious",
+      "aliases": ["sdxl", "illustrious", "pony", "noobai", "animagine", "wai_nsfw", "kohaku"],
+      "matchPatterns": [
+        "(?:^|[^a-z0-9])(sdxl|sd_xl|sd-xl|illustrious|ilxl|pony|noobai|animagine)(?:$|[^a-z0-9])"
+      ],
+      "requiresAsset": [],
+      "recommendedPreset": {
+        "steps": 28,
+        "cfg_scale": 6.0,
+        "cfg_range": [5.0, 7.5],
+        "sampler": "euler_a",
+        "scheduler": "karras",
+        "min_vram_gb": 6
+      },
+      "notes": "표준 체크포인트 계열로 내장 VAE와 텍스트 인코더를 기본 사용합니다."
+    },
+    {
+      "id": "sd15",
+      "class": "Architecture",
+      "domain": "image-generation",
+      "tier": "page",
+      "status": "published",
+      "label": "SD 1.5",
+      "aliases": ["sd15", "sd1.5", "sd_1_5", "v1-5"],
+      "matchPatterns": [
+        "(?:^|[^a-z0-9])(sd15|sd1\\.5|sd_1_5|sd-1\\.5|v1-5)(?:$|[^a-z0-9])"
+      ],
+      "requiresAsset": [],
+      "recommendedPreset": {
+        "steps": 25,
+        "cfg_scale": 7.0,
+        "cfg_range": [5.5, 8.0],
+        "sampler": "euler_a",
+        "scheduler": "karras",
+        "min_vram_gb": 4
+      },
+      "notes": "경량 512~768 해상도 기준 체크포인트 계열입니다."
+    },
+    {
+      "id": "flux2",
+      "class": "Architecture",
+      "domain": "image-generation",
+      "tier": "page",
+      "status": "published",
+      "label": "Flux 2 / Flux",
+      "aliases": ["flux2", "flux.2", "flux-2", "flux", "klein"],
+      "matchPatterns": [
+        "(?:^|[^a-z0-9])(flux2|flux\\.2|flux-2|flux_2|flux1|flux-dev|flux-schnell|flux_dev|flux_schnell|klein)(?:$|[^a-z0-9])",
+        "(?:^|[^a-z0-9])flux(?:$|[^a-z0-9])"
+      ],
+      "requiresAsset": ["Vae", "TextEncoder"],
+      "recommendedPreset": {
+        "steps": 20,
+        "cfg_scale": 1.0,
+        "cfg_range": [1.0, 1.5],
+        "distilled_guidance": 3.5,
+        "sampler": "euler",
+        "scheduler": "simple",
+        "flow_shift": 3.0,
+        "min_vram_gb": 8
+      },
+      "notes": "Flow 기반 DiT 모델로 외부 VAE와 텍스트 인코더가 필요합니다."
+    },
+    {
+      "id": "z_image",
+      "class": "Architecture",
+      "domain": "image-generation",
+      "tier": "page",
+      "status": "published",
+      "label": "Z-Image",
+      "aliases": ["z-image", "z_image", "zimage"],
+      "matchPatterns": [
+        "(?:^|[^a-z0-9])(z-image|z_image|zimage)(?:$|[^a-z0-9])"
+      ],
+      "requiresAsset": ["Vae", "TextEncoder"],
+      "recommendedPreset": {
+        "steps": 20,
+        "cfg_scale": 3.5,
+        "cfg_range": [1.0, 4.5],
+        "sampler": "euler",
+        "scheduler": "simple",
+        "flow_shift": 3.0,
+        "min_vram_gb": 8
+      },
+      "turboRecommendedPreset": {
+        "steps": 8,
+        "cfg_scale": 1.0,
+        "cfg_range": [1.0, 1.5],
+        "sampler": "euler",
+        "scheduler": "simple",
+        "flow_shift": 3.0,
+        "min_vram_gb": 8
+      },
+      "notes": "Z-Image DiT 계열이며 Turbo 변형은 8스텝·낮은 CFG가 권장됩니다."
+    },
+    {
+      "id": "qwen_image",
+      "class": "Architecture",
+      "domain": "image-generation",
+      "tier": "page",
+      "status": "published",
+      "label": "Qwen Image / Anima",
+      "aliases": ["qwen-image", "qwen_image", "qwenimage", "anima"],
+      "matchPatterns": [
+        "(?:^|[^a-z0-9])(qwen-image|qwen_image|qwenimage|anima)(?:$|[^a-z0-9])"
+      ],
+      "requiresAsset": ["Vae", "TextEncoder"],
+      "recommendedPreset": {
+        "steps": 20,
+        "cfg_scale": 4.0,
+        "cfg_range": [3.0, 5.0],
+        "sampler": "euler",
+        "scheduler": "simple",
+        "flow_shift": 3.0,
+        "min_vram_gb": 8
+      },
+      "notes": "Qwen 기반 텍스트 인코더와 외부 VAE 조합이 필요합니다."
+    },
+    {
+      "id": "moss",
+      "class": "Architecture",
+      "domain": "image-generation",
+      "tier": "page",
+      "status": "published",
+      "label": "MOSS",
+      "aliases": ["moss", "moss-image", "moss_image", "moss-t2i"],
+      "matchPatterns": [
+        "(?:^|[^a-z0-9])(moss|moss-image|moss_image|moss-t2i|moss2)(?:$|[^a-z0-9])"
+      ],
+      "requiresAsset": ["Vae", "TextEncoder"],
+      "largeTextEncoderRisk": true,
+      "recommendedPreset": {
+        "steps": 20,
+        "cfg_scale": 4.0,
+        "cfg_range": [3.0, 5.0],
+        "sampler": "euler",
+        "scheduler": "simple",
+        "flow_shift": 3.0,
+        "min_vram_gb": 8
+      },
+      "notes": "MOSS DiT 모델은 대용량 텍스트 인코더를 동반하므로 8GB 이하 VRAM에서 VAE 타일링과 CPU 오프로드 활용을 권장합니다."
+    },
+    {
+      "id": "wan22",
+      "class": "Architecture",
+      "domain": "image-generation",
+      "tier": "page",
+      "status": "published",
+      "label": "Wan 2.2",
+      "aliases": ["wan2.2", "wan22", "wan_2_2", "wan-2.2", "wan2.1", "wan21"],
+      "matchPatterns": [
+        "(?:^|[^a-z0-9])(wan2\\.2|wan22|wan_2_2|wan-2\\.2|wan2\\.1|wan21)(?:$|[^a-z0-9])"
+      ],
+      "requiresAsset": ["Vae", "TextEncoder"],
+      "largeTextEncoderRisk": true,
+      "recommendedPreset": {
+        "steps": 20,
+        "cfg_scale": 5.0,
+        "cfg_range": [3.5, 6.0],
+        "sampler": "euler",
+        "scheduler": "simple",
+        "flow_shift": 5.0,
+        "min_vram_gb": 10
+      },
+      "notes": "Wan 계열은 고해상도/Flow Shift 설정과 충분한 VRAM 확보가 중요합니다."
+    }
+  ],
+  "loraProfiles": [
+    {
+      "id": "lora-distilled-4step",
+      "class": "Lora",
+      "domain": "image-generation",
+      "tier": "page",
+      "status": "published",
+      "roleTag": "turbo",
+      "label": "4스텝 고속 증류 LoRA",
+      "matchPatterns": [
+        "(?:^|[^a-z0-9])(4-?steps?|4step)(?:$|[^a-z0-9])"
+      ],
+      "recommendedPreset": {
+        "steps": 4,
+        "cfg_scale": 1.5,
+        "cfg_range": [1.0, 2.0],
+        "sampler": "euler",
+        "scheduler": "simple"
+      },
+      "maxSafeCfg": 2.5
+    },
+    {
+      "id": "lora-distilled-dmd2-turbo",
+      "class": "Lora",
+      "domain": "image-generation",
+      "tier": "page",
+      "status": "published",
+      "roleTag": "turbo",
+      "label": "터보 · DMD2 증류 LoRA",
+      "matchPatterns": [
+        "(?:^|[^a-z0-9])(dmd2|8-?steps?|8step|turbo|lightning|hyper-?sd|lcm)(?:$|[^a-z0-9])"
+      ],
+      "recommendedPreset": {
+        "steps": 8,
+        "cfg_scale": 1.5,
+        "cfg_range": [1.0, 2.0],
+        "sampler": "euler",
+        "scheduler": "simple"
+      },
+      "maxSafeCfg": 2.5
+    }
+  ],
+  "relationships": [
+    {
+      "type": "requiresAsset",
+      "from": "Architecture:moss",
+      "to": ["Vae", "TextEncoder"],
+      "description": "MOSS DiT 모델은 별도 VAE와 텍스트 인코더가 함께 필요합니다."
+    },
+    {
+      "type": "requiresAsset",
+      "from": "Architecture:flux2",
+      "to": ["Vae", "TextEncoder"],
+      "description": "Flux 계열 DiT 모델은 별도 VAE와 텍스트 인코더가 필요합니다."
+    },
+    {
+      "type": "requiresAsset",
+      "from": "Architecture:z_image",
+      "to": ["Vae", "TextEncoder"],
+      "description": "Z-Image 모델은 별도 VAE와 텍스트 인코더가 필요합니다."
+    },
+    {
+      "type": "requiresAsset",
+      "from": "Architecture:qwen_image",
+      "to": ["Vae", "TextEncoder"],
+      "description": "Qwen Image 모델은 별도 VAE와 텍스트 인코더가 필요합니다."
+    },
+    {
+      "type": "requiresAsset",
+      "from": "Architecture:wan22",
+      "to": ["Vae", "TextEncoder"],
+      "description": "Wan 2.2 모델은 별도 VAE와 텍스트 인코더가 필요합니다."
+    },
+    {
+      "type": "recommendsPreset",
+      "from": "Lora:turbo",
+      "to": "Preset:steps=8,cfg=1~2,euler,simple",
+      "description": "증류/터보/DMD2 LoRA는 낮은 스텝(4~8)과 CFG 1~2 구간이 권장됩니다."
+    },
+    {
+      "type": "conflictsWith",
+      "from": "Lora:variant-mismatch",
+      "to": "Checkpoint:variant",
+      "description": "base와 sft 변형 또는 서로 다른 아키텍처의 LoRA 조합은 화질 저하나 붕괴를 유발할 수 있습니다."
+    }
+  ],
+  "vramRules": {
+    "lowVramThresholdMb": 8704,
+    "largeTextEncoderBytes": 4600000000,
+    "recommendedVaeTileOverlap": 0.125,
+    "recommendedVaeTileSize": 512
+  }
+}

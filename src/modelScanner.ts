@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { normalizeFsPath } from './config';
+import { getOntologyCatalog, matchModelOntology } from './ontology/matcher';
 import type { ModelCatalog, ModelCategory, ModelEntry, PublicModelEntry, ServerConfig } from './types';
 
 const ALL_EXTS = new Set(['.gguf', '.safetensors', '.ckpt', '.pt']);
@@ -156,7 +157,7 @@ export function scanModels(config: ServerConfig): ModelCatalog {
         seen.add(key);
         fileCount += 1;
         const relativePath = path.relative(realRoot, path.join(realDir, ent.name)).replace(/\\/g, '/');
-        models.push({
+        const baseEntry = {
           id: makeModelId(category, real),
           filename: ent.name,
           displayName: path.basename(ent.name, ext),
@@ -166,6 +167,10 @@ export function scanModels(config: ServerConfig): ModelCatalog {
           modifiedAt: Math.round(st.mtimeMs),
           absolutePath: real,
           rootPath: realRoot,
+        };
+        models.push({
+          ...baseEntry,
+          ontology: matchModelOntology(baseEntry),
         });
       }
     };
@@ -185,6 +190,7 @@ export function publicCatalog(catalog: ModelCatalog): {
   scannedAt: number;
   warnings: string[];
   counts: Record<string, number>;
+  ontologyVersion: string;
   models: PublicModelEntry[];
 } {
   const counts: Record<string, number> = {};
@@ -193,6 +199,7 @@ export function publicCatalog(catalog: ModelCatalog): {
     scannedAt: catalog.scannedAt,
     warnings: catalog.warnings,
     counts,
+    ontologyVersion: getOntologyCatalog().schemaVersion,
     models: catalog.models.map(toPublic),
   };
 }

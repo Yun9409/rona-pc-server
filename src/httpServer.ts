@@ -15,6 +15,7 @@ import { ensureRuntimeBinaries, installState, runtimeDirSize } from './cudaRunti
 import { applyLlmSafetyGuards } from './flagGuard';
 import { mergeSamplingBody } from './llmArgs';
 import { publicCatalog, toPublic } from './modelScanner';
+import { getOntologyCatalog } from './ontology/matcher';
 import { SD_STAGE_LABELS, type SdGenerateRequest } from './types';
 import { HttpError, STATE_LABELS } from './vramManager';
 
@@ -484,6 +485,18 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
   if (method === 'POST' && p === '/api/models/rescan') {
     ctx.rescan();
     sendJson(res, 200, publicCatalog(ctx.catalog));
+    return;
+  }
+  if (method === 'GET' && p === '/api/ontology/catalog') {
+    sendJson(res, 200, {
+      ok: true,
+      catalog: getOntologyCatalog(),
+      gpu: {
+        backend: ctx.gpu.backend,
+        deviceName: ctx.gpu.deviceName,
+        vramTotalMb: ctx.gpu.vramTotalMb,
+      },
+    });
     return;
   }
   if (p === '/api/config') {
