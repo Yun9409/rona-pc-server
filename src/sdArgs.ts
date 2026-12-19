@@ -7,11 +7,14 @@ export interface SdArgsInput {
   port: number;
   checkpointPath?: string;
   diffusionModelPath?: string;
+  highNoiseDiffusionModelPath?: string;
   vaePath?: string;
+  taePath?: string;
   clipLPath?: string;
   clipGPath?: string;
   t5xxlPath?: string;
   llmEncoderPath?: string;
+  clipVisionPath?: string;
   tokenizerPath?: string;
   loraDir?: string;
   modelDirs?: string[];
@@ -115,11 +118,14 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
   add(['--listen-port'], input.port);
   addPath(['-m', '--model'], input.checkpointPath);
   addPath(['--diffusion-model'], input.diffusionModelPath);
+  addPath(['--high-noise-diffusion-model'], input.highNoiseDiffusionModelPath);
   addPath(['--vae'], input.vaePath);
+  addPath(['--tae'], input.taePath);
   addPath(['--clip_l'], input.clipLPath);
   addPath(['--clip_g'], input.clipGPath);
   addPath(['--t5xxl'], input.t5xxlPath);
   addPath(['--llm'], input.llmEncoderPath);
+  addPath(['--clip_vision'], input.clipVisionPath);
   addPath(['--tokenizer'], input.tokenizerPath);
   addPath(['--lora-model-dir'], input.loraDir);
   if (!input.loraDir && Array.isArray(input.modelDirs) && input.modelDirs.length > 0) {

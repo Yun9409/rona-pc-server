@@ -8,11 +8,14 @@ const HELP = `
 usage: sd-server [options]
   -m, --model PATH
   --diffusion-model PATH
+  --high-noise-diffusion-model PATH
   --vae PATH
+  --tae PATH
   --clip_l PATH
   --clip_g PATH
   --t5xxl PATH
   --llm PATH
+  --clip_vision PATH
   --tokenizer PATH
   --lora-model-dir DIR
   --model-dir DIR
@@ -142,10 +145,113 @@ function scanLoras() {
 
 const PNG_1x1 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+// Minimal EBML WebM header + segment stub for unit testing binary container handling
+const WEBM_STUB_B64 = Buffer.from([
+  0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01, 0x42, 0xf7, 0x81, 0x01, 0x42, 0xf2, 0x81,
+  0x04, 0x42, 0xf3, 0x81, 0x08, 0x42, 0x82, 0x84, 0x77, 0x65, 0x62, 0x6d, 0x42, 0x87, 0x81, 0x04,
+]).toString('base64');
+
+const vidJobs = new Map();
+let vidSeq = 0;
 
 const loadMs = Number(process.env.MOCK_SD_LOAD_MS || 300);
 setTimeout(() => {
   const server = http.createServer((req, res) => {
+    if (req.method === 'GET' && req.url === '/sdcpp/v1/capabilities') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          supported_modes: ['img_gen', 'vid_gen'],
+          output_formats_by_mode: {
+            img_gen: ['png', 'jpeg', 'webp'],
+            vid_gen: ['webm', 'avi', 'webp'],
+          },
+        })
+      );
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/sdcpp/v1/vid_gen') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+        if (logDir) writeFileSync(`${logDir}/sd-last-vid-body.json`, JSON.stringify(body));
+        vidSeq += 1;
+        const id = `job_mock_vid_${vidSeq}`;
+        const total = Number(body.sample_params?.sample_steps || 4);
+        const stepMs = Number(process.env.MOCK_SD_STEP_MS || 80);
+        const job = {
+          id,
+          kind: 'vid_gen',
+          status: 'generating',
+          cancel_requested: false,
+          step: 0,
+          total,
+          fps: Number(body.fps || 16),
+          frames: Number(body.video_frames || 17),
+          format: body.output_format || 'webm',
+          timer: null,
+        };
+        job.timer = setInterval(() => {
+          if (job.cancel_requested) {
+            clearInterval(job.timer);
+            job.status = 'cancelled';
+            return;
+          }
+          job.step += 1;
+          process.stdout.write(`  |==========| ${job.step}/${total} - 0.08s/it\r`);
+          if (job.step >= total) {
+            clearInterval(job.timer);
+            job.status = 'completed';
+            process.stdout.write(`[I] video sampling completed\n`);
+          }
+        }, stepMs);
+        vidJobs.set(id, job);
+        res.writeHead(202, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id, kind: 'vid_gen', status: 'queued', poll_url: `/sdcpp/v1/jobs/${id}` }));
+      });
+      return;
+    }
+    const jobMatch = (req.url || '').match(/^\/sdcpp\/v1\/jobs\/([\w-]+)(\/cancel)?$/);
+    if (jobMatch) {
+      const job = vidJobs.get(jobMatch[1]);
+      if (!job) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'job not found' } }));
+        return;
+      }
+      if (jobMatch[2] === '/cancel' && req.method === 'POST') {
+        job.cancel_requested = true;
+        if (job.timer) clearInterval(job.timer);
+        job.status = 'cancelled';
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: job.id, status: job.status, cancel_requested: true }));
+        return;
+      }
+      if (!jobMatch[2] && req.method === 'GET') {
+        const payload = {
+          id: job.id,
+          kind: 'vid_gen',
+          status: job.status,
+          cancel_requested: job.cancel_requested,
+          preview: job.status === 'generating' ? { pass: 1, step: job.step, total_steps: job.total } : null,
+          result:
+            job.status === 'completed'
+              ? {
+                  output_format: job.format,
+                  mime_type: job.format === 'webm' ? 'video/webm' : 'video/x-msvideo',
+                  fps: job.fps,
+                  frame_count: job.frames,
+                  b64_json: WEBM_STUB_B64,
+                }
+              : null,
+          error: job.status === 'cancelled' ? { code: 'cancelled', message: 'job cancelled by client' } : null,
+        };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(payload));
+        return;
+      }
+    }
     if (req.method === 'GET' && req.url === '/sdapi/v1/loras') {
       const list = scanLoras().map(({ name, path: p, display_path }) => ({ name, path: p, display_path }));
       res.writeHead(200, { 'Content-Type': 'application/json' });

@@ -8,12 +8,13 @@ import path from 'node:path';
 import { buildRuntimeEnv, type RuntimeInfo } from './cudaRuntime';
 import { probeSupportedFlags, type HelpProbe } from './flagGuard';
 import { buildLlamaArgs } from './llmArgs';
-import { resolveModelRef } from './modelScanner';
+import { resolveModelRef, scanVideoModelBundles } from './modelScanner';
 import { evaluateSdGenerationOntology } from './ontology/matcher';
 import { buildSdArgs, resolveEffectiveLoraApplyMode } from './sdArgs';
 import { resolveAutoSdTokenizer } from './sdTokenizer';
 import {
   SD_STAGE_LABELS,
+  VIDEO_STAGE_LABELS,
   type EngineState,
   type GpuInfo,
   type LlmPreset,
@@ -26,14 +27,20 @@ import {
   type SdJobStage,
   type SdPreset,
   type ServerConfig,
+  type VideoGenerateRequest,
+  type VideoJob,
+  type VideoJobStage,
+  type VideoModelBundleInfo,
 } from './types';
 import { defaultSdPreset, normalizeFsPath, sanitizeSdPreset } from './config';
 
 export class HttpError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  code?: string;
+  constructor(status: number, message: string, code?: string) {
     super(message);
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -44,6 +51,8 @@ export const STATE_LABELS: Record<EngineState, string> = {
   LLM_GENERATING: 'LLM 응답 중',
   SD_LOADING: '이미지 모델 로드 중',
   SD_GENERATING: '이미지 생성 중',
+  VIDEO_LOADING: '영상 모델 로드 중',
+  VIDEO_GENERATING: '영상 생성 중',
   UNLOADING: '메모리 정리 중',
 };
 
@@ -57,7 +66,7 @@ export interface ManagerDeps {
 }
 
 interface ManagedProc {
-  kind: 'llm' | 'sd';
+  kind: 'llm' | 'sd' | 'video';
   child: ChildProcess;
   pid: number;
   port: number;
@@ -70,6 +79,22 @@ interface ManagedProc {
   exited: boolean;
   exitPromise: Promise<void>;
   lineListeners: Set<(line: string) => void>;
+}
+
+interface VideoJobRecord {
+  job: VideoJob;
+  req: VideoGenerateRequest;
+  ac: AbortController;
+  cancelled: boolean;
+  model: ModelEntry;
+  highNoise: ModelEntry | null;
+  vae: ModelEntry | null;
+  t5xxl: ModelEntry | null;
+  llmEncoder: ModelEntry | null;
+  clipVision: ModelEntry | null;
+  upstreamJobId: string | null;
+  upstreamPort: number;
+  filePath: string | null;
 }
 
 interface JobRecord {
@@ -235,15 +260,17 @@ export class VramManager extends EventEmitter {
   private mutexTail: Promise<void> = Promise.resolve();
   private llm: ManagedProc | null = null;
   private sd: ManagedProc | null = null;
+  private video: ManagedProc | null = null;
   private sdTimer: NodeJS.Timeout | null = null;
   private sdResidentUntil = 0;
   private idleTimer: NodeJS.Timeout | null = null;
   private idleDeadline = 0;
-  private current: { kind: 'llm' | 'sd'; abort: () => void } | null = null;
+  private current: { kind: 'llm' | 'sd' | 'video'; abort: () => void } | null = null;
   private activeRequests = 0;
   private lastLlmWarnings: string[] = [];
   private lastSdWarnings: string[] = [];
   readonly jobs = new Map<string, JobRecord>();
+  readonly videoJobs = new Map<string, VideoJobRecord>();
 
   constructor(private deps: ManagerDeps) {
     super();
@@ -273,7 +300,7 @@ export class VramManager extends EventEmitter {
   }
 
   private spawnManaged(opts: {
-    kind: 'llm' | 'sd';
+    kind: 'llm' | 'sd' | 'video';
     binary: string;
     prefixArgs: string[];
     args: string[];
@@ -595,11 +622,14 @@ export class VramManager extends EventEmitter {
     return { port, preset: built.preset };
   }
 
-  /** LLM 요청 실행: SD가 떠 있으면 먼저 종료하고, 모델이 바뀌면 재기동합니다. */
+  /** LLM 요청 실행: SD가 떠 있으면 먼저 종료하고, 모델이 바뀌면 재기동합니다. 영상 생성 중에는 409로 차단합니다. */
   async withLlm<T>(
     opts: { modelRef?: string | null; signal?: AbortSignal },
     fn: (ctx: { port: number; preset: LlmPreset; model: ModelEntry; signal: AbortSignal; warnings: string[] }) => Promise<T>
   ): Promise<T> {
+    if (this.hasActiveVideoWork()) {
+      throw new HttpError(409, '영상 생성이 진행 중입니다. 완료되거나 중단한 뒤 다시 시도해 주세요.', 'ENGINE_BUSY');
+    }
     const model = this.resolveLlmModel(opts.modelRef);
     const ac = new AbortController();
     const onExternalAbort = () => ac.abort();
@@ -653,6 +683,9 @@ export class VramManager extends EventEmitter {
   }
 
   createSdJob(req: SdGenerateRequest): SdJob {
+    if (this.hasActiveVideoWork()) {
+      throw new HttpError(409, '영상 생성이 진행 중입니다. 완료되거나 중단한 뒤 다시 시도해 주세요.', 'ENGINE_BUSY');
+    }
     if (!req || typeof req.prompt !== 'string' || !req.prompt.trim()) {
       throw new HttpError(400, '프롬프트가 비어 있습니다.');
     }
@@ -1339,19 +1372,571 @@ export class VramManager extends EventEmitter {
     }
   }
 
+  // ───────────── 영상(VIDEO, sd-server vid_gen) ─────────────
+
+  hasActiveVideoWork(): boolean {
+    if (this.state === 'VIDEO_LOADING' || this.state === 'VIDEO_GENERATING') return true;
+    for (const r of this.videoJobs.values()) {
+      if (r.job.status === 'queued' || r.job.status === 'running') return true;
+    }
+    return false;
+  }
+
+  getVideoModelsSummary(): {
+    ok: boolean;
+    ready: boolean;
+    runtimeReady: boolean;
+    models: VideoModelBundleInfo[];
+    detectedModels: string[];
+    missingComponents: string[];
+    message: string;
+  } {
+    const cfg = this.deps.getConfig();
+    const rt = this.deps.getRuntime();
+    const binary = cfg.sd_binary_path || rt.sdServerPath;
+    const runtimeReady = Boolean(binary && existsSync(binary));
+    const candidates = scanVideoModelBundles(this.deps.getCatalog());
+    const models = candidates.map((c) => c.info);
+    const detectedModels = Array.from(
+      new Set(models.map((m) => m.modelKey).filter((k) => k !== 'other'))
+    );
+    const readyModel = models.find((m) => m.ready);
+    const partialModel = models.find((m) => !m.ready);
+    const missingComponents = readyModel ? [] : partialModel?.missingComponents || [];
+    const ready = Boolean(runtimeReady && readyModel);
+
+    let message = '';
+    if (!runtimeReady) {
+      message = 'PC 서버에 sd-server 런타임이 설치되어 있지 않습니다. 설정에서 런타임을 먼저 준비해 주세요.';
+    } else if (ready && readyModel) {
+      message = `${readyModel.name} 영상 모델이 준비되어 바로 생성할 수 있습니다.`;
+    } else if (partialModel) {
+      message = `${partialModel.name} 모델이 감지되었으나 구성 파일이 부족합니다. 누락: ${partialModel.missingComponents.join(', ')}`;
+    } else {
+      message = '설치된 영상 모델이 없습니다. 모델 폴더에 Wan 2.2 TI2V 5B GGUF, Wan2.2_VAE, umt5-xxl 인코더를 배치해 주세요.';
+    }
+
+    return {
+      ok: true,
+      ready,
+      runtimeReady,
+      models,
+      detectedModels,
+      missingComponents,
+      message,
+    };
+  }
+
+  private setVideoStage(rec: VideoJobRecord, stage: VideoJobStage, percent?: number, phaseOverride?: string) {
+    rec.job.stage = stage;
+    rec.job.stageLabel = VIDEO_STAGE_LABELS[stage];
+    rec.job.phase = phaseOverride || VIDEO_STAGE_LABELS[stage];
+    if (percent !== undefined) rec.job.percent = percent;
+    if (rec.job.startedAt) rec.job.elapsedMs = Date.now() - rec.job.startedAt;
+    this.emit('videoJob', rec.job);
+  }
+
+  getVideoJob(id: string): VideoJobRecord | null {
+    return this.videoJobs.get(id) ?? null;
+  }
+
+  createVideoJob(req: VideoGenerateRequest): VideoJob {
+    const activeWork = this.getActiveWorkStatus();
+    if (activeWork.busy) {
+      throw new HttpError(409, activeWork.reason || '다른 엔진 작업이 진행 중입니다. 완료 후 다시 시도해 주세요.', 'ENGINE_BUSY');
+    }
+
+    const inputMode = req.inputMode === 'i2v' || Boolean(req.init_image) ? 'i2v' : 't2v';
+    const prompt = typeof req.prompt === 'string' ? req.prompt.trim() : '';
+    if (inputMode === 't2v' && !prompt) {
+      throw new HttpError(400, '영상 프롬프트를 입력해 주세요.');
+    }
+    if (inputMode === 'i2v' && (!req.init_image || !String(req.init_image).trim())) {
+      throw new HttpError(400, '이미지 기반 영상 생성을 위해 참조 이미지를 먼저 선택해 주세요.');
+    }
+
+    const catalog = this.deps.getCatalog();
+    const candidates = scanVideoModelBundles(catalog);
+    let chosen = candidates[0] ?? null;
+    if (req.model && req.model.trim()) {
+      const explicitModel = resolveModelRef(catalog, req.model, ['diffusion_models', 'checkpoints']);
+      if (!explicitModel) throw new HttpError(404, `영상 모델을 찾을 수 없습니다: ${req.model}`);
+      const hit = candidates.find((c) => c.model.id === explicitModel.id);
+      chosen = hit ?? {
+        info: {
+          id: explicitModel.id,
+          name: explicitModel.displayName,
+          modelKey: 'other',
+          ready: true,
+          missingComponents: [],
+        },
+        model: explicitModel,
+        highNoise: null,
+        vae: null,
+        t5xxl: null,
+        llmEncoder: null,
+        clipVision: null,
+      };
+    } else if (req.modelPreset && req.modelPreset.trim()) {
+      const wantKey = req.modelPreset.trim();
+      const matched = candidates.find((c) => c.info.modelKey === wantKey && c.info.ready)
+        ?? candidates.find((c) => c.info.modelKey === wantKey);
+      if (matched) {
+        chosen = matched;
+      } else if (wantKey === 'neodragon') {
+        throw new HttpError(422, 'Neodragon은 모바일 NPU 전용 모델로 PC 서버에서는 Wan 2.2 모델을 사용해 주세요.');
+      } else {
+        throw new HttpError(404, `요청한 영상 모델(${wantKey})이 PC 서버 모델 폴더에 설치되어 있지 않습니다.`);
+      }
+    }
+
+    if (!chosen) {
+      throw new HttpError(
+        404,
+        '설치된 영상 모델이 없습니다. 모델 폴더(diffusion_models)에 Wan2.2-TI2V-5B GGUF를 배치해 주세요.'
+      );
+    }
+
+    const resolveOpt = (ref: string | undefined, cats: Array<ModelEntry['category']>, fallback: ModelEntry | null): ModelEntry | null => {
+      if (ref && ref.trim()) {
+        return resolveModelRef(catalog, ref, cats);
+      }
+      return fallback;
+    };
+
+    const vae = resolveOpt(req.vae, ['vae'], chosen.vae);
+    const t5xxl = resolveOpt(req.t5xxl, ['text_encoders'], chosen.t5xxl);
+    const llmEncoder = resolveOpt(req.llm_encoder, ['text_encoders', 'llm'], chosen.llmEncoder);
+    const highNoise = resolveOpt(req.high_noise_model, ['diffusion_models', 'checkpoints'], chosen.highNoise);
+    const clipVision = resolveOpt(req.clip_vision, ['text_encoders'], chosen.clipVision);
+
+    const missing: string[] = [];
+    if (chosen.info.modelKey === 'minimax_h3') {
+      if (!vae) missing.push('MiniMax-H3 Visual VAE');
+      if (!llmEncoder) missing.push('Qwen3-VL 텍스트 인코더');
+    } else {
+      if (!vae) missing.push(chosen.info.modelKey === 'wan22_5b' ? 'Wan2.2_VAE.safetensors' : 'wan_2.1_vae.safetensors');
+      if (!t5xxl && !llmEncoder) missing.push('umt5-xxl 인코더(GGUF/Safetensors)');
+    }
+    if (missing.length > 0) {
+      throw new HttpError(422, `영상 생성에 필요한 구성 파일이 부족합니다: ${missing.join(', ')}`);
+    }
+
+    // Ensure sd-server binary exists before creating job
+    this.sdBinary();
+
+    const snap16 = (v: unknown, d: number, lo: number, hi: number) => {
+      const n = Number(v);
+      const clamped = Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : d;
+      return Math.max(lo, Math.round(clamped / 16) * 16);
+    };
+    const width = snap16(req.width, 832, 256, 1280);
+    const height = snap16(req.height, 480, 256, 1280);
+    const fpsRaw = Number(req.fps);
+    const fps = Number.isFinite(fpsRaw) ? Math.min(30, Math.max(8, Math.round(fpsRaw))) : 16;
+    const rawFrames =
+      typeof req.video_frames === 'number' && Number.isFinite(req.video_frames)
+        ? Math.round(req.video_frames)
+        : Math.round((Math.min(8, Math.max(1, Number(req.durationSec) || 3))) * fps) + 1;
+    const clampedFrames = Math.min(121, Math.max(5, rawFrames));
+    const frameCount = Math.max(5, Math.floor((clampedFrames - 1) / 4) * 4 + 1);
+    const stepsRaw = Number(req.steps);
+    const totalSteps = Number.isFinite(stepsRaw) ? Math.min(80, Math.max(4, Math.round(stepsRaw))) : 20;
+    const seedIn = Number(req.seed);
+    const seed = Number.isFinite(seedIn) && seedIn >= 0 ? Math.floor(seedIn) : Math.floor(Math.random() * 2 ** 31);
+
+    const id = `vid-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`;
+    const job: VideoJob = {
+      id,
+      status: 'queued',
+      stage: 'queued',
+      stageLabel: VIDEO_STAGE_LABELS.queued,
+      percent: 0,
+      step: 0,
+      totalSteps,
+      phase: VIDEO_STAGE_LABELS.queued,
+      createdAt: Date.now(),
+      startedAt: null,
+      finishedAt: null,
+      elapsedMs: 0,
+      error: null,
+      seed,
+      width,
+      height,
+      fps,
+      frameCount,
+      durationSec: Number((frameCount / fps).toFixed(2)),
+      model: chosen.model.displayName,
+      modelKey: chosen.info.modelKey,
+      outputFile: null,
+      outputUrl: null,
+      mimeType: null,
+      warnings: [],
+    };
+    const rec: VideoJobRecord = {
+      job,
+      req: { ...req, prompt, inputMode },
+      ac: new AbortController(),
+      cancelled: false,
+      model: chosen.model,
+      highNoise,
+      vae,
+      t5xxl,
+      llmEncoder,
+      clipVision,
+      upstreamJobId: null,
+      upstreamPort: 0,
+      filePath: null,
+    };
+    this.videoJobs.set(id, rec);
+    this.pruneVideoJobs();
+    void this.processVideoJob(rec);
+    return job;
+  }
+
+  private pruneVideoJobs() {
+    if (this.videoJobs.size <= 60) return;
+    for (const [id, rec] of this.videoJobs) {
+      if (this.videoJobs.size <= 40) break;
+      if (rec.job.status === 'done' || rec.job.status === 'error' || rec.job.status === 'cancelled') {
+        this.videoJobs.delete(id);
+      }
+    }
+  }
+
+  async cancelVideoJob(id: string): Promise<VideoJob | null> {
+    const rec = this.videoJobs.get(id);
+    if (!rec) return null;
+    const st = rec.job.status;
+    if (st === 'done' || st === 'error' || st === 'cancelled') return rec.job;
+    rec.cancelled = true;
+    if (rec.upstreamJobId && rec.upstreamPort > 0) {
+      void httpRequest({
+        port: rec.upstreamPort,
+        method: 'POST',
+        path: `/sdcpp/v1/jobs/${encodeURIComponent(rec.upstreamJobId)}/cancel`,
+        body: {},
+        timeoutMs: 3000,
+      }).catch(() => undefined);
+    }
+    rec.ac.abort();
+    if (st === 'queued') {
+      rec.job.status = 'cancelled';
+      rec.job.finishedAt = Date.now();
+      this.setVideoStage(rec, 'cancelled', 0);
+    }
+    return rec.job;
+  }
+
+  private async processVideoJob(rec: VideoJobRecord): Promise<void> {
+    const release = await this.acquire();
+    const job = rec.job;
+    const cfg = this.deps.getConfig();
+    if (rec.cancelled) {
+      if (job.status !== 'cancelled') {
+        job.status = 'cancelled';
+        job.finishedAt = Date.now();
+        this.setVideoStage(rec, 'cancelled', 0);
+      }
+      release();
+      return;
+    }
+
+    let outcome: 'done' | 'error' | 'cancelled' = 'done';
+    try {
+      this.current = { kind: 'video', abort: () => rec.ac.abort() };
+      job.status = 'running';
+      job.startedAt = Date.now();
+      const signal = rec.ac.signal;
+
+      // 1) 기존 LLM / SD 프로세스 모두 언로드 (VRAM 상호 배제)
+      if (this.llm || this.sd) {
+        this.setVideoStage(rec, 'unloading_engines', 4);
+        this.clearIdleTimer();
+        this.clearSdTimer();
+        this.setState('UNLOADING');
+        const oldLlm = this.llm;
+        const oldSd = this.sd;
+        this.llm = null;
+        this.sd = null;
+        this.lastLlmWarnings = [];
+        this.lastSdWarnings = [];
+        await Promise.all([this.stopProc(oldLlm), this.stopProc(oldSd)]);
+      }
+      if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+
+      // 2) sd-server 영상 전용 프로세스 기동
+      const { binary, prefix, env } = this.sdBinary();
+      const probe = await probeSupportedFlags(binary, prefix, env);
+      const basePreset = this.sdPresetFor(rec.model, rec.req.sd);
+      const gpu = this.deps.getGpu?.();
+      const lowVram = Boolean(gpu && gpu.vramTotalMb > 0 && gpu.vramTotalMb <= 12288);
+      const videoPreset: SdPreset = {
+        ...basePreset,
+        vae_tiling: true,
+        offload_to_cpu: basePreset.offload_to_cpu || lowVram,
+        clip_on_cpu: basePreset.clip_on_cpu || lowVram,
+      };
+
+      this.setVideoStage(rec, 'loading_video', 12);
+      this.setState('VIDEO_LOADING');
+      const port = await findFreePort();
+      const built = buildSdArgs({
+        host: '127.0.0.1',
+        port,
+        diffusionModelPath: rec.model.absolutePath,
+        highNoiseDiffusionModelPath: rec.highNoise?.absolutePath,
+        vaePath: rec.vae?.absolutePath,
+        t5xxlPath: rec.t5xxl?.absolutePath,
+        llmEncoderPath: rec.llmEncoder?.absolutePath,
+        clipVisionPath: rec.clipVision?.absolutePath,
+        preset: videoPreset,
+        probe,
+      });
+      job.warnings.push(...built.warnings);
+      this.log(`sd-server(영상) 실행 인자: ${built.args.join(' ')}`);
+
+      const proc = this.spawnManaged({
+        kind: 'video',
+        binary,
+        prefixArgs: prefix,
+        args: built.args,
+        env,
+        port,
+        key: `video:${job.id}`,
+        modelId: rec.model.id,
+        modelName: rec.model.displayName,
+      });
+      this.video = proc;
+      rec.upstreamPort = port;
+      await this.waitReady(proc, () => tcpReady(port), Math.max(cfg.sd_load_timeout_sec, 300) * 1000, signal, '영상 모델');
+      if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+
+      // 3) 지원 출력 포맷(webm 우선, 미지원 시 avi) 확인
+      let outputFormat: 'webm' | 'avi' | 'webp' = rec.req.output_format || 'webm';
+      try {
+        const capRes = await httpRequest({ port, method: 'GET', path: '/sdcpp/v1/capabilities', signal, timeoutMs: 5000 });
+        if (capRes.status >= 200 && capRes.status < 300) {
+          const capJson = JSON.parse(capRes.text) as { output_formats_by_mode?: { vid_gen?: string[] } };
+          const supported = capJson?.output_formats_by_mode?.vid_gen;
+          if (Array.isArray(supported) && supported.length > 0 && !supported.includes(outputFormat)) {
+            outputFormat = supported.includes('webm') ? 'webm' : supported.includes('avi') ? 'avi' : (supported[0] as 'webm' | 'avi' | 'webp');
+          }
+        }
+      } catch {
+        /* 기본값 유지 */
+      }
+
+      // 4) POST /sdcpp/v1/vid_gen 제출 및 폴링
+      this.setVideoStage(rec, 'generating', 22);
+      this.setState('VIDEO_GENERATING');
+      const onLine = (line: string) => {
+        const m = line.match(/(\d+)\s*\/\s*(\d+)\s*-\s*[\d.]+\s*(?:s\/it|it\/s)/);
+        if (m) {
+          const step = Number(m[1]);
+          const total = Number(m[2]);
+          if (total > 0) {
+            job.step = step;
+            job.totalSteps = total;
+            const pct = Math.min(92, Math.max(job.percent, 22 + Math.round((step / total) * 68)));
+            this.setVideoStage(rec, 'generating', pct, `영상 샘플링 중 (${step}/${total})`);
+          }
+        }
+        if (/vid_gen|video|sampl|decode|completed|\[W\]|\[E\]/i.test(line)) {
+          this.log(`sd-server(영상): ${line}`);
+        }
+      };
+      proc.lineListeners.add(onLine);
+
+      try {
+        const cfgScale = typeof rec.req.cfg_scale === 'number' && Number.isFinite(rec.req.cfg_scale) ? rec.req.cfg_scale : 5.0;
+        const flowShift = typeof rec.req.flow_shift === 'number' && Number.isFinite(rec.req.flow_shift) ? rec.req.flow_shift : 3.0;
+        const body: Record<string, unknown> = {
+          prompt: rec.req.prompt,
+          negative_prompt: rec.req.negative_prompt || '',
+          width: job.width,
+          height: job.height,
+          seed: job.seed,
+          video_frames: job.frameCount,
+          fps: job.fps,
+          sample_params: {
+            scheduler: 'discrete',
+            sample_method: 'euler',
+            sample_steps: job.totalSteps,
+            flow_shift: flowShift,
+            guidance: {
+              txt_cfg: cfgScale,
+              img_cfg: cfgScale,
+            },
+          },
+          vae_tiling_params: {
+            enabled: true,
+            temporal_tiling: true,
+            target_overlap: 0.5,
+            extra_tiling_args: 'temporal_decode_frames=1',
+          },
+          preview: 'none',
+          output_format: outputFormat,
+          output_compression: 90,
+        };
+        if (rec.req.init_image) {
+          body.init_image = String(rec.req.init_image).replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/i, '');
+        }
+
+        const submitRes = await httpRequest({ port, method: 'POST', path: '/sdcpp/v1/vid_gen', body, signal, timeoutMs: 30000 });
+        if (submitRes.status < 200 || submitRes.status >= 300) {
+          throw new Error(`영상 생성 서버 오류(${submitRes.status}): ${submitRes.text.slice(0, 300)}`);
+        }
+        const submitJson = JSON.parse(submitRes.text) as { id?: string; poll_url?: string };
+        const upstreamId = (submitJson.id || '').trim();
+        if (!upstreamId) throw new Error('sd-server가 영상 작업 ID를 반환하지 않았습니다.');
+        rec.upstreamJobId = upstreamId;
+        const pollPath = (submitJson.poll_url || `/sdcpp/v1/jobs/${encodeURIComponent(upstreamId)}`).trim();
+
+        for (;;) {
+          if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+          if (proc.exited) throw new Error(`영상 생성 프로세스가 예기치 않게 종료되었습니다.\n${this.tail(proc)}`);
+          const pollRes = await httpRequest({ port, method: 'GET', path: pollPath, signal, timeoutMs: 25000 });
+          if (pollRes.status < 200 || pollRes.status >= 300) {
+            throw new Error(`영상 작업 상태 조회 실패(${pollRes.status}): ${pollRes.text.slice(0, 240)}`);
+          }
+          const polled = JSON.parse(pollRes.text) as {
+            status?: string;
+            preview?: { step?: number; total_steps?: number };
+            result?: {
+              output_format?: string;
+              mime_type?: string;
+              fps?: number;
+              frame_count?: number;
+              b64_json?: string;
+            } | null;
+            error?: { message?: string } | null;
+          };
+
+          if (polled.preview && typeof polled.preview.step === 'number' && polled.preview.total_steps) {
+            job.step = polled.preview.step;
+            job.totalSteps = polled.preview.total_steps;
+            const pct = Math.min(92, 22 + Math.round((job.step / job.totalSteps) * 68));
+            this.setVideoStage(rec, 'generating', pct, `영상 샘플링 중 (${job.step}/${job.totalSteps})`);
+          }
+
+          if (polled.status === 'completed') {
+            const b64 = polled.result?.b64_json || '';
+            if (!b64) throw new Error('영상 생성 결과가 비어 있습니다.');
+            this.setVideoStage(rec, 'encoding', 95);
+            const buf = Buffer.from(b64.replace(/^data:[^;]+;base64,/i, ''), 'base64');
+            let ext = '.webm';
+            let mimeType = polled.result?.mime_type || 'video/webm';
+            if (buf.length >= 4 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
+              ext = '.webm';
+              mimeType = 'video/webm';
+            } else if (buf.length >= 12 && buf.subarray(4, 8).toString('ascii') === 'ftyp') {
+              ext = '.mp4';
+              mimeType = 'video/mp4';
+            } else if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'AVI ') {
+              ext = '.avi';
+              mimeType = 'video/x-msvideo';
+            } else if (polled.result?.output_format === 'webp') {
+              ext = '.webp';
+              mimeType = 'image/webp';
+            }
+            mkdirSync(cfg.outputs_dir, { recursive: true });
+            const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+            const file = `rona-vid-${stamp}-${job.id.slice(-6)}${ext}`;
+            const full = path.join(cfg.outputs_dir, file);
+            writeFileSync(full, buf);
+            if (polled.result?.fps && polled.result.fps > 0) job.fps = polled.result.fps;
+            if (polled.result?.frame_count && polled.result.frame_count > 0) job.frameCount = polled.result.frame_count;
+            job.durationSec = Number((job.frameCount / Math.max(1, job.fps)).toFixed(2));
+            writeFileSync(
+              `${full}.json`,
+              JSON.stringify(
+                {
+                  mediaType: 'video',
+                  mimeType,
+                  prompt: rec.req.prompt,
+                  negative_prompt: rec.req.negative_prompt || '',
+                  seed: job.seed,
+                  width: job.width,
+                  height: job.height,
+                  fps: job.fps,
+                  frameCount: job.frameCount,
+                  durationSec: job.durationSec,
+                  steps: job.totalSteps,
+                  model: rec.model.displayName,
+                  createdAt: new Date().toISOString(),
+                },
+                null,
+                2
+              ),
+              'utf8'
+            );
+            rec.filePath = full;
+            job.outputFile = file;
+            job.outputUrl = `/outputs/${encodeURIComponent(file)}`;
+            job.mimeType = mimeType;
+            job.step = job.totalSteps;
+            break;
+          }
+          if (polled.status === 'cancelled') {
+            throw new DOMException('Aborted', 'AbortError');
+          }
+          if (polled.status === 'failed') {
+            throw new Error(polled.error?.message || '영상 생성에 실패했습니다.');
+          }
+          await sleep(400);
+        }
+      } finally {
+        proc.lineListeners.delete(onLine);
+      }
+    } catch (err) {
+      const aborted = rec.cancelled || (err instanceof DOMException && err.name === 'AbortError') || rec.ac.signal.aborted;
+      if (aborted) {
+        outcome = 'cancelled';
+      } else {
+        outcome = 'error';
+        job.error = err instanceof Error ? err.message : String(err);
+        this.log(`영상 작업 실패: ${job.error}`);
+      }
+    } finally {
+      // 5) 성공·실패·취소와 관계없이 영상 프로세스 즉시 종료 및 VRAM 해제
+      try {
+        if (this.video) {
+          this.setVideoStage(rec, 'cleanup', 98);
+          this.setState('UNLOADING');
+          const proc = this.video;
+          this.video = null;
+          await this.stopProc(proc);
+        }
+      } catch (e) {
+        this.log(`영상 프로세스 정리 중 오류: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      job.status = outcome;
+      job.finishedAt = Date.now();
+      if (job.startedAt) job.elapsedMs = job.finishedAt - job.startedAt;
+      if (outcome === 'done') this.setVideoStage(rec, 'done', 100);
+      else if (outcome === 'error') this.setVideoStage(rec, 'error', job.percent);
+      else this.setVideoStage(rec, 'cancelled', job.percent);
+      this.current = null;
+      this.setState('IDLE');
+      release();
+    }
+  }
+
   // ───────────── 수동 제어 / 상태 ─────────────
 
-  /** 진행 중인 작업을 중단하고 LLM·SD 프로세스를 모두 종료합니다. */
+  /** 진행 중인 작업을 중단하고 LLM·SD·영상 프로세스를 모두 종료합니다. */
   async unloadAll(): Promise<void> {
     this.current?.abort();
     const release = await this.acquire();
     try {
       this.clearIdleTimer();
       this.clearSdTimer();
-      if (this.llm || this.sd) this.setState('UNLOADING');
-      const procs = [this.llm, this.sd];
+      if (this.llm || this.sd || this.video) this.setState('UNLOADING');
+      const procs = [this.llm, this.sd, this.video];
       this.llm = null;
       this.sd = null;
+      this.video = null;
       this.lastLlmWarnings = [];
       this.lastSdWarnings = [];
       await Promise.all(procs.map((p) => this.stopProc(p)));
@@ -1361,16 +1946,19 @@ export class VramManager extends EventEmitter {
     }
   }
 
-  /** 현재 진행 중인 LLM·이미지 생성 작업 유무를 반환합니다(원격 업데이트 안전 차단용). */
+  /** 현재 진행 중인 LLM·이미지·영상 생성 작업 유무를 반환합니다(원격 업데이트·상호배제 차단용). */
   getActiveWorkStatus(): {
     busy: boolean;
     llmBusy: boolean;
     sdBusy: boolean;
+    videoBusy: boolean;
     state: EngineState;
     stateLabel: string;
     activeLlmRequests: number;
     sdQueued: number;
     sdRunning: number;
+    videoQueued: number;
+    videoRunning: number;
     reason: string;
   } {
     let sdQueued = 0;
@@ -1378,6 +1966,12 @@ export class VramManager extends EventEmitter {
     for (const r of this.jobs.values()) {
       if (r.job.status === 'queued') sdQueued += 1;
       else if (r.job.status === 'running') sdRunning += 1;
+    }
+    let videoQueued = 0;
+    let videoRunning = 0;
+    for (const r of this.videoJobs.values()) {
+      if (r.job.status === 'queued') videoQueued += 1;
+      else if (r.job.status === 'running') videoRunning += 1;
     }
     const llmBusy =
       this.state === 'LLM_LOADING' ||
@@ -1388,9 +1982,16 @@ export class VramManager extends EventEmitter {
       this.state === 'SD_GENERATING' ||
       sdQueued > 0 ||
       sdRunning > 0;
-    const busy = llmBusy || sdBusy;
+    const videoBusy =
+      this.state === 'VIDEO_LOADING' ||
+      this.state === 'VIDEO_GENERATING' ||
+      videoQueued > 0 ||
+      videoRunning > 0;
+    const busy = llmBusy || sdBusy || videoBusy;
     let reason = '';
-    if (llmBusy && sdBusy) {
+    if (videoBusy) {
+      reason = '현재 영상 생성 작업이 진행 중입니다. 생성이 끝난 뒤 다시 시도해 주세요.';
+    } else if (llmBusy && sdBusy) {
       reason = '현재 대화 응답과 이미지 생성 작업이 진행 중입니다. 작업이 끝난 뒤 다시 시도해 주세요.';
     } else if (sdBusy) {
       reason = '현재 이미지 생성 작업이 진행 중입니다. 생성이 끝난 뒤 업데이트를 실행해 주세요.';
@@ -1401,11 +2002,14 @@ export class VramManager extends EventEmitter {
       busy,
       llmBusy,
       sdBusy,
+      videoBusy,
       state: this.state,
       stateLabel: STATE_LABELS[this.state],
       activeLlmRequests: this.activeRequests,
       sdQueued,
       sdRunning,
+      videoQueued,
+      videoRunning,
       reason,
     };
   }
@@ -1414,8 +2018,11 @@ export class VramManager extends EventEmitter {
     const now = Date.now();
     const llm = this.llm && !this.llm.exited ? this.llm : null;
     const sd = this.sd && !this.sd.exited ? this.sd : null;
+    const video = this.video && !this.video.exited ? this.video : null;
     const queued = [...this.jobs.values()].filter((r) => r.job.status === 'queued').length;
     const running = [...this.jobs.values()].filter((r) => r.job.status === 'running').length;
+    const videoQueued = [...this.videoJobs.values()].filter((r) => r.job.status === 'queued').length;
+    const videoRunning = [...this.videoJobs.values()].filter((r) => r.job.status === 'running').length;
     const presets = this.deps.getPresets();
     const activeLlmPreset = llm ? (presets.llm[llm.modelId] ?? presets.llm_default) : null;
     const llmWarnings = llm
@@ -1445,7 +2052,13 @@ export class VramManager extends EventEmitter {
         warnings: sdWarnings,
         ...(withLogs && sd ? { logs: sd.logs.slice(-60) } : {}),
       },
-      queue: { sdQueued: queued, sdRunning: running },
+      video: {
+        running: Boolean(video),
+        modelName: video?.modelName ?? '',
+        pid: video?.pid ?? 0,
+        ...(withLogs && video ? { logs: video.logs.slice(-60) } : {}),
+      },
+      queue: { sdQueued: queued, sdRunning: running, videoQueued, videoRunning },
     };
   }
 }

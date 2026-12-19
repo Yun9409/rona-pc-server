@@ -16,7 +16,7 @@ import { applyLlmSafetyGuards } from './flagGuard';
 import { mergeSamplingBody } from './llmArgs';
 import { publicCatalog, toPublic } from './modelScanner';
 import { getOntologyCatalog } from './ontology/matcher';
-import { SD_STAGE_LABELS, type SdGenerateRequest } from './types';
+import { SD_STAGE_LABELS, VIDEO_STAGE_LABELS, type SdGenerateRequest, type VideoGenerateRequest } from './types';
 import { UPDATE_PRESERVED_PATHS } from './updater';
 import { HttpError, STATE_LABELS } from './vramManager';
 
@@ -32,6 +32,9 @@ const MIME: Record<string, string> = {
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
+  '.webm': 'video/webm',
+  '.mp4': 'video/mp4',
+  '.avi': 'video/x-msvideo',
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
   '.woff': 'font/woff',
@@ -55,12 +58,13 @@ function sendJson(res: ServerResponse, status: number, body: unknown) {
   res.end(text);
 }
 
-function sendError(res: ServerResponse, status: number, message: string, field?: string) {
+function sendError(res: ServerResponse, status: number, message: string, field?: string, code?: string) {
   sendJson(res, status, {
     error: {
       message,
-      type: status >= 500 ? 'server_error' : 'invalid_request_error',
+      type: status >= 500 ? 'server_error' : status === 409 ? 'conflict_error' : 'invalid_request_error',
       ...(field ? { field } : {}),
+      ...(code ? { code } : {}),
     },
   });
 }
@@ -172,6 +176,35 @@ function normalizeSdBody(body: Record<string, unknown>): SdGenerateRequest {
   };
 }
 
+function normalizeVideoBody(body: Record<string, unknown>): VideoGenerateRequest {
+  const rawInput = pickString(body, 'inputMode', 'input_mode');
+  const rawFormat = pickString(body, 'output_format', 'outputFormat');
+  return {
+    inputMode: rawInput === 'i2v' ? 'i2v' : 't2v',
+    prompt: pickString(body, 'prompt') || '',
+    negative_prompt: pickString(body, 'negative_prompt', 'negativePrompt'),
+    model: pickString(body, 'model', 'model_id', 'modelId'),
+    modelPreset: pickString(body, 'modelPreset', 'model_preset'),
+    vae: pickString(body, 'vae', 'vae_id', 'vaeId'),
+    t5xxl: pickString(body, 't5xxl', 't5xxl_id'),
+    llm_encoder: pickString(body, 'llm_encoder', 'llmEncoder', 'llm_encoder_id'),
+    high_noise_model: pickString(body, 'high_noise_model', 'highNoiseModel'),
+    clip_vision: pickString(body, 'clip_vision', 'clipVision'),
+    width: pickNumber(body, 'width'),
+    height: pickNumber(body, 'height'),
+    durationSec: pickNumber(body, 'durationSec', 'duration_sec'),
+    video_frames: pickNumber(body, 'video_frames', 'videoFrames', 'frameCount'),
+    fps: pickNumber(body, 'fps'),
+    steps: pickNumber(body, 'steps'),
+    cfg_scale: pickNumber(body, 'cfg_scale', 'cfgScale'),
+    flow_shift: pickNumber(body, 'flow_shift', 'flowShift'),
+    seed: pickNumber(body, 'seed'),
+    init_image: pickString(body, 'init_image', 'initImage', 'initImageDataUrl', 'init_image_data_url'),
+    output_format: rawFormat === 'avi' || rawFormat === 'webp' || rawFormat === 'webm' ? rawFormat : undefined,
+    sd: body.sd && typeof body.sd === 'object' ? (body.sd as VideoGenerateRequest['sd']) : undefined,
+  };
+}
+
 // ───────────── 상태 ─────────────
 
 async function buildStatus(ctx: AppContext, withLogs: boolean) {
@@ -217,7 +250,7 @@ async function buildStatus(ctx: AppContext, withLogs: boolean) {
       install: { ...installState },
     },
     cpu: ctx.cpu,
-    engine: { llm: snap.llm, sd: snap.sd, queue: snap.queue },
+    engine: { llm: snap.llm, sd: snap.sd, video: snap.video, queue: snap.queue },
     models: { counts, scannedAt: ctx.catalog.scannedAt, warnings: ctx.catalog.warnings },
     settings: {
       llmIdleTimeoutSec: ctx.config.llm_idle_timeout_sec,
@@ -370,12 +403,35 @@ function safeJoin(root: string, rel: string): string | null {
   return target;
 }
 
-function serveFile(res: ServerResponse, file: string, extraHeaders: Record<string, string> = {}) {
+function serveFile(res: ServerResponse, file: string, extraHeaders: Record<string, string> = {}, req?: IncomingMessage) {
   const ext = path.extname(file).toLowerCase();
   const st = statSync(file);
+  const contentType = MIME[ext] || 'application/octet-stream';
+  const rangeHeader = req?.headers.range;
+  if (typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=')) {
+    const m = rangeHeader.match(/^bytes=(\d*)-(\d*)$/);
+    if (m) {
+      const start = m[1] ? Number(m[1]) : 0;
+      const end = m[2] ? Math.min(st.size - 1, Number(m[2])) : st.size - 1;
+      if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && start <= end && start < st.size) {
+        const chunkLen = end - start + 1;
+        res.writeHead(206, {
+          'Content-Type': contentType,
+          'Content-Length': chunkLen,
+          'Content-Range': `bytes ${start}-${end}/${st.size}`,
+          'Accept-Ranges': 'bytes',
+          'Cache-Control': ext === '.html' ? 'no-store' : 'public, max-age=300',
+          ...extraHeaders,
+        });
+        createReadStream(file, { start, end }).pipe(res);
+        return;
+      }
+    }
+  }
   res.writeHead(200, {
-    'Content-Type': MIME[ext] || 'application/octet-stream',
+    'Content-Type': contentType,
     'Content-Length': st.size,
+    'Accept-Ranges': 'bytes',
     'Cache-Control': ext === '.html' ? 'no-store' : 'public, max-age=300',
     ...extraHeaders,
   });
@@ -437,7 +493,7 @@ function serveStatic(ctx: AppContext, url: URL, res: ServerResponse): boolean {
 
 // ───────────── 출력 폴더 ─────────────
 
-const OUTPUT_NAME = /^[A-Za-z0-9._ \-()\uAC00-\uD7A3]+\.(png|jpg|jpeg|webp)$/i;
+const OUTPUT_NAME = /^[A-Za-z0-9._ \-()\uAC00-\uD7A3]+\.(png|jpg|jpeg|webp|webm|mp4|avi)$/i;
 
 function listOutputs(ctx: AppContext, limit: number, offset: number) {
   const dir = ctx.config.outputs_dir;
@@ -924,6 +980,49 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
     }
   }
 
+  // ───────────── 영상 생성 API (/api/video/*) ─────────────
+  if (method === 'GET' && p === '/api/video/models') {
+    sendJson(res, 200, ctx.manager.getVideoModelsSummary());
+    return;
+  }
+  if (method === 'POST' && p === '/api/video/generate') {
+    const body = await readJson(req);
+    const job = ctx.manager.createVideoJob(normalizeVideoBody(body));
+    sendJson(res, 202, { id: job.id, job });
+    return;
+  }
+  const vidJobMatch = p.match(/^\/api\/video\/jobs\/([\w-]+)(?:\/(file|cancel))?$/);
+  if (vidJobMatch) {
+    const rec = ctx.manager.getVideoJob(vidJobMatch[1]);
+    if (!rec) {
+      sendError(res, 404, '영상 작업을 찾을 수 없습니다.');
+      return;
+    }
+    const action = vidJobMatch[2];
+    if (!action && method === 'GET') {
+      sendJson(res, 200, {
+        ...rec.job,
+        stageLabels: VIDEO_STAGE_LABELS,
+        engineState: ctx.manager.state,
+        engineStateLabel: STATE_LABELS[ctx.manager.state],
+      });
+      return;
+    }
+    if (action === 'file' && method === 'GET') {
+      if (rec.job.status !== 'done' || !rec.filePath || !existsSync(rec.filePath)) {
+        sendError(res, 404, '아직 생성된 영상 파일이 없습니다.');
+        return;
+      }
+      serveFile(res, rec.filePath, { 'Cache-Control': 'no-store' }, req);
+      return;
+    }
+    if (action === 'cancel' && method === 'POST') {
+      const job = await ctx.manager.cancelVideoJob(rec.job.id);
+      sendJson(res, 200, { ok: true, job });
+      return;
+    }
+  }
+
   if (method === 'GET' && p === '/api/outputs') {
     const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit')) || 60));
     const offset = Math.max(0, Number(url.searchParams.get('offset')) || 0);
@@ -943,7 +1042,7 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
       sendError(res, 404, '파일을 찾을 수 없습니다.');
       return;
     }
-    serveFile(res, full, { 'Cache-Control': 'public, max-age=3600' });
+    serveFile(res, full, { 'Cache-Control': 'public, max-age=3600' }, req);
     return;
   }
 
@@ -956,7 +1055,7 @@ export function createHttpServer(ctx: AppContext): http.Server {
   const server = http.createServer((req, res) => {
     route(ctx, req, res).catch((err: unknown) => {
       if (err instanceof HttpError) {
-        sendError(res, err.status, err.message);
+        sendError(res, err.status, err.message, undefined, err.code);
         return;
       }
       ctx.logger(`요청 처리 오류: ${err instanceof Error ? err.message : String(err)}`);

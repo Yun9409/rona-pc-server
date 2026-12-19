@@ -3,7 +3,7 @@ import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { normalizeFsPath } from './config';
 import { getOntologyCatalog, matchModelOntology } from './ontology/matcher';
-import type { ModelCatalog, ModelCategory, ModelEntry, PublicModelEntry, ServerConfig } from './types';
+import type { ModelCatalog, ModelCategory, ModelEntry, PublicModelEntry, ServerConfig, VideoModelBundleInfo } from './types';
 
 const ALL_EXTS = new Set(['.gguf', '.safetensors', '.ckpt', '.pt']);
 const GGUF_ONLY: ModelCategory[] = ['llm', 'draft_mtp'];
@@ -238,4 +238,124 @@ export function resolveModelRef(
   const byDisplay = pool.filter((m) => m.displayName.toLowerCase() === norm || m.displayName.toLowerCase() === base);
   if (byDisplay.length >= 1) return byDisplay[0];
   return null;
+}
+
+export interface ResolvedVideoModelCandidate {
+  info: VideoModelBundleInfo;
+  model: ModelEntry;
+  highNoise: ModelEntry | null;
+  vae: ModelEntry | null;
+  t5xxl: ModelEntry | null;
+  llmEncoder: ModelEntry | null;
+  clipVision: ModelEntry | null;
+}
+
+function videoEntryText(m: ModelEntry): string {
+  return `${m.displayName} ${m.filename} ${m.relativePath}`.toLowerCase();
+}
+
+export function inferVideoModelKey(entry: ModelEntry): VideoModelBundleInfo['modelKey'] | null {
+  const txt = videoEntryText(entry);
+  if (/vae|umt5|t5[-_. ]?xxl|clip[-_. ]?vision|audio[-_. ]?enc|wav2vec|lora/i.test(txt)) return null;
+  if (/minimax[-_. ]?h3/i.test(txt)) return 'minimax_h3';
+  if (/wan[-_. ]?2\.?2/i.test(txt)) {
+    if (/(a14b|14b)/i.test(txt)) return 'wan22_14b';
+    return 'wan22_5b';
+  }
+  if (/wan[-_. ]?2\.?1/i.test(txt) || /(ltx[-_. ]?video|hunyuan[-_. ]?video|ti2v|i2v|t2v)/i.test(txt)) {
+    return 'other';
+  }
+  return null;
+}
+
+/** 스캔된 카탈로그에서 영상 확산 모델과 필수 동반 구성 요소(VAE·UMT5·Qwen3-VL)를 매칭합니다. */
+export function scanVideoModelBundles(catalog: ModelCatalog): ResolvedVideoModelCandidate[] {
+  const diffusionPool = catalog.models.filter(
+    (m) => m.category === 'diffusion_models' || m.category === 'checkpoints'
+  );
+  const vaePool = catalog.models.filter((m) => m.category === 'vae');
+  const encPool = catalog.models.filter((m) => m.category === 'text_encoders' || m.category === 'llm');
+
+  const findVae = (re: RegExp) => vaePool.find((m) => re.test(videoEntryText(m))) ?? null;
+  const findEnc = (re: RegExp) => encPool.find((m) => re.test(videoEntryText(m))) ?? null;
+
+  const out: ResolvedVideoModelCandidate[] = [];
+  for (const model of diffusionPool) {
+    const key = inferVideoModelKey(model);
+    if (!key) continue;
+    // Wan 2.2 14B HighNoise는 단독 엔트리로 중복 노출하지 않고 LowNoise와 페어링
+    if (key === 'wan22_14b' && /high[-_. ]?noise/i.test(videoEntryText(model))) {
+      const hasLow = diffusionPool.some(
+        (other) =>
+          other.id !== model.id &&
+          inferVideoModelKey(other) === 'wan22_14b' &&
+          !/high[-_. ]?noise/i.test(videoEntryText(other))
+      );
+      if (hasLow) continue;
+    }
+
+    let highNoise: ModelEntry | null = null;
+    let vae: ModelEntry | null = null;
+    let t5xxl: ModelEntry | null = null;
+    let llmEncoder: ModelEntry | null = null;
+    let clipVision: ModelEntry | null = null;
+    const missing: string[] = [];
+
+    if (key === 'wan22_5b') {
+      vae = findVae(/wan[-_. ]?2\.?2.*vae|vae.*wan[-_. ]?2\.?2/i) ?? findVae(/wan.*vae|vae.*wan|taew|taehv/i);
+      t5xxl = findEnc(/umt5/i);
+      if (!vae) missing.push('Wan2.2_VAE.safetensors');
+      if (!t5xxl) missing.push('umt5-xxl 인코더(GGUF/Safetensors)');
+    } else if (key === 'wan22_14b') {
+      highNoise =
+        diffusionPool.find(
+          (other) =>
+            other.id !== model.id &&
+            inferVideoModelKey(other) === 'wan22_14b' &&
+            /high[-_. ]?noise/i.test(videoEntryText(other))
+        ) ?? null;
+      vae = findVae(/wan[-_. ]?2\.?1.*vae|vae.*wan[-_. ]?2\.?1/i) ?? findVae(/wan.*vae|vae.*wan|taew|taehv/i);
+      t5xxl = findEnc(/umt5/i);
+      clipVision = findEnc(/clip[-_. ]?vision/i);
+      if (!vae) missing.push('wan_2.1_vae.safetensors');
+      if (!t5xxl) missing.push('umt5-xxl 인코더(GGUF/Safetensors)');
+    } else if (key === 'minimax_h3') {
+      vae = findVae(/minimax.*vae|visual[-_. ]?vae/i);
+      llmEncoder = findEnc(/qwen3[-_. ]?vl|minimax.*(llm|text|encoder)/i);
+      if (!vae) missing.push('MiniMax-H3 Visual VAE');
+      if (!llmEncoder) missing.push('Qwen3-VL 텍스트 인코더');
+    } else {
+      vae = findVae(/wan.*vae|vae/i);
+      t5xxl = findEnc(/umt5|t5[-_. ]?xxl/i);
+      if (!vae) missing.push('영상 VAE');
+      if (!t5xxl) missing.push('텍스트 인코더');
+    }
+
+    out.push({
+      info: {
+        id: model.id,
+        name: model.displayName,
+        modelKey: key,
+        ready: missing.length === 0,
+        missingComponents: missing,
+        ...(vae ? { vaeId: vae.id } : {}),
+        ...(t5xxl ? { t5xxlId: t5xxl.id } : {}),
+        ...(llmEncoder ? { llmEncoderId: llmEncoder.id } : {}),
+        ...(highNoise ? { highNoiseId: highNoise.id } : {}),
+        ...(clipVision ? { clipVisionId: clipVision.id } : {}),
+      },
+      model,
+      highNoise,
+      vae,
+      t5xxl,
+      llmEncoder,
+      clipVision,
+    });
+  }
+
+  // Wan 2.2 5B 우선 정렬
+  const rank = (k: VideoModelBundleInfo['modelKey']) =>
+    k === 'wan22_5b' ? 0 : k === 'wan22_14b' ? 1 : k === 'minimax_h3' ? 2 : 3;
+  out.sort((a, b) => rank(a.info.modelKey) - rank(b.info.modelKey) || a.info.name.localeCompare(b.info.name));
+  return out;
 }

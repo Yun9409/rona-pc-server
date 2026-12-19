@@ -86,6 +86,7 @@
   var sdPreset = null;
   var ontologyAdviceEnabled = true;
   var activeJobId = null;
+  var activeVideoJobId = null;
   var lastGeneration = null;
 
   function persistStudio() { saveJson(STUDIO_KEY, studio); }
@@ -570,8 +571,14 @@
     },
     videos: {
       getCapabilities: function () {
-        return refreshStatus().then(function (st) {
+        return Promise.all([
+          refreshStatus(),
+          json('/api/video/models').catch(function () { return null; })
+        ]).then(function (pair) {
+          var st = pair[0];
+          var vm = pair[1];
           var reachable = Boolean(st && st.ok);
+          var serverReady = Boolean(reachable && vm && vm.ready);
           return {
             backends: [
               {
@@ -579,43 +586,144 @@
                 label: '로컬 엔진',
                 ready: false,
                 status: 'not_connected',
-                message: 'PC 브라우저 환경에서는 기기 내 로컬 영상 엔진을 실행할 수 없습니다.'
+                message: 'PC 브라우저 환경에서는 기기 내 로컬 영상 엔진을 실행할 수 없습니다.',
+                detectedModels: []
               },
               {
                 mode: 'server',
                 label: 'PC 서버',
-                ready: false,
-                status: reachable ? 'preparing' : 'not_connected',
-                message: reachable
-                  ? 'PC 서버 영상 생성 모델 연동이 아직 준비 중입니다.'
-                  : 'PC 서버에 연결되어 있지 않습니다.'
+                ready: serverReady,
+                status: !reachable ? 'not_connected' : (serverReady ? 'ready' : 'model_missing'),
+                message: !reachable
+                  ? 'PC 서버에 연결되어 있지 않습니다.'
+                  : (vm && vm.message) || (serverReady ? 'PC 서버에서 영상을 생성할 수 있습니다.' : '설치된 영상 모델이 없습니다.'),
+                detectedModels: (vm && Array.isArray(vm.detectedModels)) ? vm.detectedModels : [],
+                missingComponents: (vm && Array.isArray(vm.missingComponents)) ? vm.missingComponents : [],
+                availableModels: (vm && Array.isArray(vm.models)) ? vm.models : []
               },
               {
                 mode: 'external_api',
                 label: '외부 API',
                 ready: false,
                 status: 'not_connected',
-                message: '외부 영상 API 연동이 아직 설정되지 않았습니다.'
+                message: '외부 영상 API 연동이 아직 설정되지 않았습니다.',
+                detectedModels: []
               }
             ]
           };
         });
       },
       generate: function (req) {
-        var mode = (req && req.mode) || 'server';
-        var msg = mode === 'local'
-          ? '로컬 영상 생성 모델이 아직 연결되지 않아 실행할 수 없습니다.'
-          : mode === 'external_api'
-            ? '외부 영상 API가 아직 연결되지 않아 실행할 수 없습니다.'
-            : 'PC 서버 영상 생성 백엔드가 아직 준비 중이어서 영상을 생성할 수 없습니다.';
-        return Promise.resolve({ ok: false, ready: false, status: mode === 'server' ? 'preparing' : 'not_connected', mode: mode, message: msg });
+        req = req || {};
+        var mode = req.mode || 'server';
+        if (mode !== 'server') {
+          var msg = mode === 'local'
+            ? 'PC 브라우저에서는 기기 내 로컬 영상 엔진을 실행할 수 없습니다. PC 서버 탭을 선택해 주세요.'
+            : '외부 영상 API가 아직 연결되지 않아 실행할 수 없습니다.';
+          return Promise.resolve({ ok: false, ready: false, status: 'not_connected', mode: mode, message: msg });
+        }
+        var startedAt = Date.now();
+        var signal = req.signal;
+        var onProgress = typeof req.onProgress === 'function' ? req.onProgress : null;
+        if (signal && signal.aborted) {
+          return Promise.resolve({ ok: false, ready: true, status: 'cancelled', mode: 'server', message: '영상 생성을 중단했습니다.' });
+        }
+        var body = {
+          inputMode: req.inputMode === 'i2v' ? 'i2v' : 't2v',
+          prompt: req.prompt || '',
+          negativePrompt: req.negativePrompt || '',
+          modelPreset: req.modelPreset || undefined,
+          width: req.width,
+          height: req.height,
+          durationSec: req.durationSec,
+          fps: req.fps,
+          steps: req.steps,
+          cfgScale: req.cfgScale,
+          seed: req.seed,
+          initImageDataUrl: req.inputMode === 'i2v' ? (req.initImageDataUrl || undefined) : undefined
+        };
+        return json('/api/video/generate', { method: 'POST', body: body }).then(function (started) {
+          var id = started.id;
+          activeVideoJobId = id;
+          var aborted = false;
+          if (signal) {
+            signal.addEventListener('abort', function () {
+              aborted = true;
+              json('/api/video/jobs/' + id + '/cancel', { method: 'POST', body: {} }).catch(function () {});
+            }, { once: true });
+          }
+          function poll() {
+            return json('/api/video/jobs/' + id).then(function (job) {
+              if (onProgress) {
+                try {
+                  onProgress({
+                    phase: job.phase || job.stageLabel || '영상 생성 중…',
+                    step: job.step,
+                    totalSteps: job.totalSteps,
+                    percent: job.percent,
+                    stage: job.stage,
+                    elapsedMs: Date.now() - startedAt
+                  });
+                } catch (e) {}
+              }
+              if (job.status === 'done') {
+                activeVideoJobId = null;
+                var fileUrl = absUrl(job.outputUrl || ('/api/video/jobs/' + id + '/file'));
+                var elapsedMs = job.elapsedMs || (Date.now() - startedAt);
+                return {
+                  ok: true,
+                  ready: true,
+                  status: 'done',
+                  mode: 'server',
+                  message: 'PC 서버 영상 생성이 완료되었습니다 (' + job.width + '×' + job.height + ', ' + (elapsedMs / 1000).toFixed(1) + '초).',
+                  videoUrl: fileUrl,
+                  mimeType: job.mimeType || 'video/webm',
+                  width: job.width,
+                  height: job.height,
+                  fps: job.fps,
+                  frameCount: job.frameCount,
+                  durationSec: job.durationSec,
+                  fileName: job.outputFile || undefined,
+                  seed: job.seed,
+                  model: job.model,
+                  elapsedMs: elapsedMs
+                };
+              }
+              if (job.status === 'cancelled' || aborted) {
+                activeVideoJobId = null;
+                return { ok: false, ready: true, status: 'cancelled', mode: 'server', message: 'PC 서버 영상 생성을 중단했습니다.' };
+              }
+              if (job.status === 'error') {
+                activeVideoJobId = null;
+                return { ok: false, ready: true, status: 'error', mode: 'server', message: job.error || 'PC 서버 영상 생성에 실패했습니다.' };
+              }
+              return sleep(500).then(poll);
+            });
+          }
+          return poll();
+        }).catch(function (err) {
+          activeVideoJobId = null;
+          return {
+            ok: false,
+            ready: false,
+            status: 'error',
+            mode: 'server',
+            message: (err && err.message) ? err.message : 'PC 서버 영상 생성 중 오류가 발생했습니다.'
+          };
+        });
       },
-      cancel: function () { return Promise.resolve(); }
+      cancel: function () {
+        if (!activeVideoJobId) return Promise.resolve();
+        var id = activeVideoJobId;
+        return json('/api/video/jobs/' + id + '/cancel', { method: 'POST', body: {} }).then(function () {}).catch(function () {});
+      }
     },
     gallery: {
       list: listOutputs,
       save: function (input) {
-        var a = document.createElement('a'); a.href = input.dataUrl; a.download = 'rona-' + Date.now() + '.png';
+        var isVid = input && (input.mediaType === 'video' || (typeof input.mimeType === 'string' && input.mimeType.indexOf('video/') === 0));
+        var ext = isVid ? ((input.mimeType && input.mimeType.indexOf('webm') >= 0) ? 'webm' : 'mp4') : 'png';
+        var a = document.createElement('a'); a.href = input.dataUrl; a.download = (input && input.fileName) || ('rona-' + Date.now() + '.' + ext);
         document.body.appendChild(a); a.click(); a.remove();
         return Promise.resolve({ id: a.download, width: 0, height: 0 });
       },

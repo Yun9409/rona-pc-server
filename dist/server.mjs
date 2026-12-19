@@ -33,6 +33,17 @@ var SD_STAGE_LABELS = {
   error: "\uC624\uB958",
   cancelled: "\uCDE8\uC18C\uB428"
 };
+var VIDEO_STAGE_LABELS = {
+  queued: "\uB300\uAE30 \uC911",
+  unloading_engines: "\uAE30\uC874 \uC5D4\uC9C4 VRAM \uD574\uC81C \uC911",
+  loading_video: "\uC601\uC0C1 \uBAA8\uB378 \uB85C\uB4DC \uC911",
+  generating: "\uC601\uC0C1 \uD504\uB808\uC784 \uC0DD\uC131 \uC911",
+  encoding: "\uC601\uC0C1 \uD30C\uC77C \uC800\uC7A5 \uC911",
+  cleanup: "VRAM \uC815\uB9AC \uC911",
+  done: "\uC644\uB8CC",
+  error: "\uC624\uB958",
+  cancelled: "\uCDE8\uC18C\uB428"
+};
 
 // src/config.ts
 function appRoot() {
@@ -2030,6 +2041,96 @@ function resolveModelRef(catalog, ref, categories) {
   if (byDisplay.length >= 1) return byDisplay[0];
   return null;
 }
+function videoEntryText(m) {
+  return `${m.displayName} ${m.filename} ${m.relativePath}`.toLowerCase();
+}
+function inferVideoModelKey(entry) {
+  const txt = videoEntryText(entry);
+  if (/vae|umt5|t5[-_. ]?xxl|clip[-_. ]?vision|audio[-_. ]?enc|wav2vec|lora/i.test(txt)) return null;
+  if (/minimax[-_. ]?h3/i.test(txt)) return "minimax_h3";
+  if (/wan[-_. ]?2\.?2/i.test(txt)) {
+    if (/(a14b|14b)/i.test(txt)) return "wan22_14b";
+    return "wan22_5b";
+  }
+  if (/wan[-_. ]?2\.?1/i.test(txt) || /(ltx[-_. ]?video|hunyuan[-_. ]?video|ti2v|i2v|t2v)/i.test(txt)) {
+    return "other";
+  }
+  return null;
+}
+function scanVideoModelBundles(catalog) {
+  const diffusionPool = catalog.models.filter(
+    (m) => m.category === "diffusion_models" || m.category === "checkpoints"
+  );
+  const vaePool = catalog.models.filter((m) => m.category === "vae");
+  const encPool = catalog.models.filter((m) => m.category === "text_encoders" || m.category === "llm");
+  const findVae = (re) => vaePool.find((m) => re.test(videoEntryText(m))) ?? null;
+  const findEnc = (re) => encPool.find((m) => re.test(videoEntryText(m))) ?? null;
+  const out = [];
+  for (const model of diffusionPool) {
+    const key = inferVideoModelKey(model);
+    if (!key) continue;
+    if (key === "wan22_14b" && /high[-_. ]?noise/i.test(videoEntryText(model))) {
+      const hasLow = diffusionPool.some(
+        (other) => other.id !== model.id && inferVideoModelKey(other) === "wan22_14b" && !/high[-_. ]?noise/i.test(videoEntryText(other))
+      );
+      if (hasLow) continue;
+    }
+    let highNoise = null;
+    let vae = null;
+    let t5xxl = null;
+    let llmEncoder = null;
+    let clipVision = null;
+    const missing = [];
+    if (key === "wan22_5b") {
+      vae = findVae(/wan[-_. ]?2\.?2.*vae|vae.*wan[-_. ]?2\.?2/i) ?? findVae(/wan.*vae|vae.*wan|taew|taehv/i);
+      t5xxl = findEnc(/umt5/i);
+      if (!vae) missing.push("Wan2.2_VAE.safetensors");
+      if (!t5xxl) missing.push("umt5-xxl \uC778\uCF54\uB354(GGUF/Safetensors)");
+    } else if (key === "wan22_14b") {
+      highNoise = diffusionPool.find(
+        (other) => other.id !== model.id && inferVideoModelKey(other) === "wan22_14b" && /high[-_. ]?noise/i.test(videoEntryText(other))
+      ) ?? null;
+      vae = findVae(/wan[-_. ]?2\.?1.*vae|vae.*wan[-_. ]?2\.?1/i) ?? findVae(/wan.*vae|vae.*wan|taew|taehv/i);
+      t5xxl = findEnc(/umt5/i);
+      clipVision = findEnc(/clip[-_. ]?vision/i);
+      if (!vae) missing.push("wan_2.1_vae.safetensors");
+      if (!t5xxl) missing.push("umt5-xxl \uC778\uCF54\uB354(GGUF/Safetensors)");
+    } else if (key === "minimax_h3") {
+      vae = findVae(/minimax.*vae|visual[-_. ]?vae/i);
+      llmEncoder = findEnc(/qwen3[-_. ]?vl|minimax.*(llm|text|encoder)/i);
+      if (!vae) missing.push("MiniMax-H3 Visual VAE");
+      if (!llmEncoder) missing.push("Qwen3-VL \uD14D\uC2A4\uD2B8 \uC778\uCF54\uB354");
+    } else {
+      vae = findVae(/wan.*vae|vae/i);
+      t5xxl = findEnc(/umt5|t5[-_. ]?xxl/i);
+      if (!vae) missing.push("\uC601\uC0C1 VAE");
+      if (!t5xxl) missing.push("\uD14D\uC2A4\uD2B8 \uC778\uCF54\uB354");
+    }
+    out.push({
+      info: {
+        id: model.id,
+        name: model.displayName,
+        modelKey: key,
+        ready: missing.length === 0,
+        missingComponents: missing,
+        ...vae ? { vaeId: vae.id } : {},
+        ...t5xxl ? { t5xxlId: t5xxl.id } : {},
+        ...llmEncoder ? { llmEncoderId: llmEncoder.id } : {},
+        ...highNoise ? { highNoiseId: highNoise.id } : {},
+        ...clipVision ? { clipVisionId: clipVision.id } : {}
+      },
+      model,
+      highNoise,
+      vae,
+      t5xxl,
+      llmEncoder,
+      clipVision
+    });
+  }
+  const rank = (k) => k === "wan22_5b" ? 0 : k === "wan22_14b" ? 1 : k === "minimax_h3" ? 2 : 3;
+  out.sort((a, b) => rank(a.info.modelKey) - rank(b.info.modelKey) || a.info.name.localeCompare(b.info.name));
+  return out;
+}
 
 // src/updater.ts
 import { spawn } from "node:child_process";
@@ -2929,11 +3030,14 @@ function buildSdArgs(input) {
   add(["--listen-port"], input.port);
   addPath(["-m", "--model"], input.checkpointPath);
   addPath(["--diffusion-model"], input.diffusionModelPath);
+  addPath(["--high-noise-diffusion-model"], input.highNoiseDiffusionModelPath);
   addPath(["--vae"], input.vaePath);
+  addPath(["--tae"], input.taePath);
   addPath(["--clip_l"], input.clipLPath);
   addPath(["--clip_g"], input.clipGPath);
   addPath(["--t5xxl"], input.t5xxlPath);
   addPath(["--llm"], input.llmEncoderPath);
+  addPath(["--clip_vision"], input.clipVisionPath);
   addPath(["--tokenizer"], input.tokenizerPath);
   addPath(["--lora-model-dir"], input.loraDir);
   if (!input.loraDir && Array.isArray(input.modelDirs) && input.modelDirs.length > 0) {
@@ -3350,9 +3454,11 @@ async function resolveAutoSdTokenizer(opts) {
 // src/vramManager.ts
 var HttpError = class extends Error {
   status;
-  constructor(status, message) {
+  code;
+  constructor(status, message, code) {
     super(message);
     this.status = status;
+    this.code = code;
   }
 };
 var STATE_LABELS = {
@@ -3362,6 +3468,8 @@ var STATE_LABELS = {
   LLM_GENERATING: "LLM \uC751\uB2F5 \uC911",
   SD_LOADING: "\uC774\uBBF8\uC9C0 \uBAA8\uB378 \uB85C\uB4DC \uC911",
   SD_GENERATING: "\uC774\uBBF8\uC9C0 \uC0DD\uC131 \uC911",
+  VIDEO_LOADING: "\uC601\uC0C1 \uBAA8\uB378 \uB85C\uB4DC \uC911",
+  VIDEO_GENERATING: "\uC601\uC0C1 \uC0DD\uC131 \uC911",
   UNLOADING: "\uBA54\uBAA8\uB9AC \uC815\uB9AC \uC911"
 };
 function normalizeSlashPath(p) {
@@ -3480,6 +3588,7 @@ var VramManager = class extends EventEmitter {
   mutexTail = Promise.resolve();
   llm = null;
   sd = null;
+  video = null;
   sdTimer = null;
   sdResidentUntil = 0;
   idleTimer = null;
@@ -3489,6 +3598,7 @@ var VramManager = class extends EventEmitter {
   lastLlmWarnings = [];
   lastSdWarnings = [];
   jobs = /* @__PURE__ */ new Map();
+  videoJobs = /* @__PURE__ */ new Map();
   // ───────────── 기본 유틸 ─────────────
   log(msg) {
     this.deps.log?.(msg);
@@ -3789,8 +3899,11 @@ ${this.tail(proc)}`);
     }
     return { port, preset: built.preset };
   }
-  /** LLM 요청 실행: SD가 떠 있으면 먼저 종료하고, 모델이 바뀌면 재기동합니다. */
+  /** LLM 요청 실행: SD가 떠 있으면 먼저 종료하고, 모델이 바뀌면 재기동합니다. 영상 생성 중에는 409로 차단합니다. */
   async withLlm(opts, fn) {
+    if (this.hasActiveVideoWork()) {
+      throw new HttpError(409, "\uC601\uC0C1 \uC0DD\uC131\uC774 \uC9C4\uD589 \uC911\uC785\uB2C8\uB2E4. \uC644\uB8CC\uB418\uAC70\uB098 \uC911\uB2E8\uD55C \uB4A4 \uB2E4\uC2DC \uC2DC\uB3C4\uD574 \uC8FC\uC138\uC694.", "ENGINE_BUSY");
+    }
     const model = this.resolveLlmModel(opts.modelRef);
     const ac = new AbortController();
     const onExternalAbort = () => ac.abort();
@@ -3840,6 +3953,9 @@ ${this.tail(proc)}`);
     return override ? sanitizeSdPreset({ ...base, ...override }, base) : base;
   }
   createSdJob(req) {
+    if (this.hasActiveVideoWork()) {
+      throw new HttpError(409, "\uC601\uC0C1 \uC0DD\uC131\uC774 \uC9C4\uD589 \uC911\uC785\uB2C8\uB2E4. \uC644\uB8CC\uB418\uAC70\uB098 \uC911\uB2E8\uD55C \uB4A4 \uB2E4\uC2DC \uC2DC\uB3C4\uD574 \uC8FC\uC138\uC694.", "ENGINE_BUSY");
+    }
     if (!req || typeof req.prompt !== "string" || !req.prompt.trim()) {
       throw new HttpError(400, "\uD504\uB86C\uD504\uD2B8\uAC00 \uBE44\uC5B4 \uC788\uC2B5\uB2C8\uB2E4.");
     }
@@ -4456,18 +4572,509 @@ ${this.tail(proc)}`);
       release();
     }
   }
+  // ───────────── 영상(VIDEO, sd-server vid_gen) ─────────────
+  hasActiveVideoWork() {
+    if (this.state === "VIDEO_LOADING" || this.state === "VIDEO_GENERATING") return true;
+    for (const r of this.videoJobs.values()) {
+      if (r.job.status === "queued" || r.job.status === "running") return true;
+    }
+    return false;
+  }
+  getVideoModelsSummary() {
+    const cfg = this.deps.getConfig();
+    const rt = this.deps.getRuntime();
+    const binary = cfg.sd_binary_path || rt.sdServerPath;
+    const runtimeReady = Boolean(binary && existsSync6(binary));
+    const candidates = scanVideoModelBundles(this.deps.getCatalog());
+    const models = candidates.map((c) => c.info);
+    const detectedModels = Array.from(
+      new Set(models.map((m) => m.modelKey).filter((k) => k !== "other"))
+    );
+    const readyModel = models.find((m) => m.ready);
+    const partialModel = models.find((m) => !m.ready);
+    const missingComponents = readyModel ? [] : partialModel?.missingComponents || [];
+    const ready = Boolean(runtimeReady && readyModel);
+    let message = "";
+    if (!runtimeReady) {
+      message = "PC \uC11C\uBC84\uC5D0 sd-server \uB7F0\uD0C0\uC784\uC774 \uC124\uCE58\uB418\uC5B4 \uC788\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4. \uC124\uC815\uC5D0\uC11C \uB7F0\uD0C0\uC784\uC744 \uBA3C\uC800 \uC900\uBE44\uD574 \uC8FC\uC138\uC694.";
+    } else if (ready && readyModel) {
+      message = `${readyModel.name} \uC601\uC0C1 \uBAA8\uB378\uC774 \uC900\uBE44\uB418\uC5B4 \uBC14\uB85C \uC0DD\uC131\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4.`;
+    } else if (partialModel) {
+      message = `${partialModel.name} \uBAA8\uB378\uC774 \uAC10\uC9C0\uB418\uC5C8\uC73C\uB098 \uAD6C\uC131 \uD30C\uC77C\uC774 \uBD80\uC871\uD569\uB2C8\uB2E4. \uB204\uB77D: ${partialModel.missingComponents.join(", ")}`;
+    } else {
+      message = "\uC124\uCE58\uB41C \uC601\uC0C1 \uBAA8\uB378\uC774 \uC5C6\uC2B5\uB2C8\uB2E4. \uBAA8\uB378 \uD3F4\uB354\uC5D0 Wan 2.2 TI2V 5B GGUF, Wan2.2_VAE, umt5-xxl \uC778\uCF54\uB354\uB97C \uBC30\uCE58\uD574 \uC8FC\uC138\uC694.";
+    }
+    return {
+      ok: true,
+      ready,
+      runtimeReady,
+      models,
+      detectedModels,
+      missingComponents,
+      message
+    };
+  }
+  setVideoStage(rec, stage, percent, phaseOverride) {
+    rec.job.stage = stage;
+    rec.job.stageLabel = VIDEO_STAGE_LABELS[stage];
+    rec.job.phase = phaseOverride || VIDEO_STAGE_LABELS[stage];
+    if (percent !== void 0) rec.job.percent = percent;
+    if (rec.job.startedAt) rec.job.elapsedMs = Date.now() - rec.job.startedAt;
+    this.emit("videoJob", rec.job);
+  }
+  getVideoJob(id) {
+    return this.videoJobs.get(id) ?? null;
+  }
+  createVideoJob(req) {
+    const activeWork = this.getActiveWorkStatus();
+    if (activeWork.busy) {
+      throw new HttpError(409, activeWork.reason || "\uB2E4\uB978 \uC5D4\uC9C4 \uC791\uC5C5\uC774 \uC9C4\uD589 \uC911\uC785\uB2C8\uB2E4. \uC644\uB8CC \uD6C4 \uB2E4\uC2DC \uC2DC\uB3C4\uD574 \uC8FC\uC138\uC694.", "ENGINE_BUSY");
+    }
+    const inputMode = req.inputMode === "i2v" || Boolean(req.init_image) ? "i2v" : "t2v";
+    const prompt = typeof req.prompt === "string" ? req.prompt.trim() : "";
+    if (inputMode === "t2v" && !prompt) {
+      throw new HttpError(400, "\uC601\uC0C1 \uD504\uB86C\uD504\uD2B8\uB97C \uC785\uB825\uD574 \uC8FC\uC138\uC694.");
+    }
+    if (inputMode === "i2v" && (!req.init_image || !String(req.init_image).trim())) {
+      throw new HttpError(400, "\uC774\uBBF8\uC9C0 \uAE30\uBC18 \uC601\uC0C1 \uC0DD\uC131\uC744 \uC704\uD574 \uCC38\uC870 \uC774\uBBF8\uC9C0\uB97C \uBA3C\uC800 \uC120\uD0DD\uD574 \uC8FC\uC138\uC694.");
+    }
+    const catalog = this.deps.getCatalog();
+    const candidates = scanVideoModelBundles(catalog);
+    let chosen = candidates[0] ?? null;
+    if (req.model && req.model.trim()) {
+      const explicitModel = resolveModelRef(catalog, req.model, ["diffusion_models", "checkpoints"]);
+      if (!explicitModel) throw new HttpError(404, `\uC601\uC0C1 \uBAA8\uB378\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4: ${req.model}`);
+      const hit = candidates.find((c) => c.model.id === explicitModel.id);
+      chosen = hit ?? {
+        info: {
+          id: explicitModel.id,
+          name: explicitModel.displayName,
+          modelKey: "other",
+          ready: true,
+          missingComponents: []
+        },
+        model: explicitModel,
+        highNoise: null,
+        vae: null,
+        t5xxl: null,
+        llmEncoder: null,
+        clipVision: null
+      };
+    } else if (req.modelPreset && req.modelPreset.trim()) {
+      const wantKey = req.modelPreset.trim();
+      const matched = candidates.find((c) => c.info.modelKey === wantKey && c.info.ready) ?? candidates.find((c) => c.info.modelKey === wantKey);
+      if (matched) {
+        chosen = matched;
+      } else if (wantKey === "neodragon") {
+        throw new HttpError(422, "Neodragon\uC740 \uBAA8\uBC14\uC77C NPU \uC804\uC6A9 \uBAA8\uB378\uB85C PC \uC11C\uBC84\uC5D0\uC11C\uB294 Wan 2.2 \uBAA8\uB378\uC744 \uC0AC\uC6A9\uD574 \uC8FC\uC138\uC694.");
+      } else {
+        throw new HttpError(404, `\uC694\uCCAD\uD55C \uC601\uC0C1 \uBAA8\uB378(${wantKey})\uC774 PC \uC11C\uBC84 \uBAA8\uB378 \uD3F4\uB354\uC5D0 \uC124\uCE58\uB418\uC5B4 \uC788\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.`);
+      }
+    }
+    if (!chosen) {
+      throw new HttpError(
+        404,
+        "\uC124\uCE58\uB41C \uC601\uC0C1 \uBAA8\uB378\uC774 \uC5C6\uC2B5\uB2C8\uB2E4. \uBAA8\uB378 \uD3F4\uB354(diffusion_models)\uC5D0 Wan2.2-TI2V-5B GGUF\uB97C \uBC30\uCE58\uD574 \uC8FC\uC138\uC694."
+      );
+    }
+    const resolveOpt = (ref, cats, fallback) => {
+      if (ref && ref.trim()) {
+        return resolveModelRef(catalog, ref, cats);
+      }
+      return fallback;
+    };
+    const vae = resolveOpt(req.vae, ["vae"], chosen.vae);
+    const t5xxl = resolveOpt(req.t5xxl, ["text_encoders"], chosen.t5xxl);
+    const llmEncoder = resolveOpt(req.llm_encoder, ["text_encoders", "llm"], chosen.llmEncoder);
+    const highNoise = resolveOpt(req.high_noise_model, ["diffusion_models", "checkpoints"], chosen.highNoise);
+    const clipVision = resolveOpt(req.clip_vision, ["text_encoders"], chosen.clipVision);
+    const missing = [];
+    if (chosen.info.modelKey === "minimax_h3") {
+      if (!vae) missing.push("MiniMax-H3 Visual VAE");
+      if (!llmEncoder) missing.push("Qwen3-VL \uD14D\uC2A4\uD2B8 \uC778\uCF54\uB354");
+    } else {
+      if (!vae) missing.push(chosen.info.modelKey === "wan22_5b" ? "Wan2.2_VAE.safetensors" : "wan_2.1_vae.safetensors");
+      if (!t5xxl && !llmEncoder) missing.push("umt5-xxl \uC778\uCF54\uB354(GGUF/Safetensors)");
+    }
+    if (missing.length > 0) {
+      throw new HttpError(422, `\uC601\uC0C1 \uC0DD\uC131\uC5D0 \uD544\uC694\uD55C \uAD6C\uC131 \uD30C\uC77C\uC774 \uBD80\uC871\uD569\uB2C8\uB2E4: ${missing.join(", ")}`);
+    }
+    this.sdBinary();
+    const snap16 = (v, d, lo, hi) => {
+      const n = Number(v);
+      const clamped = Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : d;
+      return Math.max(lo, Math.round(clamped / 16) * 16);
+    };
+    const width = snap16(req.width, 832, 256, 1280);
+    const height = snap16(req.height, 480, 256, 1280);
+    const fpsRaw = Number(req.fps);
+    const fps = Number.isFinite(fpsRaw) ? Math.min(30, Math.max(8, Math.round(fpsRaw))) : 16;
+    const rawFrames = typeof req.video_frames === "number" && Number.isFinite(req.video_frames) ? Math.round(req.video_frames) : Math.round(Math.min(8, Math.max(1, Number(req.durationSec) || 3)) * fps) + 1;
+    const clampedFrames = Math.min(121, Math.max(5, rawFrames));
+    const frameCount = Math.max(5, Math.floor((clampedFrames - 1) / 4) * 4 + 1);
+    const stepsRaw = Number(req.steps);
+    const totalSteps = Number.isFinite(stepsRaw) ? Math.min(80, Math.max(4, Math.round(stepsRaw))) : 20;
+    const seedIn = Number(req.seed);
+    const seed = Number.isFinite(seedIn) && seedIn >= 0 ? Math.floor(seedIn) : Math.floor(Math.random() * 2 ** 31);
+    const id = `vid-${Date.now().toString(36)}-${randomBytes2(3).toString("hex")}`;
+    const job = {
+      id,
+      status: "queued",
+      stage: "queued",
+      stageLabel: VIDEO_STAGE_LABELS.queued,
+      percent: 0,
+      step: 0,
+      totalSteps,
+      phase: VIDEO_STAGE_LABELS.queued,
+      createdAt: Date.now(),
+      startedAt: null,
+      finishedAt: null,
+      elapsedMs: 0,
+      error: null,
+      seed,
+      width,
+      height,
+      fps,
+      frameCount,
+      durationSec: Number((frameCount / fps).toFixed(2)),
+      model: chosen.model.displayName,
+      modelKey: chosen.info.modelKey,
+      outputFile: null,
+      outputUrl: null,
+      mimeType: null,
+      warnings: []
+    };
+    const rec = {
+      job,
+      req: { ...req, prompt, inputMode },
+      ac: new AbortController(),
+      cancelled: false,
+      model: chosen.model,
+      highNoise,
+      vae,
+      t5xxl,
+      llmEncoder,
+      clipVision,
+      upstreamJobId: null,
+      upstreamPort: 0,
+      filePath: null
+    };
+    this.videoJobs.set(id, rec);
+    this.pruneVideoJobs();
+    void this.processVideoJob(rec);
+    return job;
+  }
+  pruneVideoJobs() {
+    if (this.videoJobs.size <= 60) return;
+    for (const [id, rec] of this.videoJobs) {
+      if (this.videoJobs.size <= 40) break;
+      if (rec.job.status === "done" || rec.job.status === "error" || rec.job.status === "cancelled") {
+        this.videoJobs.delete(id);
+      }
+    }
+  }
+  async cancelVideoJob(id) {
+    const rec = this.videoJobs.get(id);
+    if (!rec) return null;
+    const st = rec.job.status;
+    if (st === "done" || st === "error" || st === "cancelled") return rec.job;
+    rec.cancelled = true;
+    if (rec.upstreamJobId && rec.upstreamPort > 0) {
+      void httpRequest({
+        port: rec.upstreamPort,
+        method: "POST",
+        path: `/sdcpp/v1/jobs/${encodeURIComponent(rec.upstreamJobId)}/cancel`,
+        body: {},
+        timeoutMs: 3e3
+      }).catch(() => void 0);
+    }
+    rec.ac.abort();
+    if (st === "queued") {
+      rec.job.status = "cancelled";
+      rec.job.finishedAt = Date.now();
+      this.setVideoStage(rec, "cancelled", 0);
+    }
+    return rec.job;
+  }
+  async processVideoJob(rec) {
+    const release = await this.acquire();
+    const job = rec.job;
+    const cfg = this.deps.getConfig();
+    if (rec.cancelled) {
+      if (job.status !== "cancelled") {
+        job.status = "cancelled";
+        job.finishedAt = Date.now();
+        this.setVideoStage(rec, "cancelled", 0);
+      }
+      release();
+      return;
+    }
+    let outcome = "done";
+    try {
+      this.current = { kind: "video", abort: () => rec.ac.abort() };
+      job.status = "running";
+      job.startedAt = Date.now();
+      const signal = rec.ac.signal;
+      if (this.llm || this.sd) {
+        this.setVideoStage(rec, "unloading_engines", 4);
+        this.clearIdleTimer();
+        this.clearSdTimer();
+        this.setState("UNLOADING");
+        const oldLlm = this.llm;
+        const oldSd = this.sd;
+        this.llm = null;
+        this.sd = null;
+        this.lastLlmWarnings = [];
+        this.lastSdWarnings = [];
+        await Promise.all([this.stopProc(oldLlm), this.stopProc(oldSd)]);
+      }
+      if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+      const { binary, prefix, env } = this.sdBinary();
+      const probe = await probeSupportedFlags(binary, prefix, env);
+      const basePreset = this.sdPresetFor(rec.model, rec.req.sd);
+      const gpu = this.deps.getGpu?.();
+      const lowVram = Boolean(gpu && gpu.vramTotalMb > 0 && gpu.vramTotalMb <= 12288);
+      const videoPreset = {
+        ...basePreset,
+        vae_tiling: true,
+        offload_to_cpu: basePreset.offload_to_cpu || lowVram,
+        clip_on_cpu: basePreset.clip_on_cpu || lowVram
+      };
+      this.setVideoStage(rec, "loading_video", 12);
+      this.setState("VIDEO_LOADING");
+      const port = await findFreePort();
+      const built = buildSdArgs({
+        host: "127.0.0.1",
+        port,
+        diffusionModelPath: rec.model.absolutePath,
+        highNoiseDiffusionModelPath: rec.highNoise?.absolutePath,
+        vaePath: rec.vae?.absolutePath,
+        t5xxlPath: rec.t5xxl?.absolutePath,
+        llmEncoderPath: rec.llmEncoder?.absolutePath,
+        clipVisionPath: rec.clipVision?.absolutePath,
+        preset: videoPreset,
+        probe
+      });
+      job.warnings.push(...built.warnings);
+      this.log(`sd-server(\uC601\uC0C1) \uC2E4\uD589 \uC778\uC790: ${built.args.join(" ")}`);
+      const proc = this.spawnManaged({
+        kind: "video",
+        binary,
+        prefixArgs: prefix,
+        args: built.args,
+        env,
+        port,
+        key: `video:${job.id}`,
+        modelId: rec.model.id,
+        modelName: rec.model.displayName
+      });
+      this.video = proc;
+      rec.upstreamPort = port;
+      await this.waitReady(proc, () => tcpReady(port), Math.max(cfg.sd_load_timeout_sec, 300) * 1e3, signal, "\uC601\uC0C1 \uBAA8\uB378");
+      if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+      let outputFormat = rec.req.output_format || "webm";
+      try {
+        const capRes = await httpRequest({ port, method: "GET", path: "/sdcpp/v1/capabilities", signal, timeoutMs: 5e3 });
+        if (capRes.status >= 200 && capRes.status < 300) {
+          const capJson = JSON.parse(capRes.text);
+          const supported = capJson?.output_formats_by_mode?.vid_gen;
+          if (Array.isArray(supported) && supported.length > 0 && !supported.includes(outputFormat)) {
+            outputFormat = supported.includes("webm") ? "webm" : supported.includes("avi") ? "avi" : supported[0];
+          }
+        }
+      } catch {
+      }
+      this.setVideoStage(rec, "generating", 22);
+      this.setState("VIDEO_GENERATING");
+      const onLine = (line2) => {
+        const m = line2.match(/(\d+)\s*\/\s*(\d+)\s*-\s*[\d.]+\s*(?:s\/it|it\/s)/);
+        if (m) {
+          const step = Number(m[1]);
+          const total = Number(m[2]);
+          if (total > 0) {
+            job.step = step;
+            job.totalSteps = total;
+            const pct = Math.min(92, Math.max(job.percent, 22 + Math.round(step / total * 68)));
+            this.setVideoStage(rec, "generating", pct, `\uC601\uC0C1 \uC0D8\uD50C\uB9C1 \uC911 (${step}/${total})`);
+          }
+        }
+        if (/vid_gen|video|sampl|decode|completed|\[W\]|\[E\]/i.test(line2)) {
+          this.log(`sd-server(\uC601\uC0C1): ${line2}`);
+        }
+      };
+      proc.lineListeners.add(onLine);
+      try {
+        const cfgScale = typeof rec.req.cfg_scale === "number" && Number.isFinite(rec.req.cfg_scale) ? rec.req.cfg_scale : 5;
+        const flowShift = typeof rec.req.flow_shift === "number" && Number.isFinite(rec.req.flow_shift) ? rec.req.flow_shift : 3;
+        const body = {
+          prompt: rec.req.prompt,
+          negative_prompt: rec.req.negative_prompt || "",
+          width: job.width,
+          height: job.height,
+          seed: job.seed,
+          video_frames: job.frameCount,
+          fps: job.fps,
+          sample_params: {
+            scheduler: "discrete",
+            sample_method: "euler",
+            sample_steps: job.totalSteps,
+            flow_shift: flowShift,
+            guidance: {
+              txt_cfg: cfgScale,
+              img_cfg: cfgScale
+            }
+          },
+          vae_tiling_params: {
+            enabled: true,
+            temporal_tiling: true,
+            target_overlap: 0.5,
+            extra_tiling_args: "temporal_decode_frames=1"
+          },
+          preview: "none",
+          output_format: outputFormat,
+          output_compression: 90
+        };
+        if (rec.req.init_image) {
+          body.init_image = String(rec.req.init_image).replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/i, "");
+        }
+        const submitRes = await httpRequest({ port, method: "POST", path: "/sdcpp/v1/vid_gen", body, signal, timeoutMs: 3e4 });
+        if (submitRes.status < 200 || submitRes.status >= 300) {
+          throw new Error(`\uC601\uC0C1 \uC0DD\uC131 \uC11C\uBC84 \uC624\uB958(${submitRes.status}): ${submitRes.text.slice(0, 300)}`);
+        }
+        const submitJson = JSON.parse(submitRes.text);
+        const upstreamId = (submitJson.id || "").trim();
+        if (!upstreamId) throw new Error("sd-server\uAC00 \uC601\uC0C1 \uC791\uC5C5 ID\uB97C \uBC18\uD658\uD558\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4.");
+        rec.upstreamJobId = upstreamId;
+        const pollPath = (submitJson.poll_url || `/sdcpp/v1/jobs/${encodeURIComponent(upstreamId)}`).trim();
+        for (; ; ) {
+          if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+          if (proc.exited) throw new Error(`\uC601\uC0C1 \uC0DD\uC131 \uD504\uB85C\uC138\uC2A4\uAC00 \uC608\uAE30\uCE58 \uC54A\uAC8C \uC885\uB8CC\uB418\uC5C8\uC2B5\uB2C8\uB2E4.
+${this.tail(proc)}`);
+          const pollRes = await httpRequest({ port, method: "GET", path: pollPath, signal, timeoutMs: 25e3 });
+          if (pollRes.status < 200 || pollRes.status >= 300) {
+            throw new Error(`\uC601\uC0C1 \uC791\uC5C5 \uC0C1\uD0DC \uC870\uD68C \uC2E4\uD328(${pollRes.status}): ${pollRes.text.slice(0, 240)}`);
+          }
+          const polled = JSON.parse(pollRes.text);
+          if (polled.preview && typeof polled.preview.step === "number" && polled.preview.total_steps) {
+            job.step = polled.preview.step;
+            job.totalSteps = polled.preview.total_steps;
+            const pct = Math.min(92, 22 + Math.round(job.step / job.totalSteps * 68));
+            this.setVideoStage(rec, "generating", pct, `\uC601\uC0C1 \uC0D8\uD50C\uB9C1 \uC911 (${job.step}/${job.totalSteps})`);
+          }
+          if (polled.status === "completed") {
+            const b64 = polled.result?.b64_json || "";
+            if (!b64) throw new Error("\uC601\uC0C1 \uC0DD\uC131 \uACB0\uACFC\uAC00 \uBE44\uC5B4 \uC788\uC2B5\uB2C8\uB2E4.");
+            this.setVideoStage(rec, "encoding", 95);
+            const buf = Buffer.from(b64.replace(/^data:[^;]+;base64,/i, ""), "base64");
+            let ext = ".webm";
+            let mimeType = polled.result?.mime_type || "video/webm";
+            if (buf.length >= 4 && buf[0] === 26 && buf[1] === 69 && buf[2] === 223 && buf[3] === 163) {
+              ext = ".webm";
+              mimeType = "video/webm";
+            } else if (buf.length >= 12 && buf.subarray(4, 8).toString("ascii") === "ftyp") {
+              ext = ".mp4";
+              mimeType = "video/mp4";
+            } else if (buf.length >= 12 && buf.subarray(0, 4).toString("ascii") === "RIFF" && buf.subarray(8, 12).toString("ascii") === "AVI ") {
+              ext = ".avi";
+              mimeType = "video/x-msvideo";
+            } else if (polled.result?.output_format === "webp") {
+              ext = ".webp";
+              mimeType = "image/webp";
+            }
+            mkdirSync5(cfg.outputs_dir, { recursive: true });
+            const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[-:T]/g, "").slice(0, 14);
+            const file = `rona-vid-${stamp}-${job.id.slice(-6)}${ext}`;
+            const full = path6.join(cfg.outputs_dir, file);
+            writeFileSync4(full, buf);
+            if (polled.result?.fps && polled.result.fps > 0) job.fps = polled.result.fps;
+            if (polled.result?.frame_count && polled.result.frame_count > 0) job.frameCount = polled.result.frame_count;
+            job.durationSec = Number((job.frameCount / Math.max(1, job.fps)).toFixed(2));
+            writeFileSync4(
+              `${full}.json`,
+              JSON.stringify(
+                {
+                  mediaType: "video",
+                  mimeType,
+                  prompt: rec.req.prompt,
+                  negative_prompt: rec.req.negative_prompt || "",
+                  seed: job.seed,
+                  width: job.width,
+                  height: job.height,
+                  fps: job.fps,
+                  frameCount: job.frameCount,
+                  durationSec: job.durationSec,
+                  steps: job.totalSteps,
+                  model: rec.model.displayName,
+                  createdAt: (/* @__PURE__ */ new Date()).toISOString()
+                },
+                null,
+                2
+              ),
+              "utf8"
+            );
+            rec.filePath = full;
+            job.outputFile = file;
+            job.outputUrl = `/outputs/${encodeURIComponent(file)}`;
+            job.mimeType = mimeType;
+            job.step = job.totalSteps;
+            break;
+          }
+          if (polled.status === "cancelled") {
+            throw new DOMException("Aborted", "AbortError");
+          }
+          if (polled.status === "failed") {
+            throw new Error(polled.error?.message || "\uC601\uC0C1 \uC0DD\uC131\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4.");
+          }
+          await sleep(400);
+        }
+      } finally {
+        proc.lineListeners.delete(onLine);
+      }
+    } catch (err) {
+      const aborted = rec.cancelled || err instanceof DOMException && err.name === "AbortError" || rec.ac.signal.aborted;
+      if (aborted) {
+        outcome = "cancelled";
+      } else {
+        outcome = "error";
+        job.error = err instanceof Error ? err.message : String(err);
+        this.log(`\uC601\uC0C1 \uC791\uC5C5 \uC2E4\uD328: ${job.error}`);
+      }
+    } finally {
+      try {
+        if (this.video) {
+          this.setVideoStage(rec, "cleanup", 98);
+          this.setState("UNLOADING");
+          const proc = this.video;
+          this.video = null;
+          await this.stopProc(proc);
+        }
+      } catch (e) {
+        this.log(`\uC601\uC0C1 \uD504\uB85C\uC138\uC2A4 \uC815\uB9AC \uC911 \uC624\uB958: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      job.status = outcome;
+      job.finishedAt = Date.now();
+      if (job.startedAt) job.elapsedMs = job.finishedAt - job.startedAt;
+      if (outcome === "done") this.setVideoStage(rec, "done", 100);
+      else if (outcome === "error") this.setVideoStage(rec, "error", job.percent);
+      else this.setVideoStage(rec, "cancelled", job.percent);
+      this.current = null;
+      this.setState("IDLE");
+      release();
+    }
+  }
   // ───────────── 수동 제어 / 상태 ─────────────
-  /** 진행 중인 작업을 중단하고 LLM·SD 프로세스를 모두 종료합니다. */
+  /** 진행 중인 작업을 중단하고 LLM·SD·영상 프로세스를 모두 종료합니다. */
   async unloadAll() {
     this.current?.abort();
     const release = await this.acquire();
     try {
       this.clearIdleTimer();
       this.clearSdTimer();
-      if (this.llm || this.sd) this.setState("UNLOADING");
-      const procs = [this.llm, this.sd];
+      if (this.llm || this.sd || this.video) this.setState("UNLOADING");
+      const procs = [this.llm, this.sd, this.video];
       this.llm = null;
       this.sd = null;
+      this.video = null;
       this.lastLlmWarnings = [];
       this.lastSdWarnings = [];
       await Promise.all(procs.map((p) => this.stopProc(p)));
@@ -4476,7 +5083,7 @@ ${this.tail(proc)}`);
       release();
     }
   }
-  /** 현재 진행 중인 LLM·이미지 생성 작업 유무를 반환합니다(원격 업데이트 안전 차단용). */
+  /** 현재 진행 중인 LLM·이미지·영상 생성 작업 유무를 반환합니다(원격 업데이트·상호배제 차단용). */
   getActiveWorkStatus() {
     let sdQueued = 0;
     let sdRunning = 0;
@@ -4484,11 +5091,20 @@ ${this.tail(proc)}`);
       if (r.job.status === "queued") sdQueued += 1;
       else if (r.job.status === "running") sdRunning += 1;
     }
+    let videoQueued = 0;
+    let videoRunning = 0;
+    for (const r of this.videoJobs.values()) {
+      if (r.job.status === "queued") videoQueued += 1;
+      else if (r.job.status === "running") videoRunning += 1;
+    }
     const llmBusy = this.state === "LLM_LOADING" || this.state === "LLM_GENERATING" || this.activeRequests > 0;
     const sdBusy = this.state === "SD_LOADING" || this.state === "SD_GENERATING" || sdQueued > 0 || sdRunning > 0;
-    const busy = llmBusy || sdBusy;
+    const videoBusy = this.state === "VIDEO_LOADING" || this.state === "VIDEO_GENERATING" || videoQueued > 0 || videoRunning > 0;
+    const busy = llmBusy || sdBusy || videoBusy;
     let reason = "";
-    if (llmBusy && sdBusy) {
+    if (videoBusy) {
+      reason = "\uD604\uC7AC \uC601\uC0C1 \uC0DD\uC131 \uC791\uC5C5\uC774 \uC9C4\uD589 \uC911\uC785\uB2C8\uB2E4. \uC0DD\uC131\uC774 \uB05D\uB09C \uB4A4 \uB2E4\uC2DC \uC2DC\uB3C4\uD574 \uC8FC\uC138\uC694.";
+    } else if (llmBusy && sdBusy) {
       reason = "\uD604\uC7AC \uB300\uD654 \uC751\uB2F5\uACFC \uC774\uBBF8\uC9C0 \uC0DD\uC131 \uC791\uC5C5\uC774 \uC9C4\uD589 \uC911\uC785\uB2C8\uB2E4. \uC791\uC5C5\uC774 \uB05D\uB09C \uB4A4 \uB2E4\uC2DC \uC2DC\uB3C4\uD574 \uC8FC\uC138\uC694.";
     } else if (sdBusy) {
       reason = "\uD604\uC7AC \uC774\uBBF8\uC9C0 \uC0DD\uC131 \uC791\uC5C5\uC774 \uC9C4\uD589 \uC911\uC785\uB2C8\uB2E4. \uC0DD\uC131\uC774 \uB05D\uB09C \uB4A4 \uC5C5\uB370\uC774\uD2B8\uB97C \uC2E4\uD589\uD574 \uC8FC\uC138\uC694.";
@@ -4499,11 +5115,14 @@ ${this.tail(proc)}`);
       busy,
       llmBusy,
       sdBusy,
+      videoBusy,
       state: this.state,
       stateLabel: STATE_LABELS[this.state],
       activeLlmRequests: this.activeRequests,
       sdQueued,
       sdRunning,
+      videoQueued,
+      videoRunning,
       reason
     };
   }
@@ -4511,8 +5130,11 @@ ${this.tail(proc)}`);
     const now = Date.now();
     const llm = this.llm && !this.llm.exited ? this.llm : null;
     const sd = this.sd && !this.sd.exited ? this.sd : null;
+    const video = this.video && !this.video.exited ? this.video : null;
     const queued = [...this.jobs.values()].filter((r) => r.job.status === "queued").length;
     const running = [...this.jobs.values()].filter((r) => r.job.status === "running").length;
+    const videoQueued = [...this.videoJobs.values()].filter((r) => r.job.status === "queued").length;
+    const videoRunning = [...this.videoJobs.values()].filter((r) => r.job.status === "running").length;
     const presets = this.deps.getPresets();
     const activeLlmPreset = llm ? presets.llm[llm.modelId] ?? presets.llm_default : null;
     const llmWarnings = llm ? this.lastLlmWarnings.filter((w) => activeLlmPreset?.speculative_mode === "draft-mtp" || !w.includes("MTP \uD22C\uAE30\uC801 \uB514\uCF54\uB529")) : [];
@@ -4539,13 +5161,19 @@ ${this.tail(proc)}`);
         warnings: sdWarnings,
         ...withLogs && sd ? { logs: sd.logs.slice(-60) } : {}
       },
-      queue: { sdQueued: queued, sdRunning: running }
+      video: {
+        running: Boolean(video),
+        modelName: video?.modelName ?? "",
+        pid: video?.pid ?? 0,
+        ...withLogs && video ? { logs: video.logs.slice(-60) } : {}
+      },
+      queue: { sdQueued: queued, sdRunning: running, videoQueued, videoRunning }
     };
   }
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.8";
+var SERVER_VERSION = "1.0.9";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path7.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path7.dirname(fileURLToPath(import.meta.url));
@@ -4639,6 +5267,9 @@ var MIME = {
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
   ".webp": "image/webp",
+  ".webm": "video/webm",
+  ".mp4": "video/mp4",
+  ".avi": "video/x-msvideo",
   ".svg": "image/svg+xml",
   ".ico": "image/x-icon",
   ".woff": "font/woff",
@@ -4659,12 +5290,13 @@ function sendJson(res, status, body) {
   res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Content-Length": Buffer.byteLength(text), "Cache-Control": "no-store" });
   res.end(text);
 }
-function sendError(res, status, message, field) {
+function sendError(res, status, message, field, code) {
   sendJson(res, status, {
     error: {
       message,
-      type: status >= 500 ? "server_error" : "invalid_request_error",
-      ...field ? { field } : {}
+      type: status >= 500 ? "server_error" : status === 409 ? "conflict_error" : "invalid_request_error",
+      ...field ? { field } : {},
+      ...code ? { code } : {}
     }
   });
 }
@@ -4765,6 +5397,34 @@ function normalizeSdBody(body) {
     sd: body.sd && typeof body.sd === "object" ? body.sd : void 0
   };
 }
+function normalizeVideoBody(body) {
+  const rawInput = pickString(body, "inputMode", "input_mode");
+  const rawFormat = pickString(body, "output_format", "outputFormat");
+  return {
+    inputMode: rawInput === "i2v" ? "i2v" : "t2v",
+    prompt: pickString(body, "prompt") || "",
+    negative_prompt: pickString(body, "negative_prompt", "negativePrompt"),
+    model: pickString(body, "model", "model_id", "modelId"),
+    modelPreset: pickString(body, "modelPreset", "model_preset"),
+    vae: pickString(body, "vae", "vae_id", "vaeId"),
+    t5xxl: pickString(body, "t5xxl", "t5xxl_id"),
+    llm_encoder: pickString(body, "llm_encoder", "llmEncoder", "llm_encoder_id"),
+    high_noise_model: pickString(body, "high_noise_model", "highNoiseModel"),
+    clip_vision: pickString(body, "clip_vision", "clipVision"),
+    width: pickNumber(body, "width"),
+    height: pickNumber(body, "height"),
+    durationSec: pickNumber(body, "durationSec", "duration_sec"),
+    video_frames: pickNumber(body, "video_frames", "videoFrames", "frameCount"),
+    fps: pickNumber(body, "fps"),
+    steps: pickNumber(body, "steps"),
+    cfg_scale: pickNumber(body, "cfg_scale", "cfgScale"),
+    flow_shift: pickNumber(body, "flow_shift", "flowShift"),
+    seed: pickNumber(body, "seed"),
+    init_image: pickString(body, "init_image", "initImage", "initImageDataUrl", "init_image_data_url"),
+    output_format: rawFormat === "avi" || rawFormat === "webp" || rawFormat === "webm" ? rawFormat : void 0,
+    sd: body.sd && typeof body.sd === "object" ? body.sd : void 0
+  };
+}
 async function buildStatus(ctx, withLogs) {
   const gpu = await ctx.refreshGpu();
   const rt = ctx.runtime;
@@ -4808,7 +5468,7 @@ async function buildStatus(ctx, withLogs) {
       install: { ...installState }
     },
     cpu: ctx.cpu,
-    engine: { llm: snap.llm, sd: snap.sd, queue: snap.queue },
+    engine: { llm: snap.llm, sd: snap.sd, video: snap.video, queue: snap.queue },
     models: { counts, scannedAt: ctx.catalog.scannedAt, warnings: ctx.catalog.warnings },
     settings: {
       llmIdleTimeoutSec: ctx.config.llm_idle_timeout_sec,
@@ -4952,12 +5612,35 @@ function safeJoin(root, rel) {
   if (target !== base && !target.startsWith(base + path8.sep)) return null;
   return target;
 }
-function serveFile(res, file, extraHeaders = {}) {
+function serveFile(res, file, extraHeaders = {}, req) {
   const ext = path8.extname(file).toLowerCase();
   const st = statSync6(file);
+  const contentType = MIME[ext] || "application/octet-stream";
+  const rangeHeader = req?.headers.range;
+  if (typeof rangeHeader === "string" && rangeHeader.startsWith("bytes=")) {
+    const m = rangeHeader.match(/^bytes=(\d*)-(\d*)$/);
+    if (m) {
+      const start = m[1] ? Number(m[1]) : 0;
+      const end = m[2] ? Math.min(st.size - 1, Number(m[2])) : st.size - 1;
+      if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && start <= end && start < st.size) {
+        const chunkLen = end - start + 1;
+        res.writeHead(206, {
+          "Content-Type": contentType,
+          "Content-Length": chunkLen,
+          "Content-Range": `bytes ${start}-${end}/${st.size}`,
+          "Accept-Ranges": "bytes",
+          "Cache-Control": ext === ".html" ? "no-store" : "public, max-age=300",
+          ...extraHeaders
+        });
+        createReadStream2(file, { start, end }).pipe(res);
+        return;
+      }
+    }
+  }
   res.writeHead(200, {
-    "Content-Type": MIME[ext] || "application/octet-stream",
+    "Content-Type": contentType,
     "Content-Length": st.size,
+    "Accept-Ranges": "bytes",
     "Cache-Control": ext === ".html" ? "no-store" : "public, max-age=300",
     ...extraHeaders
   });
@@ -5015,7 +5698,7 @@ function serveStatic(ctx, url, res) {
   }
   return false;
 }
-var OUTPUT_NAME = /^[A-Za-z0-9._ \-()\uAC00-\uD7A3]+\.(png|jpg|jpeg|webp)$/i;
+var OUTPUT_NAME = /^[A-Za-z0-9._ \-()\uAC00-\uD7A3]+\.(png|jpg|jpeg|webp|webm|mp4|avi)$/i;
 function listOutputs(ctx, limit, offset) {
   const dir = ctx.config.outputs_dir;
   if (!existsSync8(dir)) return { total: 0, items: [] };
@@ -5450,6 +6133,47 @@ async function route(ctx, req, res) {
       return;
     }
   }
+  if (method === "GET" && p === "/api/video/models") {
+    sendJson(res, 200, ctx.manager.getVideoModelsSummary());
+    return;
+  }
+  if (method === "POST" && p === "/api/video/generate") {
+    const body = await readJson(req);
+    const job = ctx.manager.createVideoJob(normalizeVideoBody(body));
+    sendJson(res, 202, { id: job.id, job });
+    return;
+  }
+  const vidJobMatch = p.match(/^\/api\/video\/jobs\/([\w-]+)(?:\/(file|cancel))?$/);
+  if (vidJobMatch) {
+    const rec = ctx.manager.getVideoJob(vidJobMatch[1]);
+    if (!rec) {
+      sendError(res, 404, "\uC601\uC0C1 \uC791\uC5C5\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+      return;
+    }
+    const action = vidJobMatch[2];
+    if (!action && method === "GET") {
+      sendJson(res, 200, {
+        ...rec.job,
+        stageLabels: VIDEO_STAGE_LABELS,
+        engineState: ctx.manager.state,
+        engineStateLabel: STATE_LABELS[ctx.manager.state]
+      });
+      return;
+    }
+    if (action === "file" && method === "GET") {
+      if (rec.job.status !== "done" || !rec.filePath || !existsSync8(rec.filePath)) {
+        sendError(res, 404, "\uC544\uC9C1 \uC0DD\uC131\uB41C \uC601\uC0C1 \uD30C\uC77C\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.");
+        return;
+      }
+      serveFile(res, rec.filePath, { "Cache-Control": "no-store" }, req);
+      return;
+    }
+    if (action === "cancel" && method === "POST") {
+      const job = await ctx.manager.cancelVideoJob(rec.job.id);
+      sendJson(res, 200, { ok: true, job });
+      return;
+    }
+  }
   if (method === "GET" && p === "/api/outputs") {
     const limit = Math.min(200, Math.max(1, Number(url.searchParams.get("limit")) || 60));
     const offset = Math.max(0, Number(url.searchParams.get("offset")) || 0);
@@ -5469,7 +6193,7 @@ async function route(ctx, req, res) {
       sendError(res, 404, "\uD30C\uC77C\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
       return;
     }
-    serveFile(res, full, { "Cache-Control": "public, max-age=3600" });
+    serveFile(res, full, { "Cache-Control": "public, max-age=3600" }, req);
     return;
   }
   if (method === "GET" && serveStatic(ctx, url, res)) return;
@@ -5479,7 +6203,7 @@ function createHttpServer(ctx) {
   const server = http2.createServer((req, res) => {
     route(ctx, req, res).catch((err) => {
       if (err instanceof HttpError) {
-        sendError(res, err.status, err.message);
+        sendError(res, err.status, err.message, void 0, err.code);
         return;
       }
       ctx.logger(`\uC694\uCCAD \uCC98\uB9AC \uC624\uB958: ${err instanceof Error ? err.message : String(err)}`);

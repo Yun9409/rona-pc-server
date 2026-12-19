@@ -7,6 +7,8 @@ export type EngineState =
   | 'LLM_GENERATING'
   | 'SD_LOADING'
   | 'SD_GENERATING'
+  | 'VIDEO_LOADING'
+  | 'VIDEO_GENERATING'
   | 'UNLOADING';
 
 export type ModelCategory =
@@ -296,4 +298,93 @@ export interface SdJob {
   outputFile: string | null;
   warnings: string[];
   loras?: SdAppliedLora[];
+}
+
+export type VideoJobStage =
+  | 'queued'
+  | 'unloading_engines'
+  | 'loading_video'
+  | 'generating'
+  | 'encoding'
+  | 'cleanup'
+  | 'done'
+  | 'error'
+  | 'cancelled';
+
+export const VIDEO_STAGE_LABELS: Record<VideoJobStage, string> = {
+  queued: '대기 중',
+  unloading_engines: '기존 엔진 VRAM 해제 중',
+  loading_video: '영상 모델 로드 중',
+  generating: '영상 프레임 생성 중',
+  encoding: '영상 파일 저장 중',
+  cleanup: 'VRAM 정리 중',
+  done: '완료',
+  error: '오류',
+  cancelled: '취소됨',
+};
+
+export interface VideoModelBundleInfo {
+  id: string;
+  name: string;
+  modelKey: 'wan22_5b' | 'wan22_14b' | 'minimax_h3' | 'other';
+  ready: boolean;
+  missingComponents: string[];
+  vaeId?: string;
+  t5xxlId?: string;
+  llmEncoderId?: string;
+  highNoiseId?: string;
+  clipVisionId?: string;
+}
+
+export interface VideoGenerateRequest {
+  inputMode?: 't2v' | 'i2v';
+  prompt: string;
+  negative_prompt?: string;
+  model?: string;
+  modelPreset?: string;
+  vae?: string;
+  t5xxl?: string;
+  llm_encoder?: string;
+  high_noise_model?: string;
+  clip_vision?: string;
+  width?: number;
+  height?: number;
+  durationSec?: number;
+  video_frames?: number;
+  fps?: number;
+  steps?: number;
+  cfg_scale?: number;
+  flow_shift?: number;
+  seed?: number;
+  init_image?: string;
+  output_format?: 'webm' | 'avi' | 'webp';
+  sd?: Partial<SdPreset>;
+}
+
+export interface VideoJob {
+  id: string;
+  status: 'queued' | 'running' | 'done' | 'error' | 'cancelled';
+  stage: VideoJobStage;
+  stageLabel: string;
+  percent: number;
+  step: number;
+  totalSteps: number;
+  phase: string;
+  createdAt: number;
+  startedAt: number | null;
+  finishedAt: number | null;
+  elapsedMs: number;
+  error: string | null;
+  seed: number;
+  width: number;
+  height: number;
+  fps: number;
+  frameCount: number;
+  durationSec: number;
+  model: string;
+  modelKey: string;
+  outputFile: string | null;
+  outputUrl: string | null;
+  mimeType: string | null;
+  warnings: string[];
 }

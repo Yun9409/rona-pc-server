@@ -1683,3 +1683,184 @@ describe('원격 PC 서버 업데이트 API (인증·작업 중 차단·상태 �
     }
   });
 });
+
+describe('PC 서버 실제 영상 생성 백엔드 (VIDEO 상호배제 · 인증 · 취소 · 스트리밍)', () => {
+  it('원격 미인증 요청 차단(401) 및 Wan 2.2 TI2V 5B 모델·필수 구성 파일(VAE·UMT5) 스캔', async () => {
+    const auth = { Authorization: 'Bearer test-token-1234', 'X-Forwarded-For': '192.168.0.88' };
+    const remoteNoAuth = { 'X-Forwarded-For': '192.168.0.88' };
+
+    const unauthModels = await req(port, 'GET', '/api/video/models', { headers: remoteNoAuth });
+    assert.equal(unauthModels.status, 401);
+    const unauthGen = await req(port, 'POST', '/api/video/generate', {
+      headers: remoteNoAuth,
+      body: { prompt: 'unauth test' },
+    });
+    assert.equal(unauthGen.status, 401);
+
+    // 영상 모델 없이 조회 시 정직하게 미설치 안내
+    const before = await req(port, 'GET', '/api/video/models', { headers: auth });
+    assert.equal(before.status, 200);
+    assert.equal(before.json.ok, true);
+
+    const touch = (rel) => {
+      const f = path.join(modelsRoot, rel);
+      mkdirSync(path.dirname(f), { recursive: true });
+      writeFileSync(f, Buffer.alloc(32, 2));
+      return f;
+    };
+    touch('comfy/diffusion_models/Wan2.2-TI2V-5B-Q4_K_M.gguf');
+    ctx.rescan();
+
+    // 모델만 있고 VAE/UMT5 없을 때 ready=false 및 누락 파일 명시
+    const partial = await req(port, 'GET', '/api/video/models', { headers: auth });
+    assert.equal(partial.status, 200);
+    assert.equal(partial.json.ready, false);
+    assert.ok(partial.json.detectedModels.includes('wan22_5b'));
+    assert.ok(partial.json.missingComponents.some((m) => /vae/i.test(m)));
+    assert.ok(partial.json.missingComponents.some((m) => /umt5/i.test(m)));
+
+    const partialGen = await req(port, 'POST', '/api/video/generate', {
+      headers: auth,
+      body: { prompt: 'missing vae test', modelPreset: 'wan22_5b' },
+    });
+    assert.equal(partialGen.status, 422);
+
+    // VAE + UMT5 추가 후 ready=true 확인
+    touch('comfy/vae/Wan2.2_VAE.safetensors');
+    touch('comfy/text_encoders/umt5-xxl-encoder-Q4_K_M.gguf');
+    ctx.rescan();
+
+    const readyRes = await req(port, 'GET', '/api/video/models', { headers: auth });
+    assert.equal(readyRes.status, 200);
+    assert.equal(readyRes.json.ready, true);
+    const wan5b = readyRes.json.models.find((m) => m.modelKey === 'wan22_5b');
+    assert.ok(wan5b && wan5b.ready === true);
+    assert.ok(wan5b.vaeId && wan5b.t5xxlId);
+  });
+
+  it('LLM 언로드 → VIDEO 생성 중 409(ENGINE_BUSY) 차단 → WebM 저장·Range 스트리밍 → 종료 즉시 VRAM 해제', async () => {
+    const auth = { Authorization: 'Bearer test-token-1234', 'X-Forwarded-For': '192.168.0.88' };
+    const llmModel = ctx.catalog.models.find((m) => m.category === 'llm');
+    assert.ok(llmModel);
+
+    // 1) 먼저 LLM을 활성화해 상주 상태로 만듦
+    const chat = await req(port, 'POST', '/v1/chat/completions', {
+      headers: auth,
+      body: { model: llmModel.id, messages: [{ role: 'user', content: 'video mutex prep' }], stream: false },
+    });
+    assert.equal(chat.status, 200);
+    assert.equal(ctx.manager.state, 'LLM_READY');
+    const llmPid = readPid('llama-pid.txt');
+    assert.ok(alive(llmPid));
+
+    // 2) 영상 생성 시작 (T2V, Wan 2.2 TI2V 5B)
+    const statesSeen = [];
+    const onState = (s) => statesSeen.push(s);
+    ctx.manager.on('state', onState);
+    try {
+      const start = await req(port, 'POST', '/api/video/generate', {
+        headers: auth,
+        body: {
+          inputMode: 't2v',
+          prompt: 'a cat walking through neon rain',
+          modelPreset: 'wan22_5b',
+          width: 640,
+          height: 384,
+          durationSec: 2,
+          fps: 16,
+          steps: 4,
+        },
+      });
+      assert.equal(start.status, 202, start.text);
+      const vidId = start.json.id;
+
+      // 3) 작업 진행 중 동시 영상·SD·LLM 요청은 409 ENGINE_BUSY로 차단
+      const dupVid = await req(port, 'POST', '/api/video/generate', {
+        headers: auth,
+        body: { prompt: 'concurrent video', modelPreset: 'wan22_5b' },
+      });
+      assert.equal(dupVid.status, 409);
+      assert.equal(dupVid.json.error.code, 'ENGINE_BUSY');
+
+      const busySd = await req(port, 'POST', '/api/sd/generate', {
+        headers: auth,
+        body: { prompt: 'concurrent sd', model: 'sdxl-base.safetensors' },
+      });
+      assert.equal(busySd.status, 409);
+      assert.equal(busySd.json.error.code, 'ENGINE_BUSY');
+
+      // 4) 완료 대기 및 결과 검증
+      const doneJob = await waitFor(async () => {
+        const j = (await req(port, 'GET', `/api/video/jobs/${vidId}`, { headers: auth })).json;
+        return j.status === 'done' || j.status === 'error' ? j : null;
+      }, 15000, 40);
+      assert.equal(doneJob.status, 'done', doneJob.error || '');
+      assert.equal(doneJob.mimeType, 'video/webm');
+      assert.ok(doneJob.outputFile && doneJob.outputFile.endsWith('.webm'));
+      assert.ok(doneJob.outputUrl && doneJob.outputUrl.startsWith('/outputs/'));
+
+      // LLM이 종료되고 VIDEO 상태 전환을 거쳐 완료 직후 IDLE로 복귀했는지 확인
+      assert.equal(alive(llmPid), false, '영상 생성 시작 시 LLM 프로세스가 언로드되어야 함');
+      assert.ok(statesSeen.includes('VIDEO_LOADING'));
+      assert.ok(statesSeen.includes('VIDEO_GENERATING'));
+      await waitFor(() => ctx.manager.state === 'IDLE', 5000, 30);
+      assert.equal(ctx.manager.snapshot().video.running, false);
+
+      // 5) /api/video/jobs/:id/file 및 /outputs/:file Range 스트리밍 검증
+      const fileRes = await req(port, 'GET', `/api/video/jobs/${vidId}/file`, {
+        headers: { ...auth, Range: 'bytes=0-15' },
+      });
+      assert.equal(fileRes.status, 206);
+      assert.equal(fileRes.headers['content-type'], 'video/webm');
+      assert.equal(fileRes.headers['accept-ranges'], 'bytes');
+
+      const outRes = await req(port, 'GET', doneJob.outputUrl, { headers: auth });
+      assert.equal(outRes.status, 200);
+      assert.equal(outRes.headers['content-type'], 'video/webm');
+
+      // 6) sd-server에 전달된 vid_gen 인자 검증 (4k+1 프레임 정렬, flow_shift=3.0)
+      const vidBody = JSON.parse(readFileSync(path.join(logDir, 'sd-last-vid-body.json'), 'utf8'));
+      assert.equal((vidBody.video_frames - 1) % 4, 0);
+      assert.equal(vidBody.sample_params.flow_shift, 3.0);
+    } finally {
+      ctx.manager.off('state', onState);
+    }
+  });
+
+  it('POST /api/video/jobs/:id/cancel 로 실행 중인 영상 생성을 중단하고 IDLE로 복귀', async () => {
+    const auth = { Authorization: 'Bearer test-token-1234', 'X-Forwarded-For': '192.168.0.88' };
+    const start = await req(port, 'POST', '/api/video/generate', {
+      headers: auth,
+      body: {
+        inputMode: 'i2v',
+        prompt: 'cancel video test',
+        initImageDataUrl:
+          'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+        modelPreset: 'wan22_5b',
+        width: 480,
+        height: 320,
+        steps: 40,
+      },
+    });
+    assert.equal(start.status, 202, start.text);
+    const vidId = start.json.id;
+
+    // 생성 상태로 진입할 때까지 잠시 대기 후 취소
+    await waitFor(
+      () => ctx.manager.state === 'VIDEO_LOADING' || ctx.manager.state === 'VIDEO_GENERATING',
+      5000,
+      20
+    );
+    const cancelRes = await req(port, 'POST', `/api/video/jobs/${vidId}/cancel`, { headers: auth, body: {} });
+    assert.equal(cancelRes.status, 200);
+    assert.equal(cancelRes.json.ok, true);
+
+    const finalJob = await waitFor(async () => {
+      const j = (await req(port, 'GET', `/api/video/jobs/${vidId}`, { headers: auth })).json;
+      return j.status === 'cancelled' || j.status === 'done' || j.status === 'error' ? j : null;
+    }, 10000, 30);
+    assert.equal(finalJob.status, 'cancelled');
+    await waitFor(() => ctx.manager.state === 'IDLE', 5000, 30);
+    assert.equal(ctx.manager.snapshot().video.running, false);
+  });
+});
