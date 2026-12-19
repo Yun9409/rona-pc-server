@@ -4,7 +4,7 @@ export { createHttpServer } from './httpServer';
 export { applyLlmSafetyGuards, filterArgsByHelp, parseHelpFlags, tokenizeArgs, groupExtraArgs } from './flagGuard';
 export { buildLlamaArgs, mergeSamplingBody, sanitizeChatCompletionBody } from './llmArgs';
 export { buildSdArgs, normalizeLoraApplyMode, resolveEffectiveLoraApplyMode } from './sdArgs';
-export { ServerUpdater, compareVersions, parseSha256Text, isTrustedUpdateUrl } from './updater';
+export { ServerUpdater, UPDATE_PRESERVED_PATHS, compareVersions, parseSha256Text, isTrustedUpdateUrl } from './updater';
 export { extractQwen35TokenizerFromGguf, isQwen35Gguf, needsQwen35Tokenizer, resolveAutoSdTokenizer } from './sdTokenizer';
 export { scanModels, resolveModelRef, isSafeRelativePath, publicCatalog } from './modelScanner';
 export {

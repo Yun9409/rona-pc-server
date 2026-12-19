@@ -131,6 +131,8 @@ export interface OntologyEvaluationInput {
   >;
   sdPreset?: Partial<SdPreset>;
   gpu?: Pick<GpuInfo, 'backend' | 'deviceName' | 'vramTotalMb'> | null;
+  /** false일 때 권장 설정 알림·제안 로직을 비활성화합니다(기본값 true). */
+  enabled?: boolean;
 }
 
 export interface OntologyEvaluationResult {
@@ -323,6 +325,13 @@ function formatCfgHint(preset: OntologyRecommendedPreset): string {
 }
 
 export function evaluateSdGenerationOntology(input: OntologyEvaluationInput): OntologyEvaluationResult {
+  if (input.enabled === false) {
+    return {
+      domain: 'image-generation',
+      warnings: [],
+      advisories: [],
+    };
+  }
   const modelMeta = input.model.ontology ?? matchModelOntology(input.model);
   const archRule = modelMeta.architecture
     ? CATALOG.architectures.find((a) => a.id === modelMeta.architecture)

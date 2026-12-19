@@ -84,6 +84,7 @@
   var catalog = { scannedAt: 0, counts: {}, warnings: [], models: [] };
   var serverStatus = null;
   var sdPreset = null;
+  var ontologyAdviceEnabled = true;
   var activeJobId = null;
   var lastGeneration = null;
 
@@ -105,7 +106,14 @@
   function triFromBool(v) { return v === true ? 'on' : v === false ? 'off' : 'default'; }
 
   function loadSdPreset() {
-    return json('/api/presets').then(function (p) { sdPreset = p.sd_default || {}; return sdPreset; }).catch(function () { return sdPreset || {}; });
+    return json('/api/engine/settings').then(function (p) {
+      sdPreset = (p && p.sd_default) || {};
+      if (p && typeof p.ontologyAdviceEnabled === 'boolean') ontologyAdviceEnabled = p.ontologyAdviceEnabled;
+      else if (p && p.server && typeof p.server.ontologyAdviceEnabled === 'boolean') ontologyAdviceEnabled = p.server.ontologyAdviceEnabled;
+      return sdPreset;
+    }).catch(function () {
+      return json('/api/presets').then(function (p) { sdPreset = p.sd_default || {}; return sdPreset; }).catch(function () { return sdPreset || {}; });
+    });
   }
 
   function byCategory(cats) {
@@ -160,7 +168,8 @@
       serverSelectedT5xxlId: studio.serverSelectedT5xxlId,
       serverSelectedLlmEncoderId: studio.serverSelectedLlmEncoderId,
       serverModels: catalog,
-      serverStatus: toStatusSnapshot(serverStatus)
+      serverStatus: toStatusSnapshot(serverStatus),
+      ontologyAdviceEnabled: ontologyAdviceEnabled
     };
   }
 
@@ -176,7 +185,13 @@
   }
 
   function refreshStatus() {
-    return json('/api/status').then(function (s) { serverStatus = s; return s; }).catch(function (e) {
+    return json('/api/status').then(function (s) {
+      serverStatus = s;
+      if (s && s.settings && typeof s.settings.ontologyAdviceEnabled === 'boolean') {
+        ontologyAdviceEnabled = s.settings.ontologyAdviceEnabled;
+      }
+      return s;
+    }).catch(function (e) {
       serverStatus = null;
       return null;
     });
@@ -203,8 +218,21 @@
     });
     if (typeof patch.vaeTileSize === 'number' && patch.vaeTileSize >= 64) { body.vae_tile_size = patch.vaeTileSize; any = true; }
     if (typeof patch.vaeTileOverlap === 'number' && patch.vaeTileOverlap >= 0 && patch.vaeTileOverlap <= 0.5) { body.vae_tile_overlap = patch.vaeTileOverlap; any = true; }
-    if (!any) return Promise.resolve();
-    return json('/api/presets', { method: 'PUT', body: { sd_default: body } }).then(function (p) { sdPreset = p.sd_default; }).catch(function () {});
+    var tasks = [];
+    if (typeof patch.ontologyAdviceEnabled === 'boolean') {
+      ontologyAdviceEnabled = patch.ontologyAdviceEnabled;
+      tasks.push(
+        json('/api/engine/settings', { method: 'PATCH', body: { server: { ontologyAdviceEnabled: patch.ontologyAdviceEnabled } } })
+          .then(function (res) {
+            if (res && typeof res.ontologyAdviceEnabled === 'boolean') ontologyAdviceEnabled = res.ontologyAdviceEnabled;
+          })
+          .catch(function () {})
+      );
+    }
+    if (any) {
+      tasks.push(json('/api/presets', { method: 'PUT', body: { sd_default: body } }).then(function (p) { sdPreset = p.sd_default; }).catch(function () {}));
+    }
+    return tasks.length ? Promise.all(tasks).then(function () {}) : Promise.resolve();
   }
 
   // ───────────── 테마 ─────────────
@@ -539,6 +567,50 @@
       },
       searchTags: function () { return Promise.resolve([]); },
       testBackend: testBackend
+    },
+    videos: {
+      getCapabilities: function () {
+        return refreshStatus().then(function (st) {
+          var reachable = Boolean(st && st.ok);
+          return {
+            backends: [
+              {
+                mode: 'local',
+                label: '로컬 엔진',
+                ready: false,
+                status: 'not_connected',
+                message: 'PC 브라우저 환경에서는 기기 내 로컬 영상 엔진을 실행할 수 없습니다.'
+              },
+              {
+                mode: 'server',
+                label: 'PC 서버',
+                ready: false,
+                status: reachable ? 'preparing' : 'not_connected',
+                message: reachable
+                  ? 'PC 서버 영상 생성 모델 연동이 아직 준비 중입니다.'
+                  : 'PC 서버에 연결되어 있지 않습니다.'
+              },
+              {
+                mode: 'external_api',
+                label: '외부 API',
+                ready: false,
+                status: 'not_connected',
+                message: '외부 영상 API 연동이 아직 설정되지 않았습니다.'
+              }
+            ]
+          };
+        });
+      },
+      generate: function (req) {
+        var mode = (req && req.mode) || 'server';
+        var msg = mode === 'local'
+          ? '로컬 영상 생성 모델이 아직 연결되지 않아 실행할 수 없습니다.'
+          : mode === 'external_api'
+            ? '외부 영상 API가 아직 연결되지 않아 실행할 수 없습니다.'
+            : 'PC 서버 영상 생성 백엔드가 아직 준비 중이어서 영상을 생성할 수 없습니다.';
+        return Promise.resolve({ ok: false, ready: false, status: mode === 'server' ? 'preparing' : 'not_connected', mode: mode, message: msg });
+      },
+      cancel: function () { return Promise.resolve(); }
     },
     gallery: {
       list: listOutputs,

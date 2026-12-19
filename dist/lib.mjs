@@ -111,6 +111,7 @@ function defaultConfig() {
     allow_localhost_without_auth: true,
     llm_idle_timeout_sec: 300,
     sd_unload_grace_sec: 0,
+    ontologyAdviceEnabled: true,
     comfyui_models_root: "",
     llm_dirs: [],
     checkpoint_dirs: [],
@@ -519,6 +520,9 @@ function validateServerEnginePatch(input) {
   const grace = checkNumRange(input, "sd_unload_grace_sec", "\uC774\uBBF8\uC9C0 \uBAA8\uB378 \uC720\uC9C0 \uC2DC\uAC04", 0, 3600, false);
   if (!grace.ok) return grace;
   if (grace.value !== void 0) out.sd_unload_grace_sec = grace.value;
+  const ontologyAdvice = checkBool(input, "ontologyAdviceEnabled", "\uAD8C\uC7A5 \uC124\uC815 \uC54C\uB9BC");
+  if (!ontologyAdvice.ok) return ontologyAdvice;
+  if (ontologyAdvice.value !== void 0) out.ontologyAdviceEnabled = ontologyAdvice.value;
   return { ok: true, value: out };
 }
 function sanitizeSdFlashAttn(v, fallback) {
@@ -572,6 +576,7 @@ function sanitizeConfig(input, base) {
     allow_localhost_without_auth: bool(src.allow_localhost_without_auth, base.allow_localhost_without_auth),
     llm_idle_timeout_sec: num(src.llm_idle_timeout_sec, base.llm_idle_timeout_sec, -1, 86400),
     sd_unload_grace_sec: num(src.sd_unload_grace_sec, base.sd_unload_grace_sec, 0, 3600),
+    ontologyAdviceEnabled: bool(src.ontologyAdviceEnabled, base.ontologyAdviceEnabled),
     comfyui_models_root: normPathStr(src.comfyui_models_root, base.comfyui_models_root),
     llm_dirs: pathArray(src.llm_dirs, base.llm_dirs),
     checkpoint_dirs: pathArray(src.checkpoint_dirs, base.checkpoint_dirs),
@@ -1674,6 +1679,13 @@ function formatCfgHint(preset) {
   return "1~2";
 }
 function evaluateSdGenerationOntology(input) {
+  if (input.enabled === false) {
+    return {
+      domain: "image-generation",
+      warnings: [],
+      advisories: []
+    };
+  }
   const modelMeta = input.model.ontology ?? matchModelOntology(input.model);
   const archRule = modelMeta.architecture ? CATALOG.architectures.find((a) => a.id === modelMeta.architecture) : void 0;
   const advisories = [];
@@ -2025,6 +2037,13 @@ import { createHash as createHash3 } from "node:crypto";
 import { createWriteStream as createWriteStream2, existsSync as existsSync4, mkdirSync as mkdirSync3, readFileSync as readFileSync3, renameSync as renameSync2, rmSync as rmSync2 } from "node:fs";
 import os2 from "node:os";
 import path4 from "node:path";
+var UPDATE_PRESERVED_PATHS = [
+  "config.json",
+  "presets.json",
+  "runtime\\cuda",
+  "outputs",
+  "logs"
+];
 var DEFAULT_REPO = "Yun9409/rona-pc-server";
 var TRUSTED_HOSTS = /* @__PURE__ */ new Set([
   "github.com",
@@ -2153,15 +2172,28 @@ var ServerUpdater = class {
       totalBytes: 0,
       message: "\uC5C5\uB370\uC774\uD2B8 \uD655\uC778 \uBC84\uD2BC\uC744 \uB20C\uB7EC \uCD5C\uC2E0 \uBC84\uC804\uC744 \uC870\uD68C\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4.",
       error: null,
-      checkedAt: null
+      checkedAt: null,
+      preservedPaths: [...UPDATE_PRESERVED_PATHS]
     };
   }
   getStatus() {
     const ready = Boolean(this.downloadedFilePath && existsSync4(this.downloadedFilePath));
     return {
       ...this.state,
-      downloadedReady: ready && (this.state.status === "ready" || this.state.status === "applying")
+      downloadedReady: ready && (this.state.status === "ready" || this.state.status === "applying"),
+      preservedPaths: [...UPDATE_PRESERVED_PATHS]
     };
+  }
+  /** 다운로드·검증 완료 후 활성 작업으로 자동 적용을 보류할 때 상태를 안전하게 유지합니다. */
+  markDeferredForBusy(reason) {
+    if (this.state.status === "ready") {
+      this.state = {
+        ...this.state,
+        message: reason || "\uC124\uCE58 \uD30C\uC77C \uAC80\uC99D\uC774 \uC644\uB8CC\uB418\uC5C8\uC2B5\uB2C8\uB2E4. \uC9C4\uD589 \uC911\uC778 \uC791\uC5C5\uC774 \uB05D\uB098\uBA74 \uBC14\uB85C \uC801\uC6A9\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4.",
+        error: null
+      };
+    }
+    return this.getStatus();
   }
   headers() {
     return {
@@ -3863,6 +3895,7 @@ ${this.tail(proc)}`);
       loras.push({ entry, weight });
     }
     const effectiveSdPreset = this.sdPresetFor(model, req.sd);
+    const ontologyAdviceEnabled = this.deps.getConfig().ontologyAdviceEnabled !== false;
     const ontologyEval = evaluateSdGenerationOntology({
       model,
       vae,
@@ -3873,7 +3906,8 @@ ${this.tail(proc)}`);
       loras,
       request: req,
       sdPreset: effectiveSdPreset,
-      gpu: this.deps.getGpu?.() ?? null
+      gpu: this.deps.getGpu?.() ?? null,
+      enabled: ontologyAdviceEnabled
     });
     for (const w of ontologyEval.warnings) {
       if (!initialWarnings.includes(w)) {
@@ -4442,6 +4476,37 @@ ${this.tail(proc)}`);
       release();
     }
   }
+  /** 현재 진행 중인 LLM·이미지 생성 작업 유무를 반환합니다(원격 업데이트 안전 차단용). */
+  getActiveWorkStatus() {
+    let sdQueued = 0;
+    let sdRunning = 0;
+    for (const r of this.jobs.values()) {
+      if (r.job.status === "queued") sdQueued += 1;
+      else if (r.job.status === "running") sdRunning += 1;
+    }
+    const llmBusy = this.state === "LLM_LOADING" || this.state === "LLM_GENERATING" || this.activeRequests > 0;
+    const sdBusy = this.state === "SD_LOADING" || this.state === "SD_GENERATING" || sdQueued > 0 || sdRunning > 0;
+    const busy = llmBusy || sdBusy;
+    let reason = "";
+    if (llmBusy && sdBusy) {
+      reason = "\uD604\uC7AC \uB300\uD654 \uC751\uB2F5\uACFC \uC774\uBBF8\uC9C0 \uC0DD\uC131 \uC791\uC5C5\uC774 \uC9C4\uD589 \uC911\uC785\uB2C8\uB2E4. \uC791\uC5C5\uC774 \uB05D\uB09C \uB4A4 \uB2E4\uC2DC \uC2DC\uB3C4\uD574 \uC8FC\uC138\uC694.";
+    } else if (sdBusy) {
+      reason = "\uD604\uC7AC \uC774\uBBF8\uC9C0 \uC0DD\uC131 \uC791\uC5C5\uC774 \uC9C4\uD589 \uC911\uC785\uB2C8\uB2E4. \uC0DD\uC131\uC774 \uB05D\uB09C \uB4A4 \uC5C5\uB370\uC774\uD2B8\uB97C \uC2E4\uD589\uD574 \uC8FC\uC138\uC694.";
+    } else if (llmBusy) {
+      reason = "\uD604\uC7AC AI \uB300\uD654 \uC751\uB2F5\uC744 \uCC98\uB9AC \uC911\uC785\uB2C8\uB2E4. \uC751\uB2F5\uC774 \uB05D\uB09C \uB4A4 \uC5C5\uB370\uC774\uD2B8\uB97C \uC2E4\uD589\uD574 \uC8FC\uC138\uC694.";
+    }
+    return {
+      busy,
+      llmBusy,
+      sdBusy,
+      state: this.state,
+      stateLabel: STATE_LABELS[this.state],
+      activeLlmRequests: this.activeRequests,
+      sdQueued,
+      sdRunning,
+      reason
+    };
+  }
   snapshot(withLogs = false) {
     const now = Date.now();
     const llm = this.llm && !this.llm.exited ? this.llm : null;
@@ -4480,7 +4545,7 @@ ${this.tail(proc)}`);
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.7";
+var SERVER_VERSION = "1.0.8";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path7.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path7.dirname(fileURLToPath(import.meta.url));
@@ -4748,7 +4813,8 @@ async function buildStatus(ctx, withLogs) {
     settings: {
       llmIdleTimeoutSec: ctx.config.llm_idle_timeout_sec,
       sdUnloadGraceSec: ctx.config.sd_unload_grace_sec,
-      authEnabled: ctx.config.auth_enabled
+      authEnabled: ctx.config.auth_enabled,
+      ontologyAdviceEnabled: ctx.config.ontologyAdviceEnabled !== false
     }
   };
 }
@@ -5077,9 +5143,11 @@ async function route(ctx, req, res) {
         llm_default: ctx.presets.llm_default,
         sd_models: ctx.presets.sd,
         llm_models: ctx.presets.llm,
+        ontologyAdviceEnabled: ctx.config.ontologyAdviceEnabled !== false,
         server: {
           llm_idle_timeout_sec: ctx.config.llm_idle_timeout_sec,
-          sd_unload_grace_sec: ctx.config.sd_unload_grace_sec
+          sd_unload_grace_sec: ctx.config.sd_unload_grace_sec,
+          ontologyAdviceEnabled: ctx.config.ontologyAdviceEnabled !== false
         },
         recommended: ctx.recommended(),
         cpu: ctx.cpu,
@@ -5114,6 +5182,9 @@ async function route(ctx, req, res) {
       if ("sd_unload_grace_sec" in body && body.sd_unload_grace_sec !== void 0) {
         serverRaw.sd_unload_grace_sec = body.sd_unload_grace_sec;
       }
+      if ("ontologyAdviceEnabled" in body && body.ontologyAdviceEnabled !== void 0) {
+        serverRaw.ontologyAdviceEnabled = body.ontologyAdviceEnabled;
+      }
       let sdRaw;
       if ("sd" in body && body.sd !== void 0) {
         if (!body.sd || typeof body.sd !== "object" || Array.isArray(body.sd)) {
@@ -5124,6 +5195,10 @@ async function route(ctx, req, res) {
         if ("sd_unload_grace_sec" in sdRaw && sdRaw.sd_unload_grace_sec !== void 0) {
           serverRaw.sd_unload_grace_sec = sdRaw.sd_unload_grace_sec;
           delete sdRaw.sd_unload_grace_sec;
+        }
+        if ("ontologyAdviceEnabled" in sdRaw && sdRaw.ontologyAdviceEnabled !== void 0) {
+          serverRaw.ontologyAdviceEnabled = sdRaw.ontologyAdviceEnabled;
+          delete sdRaw.ontologyAdviceEnabled;
         }
       }
       let llmRaw;
@@ -5230,36 +5305,94 @@ async function route(ctx, req, res) {
     return;
   }
   if (method === "GET" && p === "/api/update/status") {
-    sendJson(res, 200, { ok: true, update: ctx.updater.getStatus() });
+    sendJson(res, 200, {
+      ok: true,
+      update: ctx.updater.getStatus(),
+      activeWork: ctx.manager.getActiveWorkStatus(),
+      preservedPaths: [...UPDATE_PRESERVED_PATHS]
+    });
     return;
   }
   if (method === "POST" && p === "/api/update/check") {
     const update = await ctx.updater.check();
-    sendJson(res, 200, { ok: update.status !== "error", update });
+    sendJson(res, 200, {
+      ok: update.status !== "error",
+      update,
+      activeWork: ctx.manager.getActiveWorkStatus(),
+      preservedPaths: [...UPDATE_PRESERVED_PATHS]
+    });
     return;
   }
   if (method === "POST" && p === "/api/update/download") {
     const body = await readJson(req).catch(() => ({}));
     const autoApply = body.autoApply === true;
+    const activeWork = ctx.manager.getActiveWorkStatus();
+    if (autoApply && activeWork.busy) {
+      sendJson(res, 409, {
+        ok: false,
+        busy: true,
+        activeWork,
+        update: ctx.updater.getStatus(),
+        preservedPaths: [...UPDATE_PRESERVED_PATHS],
+        error: {
+          message: activeWork.reason,
+          type: "conflict_error",
+          code: "ENGINE_BUSY"
+        }
+      });
+      return;
+    }
     const update = ctx.updater.startDownload({
       autoApply,
       onReady: autoApply ? () => {
+        const latestWork = ctx.manager.getActiveWorkStatus();
+        if (latestWork.busy) {
+          ctx.updater.markDeferredForBusy(latestWork.reason);
+          ctx.logger(`\uC790\uB3D9 \uC5C5\uB370\uC774\uD2B8 \uC801\uC6A9 \uBCF4\uB958: ${latestWork.reason}`);
+          return;
+        }
         void ctx.updater.apply({
           unloadAll: () => ctx.manager.unloadAll(),
           shutdownServer: ctx.requestShutdown
         }).catch((e) => ctx.logger(`\uC790\uB3D9 \uC5C5\uB370\uC774\uD2B8 \uC801\uC6A9 \uC2E4\uD328: ${e instanceof Error ? e.message : String(e)}`));
       } : void 0
     });
-    sendJson(res, 202, { ok: true, update });
+    sendJson(res, 202, {
+      ok: true,
+      update,
+      activeWork,
+      preservedPaths: [...UPDATE_PRESERVED_PATHS]
+    });
     return;
   }
   if (method === "POST" && p === "/api/update/apply") {
+    const activeWork = ctx.manager.getActiveWorkStatus();
+    if (activeWork.busy) {
+      sendJson(res, 409, {
+        ok: false,
+        busy: true,
+        activeWork,
+        update: ctx.updater.getStatus(),
+        preservedPaths: [...UPDATE_PRESERVED_PATHS],
+        error: {
+          message: activeWork.reason,
+          type: "conflict_error",
+          code: "ENGINE_BUSY"
+        }
+      });
+      return;
+    }
     try {
       const update = await ctx.updater.apply({
         unloadAll: () => ctx.manager.unloadAll(),
         shutdownServer: ctx.requestShutdown
       });
-      sendJson(res, 202, { ok: true, update });
+      sendJson(res, 202, {
+        ok: true,
+        update,
+        activeWork,
+        preservedPaths: [...UPDATE_PRESERVED_PATHS]
+      });
     } catch (err) {
       throw new HttpError(400, err instanceof Error ? err.message : String(err));
     }
@@ -5363,6 +5496,7 @@ export {
   HttpError,
   SERVER_VERSION,
   ServerUpdater,
+  UPDATE_PRESERVED_PATHS,
   VramManager,
   applyLlmSafetyGuards,
   buildLlamaArgs,

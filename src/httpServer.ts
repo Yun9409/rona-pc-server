@@ -17,6 +17,7 @@ import { mergeSamplingBody } from './llmArgs';
 import { publicCatalog, toPublic } from './modelScanner';
 import { getOntologyCatalog } from './ontology/matcher';
 import { SD_STAGE_LABELS, type SdGenerateRequest } from './types';
+import { UPDATE_PRESERVED_PATHS } from './updater';
 import { HttpError, STATE_LABELS } from './vramManager';
 
 const MAX_BODY = 96 * 1024 * 1024;
@@ -222,6 +223,7 @@ async function buildStatus(ctx: AppContext, withLogs: boolean) {
       llmIdleTimeoutSec: ctx.config.llm_idle_timeout_sec,
       sdUnloadGraceSec: ctx.config.sd_unload_grace_sec,
       authEnabled: ctx.config.auth_enabled,
+      ontologyAdviceEnabled: ctx.config.ontologyAdviceEnabled !== false,
     },
   };
 }
@@ -586,9 +588,11 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
         llm_default: ctx.presets.llm_default,
         sd_models: ctx.presets.sd,
         llm_models: ctx.presets.llm,
+        ontologyAdviceEnabled: ctx.config.ontologyAdviceEnabled !== false,
         server: {
           llm_idle_timeout_sec: ctx.config.llm_idle_timeout_sec,
           sd_unload_grace_sec: ctx.config.sd_unload_grace_sec,
+          ontologyAdviceEnabled: ctx.config.ontologyAdviceEnabled !== false,
         },
         recommended: ctx.recommended(),
         cpu: ctx.cpu,
@@ -628,6 +632,9 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
       if ('sd_unload_grace_sec' in body && body.sd_unload_grace_sec !== undefined) {
         serverRaw.sd_unload_grace_sec = body.sd_unload_grace_sec;
       }
+      if ('ontologyAdviceEnabled' in body && body.ontologyAdviceEnabled !== undefined) {
+        serverRaw.ontologyAdviceEnabled = body.ontologyAdviceEnabled;
+      }
 
       let sdRaw: Record<string, unknown> | undefined;
       if ('sd' in body && body.sd !== undefined) {
@@ -639,6 +646,10 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
         if ('sd_unload_grace_sec' in sdRaw && sdRaw.sd_unload_grace_sec !== undefined) {
           serverRaw.sd_unload_grace_sec = sdRaw.sd_unload_grace_sec;
           delete sdRaw.sd_unload_grace_sec;
+        }
+        if ('ontologyAdviceEnabled' in sdRaw && sdRaw.ontologyAdviceEnabled !== undefined) {
+          serverRaw.ontologyAdviceEnabled = sdRaw.ontologyAdviceEnabled;
+          delete sdRaw.ontologyAdviceEnabled;
         }
       }
 
@@ -761,21 +772,53 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
   }
 
   if (method === 'GET' && p === '/api/update/status') {
-    sendJson(res, 200, { ok: true, update: ctx.updater.getStatus() });
+    sendJson(res, 200, {
+      ok: true,
+      update: ctx.updater.getStatus(),
+      activeWork: ctx.manager.getActiveWorkStatus(),
+      preservedPaths: [...UPDATE_PRESERVED_PATHS],
+    });
     return;
   }
   if (method === 'POST' && p === '/api/update/check') {
     const update = await ctx.updater.check();
-    sendJson(res, 200, { ok: update.status !== 'error', update });
+    sendJson(res, 200, {
+      ok: update.status !== 'error',
+      update,
+      activeWork: ctx.manager.getActiveWorkStatus(),
+      preservedPaths: [...UPDATE_PRESERVED_PATHS],
+    });
     return;
   }
   if (method === 'POST' && p === '/api/update/download') {
     const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
     const autoApply = body.autoApply === true;
+    const activeWork = ctx.manager.getActiveWorkStatus();
+    if (autoApply && activeWork.busy) {
+      sendJson(res, 409, {
+        ok: false,
+        busy: true,
+        activeWork,
+        update: ctx.updater.getStatus(),
+        preservedPaths: [...UPDATE_PRESERVED_PATHS],
+        error: {
+          message: activeWork.reason,
+          type: 'conflict_error',
+          code: 'ENGINE_BUSY',
+        },
+      });
+      return;
+    }
     const update = ctx.updater.startDownload({
       autoApply,
       onReady: autoApply
         ? () => {
+            const latestWork = ctx.manager.getActiveWorkStatus();
+            if (latestWork.busy) {
+              ctx.updater.markDeferredForBusy(latestWork.reason);
+              ctx.logger(`자동 업데이트 적용 보류: ${latestWork.reason}`);
+              return;
+            }
             void ctx.updater
               .apply({
                 unloadAll: () => ctx.manager.unloadAll(),
@@ -785,16 +828,42 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
           }
         : undefined,
     });
-    sendJson(res, 202, { ok: true, update });
+    sendJson(res, 202, {
+      ok: true,
+      update,
+      activeWork,
+      preservedPaths: [...UPDATE_PRESERVED_PATHS],
+    });
     return;
   }
   if (method === 'POST' && p === '/api/update/apply') {
+    const activeWork = ctx.manager.getActiveWorkStatus();
+    if (activeWork.busy) {
+      sendJson(res, 409, {
+        ok: false,
+        busy: true,
+        activeWork,
+        update: ctx.updater.getStatus(),
+        preservedPaths: [...UPDATE_PRESERVED_PATHS],
+        error: {
+          message: activeWork.reason,
+          type: 'conflict_error',
+          code: 'ENGINE_BUSY',
+        },
+      });
+      return;
+    }
     try {
       const update = await ctx.updater.apply({
         unloadAll: () => ctx.manager.unloadAll(),
         shutdownServer: ctx.requestShutdown,
       });
-      sendJson(res, 202, { ok: true, update });
+      sendJson(res, 202, {
+        ok: true,
+        update,
+        activeWork,
+        preservedPaths: [...UPDATE_PRESERVED_PATHS],
+      });
     } catch (err) {
       throw new HttpError(400, err instanceof Error ? err.message : String(err));
     }

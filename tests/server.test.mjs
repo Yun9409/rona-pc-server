@@ -1443,4 +1443,243 @@ describe('경량 온톨로지 카탈로그 · 호환 안내', () => {
     }, 10000, 30);
     assert.equal(job.status, 'done', job.error || '');
   });
+
+  it('ontologyAdviceEnabled 기본값 호환, /api/engine/settings 저장 및 false 시 알림/제안 비활성화', async () => {
+    const auth = { Authorization: 'Bearer test-token-1234' };
+    const cfgFile = lib.configFilePath();
+
+    // 1) 구버전 config.json(ontologyAdviceEnabled 미포함) 하위 호환: 기본값 true
+    const legacyCfg = JSON.parse(readFileSync(cfgFile, 'utf8'));
+    delete legacyCfg.ontologyAdviceEnabled;
+    writeFileSync(cfgFile, JSON.stringify(legacyCfg, null, 2), 'utf8');
+    const loadedLegacy = lib.loadConfig();
+    assert.equal(loadedLegacy.ontologyAdviceEnabled, true);
+
+    const getBefore = await req(port, 'GET', '/api/engine/settings', { headers: auth });
+    assert.equal(getBefore.status, 200);
+    assert.equal(getBefore.json.ontologyAdviceEnabled, true);
+    assert.equal(getBefore.json.server.ontologyAdviceEnabled, true);
+
+    // 2) 잘못된 타입 거부(400)
+    const badPatch = await req(port, 'PATCH', '/api/engine/settings', {
+      headers: auth,
+      body: { server: { ontologyAdviceEnabled: 'yes' } },
+    });
+    assert.equal(badPatch.status, 400);
+
+    // 3) false 설정 저장 및 config.json 영속화
+    const patchOff = await req(port, 'PATCH', '/api/engine/settings', {
+      headers: auth,
+      body: { server: { ontologyAdviceEnabled: false } },
+    });
+    assert.equal(patchOff.status, 200);
+    assert.equal(patchOff.json.ontologyAdviceEnabled, false);
+    assert.equal(patchOff.json.server.ontologyAdviceEnabled, false);
+    assert.equal(JSON.parse(readFileSync(cfgFile, 'utf8')).ontologyAdviceEnabled, false);
+
+    // 4) matcher 직접 호출 시 enabled: false 비활성화 확인
+    const mossModel = lib.resolveModelRef(ctx.catalog, 'moss-image-q8.gguf', ['diffusion_models']);
+    const dmd2Lora = lib.resolveModelRef(ctx.catalog, 'Lodestones-8-steps-dmd2.safetensors', ['loras']);
+    assert.ok(mossModel && dmd2Lora);
+    const disabledEval = lib.evaluateSdGenerationOntology({
+      model: mossModel,
+      loras: [{ entry: dmd2Lora, weight: 1.0 }],
+      request: { steps: 28, cfg_scale: 6.5 },
+      sdPreset: { vae_tiling: false },
+      gpu: { backend: 'cuda', deviceName: 'RTX 4070 Laptop', vramTotalMb: 8188 },
+      enabled: false,
+    });
+    assert.deepEqual(disabledEval.warnings, []);
+    assert.deepEqual(disabledEval.advisories, []);
+    assert.equal(disabledEval.recommendedPreset, undefined);
+    assert.equal(disabledEval.recommendedSdPreset, undefined);
+
+    // 5) /api/sd/generate 호출 시 ontologyAdviceEnabled === false면 온톨로지 경고 미생성
+    const prevGpu = ctx.gpu;
+    ctx.gpu = { ...prevGpu, backend: 'cuda', deviceName: 'RTX 4070 Laptop', vramTotalMb: 8188 };
+    try {
+      const gen = await req(port, 'POST', '/api/sd/generate', {
+        headers: auth,
+        body: {
+          prompt: 'moss advice off test',
+          model: mossModel.id,
+          steps: 28,
+          cfg_scale: 6.5,
+          loras: [{ id: dmd2Lora.id, weight: 1.0 }],
+          sd: { vae_tiling: false },
+        },
+      });
+      assert.equal(gen.status, 202);
+      assert.equal(
+        gen.json.job.warnings.some((w) => w.includes('터보 LoRA') || w.includes('VAE 타일링')),
+        false,
+        `알림 꺼짐 상태에서 온톨로지 경고가 포함되면 안 됨: ${JSON.stringify(gen.json.job.warnings)}`
+      );
+      const job = await waitFor(async () => {
+        const j = (await req(port, 'GET', `/api/sd/jobs/${gen.json.id}`, { headers: auth })).json;
+        return j.status === 'done' || j.status === 'error' ? j : null;
+      }, 10000, 30);
+      assert.equal(job.status, 'done', job.error || '');
+    } finally {
+      ctx.gpu = prevGpu;
+      await req(port, 'PATCH', '/api/engine/settings', {
+        headers: auth,
+        body: { ontologyAdviceEnabled: true },
+      });
+    }
+  });
+});
+
+describe('원격 PC 서버 업데이트 API (인증·작업 중 차단·상태 전환·보존 검증)', () => {
+  it('원격 미인증 요청 차단(401), 활성 작업 중 차단(409), 정상 업데이트 상태 전환 및 보존 경로 확인', async () => {
+    const { createHash } = await import('node:crypto');
+    const auth = { Authorization: 'Bearer test-token-1234', 'X-Forwarded-For': '192.168.0.77' };
+    const remoteNoAuth = { 'X-Forwarded-For': '192.168.0.77' };
+
+    // 1) 원격 인증 없는 요청은 모두 401 차단
+    for (const [method, endpoint] of [
+      ['GET', '/api/update/status'],
+      ['POST', '/api/update/check'],
+      ['POST', '/api/update/download'],
+      ['POST', '/api/update/apply'],
+    ]) {
+      const r = await req(port, method, endpoint, { headers: remoteNoAuth, body: method === 'POST' ? {} : undefined });
+      assert.equal(r.status, 401, `${method} ${endpoint} 은 원격 미인증 시 401이어야 함`);
+    }
+
+    // 2) 보존 대상 메타데이터 및 Inno Setup 스크립트 검증(config.json, presets.json, runtime\cuda, outputs, logs 미덮어쓰기)
+    const statusRes = await req(port, 'GET', '/api/update/status', { headers: auth });
+    assert.equal(statusRes.status, 200);
+    assert.deepEqual(statusRes.json.preservedPaths, ['config.json', 'presets.json', 'runtime\\cuda', 'outputs', 'logs']);
+    assert.equal(statusRes.json.activeWork.busy, false);
+
+    const issText = readFileSync(path.join(repo, 'installer', 'rona-pc-server.iss'), 'utf8');
+    const filesSection = issText.split('[Files]')[1]?.split('[Icons]')[0] || '';
+    for (const protectedItem of ['config.json', 'presets.json', 'runtime\\cuda', 'outputs', 'logs']) {
+      assert.equal(
+        filesSection.toLowerCase().includes(`source: "{#stagedir}\\${protectedItem.toLowerCase()}`),
+        false,
+        `인스톨러 [Files]에 보존 대상(${protectedItem})이 포함되면 안 됨`
+      );
+    }
+
+    // 3) 모의 릴리스 서버로 원격 확인 → 작업 중 차단(409) → 다운로드·검증 → 적용(applying) 검증
+    const payloadBuf = Buffer.from('mock-remote-setup-payload-v1.0.99');
+    const validHash = createHash('sha256').update(payloadBuf).digest('hex');
+    let mockPort = 0;
+    const mockGh = http.createServer((rq, rs) => {
+      if (rq.url === '/repos/Yun9409/rona-pc-server/releases/latest') {
+        rs.writeHead(200, { 'Content-Type': 'application/json' });
+        rs.end(
+          JSON.stringify({
+            tag_name: 'v1.0.99',
+            html_url: 'https://github.com/Yun9409/rona-pc-server/releases/tag/v1.0.99',
+            published_at: '2026-12-19T00:00:00Z',
+            body: '원격 업데이트 테스트',
+            assets: [
+              {
+                name: 'RONA-PC-Server-Setup-1.0.99.exe',
+                size: payloadBuf.length,
+                browser_download_url: `http://127.0.0.1:${mockPort}/dl/RONA-PC-Server-Setup-1.0.99.exe`,
+              },
+              {
+                name: 'RONA-PC-Server-Setup-1.0.99.exe.sha256',
+                size: 100,
+                browser_download_url: `http://127.0.0.1:${mockPort}/dl/RONA-PC-Server-Setup-1.0.99.exe.sha256`,
+              },
+            ],
+          })
+        );
+        return;
+      }
+      if (rq.url === '/dl/RONA-PC-Server-Setup-1.0.99.exe.sha256') {
+        rs.writeHead(200, { 'Content-Type': 'text/plain' });
+        rs.end(`${validHash}  RONA-PC-Server-Setup-1.0.99.exe\n`);
+        return;
+      }
+      if (rq.url === '/dl/RONA-PC-Server-Setup-1.0.99.exe') {
+        rs.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': payloadBuf.length });
+        rs.end(payloadBuf);
+        return;
+      }
+      rs.writeHead(404);
+      rs.end();
+    });
+    await new Promise((r) => mockGh.listen(0, '127.0.0.1', r));
+    mockPort = mockGh.address().port;
+
+    const launched = [];
+    let shutDownCalled = false;
+    const prevUpdater = ctx.updater;
+    const prevShutdown = ctx.requestShutdown;
+    const tempUpdateDir = path.join(home, 'remote-update-tmp');
+    ctx.updater = new lib.ServerUpdater({
+      currentVersion: '1.0.7',
+      apiBaseUrl: `http://127.0.0.1:${mockPort}`,
+      allowLoopback: true,
+      tempDir: tempUpdateDir,
+      appDir: home,
+      platform: 'win32',
+      launchInstaller: (file, args) => launched.push({ file, args }),
+    });
+    ctx.requestShutdown = async () => {
+      shutDownCalled = true;
+    };
+
+    try {
+      const checkRes = await req(port, 'POST', '/api/update/check', { headers: auth, body: {} });
+      assert.equal(checkRes.status, 200);
+      assert.equal(checkRes.json.update.status, 'available');
+      assert.equal(checkRes.json.update.latestVersion, '1.0.99');
+
+      // 활성 SD 작업 시뮬레이션 → autoApply 다운로드 및 apply 모두 409 차단
+      const prevState = ctx.manager.state;
+      ctx.manager.state = 'SD_GENERATING';
+      try {
+        const busyDl = await req(port, 'POST', '/api/update/download', {
+          headers: auth,
+          body: { autoApply: true },
+        });
+        assert.equal(busyDl.status, 409);
+        assert.equal(busyDl.json.busy, true);
+        assert.equal(busyDl.json.error.code, 'ENGINE_BUSY');
+        assert.ok(busyDl.json.error.message.includes('이미지 생성'));
+
+        const busyApply = await req(port, 'POST', '/api/update/apply', {
+          headers: auth,
+          body: {},
+        });
+        assert.equal(busyApply.status, 409);
+        assert.equal(busyApply.json.busy, true);
+      } finally {
+        ctx.manager.state = prevState;
+      }
+
+      // 유휴 상태에서 다운로드(검증) → ready → apply → applying + 인스톨러 실행
+      const dlRes = await req(port, 'POST', '/api/update/download', {
+        headers: auth,
+        body: { autoApply: false },
+      });
+      assert.equal(dlRes.status, 202);
+      const readyState = await waitFor(async () => {
+        const st = await req(port, 'GET', '/api/update/status', { headers: auth });
+        return st.json.update.status === 'ready' || st.json.update.status === 'error' ? st.json.update : null;
+      }, 5000, 30);
+      assert.equal(readyState.status, 'ready', readyState.error || '');
+      assert.equal(readyState.actualSha256, validHash);
+
+      const applyRes = await req(port, 'POST', '/api/update/apply', {
+        headers: auth,
+        body: {},
+      });
+      assert.equal(applyRes.status, 202);
+      assert.equal(applyRes.json.update.status, 'applying');
+      await waitFor(() => launched.length === 1 && shutDownCalled, 5000, 30);
+      assert.ok(launched[0].args.includes('/LAUNCHSERVER'));
+    } finally {
+      ctx.updater = prevUpdater;
+      ctx.requestShutdown = prevShutdown;
+      await new Promise((r) => mockGh.close(r));
+    }
+  });
 });

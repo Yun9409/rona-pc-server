@@ -155,6 +155,7 @@ export interface PresetStore {
 export interface EngineSettingsServerFields {
   llm_idle_timeout_sec: number;
   sd_unload_grace_sec: number;
+  ontologyAdviceEnabled: boolean;
 }
 
 export interface ServerConfig {
@@ -165,6 +166,7 @@ export interface ServerConfig {
   allow_localhost_without_auth: boolean;
   llm_idle_timeout_sec: number;
   sd_unload_grace_sec: number;
+  ontologyAdviceEnabled: boolean;
   comfyui_models_root: string;
   llm_dirs: string[];
   checkpoint_dirs: string[];

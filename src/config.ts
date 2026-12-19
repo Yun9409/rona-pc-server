@@ -91,6 +91,7 @@ export function defaultConfig(): ServerConfig {
     allow_localhost_without_auth: true,
     llm_idle_timeout_sec: 300,
     sd_unload_grace_sec: 0,
+    ontologyAdviceEnabled: true,
     comfyui_models_root: '',
     llm_dirs: [],
     checkpoint_dirs: [],
@@ -585,6 +586,10 @@ export function validateServerEnginePatch(input: unknown): ValidationResult<Part
   if (!grace.ok) return grace;
   if (grace.value !== undefined) out.sd_unload_grace_sec = grace.value;
 
+  const ontologyAdvice = checkBool(input, 'ontologyAdviceEnabled', '권장 설정 알림');
+  if (!ontologyAdvice.ok) return ontologyAdvice;
+  if (ontologyAdvice.value !== undefined) out.ontologyAdviceEnabled = ontologyAdvice.value;
+
   return { ok: true, value: out };
 }
 
@@ -644,6 +649,7 @@ export function sanitizeConfig(input: unknown, base: ServerConfig): ServerConfig
     allow_localhost_without_auth: bool(src.allow_localhost_without_auth, base.allow_localhost_without_auth),
     llm_idle_timeout_sec: num(src.llm_idle_timeout_sec, base.llm_idle_timeout_sec, -1, 86400),
     sd_unload_grace_sec: num(src.sd_unload_grace_sec, base.sd_unload_grace_sec, 0, 3600),
+    ontologyAdviceEnabled: bool(src.ontologyAdviceEnabled, base.ontologyAdviceEnabled),
     comfyui_models_root: normPathStr(src.comfyui_models_root, base.comfyui_models_root),
     llm_dirs: pathArray(src.llm_dirs, base.llm_dirs),
     checkpoint_dirs: pathArray(src.checkpoint_dirs, base.checkpoint_dirs),

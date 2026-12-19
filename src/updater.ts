@@ -16,6 +16,14 @@ export type UpdateStage =
   | 'applying'
   | 'error';
 
+export const UPDATE_PRESERVED_PATHS = [
+  'config.json',
+  'presets.json',
+  'runtime\\cuda',
+  'outputs',
+  'logs',
+] as const;
+
 export interface UpdateState {
   status: UpdateStage;
   platformSupported: boolean;
@@ -38,6 +46,7 @@ export interface UpdateState {
   message: string;
   error: string | null;
   checkedAt: string | null;
+  preservedPaths: string[];
 }
 
 interface GithubAsset {
@@ -224,6 +233,7 @@ export class ServerUpdater {
       message: '업데이트 확인 버튼을 눌러 최신 버전을 조회할 수 있습니다.',
       error: null,
       checkedAt: null,
+      preservedPaths: [...UPDATE_PRESERVED_PATHS],
     };
   }
 
@@ -232,7 +242,20 @@ export class ServerUpdater {
     return {
       ...this.state,
       downloadedReady: ready && (this.state.status === 'ready' || this.state.status === 'applying'),
+      preservedPaths: [...UPDATE_PRESERVED_PATHS],
     };
+  }
+
+  /** 다운로드·검증 완료 후 활성 작업으로 자동 적용을 보류할 때 상태를 안전하게 유지합니다. */
+  markDeferredForBusy(reason: string): UpdateState {
+    if (this.state.status === 'ready') {
+      this.state = {
+        ...this.state,
+        message: reason || '설치 파일 검증이 완료되었습니다. 진행 중인 작업이 끝나면 바로 적용할 수 있습니다.',
+        error: null,
+      };
+    }
+    return this.getStatus();
   }
 
   private headers(): Record<string, string> {

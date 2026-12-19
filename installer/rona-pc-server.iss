@@ -3,10 +3,10 @@
 ; - 설치 전 실행 중인 rona-pc-server / sd-server.exe / llama-server.exe 프로세스를 안전하게 종료합니다.
 
 #ifndef AppVersion
-  #define AppVersion "1.0.7"
+  #define AppVersion "1.0.8"
 #endif
 #ifndef StageDir
-  #define StageDir "..\release\rona-pc-server-v1.0.7"
+  #define StageDir "..\release\rona-pc-server-v1.0.8"
 #endif
 #ifndef OutputDir
   #define OutputDir "..\release"

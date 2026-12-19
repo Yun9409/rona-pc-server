@@ -711,6 +711,7 @@ export class VramManager extends EventEmitter {
     }
 
     const effectiveSdPreset = this.sdPresetFor(model, req.sd);
+    const ontologyAdviceEnabled = this.deps.getConfig().ontologyAdviceEnabled !== false;
     const ontologyEval = evaluateSdGenerationOntology({
       model,
       vae,
@@ -722,6 +723,7 @@ export class VramManager extends EventEmitter {
       request: req,
       sdPreset: effectiveSdPreset,
       gpu: this.deps.getGpu?.() ?? null,
+      enabled: ontologyAdviceEnabled,
     });
     for (const w of ontologyEval.warnings) {
       if (!initialWarnings.includes(w)) {
@@ -1357,6 +1359,55 @@ export class VramManager extends EventEmitter {
     } finally {
       release();
     }
+  }
+
+  /** 현재 진행 중인 LLM·이미지 생성 작업 유무를 반환합니다(원격 업데이트 안전 차단용). */
+  getActiveWorkStatus(): {
+    busy: boolean;
+    llmBusy: boolean;
+    sdBusy: boolean;
+    state: EngineState;
+    stateLabel: string;
+    activeLlmRequests: number;
+    sdQueued: number;
+    sdRunning: number;
+    reason: string;
+  } {
+    let sdQueued = 0;
+    let sdRunning = 0;
+    for (const r of this.jobs.values()) {
+      if (r.job.status === 'queued') sdQueued += 1;
+      else if (r.job.status === 'running') sdRunning += 1;
+    }
+    const llmBusy =
+      this.state === 'LLM_LOADING' ||
+      this.state === 'LLM_GENERATING' ||
+      this.activeRequests > 0;
+    const sdBusy =
+      this.state === 'SD_LOADING' ||
+      this.state === 'SD_GENERATING' ||
+      sdQueued > 0 ||
+      sdRunning > 0;
+    const busy = llmBusy || sdBusy;
+    let reason = '';
+    if (llmBusy && sdBusy) {
+      reason = '현재 대화 응답과 이미지 생성 작업이 진행 중입니다. 작업이 끝난 뒤 다시 시도해 주세요.';
+    } else if (sdBusy) {
+      reason = '현재 이미지 생성 작업이 진행 중입니다. 생성이 끝난 뒤 업데이트를 실행해 주세요.';
+    } else if (llmBusy) {
+      reason = '현재 AI 대화 응답을 처리 중입니다. 응답이 끝난 뒤 업데이트를 실행해 주세요.';
+    }
+    return {
+      busy,
+      llmBusy,
+      sdBusy,
+      state: this.state,
+      stateLabel: STATE_LABELS[this.state],
+      activeLlmRequests: this.activeRequests,
+      sdQueued,
+      sdRunning,
+      reason,
+    };
   }
 
   snapshot(withLogs = false) {
