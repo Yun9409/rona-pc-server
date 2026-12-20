@@ -1138,18 +1138,13 @@ async function refreshVram(gpu) {
   return { ...gpu, vramTotalMb: Math.round(total), vramFreeMb: Math.round(free || 0), vramUsedMb: Math.round(used || 0) };
 }
 var KNOWN_HYBRID = [
-  { re: /i9-13900H(?!X)/i, p: 6, e: 8 },
-  { re: /i7-13700H(?!X)/i, p: 6, e: 8 },
-  { re: /i5-13500H(?!X)/i, p: 4, e: 8 },
-  { re: /i9-13900HX/i, p: 8, e: 16 },
-  { re: /i9-13900K/i, p: 8, e: 16 },
+  { re: /i9-1\d{3}0H(?!X)/i, p: 6, e: 8 },
+  { re: /i7-1\d{3}0H(?!X)/i, p: 6, e: 8 },
+  { re: /i5-1\d{3}0H(?!X)/i, p: 4, e: 8 },
+  { re: /i9-1\d{3}0(HX|K)/i, p: 8, e: 16 },
+  { re: /i7-14700K/i, p: 8, e: 12 },
   { re: /i7-13700K/i, p: 8, e: 8 },
   { re: /i5-13600K/i, p: 6, e: 8 },
-  { re: /i9-14900K/i, p: 8, e: 16 },
-  { re: /i7-14700K/i, p: 8, e: 12 },
-  { re: /i9-12900H(?!X)/i, p: 6, e: 8 },
-  { re: /i7-12700H(?!X)/i, p: 6, e: 8 },
-  { re: /i9-12900K/i, p: 8, e: 8 },
   { re: /Ultra 9 185H/i, p: 6, e: 10 },
   { re: /Ultra 7 155H/i, p: 6, e: 10 }
 ];
@@ -1198,37 +1193,55 @@ function detectCpu() {
     totalRamMb
   };
 }
-function recommendedLlmPreset8gb(cpu) {
+function recommendedLlmPreset(cpu, gpu) {
+  const vramMb = gpu && gpu.backend !== "cpu" ? Math.max(0, Number(gpu.vramTotalMb) || 0) : 0;
+  const isCpuOnly = !gpu || gpu.backend === "cpu" || vramMb <= 0;
+  const lowVram = isCpuOnly || vramMb < 6500;
+  const highVram = !isCpuOnly && vramMb >= 15500;
+  const midHighVram = !isCpuOnly && vramMb >= 10500 && vramMb < 15500;
+  const ctxSize = highVram ? 16384 : midHighVram ? 12288 : lowVram ? 4096 : 8192;
+  const fitCtx = highVram ? 8192 : lowVram ? 2048 : 4096;
   return {
     ...defaultLlmPreset(),
     fit: "on",
-    fit_ctx: 4096,
-    n_gpu_layers: "auto",
-    flash_attn: "on",
-    cache_type_k: "q8_0",
-    cache_type_v: "q8_0",
-    ctx_size: 8192,
-    batch_size: 512,
-    ubatch_size: 256,
+    fit_ctx: fitCtx,
+    n_gpu_layers: isCpuOnly ? 0 : "auto",
+    flash_attn: isCpuOnly ? "auto" : "on",
+    cache_type_k: highVram ? "f16" : "q8_0",
+    cache_type_v: highVram ? "f16" : "q8_0",
+    ctx_size: ctxSize,
+    batch_size: lowVram ? 256 : 512,
+    ubatch_size: lowVram ? 128 : 256,
     parallel: 1,
-    kv_offload: true,
+    kv_offload: !isCpuOnly,
     load_mode: "mmap",
     jinja: true,
     threads: cpu.recommendedThreads,
     threads_batch: cpu.recommendedThreadsBatch
   };
 }
-function recommendedSdPreset8gb(cpu) {
+function recommendedSdPreset(cpu, gpu) {
+  const vramMb = gpu && gpu.backend !== "cpu" ? Math.max(0, Number(gpu.vramTotalMb) || 0) : 0;
+  const isCpuOnly = !gpu || gpu.backend === "cpu" || vramMb <= 0;
+  const lowVram = isCpuOnly || vramMb < 6500;
+  const highVram = !isCpuOnly && vramMb >= 15500;
+  const midHighVram = !isCpuOnly && vramMb >= 10500 && vramMb < 15500;
   return {
     ...defaultSdPreset(),
-    flash_attn: true,
-    offload_to_cpu: true,
-    clip_on_cpu: true,
-    vae_on_cpu: false,
-    vae_tiling: true,
-    vae_tile_size: 512,
+    flash_attn: !isCpuOnly,
+    offload_to_cpu: !highVram && !midHighVram,
+    clip_on_cpu: !highVram,
+    vae_on_cpu: lowVram,
+    vae_tiling: !highVram,
+    vae_tile_size: lowVram ? 256 : 512,
     threads: cpu.recommendedThreads
   };
+}
+function recommendedLlmPreset8gb(cpu) {
+  return recommendedLlmPreset(cpu, { backend: "cuda", vramTotalMb: 8192 });
+}
+function recommendedSdPreset8gb(cpu) {
+  return recommendedSdPreset(cpu, { backend: "cuda", vramTotalMb: 8192 });
 }
 
 // src/modelScanner.ts
@@ -1707,7 +1720,7 @@ function evaluateSdGenerationOntology(input) {
     warnings.push(adv.message);
   };
   let recommendedPreset = modelMeta.recommendedPreset ? { ...modelMeta.recommendedPreset } : void 0;
-  let recommendedSdPreset;
+  let recommendedSdPreset2;
   const activeLoras = (input.loras || []).filter((l) => l && l.entry);
   const loraMetas = activeLoras.map((l) => ({
     ...l,
@@ -1807,7 +1820,7 @@ function evaluateSdGenerationOntology(input) {
     const currentTiling = input.sdPreset?.vae_tiling === true;
     const currentClipCpu = input.sdPreset?.clip_on_cpu === true;
     const currentVaeCpu = input.sdPreset?.vae_on_cpu === true;
-    recommendedSdPreset = {
+    recommendedSdPreset2 = {
       vae_tiling: true,
       vae_tile_size: tileSize,
       vae_tile_overlap: overlap,
@@ -1841,7 +1854,7 @@ function evaluateSdGenerationOntology(input) {
     warnings,
     advisories,
     ...recommendedPreset ? { recommendedPreset } : {},
-    ...recommendedSdPreset ? { recommendedSdPreset } : {}
+    ...recommendedSdPreset2 ? { recommendedSdPreset: recommendedSdPreset2 } : {}
   };
 }
 
@@ -4705,17 +4718,36 @@ ${this.tail(proc)}`);
       const clamped = Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : d;
       return Math.max(lo, Math.round(clamped / 16) * 16);
     };
-    const width = snap16(req.width, 832, 256, 1280);
-    const height = snap16(req.height, 480, 256, 1280);
+    const gpuInfo = this.deps.getGpu?.();
+    const vramMb = gpuInfo && gpuInfo.backend !== "cpu" ? Math.max(0, Number(gpuInfo.vramTotalMb) || 0) : 0;
+    const isLowVramOrCpu = Boolean(gpuInfo) && (gpuInfo.backend === "cpu" || vramMb > 0 && vramMb < 6500);
+    const maxEdge = isLowVramOrCpu ? 640 : 1280;
+    const maxFrames = isLowVramOrCpu ? 33 : 121;
+    const reqWidth = snap16(req.width, isLowVramOrCpu ? 640 : 832, 256, 1280);
+    const reqHeight = snap16(req.height, isLowVramOrCpu ? 384 : 480, 256, 1280);
+    let width = Math.min(maxEdge, reqWidth);
+    let height = Math.min(maxEdge, reqHeight);
+    width = snap16(width, 640, 256, maxEdge);
+    height = snap16(height, 384, 256, maxEdge);
     const fpsRaw = Number(req.fps);
     const fps = Number.isFinite(fpsRaw) ? Math.min(30, Math.max(8, Math.round(fpsRaw))) : 16;
     const rawFrames = typeof req.video_frames === "number" && Number.isFinite(req.video_frames) ? Math.round(req.video_frames) : Math.round(Math.min(8, Math.max(1, Number(req.durationSec) || 3)) * fps) + 1;
-    const clampedFrames = Math.min(121, Math.max(5, rawFrames));
+    const clampedFrames = Math.min(maxFrames, Math.max(5, rawFrames));
     const frameCount = Math.max(5, Math.floor((clampedFrames - 1) / 4) * 4 + 1);
     const stepsRaw = Number(req.steps);
     const totalSteps = Number.isFinite(stepsRaw) ? Math.min(80, Math.max(4, Math.round(stepsRaw))) : 20;
     const seedIn = Number(req.seed);
     const seed = Number.isFinite(seedIn) && seedIn >= 0 ? Math.floor(seedIn) : Math.floor(Math.random() * 2 ** 31);
+    const initialWarnings = [];
+    if (isLowVramOrCpu && (width < reqWidth || height < reqHeight || frameCount < rawFrames)) {
+      initialWarnings.push(
+        `\uD604\uC7AC PC GPU \uBA54\uBAA8\uB9AC \uD658\uACBD\uC5D0 \uB9DE\uCDB0 \uC548\uC804 \uBC94\uC704(${width}\xD7${height}, ${frameCount}\uD504\uB808\uC784)\uB85C \uC790\uB3D9 \uC870\uC815\uD588\uC2B5\uB2C8\uB2E4.`
+      );
+    } else if (vramMb > 0 && vramMb < 11500 && (chosen.info.modelKey === "wan22_14b" || chosen.info.modelKey === "minimax_h3")) {
+      initialWarnings.push(
+        `\uAC10\uC9C0\uB41C VRAM(${(vramMb / 1024).toFixed(1)}GB) \uB300\uBE44 \uB300\uD615 \uC601\uC0C1 \uBAA8\uB378\uC785\uB2C8\uB2E4. CPU \uC624\uD504\uB85C\uB4DC\uC640 VAE \uD0C0\uC77C\uB9C1\uC73C\uB85C \uC2E4\uD589\uB418\uBA70 \uC0DD\uC131 \uC2DC\uAC04\uC774 \uAE38\uC5B4\uC9C8 \uC218 \uC788\uC2B5\uB2C8\uB2E4.`
+      );
+    }
     const id = `vid-${Date.now().toString(36)}-${randomBytes2(3).toString("hex")}`;
     const job = {
       id,
@@ -4742,7 +4774,7 @@ ${this.tail(proc)}`);
       outputFile: null,
       outputUrl: null,
       mimeType: null,
-      warnings: []
+      warnings: initialWarnings
     };
     const rec = {
       job,
@@ -5173,7 +5205,7 @@ ${this.tail(proc)}`);
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.9";
+var SERVER_VERSION = "1.0.10";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path7.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path7.dirname(fileURLToPath(import.meta.url));
@@ -5237,7 +5269,7 @@ async function createContext(opts = {}) {
       saveConfig(ctx.config, { llm_default: nextStore.llm_default, sd_default: nextStore.sd_default });
     },
     recommended() {
-      return { llm: recommendedLlmPreset8gb(ctx.cpu), sd: recommendedSdPreset8gb(ctx.cpu) };
+      return { llm: recommendedLlmPreset(ctx.cpu, ctx.gpu), sd: recommendedSdPreset(ctx.cpu, ctx.gpu) };
     }
   };
   ctx.manager = new VramManager({
@@ -6263,7 +6295,9 @@ export {
   probeCuda,
   probeRuntime,
   publicCatalog,
+  recommendedLlmPreset,
   recommendedLlmPreset8gb,
+  recommendedSdPreset,
   recommendedSdPreset8gb,
   resolveAutoSdTokenizer,
   resolveEffectiveLoraApplyMode,

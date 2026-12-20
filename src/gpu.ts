@@ -126,18 +126,13 @@ export async function refreshVram(gpu: GpuInfo): Promise<GpuInfo> {
 }
 
 const KNOWN_HYBRID: Array<{ re: RegExp; p: number; e: number }> = [
-  { re: /i9-13900H(?!X)/i, p: 6, e: 8 },
-  { re: /i7-13700H(?!X)/i, p: 6, e: 8 },
-  { re: /i5-13500H(?!X)/i, p: 4, e: 8 },
-  { re: /i9-13900HX/i, p: 8, e: 16 },
-  { re: /i9-13900K/i, p: 8, e: 16 },
+  { re: /i9-1\d{3}0H(?!X)/i, p: 6, e: 8 },
+  { re: /i7-1\d{3}0H(?!X)/i, p: 6, e: 8 },
+  { re: /i5-1\d{3}0H(?!X)/i, p: 4, e: 8 },
+  { re: /i9-1\d{3}0(HX|K)/i, p: 8, e: 16 },
+  { re: /i7-14700K/i, p: 8, e: 12 },
   { re: /i7-13700K/i, p: 8, e: 8 },
   { re: /i5-13600K/i, p: 6, e: 8 },
-  { re: /i9-14900K/i, p: 8, e: 16 },
-  { re: /i7-14700K/i, p: 8, e: 12 },
-  { re: /i9-12900H(?!X)/i, p: 6, e: 8 },
-  { re: /i7-12700H(?!X)/i, p: 6, e: 8 },
-  { re: /i9-12900K/i, p: 8, e: 8 },
   { re: /Ultra 9 185H/i, p: 6, e: 10 },
   { re: /Ultra 7 155H/i, p: 6, e: 10 },
 ];
@@ -188,21 +183,28 @@ export function detectCpu(): CpuInfo {
   };
 }
 
-/** 8GB VRAM(RTX 4070 Laptop 등) 추천 LLM 프리셋 */
-export function recommendedLlmPreset8gb(cpu: CpuInfo): LlmPreset {
+/** 감지된 GPU VRAM/백엔드와 시스템 RAM 기준 권장 LLM 프리셋 */
+export function recommendedLlmPreset(cpu: CpuInfo, gpu?: Pick<GpuInfo, 'backend' | 'vramTotalMb'>): LlmPreset {
+  const vramMb = gpu && gpu.backend !== 'cpu' ? Math.max(0, Number(gpu.vramTotalMb) || 0) : 0;
+  const isCpuOnly = !gpu || gpu.backend === 'cpu' || vramMb <= 0;
+  const lowVram = isCpuOnly || vramMb < 6500;
+  const highVram = !isCpuOnly && vramMb >= 15500;
+  const midHighVram = !isCpuOnly && vramMb >= 10500 && vramMb < 15500;
+  const ctxSize = highVram ? 16384 : midHighVram ? 12288 : lowVram ? 4096 : 8192;
+  const fitCtx = highVram ? 8192 : lowVram ? 2048 : 4096;
   return {
     ...defaultLlmPreset(),
     fit: 'on',
-    fit_ctx: 4096,
-    n_gpu_layers: 'auto',
-    flash_attn: 'on',
-    cache_type_k: 'q8_0',
-    cache_type_v: 'q8_0',
-    ctx_size: 8192,
-    batch_size: 512,
-    ubatch_size: 256,
+    fit_ctx: fitCtx,
+    n_gpu_layers: isCpuOnly ? 0 : 'auto',
+    flash_attn: isCpuOnly ? 'auto' : 'on',
+    cache_type_k: highVram ? 'f16' : 'q8_0',
+    cache_type_v: highVram ? 'f16' : 'q8_0',
+    ctx_size: ctxSize,
+    batch_size: lowVram ? 256 : 512,
+    ubatch_size: lowVram ? 128 : 256,
     parallel: 1,
-    kv_offload: true,
+    kv_offload: !isCpuOnly,
     load_mode: 'mmap',
     jinja: true,
     threads: cpu.recommendedThreads,
@@ -210,16 +212,31 @@ export function recommendedLlmPreset8gb(cpu: CpuInfo): LlmPreset {
   };
 }
 
-/** 8GB VRAM 추천 이미지 프리셋 */
-export function recommendedSdPreset8gb(cpu: CpuInfo): SdPreset {
+/** 감지된 GPU VRAM/백엔드 기준 권장 이미지 프리셋 */
+export function recommendedSdPreset(cpu: CpuInfo, gpu?: Pick<GpuInfo, 'backend' | 'vramTotalMb'>): SdPreset {
+  const vramMb = gpu && gpu.backend !== 'cpu' ? Math.max(0, Number(gpu.vramTotalMb) || 0) : 0;
+  const isCpuOnly = !gpu || gpu.backend === 'cpu' || vramMb <= 0;
+  const lowVram = isCpuOnly || vramMb < 6500;
+  const highVram = !isCpuOnly && vramMb >= 15500;
+  const midHighVram = !isCpuOnly && vramMb >= 10500 && vramMb < 15500;
   return {
     ...defaultSdPreset(),
-    flash_attn: true,
-    offload_to_cpu: true,
-    clip_on_cpu: true,
-    vae_on_cpu: false,
-    vae_tiling: true,
-    vae_tile_size: 512,
+    flash_attn: !isCpuOnly,
+    offload_to_cpu: !highVram && !midHighVram,
+    clip_on_cpu: !highVram,
+    vae_on_cpu: lowVram,
+    vae_tiling: !highVram,
+    vae_tile_size: lowVram ? 256 : 512,
     threads: cpu.recommendedThreads,
   };
+}
+
+/** 8GB VRAM 기준 권장 LLM 프리셋 (하위 호환용 별칭) */
+export function recommendedLlmPreset8gb(cpu: CpuInfo): LlmPreset {
+  return recommendedLlmPreset(cpu, { backend: 'cuda', vramTotalMb: 8192 });
+}
+
+/** 8GB VRAM 기준 권장 이미지 프리셋 (하위 호환용 별칭) */
+export function recommendedSdPreset8gb(cpu: CpuInfo): SdPreset {
+  return recommendedSdPreset(cpu, { backend: 'cuda', vramTotalMb: 8192 });
 }

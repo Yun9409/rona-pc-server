@@ -1530,20 +1530,43 @@ export class VramManager extends EventEmitter {
       const clamped = Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : d;
       return Math.max(lo, Math.round(clamped / 16) * 16);
     };
-    const width = snap16(req.width, 832, 256, 1280);
-    const height = snap16(req.height, 480, 256, 1280);
+    const gpuInfo = this.deps.getGpu?.();
+    const vramMb = gpuInfo && gpuInfo.backend !== 'cpu' ? Math.max(0, Number(gpuInfo.vramTotalMb) || 0) : 0;
+    const isLowVramOrCpu = Boolean(gpuInfo) && (gpuInfo!.backend === 'cpu' || (vramMb > 0 && vramMb < 6500));
+    const maxEdge = isLowVramOrCpu ? 640 : 1280;
+    const maxFrames = isLowVramOrCpu ? 33 : 121;
+    const reqWidth = snap16(req.width, isLowVramOrCpu ? 640 : 832, 256, 1280);
+    const reqHeight = snap16(req.height, isLowVramOrCpu ? 384 : 480, 256, 1280);
+    let width = Math.min(maxEdge, reqWidth);
+    let height = Math.min(maxEdge, reqHeight);
+    width = snap16(width, 640, 256, maxEdge);
+    height = snap16(height, 384, 256, maxEdge);
     const fpsRaw = Number(req.fps);
     const fps = Number.isFinite(fpsRaw) ? Math.min(30, Math.max(8, Math.round(fpsRaw))) : 16;
     const rawFrames =
       typeof req.video_frames === 'number' && Number.isFinite(req.video_frames)
         ? Math.round(req.video_frames)
         : Math.round((Math.min(8, Math.max(1, Number(req.durationSec) || 3))) * fps) + 1;
-    const clampedFrames = Math.min(121, Math.max(5, rawFrames));
+    const clampedFrames = Math.min(maxFrames, Math.max(5, rawFrames));
     const frameCount = Math.max(5, Math.floor((clampedFrames - 1) / 4) * 4 + 1);
     const stepsRaw = Number(req.steps);
     const totalSteps = Number.isFinite(stepsRaw) ? Math.min(80, Math.max(4, Math.round(stepsRaw))) : 20;
     const seedIn = Number(req.seed);
     const seed = Number.isFinite(seedIn) && seedIn >= 0 ? Math.floor(seedIn) : Math.floor(Math.random() * 2 ** 31);
+    const initialWarnings: string[] = [];
+    if (isLowVramOrCpu && (width < reqWidth || height < reqHeight || frameCount < rawFrames)) {
+      initialWarnings.push(
+        `현재 PC GPU 메모리 환경에 맞춰 안전 범위(${width}×${height}, ${frameCount}프레임)로 자동 조정했습니다.`
+      );
+    } else if (
+      vramMb > 0 &&
+      vramMb < 11500 &&
+      (chosen.info.modelKey === 'wan22_14b' || chosen.info.modelKey === 'minimax_h3')
+    ) {
+      initialWarnings.push(
+        `감지된 VRAM(${(vramMb / 1024).toFixed(1)}GB) 대비 대형 영상 모델입니다. CPU 오프로드와 VAE 타일링으로 실행되며 생성 시간이 길어질 수 있습니다.`
+      );
+    }
 
     const id = `vid-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`;
     const job: VideoJob = {
@@ -1571,7 +1594,7 @@ export class VramManager extends EventEmitter {
       outputFile: null,
       outputUrl: null,
       mimeType: null,
-      warnings: [],
+      warnings: initialWarnings,
     };
     const rec: VideoJobRecord = {
       job,

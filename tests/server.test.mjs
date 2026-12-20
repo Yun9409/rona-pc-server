@@ -132,10 +132,10 @@ after(async () => {
 });
 
 describe('하드웨어·CUDA 런타임', () => {
-  it('nvidia-smi 출력 파싱 (RTX 4070 Laptop, sm_89)', () => {
-    const gpu = lib.parseNvidiaSmiCsv('NVIDIA GeForce RTX 4070 Laptop GPU, 8188, 7775, 100, 621.47, 8.9\n');
+  it('nvidia-smi 출력 파싱 (8GB CUDA GPU, sm_89)', () => {
+    const gpu = lib.parseNvidiaSmiCsv('NVIDIA GeForce Desktop GPU 8GB, 8192, 7775, 100, 621.47, 8.9\n');
     assert.equal(gpu.backend, 'cuda');
-    assert.equal(gpu.vramTotalMb, 8188);
+    assert.equal(gpu.vramTotalMb, 8192);
     assert.equal(gpu.smArch, 'sm_89');
   });
 
@@ -151,7 +151,7 @@ describe('하드웨어·CUDA 런타임', () => {
     }
   });
 
-  it('i9-13900H 권장 스레드 (P코어 6 / 배치 10)', () => {
+  it('하이브리드 CPU 권장 스레드 및 VRAM별 동적 프리셋', () => {
     const cpu = lib.detectCpu();
     assert.ok(cpu.logicalCores > 0);
     const pre = lib.recommendedLlmPreset8gb({ ...cpu, recommendedThreads: 6, recommendedThreadsBatch: 10 });
@@ -160,6 +160,16 @@ describe('하드웨어·CUDA 런타임', () => {
     assert.equal(pre.cache_type_k, 'q8_0');
     assert.equal(pre.ubatch_size, 256);
     assert.equal(pre.parallel, 1);
+    const lowPre = lib.recommendedLlmPreset(cpu, { backend: 'cuda', vramTotalMb: 4096 });
+    assert.equal(lowPre.ctx_size, 4096);
+    const highPre = lib.recommendedLlmPreset(cpu, { backend: 'cuda', vramTotalMb: 24576 });
+    assert.equal(highPre.ctx_size, 16384);
+    const lowSd = lib.recommendedSdPreset(cpu, { backend: 'cpu', vramTotalMb: 0 });
+    assert.equal(lowSd.vae_on_cpu, true);
+    assert.equal(lowSd.vae_tile_size, 256);
+    const highSd = lib.recommendedSdPreset(cpu, { backend: 'cuda', vramTotalMb: 24576 });
+    assert.equal(highSd.offload_to_cpu, false);
+    assert.equal(highSd.vae_tiling, false);
   });
 
   it('CUDA: 시스템 12.x 우선, 없으면 번들 DLL을 PATH 앞에 배치', { skip: process.platform !== 'win32' }, () => {
@@ -1352,7 +1362,7 @@ describe('경량 온톨로지 카탈로그 · 호환 안내', () => {
       ],
       request: { steps: 28, cfg_scale: 6.5 },
       sdPreset: { vae_tiling: false, clip_on_cpu: false, vae_on_cpu: false },
-      gpu: { backend: 'cuda', deviceName: 'RTX 4070 Laptop', vramTotalMb: 8188 },
+      gpu: { backend: 'cuda', deviceName: 'NVIDIA GeForce GPU 8GB', vramTotalMb: 8192 },
     });
     assert.equal(evalRes.matchedArchitecture, 'moss');
     assert.equal(evalRes.recommendedPreset?.steps, 8);
@@ -1365,7 +1375,7 @@ describe('경량 온톨로지 카탈로그 · 호환 안내', () => {
 
     // 2) HTTP /api/sd/generate 경로에서 하드 차단 없이 job.warnings 포함 후 완료 확인
     const prevGpu = ctx.gpu;
-    ctx.gpu = { ...prevGpu, backend: 'cuda', deviceName: 'RTX 4070 Laptop', vramTotalMb: 8188 };
+    ctx.gpu = { ...prevGpu, backend: 'cuda', deviceName: 'NVIDIA GeForce GPU 8GB', vramTotalMb: 8192 };
     try {
       const gen = await req(port, 'POST', '/api/sd/generate', {
         headers: auth,
@@ -1421,7 +1431,7 @@ describe('경량 온톨로지 카탈로그 · 호환 안내', () => {
       model: customModel,
       loras: [{ entry: customLora, weight: 0.8 }],
       request: { steps: 24, cfg_scale: 6.0 },
-      gpu: { backend: 'cuda', deviceName: 'RTX 4070 Laptop', vramTotalMb: 8188 },
+      gpu: { backend: 'cuda', deviceName: 'NVIDIA GeForce GPU 8GB', vramTotalMb: 8192 },
     });
     assert.deepEqual(evalRes.warnings, []);
     assert.deepEqual(evalRes.advisories, []);
@@ -1486,7 +1496,7 @@ describe('경량 온톨로지 카탈로그 · 호환 안내', () => {
       loras: [{ entry: dmd2Lora, weight: 1.0 }],
       request: { steps: 28, cfg_scale: 6.5 },
       sdPreset: { vae_tiling: false },
-      gpu: { backend: 'cuda', deviceName: 'RTX 4070 Laptop', vramTotalMb: 8188 },
+      gpu: { backend: 'cuda', deviceName: 'NVIDIA GeForce GPU 8GB', vramTotalMb: 8192 },
       enabled: false,
     });
     assert.deepEqual(disabledEval.warnings, []);
@@ -1496,7 +1506,7 @@ describe('경량 온톨로지 카탈로그 · 호환 안내', () => {
 
     // 5) /api/sd/generate 호출 시 ontologyAdviceEnabled === false면 온톨로지 경고 미생성
     const prevGpu = ctx.gpu;
-    ctx.gpu = { ...prevGpu, backend: 'cuda', deviceName: 'RTX 4070 Laptop', vramTotalMb: 8188 };
+    ctx.gpu = { ...prevGpu, backend: 'cuda', deviceName: 'NVIDIA GeForce GPU 8GB', vramTotalMb: 8192 };
     try {
       const gen = await req(port, 'POST', '/api/sd/generate', {
         headers: auth,

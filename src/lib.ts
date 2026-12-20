@@ -14,7 +14,7 @@ export {
   inferVariantTagFromName,
 } from './ontology/matcher';
 export { probeCuda, probeRuntime, buildRuntimeEnv, pickLlamaAssets, pickSdAssets, ensureRuntimeBinaries, installState } from './cudaRuntime';
-export { detectGpu, detectCpu, parseNvidiaSmiCsv, recommendedLlmPreset8gb, recommendedSdPreset8gb } from './gpu';
+export { detectGpu, detectCpu, parseNvidiaSmiCsv, recommendedLlmPreset, recommendedSdPreset, recommendedLlmPreset8gb, recommendedSdPreset8gb } from './gpu';
 export { VramManager, HttpError } from './vramManager';
 export {
   configFilePath,

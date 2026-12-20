@@ -3,13 +3,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { appRoot, loadConfig, loadPresets, saveConfig, savePresets, sanitizeConfig } from './config';
 import { probeRuntime, type RuntimeInfo } from './cudaRuntime';
-import { detectCpu, detectGpu, recommendedLlmPreset8gb, recommendedSdPreset8gb, refreshVram } from './gpu';
+import { detectCpu, detectGpu, recommendedLlmPreset, recommendedSdPreset, refreshVram } from './gpu';
 import { scanModels } from './modelScanner';
 import type { CpuInfo, GpuInfo, ModelCatalog, PresetStore, ServerConfig } from './types';
 import { ServerUpdater, type UpdaterOptions } from './updater';
 import { VramManager } from './vramManager';
 
-export const SERVER_VERSION = '1.0.9';
+export const SERVER_VERSION = '1.0.10';
 
 export interface AppContext {
   config: ServerConfig;
@@ -29,7 +29,7 @@ export interface AppContext {
   refreshGpu(): Promise<GpuInfo>;
   applyConfig(next: Partial<ServerConfig>): { config: ServerConfig; restartRequired: boolean };
   applyPresets(next: PresetStore): void;
-  recommended(): { llm: ReturnType<typeof recommendedLlmPreset8gb>; sd: ReturnType<typeof recommendedSdPreset8gb> };
+  recommended(): { llm: ReturnType<typeof recommendedLlmPreset>; sd: ReturnType<typeof recommendedSdPreset> };
 }
 
 export function resolvePublicDir(): string {
@@ -104,7 +104,7 @@ export async function createContext(
       saveConfig(ctx.config, { llm_default: nextStore.llm_default, sd_default: nextStore.sd_default });
     },
     recommended() {
-      return { llm: recommendedLlmPreset8gb(ctx.cpu), sd: recommendedSdPreset8gb(ctx.cpu) };
+      return { llm: recommendedLlmPreset(ctx.cpu, ctx.gpu), sd: recommendedSdPreset(ctx.cpu, ctx.gpu) };
     },
   };
 

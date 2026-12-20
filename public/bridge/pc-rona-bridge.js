@@ -315,7 +315,23 @@
           img.style.cssText = 'width:100%;height:100%;object-fit:cover;display:block';
           card.appendChild(img);
           card.onclick = function () {
-            if (pickMode) { finish(it); return; }
+            if (pickMode) {
+              var srcUrl = it.dataUrl || it.thumbnailDataUrl || '';
+              if (srcUrl && srcUrl.indexOf('data:image/') === 0) {
+                finish(it);
+                return;
+              }
+              if (srcUrl) {
+                request(srcUrl)
+                  .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.blob(); })
+                  .then(blobToDataUrl)
+                  .then(function (dataUrl) { finish(Object.assign({}, it, { dataUrl: dataUrl })); })
+                  .catch(function () { finish(it); });
+                return;
+              }
+              finish(it);
+              return;
+            }
             window.open(it.dataUrl, '_blank', 'noopener');
           };
           grid.appendChild(card);

@@ -566,7 +566,7 @@
     root.appendChild(formBox);
     refreshGuards();
     root.appendChild(el('div', { class: 'row' }, [
-      el('button', { class: 'btn', text: '8GB VRAM 추천 프리셋 적용', onclick: function () { state.llm = JSON.parse(JSON.stringify(rec.llm)); renderLlm(); toast('8GB VRAM 추천값을 채웠습니다. 저장해야 적용됩니다.'); } }),
+      el('button', { class: 'btn', text: '현재 GPU 권장 프리셋 적용', onclick: function () { state.llm = JSON.parse(JSON.stringify(rec.llm)); renderLlm(); toast('현재 PC 환경에 맞는 권장값을 채웠습니다. 저장해야 적용됩니다.'); } }),
       el('button', { class: 'btn primary', text: '설정 저장', onclick: saveLlm }),
       state.llmSel !== '__default__' && state.presets.llm[state.llmSel] ? el('button', { class: 'btn danger', text: '이 모델 설정 삭제', onclick: function () {
         var body = { llm: {} }; body.llm[state.llmSel] = null;
@@ -612,7 +612,7 @@
     renderSections(formBox, SD_SECTIONS, state.sd, state.presets.cpu, function () {});
     root.appendChild(formBox);
     root.appendChild(el('div', { class: 'row' }, [
-      el('button', { class: 'btn', text: '8GB VRAM 추천 프리셋 적용', onclick: function () { state.sd = JSON.parse(JSON.stringify(state.presets.recommended.sd)); renderSd(); toast('8GB VRAM 추천값을 채웠습니다. 저장해야 적용됩니다.'); } }),
+      el('button', { class: 'btn', text: '현재 GPU 권장 프리셋 적용', onclick: function () { state.sd = JSON.parse(JSON.stringify(state.presets.recommended.sd)); renderSd(); toast('현재 PC 환경에 맞는 권장값을 채웠습니다. 저장해야 적용됩니다.'); } }),
       el('button', { class: 'btn primary', text: '설정 저장', onclick: function () {
         var body = {}; if (state.sdSel === '__default__') body.sd_default = state.sd; else { body.sd = {}; body.sd[state.sdSel] = state.sd; }
         api('/api/presets', { method: 'PUT', body: body }).then(function (p) { state.presets.sd_default = p.sd_default; state.presets.sd = p.sd; state.sd = null; toast('저장했습니다.'); renderSd(); }).catch(function (e) { toast(e.message, 'err'); });
