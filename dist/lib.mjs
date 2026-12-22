@@ -735,6 +735,12 @@ import { pipeline } from "node:stream/promises";
 var IS_WIN = process.platform === "win32";
 var CUDA_MAJOR = 12;
 var CUDA_DLLS = [`cudart64_${CUDA_MAJOR}.dll`, `cublas64_${CUDA_MAJOR}.dll`, `cublasLt64_${CUDA_MAJOR}.dll`];
+var MIN_RECOMMENDED_LLAMA_BUILD = 13602;
+var TARGET_LLAMA_TAG = "b13604";
+function parseLlamaBuildNumber(tag) {
+  const m = String(tag || "").trim().match(/^b(\d+)$/i);
+  return m ? Number.parseInt(m[1], 10) : 0;
+}
 function dirHasAll(dir, names) {
   return names.every((n) => existsSync2(path2.join(dir, n)));
 }
@@ -849,16 +855,21 @@ function probeRuntime(runtimeDir, backend, overrides = {}, env = process.env) {
   const cuda = backend === "cuda" ? probeCuda(runtimeDir, env) : { source: "none", path: "", version: "", dlls: [], notes: [] };
   const llamaServerPath = overrides.llama && existsSync2(overrides.llama) ? overrides.llama : findBinary(path2.join(runtimeDir, "llama"), "llama-server");
   const sdServerPath = overrides.sd && existsSync2(overrides.sd) ? overrides.sd : findBinary(path2.join(runtimeDir, "sd"), "sd-server");
+  const manifest = readManifest(runtimeDir);
   const notes = [...cuda.notes];
   if (!llamaServerPath) notes.push("llama-server \uC2E4\uD589 \uD30C\uC77C\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.");
   if (!sdServerPath) notes.push("sd-server \uC2E4\uD589 \uD30C\uC77C\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.");
+  const installedLlamaBuild = parseLlamaBuildNumber(manifest?.llama?.tag);
+  if (installedLlamaBuild >= 1e3 && installedLlamaBuild < MIN_RECOMMENDED_LLAMA_BUILD) {
+    notes.push(`\uC124\uCE58\uB41C llama-server(${manifest?.llama?.tag})\uAC00 \uC774\uC804 \uBE4C\uB4DC\uC785\uB2C8\uB2E4. \uB7F0\uD0C0\uC784 \uC900\uBE44\uB85C \uCD5C\uC2E0 \uBE4C\uB4DC(${TARGET_LLAMA_TAG} \uC774\uC0C1)\uB97C \uC801\uC6A9\uD574 \uC8FC\uC138\uC694.`);
+  }
   return {
     backend,
     runtimeDir,
     cuda,
     llamaServerPath,
     sdServerPath,
-    manifest: readManifest(runtimeDir),
+    manifest,
     notes
   };
 }

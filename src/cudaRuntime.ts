@@ -9,6 +9,14 @@ import type { GpuBackend } from './types';
 const IS_WIN = process.platform === 'win32';
 export const CUDA_MAJOR = 12;
 export const CUDA_DLLS = [`cudart64_${CUDA_MAJOR}.dll`, `cublas64_${CUDA_MAJOR}.dll`, `cublasLt64_${CUDA_MAJOR}.dll`];
+export const MIN_RECOMMENDED_LLAMA_BUILD = 13602;
+export const TARGET_LLAMA_TAG = 'b13604';
+export const TARGET_SD_TAG = 'master-1282-96eeca1';
+
+export function parseLlamaBuildNumber(tag?: string | null): number {
+  const m = String(tag || '').trim().match(/^b(\d+)$/i);
+  return m ? Number.parseInt(m[1], 10) : 0;
+}
 
 export interface CudaProbe {
   source: 'system' | 'bundled' | 'none';
@@ -171,16 +179,21 @@ export function probeRuntime(
     overrides.llama && existsSync(overrides.llama) ? overrides.llama : findBinary(path.join(runtimeDir, 'llama'), 'llama-server');
   const sdServerPath =
     overrides.sd && existsSync(overrides.sd) ? overrides.sd : findBinary(path.join(runtimeDir, 'sd'), 'sd-server');
+  const manifest = readManifest(runtimeDir);
   const notes = [...cuda.notes];
   if (!llamaServerPath) notes.push('llama-server 실행 파일이 없습니다.');
   if (!sdServerPath) notes.push('sd-server 실행 파일이 없습니다.');
+  const installedLlamaBuild = parseLlamaBuildNumber(manifest?.llama?.tag);
+  if (installedLlamaBuild >= 1000 && installedLlamaBuild < MIN_RECOMMENDED_LLAMA_BUILD) {
+    notes.push(`설치된 llama-server(${manifest?.llama?.tag})가 이전 빌드입니다. 런타임 준비로 최신 빌드(${TARGET_LLAMA_TAG} 이상)를 적용해 주세요.`);
+  }
   return {
     backend,
     runtimeDir,
     cuda,
     llamaServerPath,
     sdServerPath,
-    manifest: readManifest(runtimeDir),
+    manifest,
     notes,
   };
 }
