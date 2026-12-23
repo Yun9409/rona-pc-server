@@ -86,8 +86,11 @@
   var sdPreset = null;
   var ontologyAdviceEnabled = true;
   var activeJobId = null;
+  var activeBatchCancelled = false;
+  var activeImageGenState = null;
   var activeVideoJobId = null;
   var lastGeneration = null;
+  var backHandlers = [];
 
   function persistStudio() { saveJson(STUDIO_KEY, studio); }
 
@@ -170,7 +173,8 @@
       serverSelectedLlmEncoderId: studio.serverSelectedLlmEncoderId,
       serverModels: catalog,
       serverStatus: toStatusSnapshot(serverStatus),
-      ontologyAdviceEnabled: ontologyAdviceEnabled
+      ontologyAdviceEnabled: ontologyAdviceEnabled,
+      activeGeneration: activeImageGenState ? Object.assign({}, activeImageGenState) : null
     };
   }
 
@@ -429,9 +433,11 @@
 
   function imagesGenerate(req) {
     req = req || {};
-    var startedAt = Date.now();
+    var batchTotal = Math.max(1, Math.min(20, Math.floor(Number(req.batchCount) || 1)));
+    var batchStartedAt = Date.now();
     var signal = req.signal;
     var onProgress = typeof req.onProgress === 'function' ? req.onProgress : null;
+    if (signal && signal.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
     var sourceLoras = Array.isArray(req.loras) ? req.loras : (studio.activeLoras || []);
     var payloadLoras = sourceLoras
       .filter(function (l) {
@@ -451,70 +457,206 @@
         }
         return out;
       });
-    var body = {
-      prompt: joinPrompt(req.promptPrefixText, req.prompt),
-      negative_prompt: req.negativePrompt || '',
-      width: req.width, height: req.height, steps: req.steps, cfg_scale: req.cfgScale, seed: req.seed,
-      sampler: req.sampler && req.sampler !== 'default' ? req.sampler : undefined,
-      scheduler: req.scheduler && req.scheduler !== 'default' ? req.scheduler : undefined,
-      clip_skip: req.clipSkip > 0 ? req.clipSkip : undefined,
-      flow_shift: typeof req.flowShift === 'number' && isFinite(req.flowShift) ? req.flowShift : undefined,
-      guidance: typeof req.guidance === 'number' && isFinite(req.guidance) ? req.guidance : undefined,
-      distilled_guidance: typeof req.distilledGuidance === 'number' && isFinite(req.distilledGuidance) ? req.distilledGuidance : undefined,
-      model: req.serverModelId || studio.serverSelectedModelId || req.modelId,
-      vae: req.serverVaeId || studio.serverSelectedVaeId || undefined,
-      clip_l: req.serverClipLId || studio.serverSelectedClipLId || undefined,
-      clip_g: req.serverClipGId || studio.serverSelectedClipGId || undefined,
-      t5xxl: req.serverT5xxlId || studio.serverSelectedT5xxlId || undefined,
-      llm_encoder: req.serverLlmEncoderId || studio.serverSelectedLlmEncoderId || undefined,
-      loras: payloadLoras,
-      init_image: req.initImageDataUrl || undefined,
-      denoising_strength: req.initImageDataUrl ? req.denoisingStrength : undefined
+
+    var resolvedPrompt = joinPrompt(req.promptPrefixText, req.prompt);
+    var resolvedModel = req.serverModelId || studio.serverSelectedModelId || req.modelId || '';
+    var reqId = 'pc-img-' + batchStartedAt;
+    activeBatchCancelled = false;
+    activeImageGenState = {
+      jobId: reqId,
+      packId: 'rona-mod-lana',
+      requestId: reqId,
+      active: true,
+      cancelling: false,
+      label: batchTotal > 1 ? '이미지 생성 (1/' + batchTotal + ')' : '이미지 생성',
+      prompt: resolvedPrompt,
+      backend: 'server',
+      modelName: resolvedModel,
+      startedAt: batchStartedAt,
+      finishedAt: null,
+      batchIndex: 1,
+      batchTotal: batchTotal,
+      batchCompleted: 0,
+      progress: null,
+      result: null,
+      error: null
     };
-    if (signal && signal.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
-    return json('/api/sd/generate', { method: 'POST', body: body }).then(function (started) {
-      var id = started.id; activeJobId = id;
-      var aborted = false;
-      if (signal) signal.addEventListener('abort', function () { aborted = true; json('/api/sd/jobs/' + id + '/cancel', { method: 'POST', body: {} }).catch(function () {}); });
-      function poll() {
-        return json('/api/sd/jobs/' + id).then(function (job) {
-          if (onProgress) {
-            try {
-              onProgress({
-                phase: job.phase || job.stageLabel, step: job.step, totalSteps: job.totalSteps, percent: job.percent,
-                elapsedMs: Date.now() - startedAt, alive: job.status === 'running', stage: job.stage
-              });
-            } catch (e) {}
-          }
-          if (job.status === 'done') {
-            if (Array.isArray(job.warnings) && job.warnings.length > 0) {
-              try { console.warn('[RONA PC Server] SD warnings:', job.warnings); } catch (e) {}
-              toast(job.warnings[0], { tone: 'warning', durationMs: 4500 });
-            }
-            return job;
-          }
-          if (job.status === 'cancelled') throw new DOMException('Aborted', 'AbortError');
-          if (job.status === 'error') throw new Error(job.error || '이미지 생성에 실패했습니다.');
-          if (aborted) throw new DOMException('Aborted', 'AbortError');
-          return sleep(450).then(poll);
-        });
+
+    var aborted = false;
+    var onSignalAbort = function () {
+      aborted = true;
+      activeBatchCancelled = true;
+      if (activeImageGenState) activeImageGenState.cancelling = true;
+      if (activeJobId) {
+        json('/api/sd/jobs/' + activeJobId + '/cancel', { method: 'POST', body: {} }).catch(function () {});
       }
-      return poll().then(function (job) {
-        return request('/api/sd/jobs/' + id + '/image').then(function (res) {
-          if (!res.ok) throw new Error('생성된 이미지를 가져오지 못했습니다.');
-          return res.blob();
-        }).then(blobToDataUrl).then(function (dataUrl) {
-          activeJobId = null;
-          lastGeneration = { id: id };
-          return { dataUrl: dataUrl, seed: job.seed, model: job.model, backend: 'server', galleryItemId: job.outputFile || undefined, elapsedMs: job.elapsedMs || (Date.now() - startedAt), timingSummary: '총 ' + ((job.elapsedMs || (Date.now() - startedAt)) / 1000).toFixed(1) + '초' };
+    };
+    if (signal) signal.addEventListener('abort', onSignalAbort, { once: true });
+
+    var completedCount = 0;
+    var lastResult = null;
+    var baseSeed = typeof req.seed === 'number' && isFinite(req.seed) ? Math.floor(req.seed) : -1;
+
+    function runSingle(index) {
+      if (aborted || activeBatchCancelled) {
+        return Promise.resolve({ stopped: true });
+      }
+      var itemStartedAt = Date.now();
+      var itemSeed = baseSeed >= 0 ? baseSeed + index : -1;
+      if (activeImageGenState) {
+        activeImageGenState.batchIndex = index + 1;
+        activeImageGenState.label = batchTotal > 1 ? '이미지 생성 (' + (index + 1) + '/' + batchTotal + ')' : '이미지 생성';
+      }
+      var body = {
+        prompt: resolvedPrompt,
+        negative_prompt: req.negativePrompt || '',
+        width: req.width, height: req.height, steps: req.steps, cfg_scale: req.cfgScale, seed: itemSeed,
+        sampler: req.sampler && req.sampler !== 'default' ? req.sampler : undefined,
+        scheduler: req.scheduler && req.scheduler !== 'default' ? req.scheduler : undefined,
+        clip_skip: req.clipSkip > 0 ? req.clipSkip : undefined,
+        flow_shift: typeof req.flowShift === 'number' && isFinite(req.flowShift) ? req.flowShift : undefined,
+        guidance: typeof req.guidance === 'number' && isFinite(req.guidance) ? req.guidance : undefined,
+        distilled_guidance: typeof req.distilledGuidance === 'number' && isFinite(req.distilledGuidance) ? req.distilledGuidance : undefined,
+        model: resolvedModel || undefined,
+        vae: req.serverVaeId || studio.serverSelectedVaeId || undefined,
+        clip_l: req.serverClipLId || studio.serverSelectedClipLId || undefined,
+        clip_g: req.serverClipGId || studio.serverSelectedClipGId || undefined,
+        t5xxl: req.serverT5xxlId || studio.serverSelectedT5xxlId || undefined,
+        llm_encoder: req.serverLlmEncoderId || studio.serverSelectedLlmEncoderId || undefined,
+        loras: payloadLoras,
+        init_image: req.initImageDataUrl || undefined,
+        denoising_strength: req.initImageDataUrl ? req.denoisingStrength : undefined
+      };
+      return json('/api/sd/generate', { method: 'POST', body: body }).then(function (started) {
+        var id = started.id;
+        activeJobId = id;
+        if (activeImageGenState) activeImageGenState.jobId = id;
+        function poll() {
+          return json('/api/sd/jobs/' + id).then(function (job) {
+            var progPayload = {
+              phase: job.phase || job.stageLabel, step: job.step, totalSteps: job.totalSteps, percent: job.percent,
+              elapsedMs: Date.now() - itemStartedAt, alive: job.status === 'running', stage: job.stage,
+              batchIndex: index + 1, batchTotal: batchTotal
+            };
+            if (activeImageGenState) activeImageGenState.progress = progPayload;
+            if (onProgress) {
+              try { onProgress(progPayload); } catch (e) {}
+            }
+            if (job.status === 'done') {
+              if (Array.isArray(job.warnings) && job.warnings.length > 0) {
+                try { console.warn('[RONA PC Server] SD warnings:', job.warnings); } catch (e) {}
+                toast(job.warnings[0], { tone: 'warning', durationMs: 4500 });
+              }
+              return job;
+            }
+            if (job.status === 'cancelled') throw new DOMException('Aborted', 'AbortError');
+            if (job.status === 'error') throw new Error(job.error || '이미지 생성에 실패했습니다.');
+            if (aborted || activeBatchCancelled) throw new DOMException('Aborted', 'AbortError');
+            return sleep(450).then(poll);
+          });
+        }
+        return poll().then(function (job) {
+          return request('/api/sd/jobs/' + id + '/image').then(function (res) {
+            if (!res.ok) throw new Error('생성된 이미지를 가져오지 못했습니다.');
+            return res.blob();
+          }).then(blobToDataUrl).then(function (dataUrl) {
+            activeJobId = null;
+            lastGeneration = { id: id };
+            completedCount += 1;
+            var elapsedMs = job.elapsedMs || (Date.now() - itemStartedAt);
+            var timingSummary = '총 ' + (elapsedMs / 1000).toFixed(1) + '초';
+            var itemResult = {
+              dataUrl: dataUrl,
+              seed: job.seed,
+              model: job.model,
+              backend: 'server',
+              galleryItemId: job.outputFile || undefined,
+              elapsedMs: elapsedMs,
+              timingSummary: timingSummary
+            };
+            lastResult = itemResult;
+            if (activeImageGenState) {
+              activeImageGenState.batchCompleted = completedCount;
+              activeImageGenState.result = itemResult;
+            }
+            if (onProgress) {
+              try {
+                onProgress({
+                  phase: batchTotal > 1 ? '생성 완료 (' + completedCount + '/' + batchTotal + ')' : '생성 완료',
+                  percent: 100,
+                  elapsedMs: elapsedMs,
+                  alive: index + 1 < batchTotal,
+                  batchIndex: index + 1,
+                  batchTotal: batchTotal,
+                  timingSummary: timingSummary,
+                  completedImage: Object.assign({}, itemResult, { batchIndex: index + 1, batchTotal: batchTotal })
+                });
+              } catch (e) {}
+            }
+            return { stopped: false };
+          });
         });
       });
-    }).catch(function (err) { activeJobId = null; throw err; });
+    }
+
+    var chain = Promise.resolve({ stopped: false });
+    for (var bi = 0; bi < batchTotal; bi++) {
+      (function (idx) {
+        chain = chain.then(function (state) {
+          if (state && state.stopped) return state;
+          return runSingle(idx);
+        });
+      })(bi);
+    }
+
+    return chain.then(function (state) {
+      if (signal) signal.removeEventListener('abort', onSignalAbort);
+      activeJobId = null;
+      var wasCancelled = Boolean((state && state.stopped) || aborted || activeBatchCancelled);
+      if (activeImageGenState) {
+        activeImageGenState.active = false;
+        activeImageGenState.cancelling = false;
+        activeImageGenState.finishedAt = Date.now();
+        activeImageGenState.batchCompleted = completedCount;
+      }
+      if (!lastResult) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      return Object.assign({}, lastResult, {
+        batchCompleted: completedCount,
+        batchTotal: batchTotal,
+        cancelled: wasCancelled
+      });
+    }).catch(function (err) {
+      if (signal) signal.removeEventListener('abort', onSignalAbort);
+      activeJobId = null;
+      if (activeImageGenState) {
+        activeImageGenState.active = false;
+        activeImageGenState.cancelling = false;
+        activeImageGenState.finishedAt = Date.now();
+        activeImageGenState.batchCompleted = completedCount;
+        activeImageGenState.error = err && err.name === 'AbortError' ? null : (err && err.message ? err.message : String(err));
+      }
+      if (err && err.name === 'AbortError' && lastResult && completedCount > 0) {
+        return Object.assign({}, lastResult, {
+          batchCompleted: completedCount,
+          batchTotal: batchTotal,
+          cancelled: true
+        });
+      }
+      throw err;
+    });
   }
 
   function imagesCancel() {
+    activeBatchCancelled = true;
+    if (activeImageGenState && activeImageGenState.active) activeImageGenState.cancelling = true;
     if (!activeJobId) return Promise.resolve();
     return json('/api/sd/jobs/' + activeJobId + '/cancel', { method: 'POST', body: {} }).then(function () {}).catch(function () {});
+  }
+
+  function imagesGetGenerationState() {
+    return Promise.resolve(activeImageGenState ? Object.assign({}, activeImageGenState) : null);
   }
 
   function unsupported(name) {
@@ -568,7 +710,7 @@
       abort: function () { return Promise.resolve(); }
     },
     images: {
-      generate: imagesGenerate, cancel: imagesCancel,
+      generate: imagesGenerate, cancel: imagesCancel, getGenerationState: imagesGetGenerationState,
       listBackends: function () {
         return loadCatalogOnce().then(function () {
           return [{ id: 'server', name: 'Server', active: true, kind: 'remote', models: byCategory(['checkpoints', 'diffusion_models']).map(function (m) { return { id: m.id, name: m.displayName, kind: m.category }; }) }];
@@ -788,6 +930,17 @@
       navigate: function () { return Promise.resolve(); },
       openMiniApp: function () { return Promise.resolve(false); },
       useBuiltinFallback: function () { return Promise.resolve(); }
+    },
+    navigation: {
+      registerBackHandler: function (handler) {
+        if (typeof handler !== 'function') return function () {};
+        var entry = { fn: handler };
+        backHandlers.push(entry);
+        return function () {
+          var idx = backHandlers.indexOf(entry);
+          if (idx !== -1) backHandlers.splice(idx, 1);
+        };
+      }
     },
     bus: {
       emit: function (topic, payload) { (bus[topic] || []).forEach(function (fn) { try { fn({ topic: topic, senderId: 'rona-mod-lana', payload: payload }); } catch (e) {} }); return Promise.resolve(); },

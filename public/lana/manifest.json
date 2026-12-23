@@ -2,7 +2,7 @@
   "schemaVersion": "1.0",
   "id": "rona-mod-lana",
   "name": "Lana",
-  "version": "1.1.13",
+  "version": "1.1.17",
   "description": "Lana 이미지 생성 스튜디오 · 로컬/PC 이미지 생성 · 프리셋 · LoRA · 모델 선택 모듈",
   "icon": "sparkles",
   "accent": "#29B6F6",
@@ -11,5 +11,12 @@
   "slot": "lana",
   "repo": "Yun9409/rona-mod-lana",
   "minBridgeVersion": "1.2.0",
-  "permissions": ["images", "models", "gallery", "llm", "storage.shared", "ui"]
+  "permissions": [
+    "images",
+    "models",
+    "gallery",
+    "llm",
+    "storage.shared",
+    "ui"
+  ]
 }
