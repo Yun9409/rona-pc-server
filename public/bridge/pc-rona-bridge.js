@@ -530,12 +530,22 @@
       return json('/api/sd/generate', { method: 'POST', body: body }).then(function (started) {
         var id = started.id;
         activeJobId = id;
+        var lastPreviewStep = -1;
         if (activeImageGenState) activeImageGenState.jobId = id;
         function poll() {
-          return json('/api/sd/jobs/' + id).then(function (job) {
+          var qs = lastPreviewStep >= 0 ? ('?lastPreviewStep=' + lastPreviewStep) : '';
+          return json('/api/sd/jobs/' + id + qs).then(function (job) {
+            if (job.previewDataUrl && typeof job.previewStep === 'number' && job.previewStep >= 0) {
+              lastPreviewStep = job.previewStep;
+            }
             var progPayload = {
               phase: job.phase || job.stageLabel, step: job.step, totalSteps: job.totalSteps, percent: job.percent,
-              elapsedMs: Date.now() - itemStartedAt, alive: job.status === 'running', stage: job.stage,
+              previewDataUrl: job.previewDataUrl || undefined,
+              elapsedMs: job.elapsedMs || (Date.now() - itemStartedAt), alive: job.status === 'running', stage: job.stage,
+              stageElapsedMs: typeof job.stageElapsedMs === 'number' ? job.stageElapsedMs : undefined,
+              stageTeMs: typeof job.stageTeMs === 'number' ? job.stageTeMs : undefined,
+              stageDitMs: typeof job.stageDitMs === 'number' ? job.stageDitMs : undefined,
+              stageVaeMs: typeof job.stageVaeMs === 'number' ? job.stageVaeMs : undefined,
               batchIndex: index + 1, batchTotal: batchTotal
             };
             if (activeImageGenState) activeImageGenState.progress = progPayload;
@@ -552,7 +562,7 @@
             if (job.status === 'cancelled') throw new DOMException('Aborted', 'AbortError');
             if (job.status === 'error') throw new Error(job.error || '이미지 생성에 실패했습니다.');
             if (aborted || activeBatchCancelled) throw new DOMException('Aborted', 'AbortError');
-            return sleep(450).then(poll);
+            return sleep(400).then(poll);
           });
         }
         return poll().then(function (job) {
@@ -698,7 +708,7 @@
     info: {
       get: function () {
         return Promise.resolve({
-          appName: 'RONA', sdkVersion: SDK_VERSION, bridgeVersion: BRIDGE_VERSION, platform: 'web', theme: currentTheme(),
+          appName: 'RONA', sdkVersion: SDK_VERSION, bridgeVersion: BRIDGE_VERSION, platform: 'web', isDesktop: true, theme: currentTheme(),
           themeMode: ls.getItem(THEME_KEY) || 'system', language: 'ko', extensionId: 'rona-mod-lana',
           capabilities: ['llm', 'images', 'gallery', 'models', 'storage.shared', 'ui']
         });

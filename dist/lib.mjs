@@ -34,7 +34,10 @@ var SD_STAGE_LABELS = {
   queued: "\uB300\uAE30 \uC911",
   unloading_llm: "LLM \uC885\uB8CC \uC911",
   loading_sd: "\uC774\uBBF8\uC9C0 \uBAA8\uB378 \uB85C\uB4DC \uC911",
+  conditioning: "\uD504\uB86C\uD504\uD2B8 \uC778\uCF54\uB529 \uC911",
+  sampling: "\uC0D8\uD50C\uB9C1 \uC911",
   generating: "\uC0DD\uC131 \uC911",
+  vae_decode: "VAE \uB514\uCF54\uB529 \uC911",
   cleanup: "\uBA54\uBAA8\uB9AC \uC815\uB9AC \uC911",
   done: "\uC644\uB8CC",
   error: "\uC624\uB958",
@@ -4662,6 +4665,13 @@ ${this.tail(proc)}`);
       startedAt: null,
       finishedAt: null,
       elapsedMs: 0,
+      stageStartedAt: null,
+      stageElapsedMs: 0,
+      stageTeMs: 0,
+      stageDitMs: 0,
+      stageVaeMs: 0,
+      previewDataUrl: null,
+      previewStep: -1,
       error: null,
       seed,
       width: clampInt(req.width, 1024, 64, 4096),
@@ -4684,7 +4694,18 @@ ${this.tail(proc)}`);
       llmEncoder,
       tokenizer,
       loras,
-      imagePath: null
+      imagePath: null,
+      upstreamJobId: null,
+      upstreamPort: 0,
+      stageStartedAt: null,
+      teStartedAt: null,
+      ditStartedAt: null,
+      vaeStartedAt: null,
+      stageTeMs: 0,
+      stageDitMs: 0,
+      stageVaeMs: 0,
+      previewDataUrl: null,
+      previewStep: -1
     };
     this.jobs.set(id, rec);
     this.pruneJobs();
@@ -4701,13 +4722,89 @@ ${this.tail(proc)}`);
   getJob(id) {
     return this.jobs.get(id) ?? null;
   }
+  syncJobTimers(rec, now = Date.now()) {
+    const running = rec.job.status === "running";
+    if (rec.job.startedAt) {
+      rec.job.elapsedMs = running ? now - rec.job.startedAt : (rec.job.finishedAt || now) - rec.job.startedAt;
+    }
+    rec.job.stageStartedAt = rec.stageStartedAt;
+    rec.job.stageElapsedMs = rec.stageStartedAt && running ? Math.max(0, now - rec.stageStartedAt) : rec.job.stageElapsedMs || 0;
+    rec.job.stageTeMs = rec.stageTeMs + (running && rec.teStartedAt ? Math.max(0, now - rec.teStartedAt) : 0);
+    rec.job.stageDitMs = rec.stageDitMs + (running && rec.ditStartedAt ? Math.max(0, now - rec.ditStartedAt) : 0);
+    rec.job.stageVaeMs = rec.stageVaeMs + (running && rec.vaeStartedAt ? Math.max(0, now - rec.vaeStartedAt) : 0);
+    rec.job.previewDataUrl = rec.previewDataUrl;
+    rec.job.previewStep = rec.previewStep;
+  }
+  closeOpenPhaseTimers(rec, now = Date.now()) {
+    if (rec.teStartedAt) {
+      rec.stageTeMs += Math.max(0, now - rec.teStartedAt);
+      rec.teStartedAt = null;
+    }
+    if (rec.ditStartedAt) {
+      rec.stageDitMs += Math.max(0, now - rec.ditStartedAt);
+      rec.ditStartedAt = null;
+    }
+    if (rec.vaeStartedAt) {
+      rec.stageVaeMs += Math.max(0, now - rec.vaeStartedAt);
+      rec.vaeStartedAt = null;
+    }
+  }
+  enterJobPhase(rec, phase, now = Date.now()) {
+    if (phase === "conditioning") {
+      if (!rec.teStartedAt) {
+        this.closeOpenPhaseTimers(rec, now);
+        rec.teStartedAt = now;
+        rec.stageStartedAt = now;
+        rec.job.subStage = "conditioning";
+      }
+      return;
+    }
+    if (phase === "sampling") {
+      if (!rec.ditStartedAt) {
+        this.closeOpenPhaseTimers(rec, now);
+        rec.ditStartedAt = now;
+        rec.stageStartedAt = now;
+        rec.job.subStage = "sampling";
+      }
+      return;
+    }
+    if (phase === "vae_decode") {
+      if (!rec.vaeStartedAt) {
+        this.closeOpenPhaseTimers(rec, now);
+        rec.vaeStartedAt = now;
+        rec.stageStartedAt = now;
+        rec.job.subStage = "vae_decode";
+      }
+    }
+  }
+  getJobSnapshot(id, opts) {
+    const rec = this.jobs.get(id);
+    if (!rec) return null;
+    this.syncJobTimers(rec);
+    const out = { ...rec.job };
+    if (typeof opts?.lastPreviewStep === "number" && opts.lastPreviewStep >= 0 && out.previewStep === opts.lastPreviewStep) {
+      out.previewDataUrl = null;
+    }
+    return out;
+  }
   setStage(rec, stage, percent) {
-    rec.job.stage = stage;
-    rec.job.stageLabel = SD_STAGE_LABELS[stage];
+    const now = Date.now();
+    if (rec.job.stage !== stage) {
+      if (stage === "conditioning" || stage === "sampling" || stage === "vae_decode") {
+        this.enterJobPhase(rec, stage, now);
+      } else {
+        if (stage === "cleanup" || stage === "done" || stage === "error" || stage === "cancelled") {
+          this.closeOpenPhaseTimers(rec, now);
+        }
+        rec.stageStartedAt = now;
+        rec.job.stage = stage;
+        rec.job.stageLabel = SD_STAGE_LABELS[stage];
+      }
+    }
     rec.job.phase = SD_STAGE_LABELS[stage];
     if (percent !== void 0) rec.job.percent = percent;
-    if (rec.job.startedAt) rec.job.elapsedMs = Date.now() - rec.job.startedAt;
-    this.emit("job", rec.job);
+    this.syncJobTimers(rec, now);
+    this.emit("job", { ...rec.job });
   }
   async cancelSdJob(id) {
     const rec = this.jobs.get(id);
@@ -4715,6 +4812,15 @@ ${this.tail(proc)}`);
     const st = rec.job.status;
     if (st === "done" || st === "error" || st === "cancelled") return rec.job;
     rec.cancelled = true;
+    if (rec.upstreamJobId && rec.upstreamPort > 0) {
+      void httpRequest({
+        port: rec.upstreamPort,
+        method: "POST",
+        path: `/sdcpp/v1/jobs/${encodeURIComponent(rec.upstreamJobId)}/cancel`,
+        body: {},
+        timeoutMs: 3e3
+      }).catch(() => void 0);
+    }
     rec.ac.abort();
     if (st === "queued") {
       rec.job.status = "cancelled";
@@ -4886,18 +4992,51 @@ ${this.tail(proc)}`);
     }
     return { items: verified, warnings };
   }
+  normalizePreviewDataUrl(rawB64, mimeHint) {
+    const clean = String(rawB64 || "").trim();
+    if (!clean) return null;
+    if (clean.startsWith("data:image/")) return clean;
+    const b64 = clean.replace(/^data:[^;]+;base64,/i, "");
+    if (!b64) return null;
+    let mime = (mimeHint || "").trim();
+    if (!mime) {
+      if (b64.startsWith("/9j/")) mime = "image/jpeg";
+      else if (b64.startsWith("UklGR")) mime = "image/webp";
+      else mime = "image/png";
+    }
+    return `data:${mime};base64,${b64}`;
+  }
   parseSdProgress(rec, line) {
+    const now = Date.now();
     const m = line.match(/(\d+)\s*\/\s*(\d+)\s*-\s*[\d.]+\s*(?:s\/it|it\/s)/);
-    if (!m) return;
-    const step = Number(m[1]);
-    const total = Number(m[2]);
-    if (!(total > 0)) return;
-    rec.job.step = step;
-    rec.job.totalSteps = total;
-    rec.job.percent = Math.max(rec.job.percent, 25 + Math.round(step / total * 70));
-    rec.job.phase = `\uC0D8\uD50C\uB9C1 \uC911 (${step}/${total})`;
-    if (rec.job.startedAt) rec.job.elapsedMs = Date.now() - rec.job.startedAt;
-    this.emit("job", rec.job);
+    if (m) {
+      const step = Number(m[1]);
+      const total = Number(m[2]);
+      if (!(total > 0)) return;
+      this.enterJobPhase(rec, "sampling", now);
+      rec.job.step = step;
+      rec.job.totalSteps = total;
+      rec.job.percent = Math.max(rec.job.percent, 25 + Math.round(step / total * 68));
+      rec.job.phase = `\uC0D8\uD50C\uB9C1 \uC911 (${step}/${total})`;
+      this.syncJobTimers(rec, now);
+      this.emit("job", { ...rec.job });
+      return;
+    }
+    if (/get_learned_condition|conditioning|encode_prompt|text_encoder/i.test(line) && !rec.ditStartedAt) {
+      this.enterJobPhase(rec, "conditioning", now);
+      rec.job.percent = Math.max(rec.job.percent, 20);
+      rec.job.phase = "\uD504\uB86C\uD504\uD2B8 \uC778\uCF54\uB529 \uC911...";
+      this.syncJobTimers(rec, now);
+      this.emit("job", { ...rec.job });
+      return;
+    }
+    if (/decode_first_stage|vae\s*decode|decoding\s+latent/i.test(line)) {
+      this.enterJobPhase(rec, "vae_decode", now);
+      rec.job.percent = Math.max(rec.job.percent, 94);
+      rec.job.phase = "VAE \uB514\uCF54\uB529 \uC911...";
+      this.syncJobTimers(rec, now);
+      this.emit("job", { ...rec.job });
+    }
   }
   async processSdJob(rec) {
     const release = await this.acquire();
@@ -5085,14 +5224,172 @@ ${this.tail(proc)}`);
         this.log(
           `SD \uC0DD\uC131 \uD30C\uB77C\uBBF8\uD130: steps=${body.steps}, cfg_scale=${body.cfg_scale}, sampler=${body.sampler_name ?? "default"}, scheduler=${body.scheduler ?? "default"}, clip_skip=${body.clip_skip ?? "default"}, flow_shift=${body.flow_shift ?? "auto"}, guidance=${guidanceDesc}${distilledExtra}, lora_apply_mode=${effLoraMode}`
         );
-        const res = await httpRequest({ port: sdProc.port, method: "POST", path: endpoint, body, signal });
-        if (res.status < 200 || res.status >= 300) {
+        rec.upstreamPort = sdProc.port;
+        this.enterJobPhase(rec, "conditioning");
+        let b64 = "";
+        let useLegacyTxt2Img = false;
+        const guidanceObj = {
+          txt_cfg: body.cfg_scale,
+          img_cfg: body.cfg_scale
+        };
+        if (typeof body.distilled_guidance === "number") {
+          guidanceObj.distilled_guidance = body.distilled_guidance;
+        } else if (typeof body.guidance === "number") {
+          guidanceObj.distilled_guidance = body.guidance;
+        }
+        const sampleParamsObj = {
+          sample_steps: job.totalSteps,
+          guidance: guidanceObj
+        };
+        if (typeof body.sampler_name === "string" && body.sampler_name) {
+          sampleParamsObj.sample_method = body.sampler_name;
+        }
+        if (typeof body.scheduler === "string" && body.scheduler) {
+          sampleParamsObj.scheduler = body.scheduler;
+        }
+        if (typeof body.flow_shift === "number") {
+          sampleParamsObj.flow_shift = body.flow_shift;
+        }
+        const imgGenBody = {
+          prompt,
+          negative_prompt: rec.req.negative_prompt || "",
+          width: job.width,
+          height: job.height,
+          seed: job.seed,
+          batch_count: 1,
+          embed_image_metadata: true,
+          output_format: "png",
+          output_compression: 100,
+          preview: "proj",
+          preview_interval: 2,
+          sample_params: sampleParamsObj
+        };
+        if (typeof body.clip_skip === "number") {
+          imgGenBody.clip_skip = body.clip_skip;
+        }
+        if (Array.isArray(body.lora) && body.lora.length > 0) {
+          imgGenBody.lora = body.lora;
+        }
+        if (rec.req.init_image) {
+          imgGenBody.init_image = String(rec.req.init_image).replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/i, "");
+          imgGenBody.strength = typeof rec.req.denoising_strength === "number" ? rec.req.denoising_strength : 0.65;
+        }
+        const submitRes = await httpRequest({
+          port: sdProc.port,
+          method: "POST",
+          path: "/sdcpp/v1/img_gen",
+          body: imgGenBody,
+          signal,
+          timeoutMs: 1e4
+        }).catch(() => null);
+        if (!submitRes || submitRes.status === 404 || submitRes.status === 405 || submitRes.status === 501) {
+          useLegacyTxt2Img = true;
+        } else if (submitRes.status < 200 || submitRes.status >= 300) {
           const errDetail = sdProc.logs.slice(-20).filter((l) => /\[E\]/i.test(l) && !/generate failed:/i.test(l)).pop();
           const detailSuffix = errDetail ? ` (${errDetail.replace(/^\[E\]\s*/i, "").replace(/\s*---\s*[\w./\\-]+:\d+$/, "").trim()})` : "";
-          throw new Error(`\uC774\uBBF8\uC9C0 \uC0DD\uC131 \uC11C\uBC84 \uC624\uB958(${res.status}): ${res.text.slice(0, 300)}${detailSuffix}`);
+          throw new Error(`\uC774\uBBF8\uC9C0 \uC0DD\uC131 \uC11C\uBC84 \uC624\uB958(${submitRes.status}): ${submitRes.text.slice(0, 300)}${detailSuffix}`);
+        } else {
+          const submitJson = JSON.parse(submitRes.text);
+          const upstreamId = (submitJson.id || "").trim();
+          if (!upstreamId) {
+            useLegacyTxt2Img = true;
+          } else {
+            rec.upstreamJobId = upstreamId;
+            const pollPath = (submitJson.poll_url || `/sdcpp/v1/jobs/${encodeURIComponent(upstreamId)}`).trim();
+            for (; ; ) {
+              if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+              if (sdProc.exited) throw new Error(`\uC774\uBBF8\uC9C0 \uC0DD\uC131 \uD504\uB85C\uC138\uC2A4\uAC00 \uC608\uAE30\uCE58 \uC54A\uAC8C \uC885\uB8CC\uB418\uC5C8\uC2B5\uB2C8\uB2E4.
+${this.tail(sdProc)}`);
+              const pollRes = await httpRequest({ port: sdProc.port, method: "GET", path: pollPath, signal, timeoutMs: 25e3 });
+              if (pollRes.status < 200 || pollRes.status >= 300) {
+                throw new Error(`\uC774\uBBF8\uC9C0 \uC791\uC5C5 \uC0C1\uD0DC \uC870\uD68C \uC2E4\uD328(${pollRes.status}): ${pollRes.text.slice(0, 240)}`);
+              }
+              const polled = JSON.parse(pollRes.text);
+              const now = Date.now();
+              let updatedPreviewOrStep = false;
+              if (polled.preview) {
+                const pStep = typeof polled.preview.step === "number" ? polled.preview.step : -1;
+                const pTotal = typeof polled.preview.total_steps === "number" && polled.preview.total_steps > 0 ? polled.preview.total_steps : job.totalSteps;
+                if (pStep >= 0 && pTotal > 0) {
+                  this.enterJobPhase(rec, "sampling", now);
+                  job.step = Math.max(job.step, pStep);
+                  job.totalSteps = pTotal;
+                  job.percent = Math.max(job.percent, Math.min(93, 25 + Math.round(job.step / pTotal * 68)));
+                  job.phase = `\uC0D8\uD50C\uB9C1 \uC911 (${job.step}/${pTotal})`;
+                  updatedPreviewOrStep = true;
+                }
+                if (polled.preview.b64_json) {
+                  const previewUrl = this.normalizePreviewDataUrl(polled.preview.b64_json, polled.preview.mime_type);
+                  if (previewUrl) {
+                    rec.previewDataUrl = previewUrl;
+                    rec.previewStep = pStep >= 0 ? pStep : job.step;
+                    updatedPreviewOrStep = true;
+                  }
+                }
+              }
+              if (updatedPreviewOrStep) {
+                this.syncJobTimers(rec, now);
+                this.emit("job", { ...job });
+              }
+              if (polled.status === "completed") {
+                const rawImg = polled.result?.images?.[0]?.b64_json || polled.result?.b64_json || "";
+                b64 = rawImg.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/i, "");
+                break;
+              }
+              if (polled.status === "cancelled") {
+                throw new DOMException("Aborted", "AbortError");
+              }
+              if (polled.status === "failed") {
+                throw new Error(polled.error?.message || "\uC774\uBBF8\uC9C0 \uC0DD\uC131\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4.");
+              }
+              await sleep(350);
+            }
+          }
         }
-        const parsed = JSON.parse(res.text);
-        const b64 = parsed.images?.[0];
+        if (useLegacyTxt2Img) {
+          let legacyDone = false;
+          const legacyPreviewLoop = (async () => {
+            while (!legacyDone && !signal.aborted && !sdProc.exited) {
+              await sleep(500);
+              if (legacyDone || signal.aborted || sdProc.exited) break;
+              try {
+                const pr = await httpRequest({
+                  port: sdProc.port,
+                  method: "GET",
+                  path: "/sdapi/v1/progress",
+                  signal,
+                  timeoutMs: 3e3
+                });
+                if (pr.status >= 200 && pr.status < 300 && pr.text) {
+                  const pj = JSON.parse(pr.text);
+                  if (pj.current_image) {
+                    const previewUrl = this.normalizePreviewDataUrl(pj.current_image);
+                    if (previewUrl) {
+                      rec.previewDataUrl = previewUrl;
+                      rec.previewStep = pj.state?.sampling_step ?? job.step;
+                      this.syncJobTimers(rec);
+                      this.emit("job", { ...job });
+                    }
+                  }
+                }
+              } catch {
+              }
+            }
+          })();
+          try {
+            const res = await httpRequest({ port: sdProc.port, method: "POST", path: endpoint, body, signal });
+            if (res.status < 200 || res.status >= 300) {
+              const errDetail = sdProc.logs.slice(-20).filter((l) => /\[E\]/i.test(l) && !/generate failed:/i.test(l)).pop();
+              const detailSuffix = errDetail ? ` (${errDetail.replace(/^\[E\]\s*/i, "").replace(/\s*---\s*[\w./\\-]+:\d+$/, "").trim()})` : "";
+              throw new Error(`\uC774\uBBF8\uC9C0 \uC0DD\uC131 \uC11C\uBC84 \uC624\uB958(${res.status}): ${res.text.slice(0, 300)}${detailSuffix}`);
+            }
+            const parsed = JSON.parse(res.text);
+            b64 = parsed.images?.[0] || "";
+          } finally {
+            legacyDone = true;
+            await legacyPreviewLoop.catch(() => void 0);
+          }
+        }
         if (!b64) throw new Error("\uC774\uBBF8\uC9C0 \uC0DD\uC131 \uACB0\uACFC\uAC00 \uBE44\uC5B4 \uC788\uC2B5\uB2C8\uB2E4.");
         mkdirSync6(cfg.outputs_dir, { recursive: true });
         const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[-:T]/g, "").slice(0, 14);
@@ -6542,7 +6839,7 @@ async function proxyMobileNodeLlmChat(cfg, body, res, signal) {
 }
 
 // src/httpServer.ts
-var MAX_BODY = 96 * 1024 * 1024;
+var MAX_BODY = 128 * 1024 * 1024;
 var MIME = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
@@ -6593,7 +6890,12 @@ function readBody(req) {
     req.on("data", (c) => {
       size += c.length;
       if (size > MAX_BODY) {
-        reject(new HttpError(413, "\uC694\uCCAD\uC774 \uB108\uBB34 \uD07D\uB2C8\uB2E4."));
+        reject(
+          new HttpError(
+            413,
+            `\uC694\uCCAD \uD06C\uAE30\uAC00 \uD5C8\uC6A9 \uD55C\uB3C4(${Math.round(MAX_BODY / (1024 * 1024))}MB)\uB97C \uCD08\uACFC\uD588\uC2B5\uB2C8\uB2E4.`
+          )
+        );
         req.destroy();
         return;
       }
@@ -7774,7 +8076,7 @@ data: ${JSON.stringify(ev)}
     sendJson(res, out.ok ? 200 : 400, out);
     return;
   }
-  const jobMatch = p.match(/^\/api\/sd\/jobs\/([\w-]+)(?:\/(image|cancel))?$/);
+  const jobMatch = p.match(/^\/api\/sd\/jobs\/([\w-]+)(?:\/(image|cancel|events))?$/);
   if (jobMatch) {
     const rec = ctx.manager.getJob(jobMatch[1]);
     if (!rec) {
@@ -7783,7 +8085,54 @@ data: ${JSON.stringify(ev)}
     }
     const action = jobMatch[2];
     if (!action && method === "GET") {
-      sendJson(res, 200, { ...rec.job, stageLabels: SD_STAGE_LABELS, engineState: ctx.manager.state, engineStateLabel: STATE_LABELS[ctx.manager.state] });
+      const lastPreviewRaw = url.searchParams.get("lastPreviewStep");
+      const lastPreviewStep = lastPreviewRaw !== null && lastPreviewRaw.trim() !== "" && Number.isFinite(Number(lastPreviewRaw)) ? Math.trunc(Number(lastPreviewRaw)) : void 0;
+      const snapJob = ctx.manager.getJobSnapshot(rec.job.id, { lastPreviewStep }) || rec.job;
+      sendJson(res, 200, {
+        ...snapJob,
+        stageLabels: SD_STAGE_LABELS,
+        engineState: ctx.manager.state,
+        engineStateLabel: STATE_LABELS[ctx.manager.state]
+      });
+      return;
+    }
+    if (action === "events" && method === "GET") {
+      writeSseHeaders(res);
+      let lastSentPreviewStep = -1;
+      const writeSnapshot = () => {
+        if (res.writableEnded) return;
+        const snapJob = ctx.manager.getJobSnapshot(rec.job.id, { lastPreviewStep: lastSentPreviewStep }) || rec.job;
+        if (snapJob.previewDataUrl && typeof snapJob.previewStep === "number" && snapJob.previewStep >= 0) {
+          lastSentPreviewStep = snapJob.previewStep;
+        }
+        res.write(
+          `event: job
+data: ${JSON.stringify({
+            ...snapJob,
+            stageLabels: SD_STAGE_LABELS,
+            engineState: ctx.manager.state,
+            engineStateLabel: STATE_LABELS[ctx.manager.state]
+          })}
+
+`
+        );
+        if (snapJob.status === "done" || snapJob.status === "error" || snapJob.status === "cancelled") {
+          cleanup();
+          if (!res.writableEnded) res.end();
+        }
+      };
+      const onJob = (updated) => {
+        if (updated && updated.id === rec.job.id) writeSnapshot();
+      };
+      const ticker = setInterval(writeSnapshot, 800);
+      const cleanup = () => {
+        clearInterval(ticker);
+        ctx.manager.off("job", onJob);
+      };
+      ctx.manager.on("job", onJob);
+      req.on("close", cleanup);
+      res.on("close", cleanup);
+      writeSnapshot();
       return;
     }
     if (action === "image" && method === "GET") {

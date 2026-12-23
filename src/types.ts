@@ -326,7 +326,10 @@ export type SdJobStage =
   | 'queued'
   | 'unloading_llm'
   | 'loading_sd'
+  | 'conditioning'
+  | 'sampling'
   | 'generating'
+  | 'vae_decode'
   | 'cleanup'
   | 'done'
   | 'error'
@@ -336,7 +339,10 @@ export const SD_STAGE_LABELS: Record<SdJobStage, string> = {
   queued: '대기 중',
   unloading_llm: 'LLM 종료 중',
   loading_sd: '이미지 모델 로드 중',
+  conditioning: '프롬프트 인코딩 중',
+  sampling: '샘플링 중',
   generating: '생성 중',
+  vae_decode: 'VAE 디코딩 중',
   cleanup: '메모리 정리 중',
   done: '완료',
   error: '오류',
@@ -390,6 +396,7 @@ export interface SdJob {
   id: string;
   status: 'queued' | 'running' | 'done' | 'error' | 'cancelled';
   stage: SdJobStage;
+  subStage?: 'conditioning' | 'sampling' | 'vae_decode';
   stageLabel: string;
   percent: number;
   step: number;
@@ -399,6 +406,13 @@ export interface SdJob {
   startedAt: number | null;
   finishedAt: number | null;
   elapsedMs: number;
+  stageStartedAt?: number | null;
+  stageElapsedMs?: number;
+  stageTeMs?: number;
+  stageDitMs?: number;
+  stageVaeMs?: number;
+  previewDataUrl?: string | null;
+  previewStep?: number;
   error: string | null;
   seed: number;
   width: number;

@@ -46,7 +46,7 @@ import {
 import { UPDATE_PRESERVED_PATHS } from './updater';
 import { HttpError, STATE_LABELS } from './vramManager';
 
-const MAX_BODY = 96 * 1024 * 1024;
+const MAX_BODY = 128 * 1024 * 1024;
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -102,7 +102,12 @@ function readBody(req: IncomingMessage): Promise<Buffer> {
     req.on('data', (c: Buffer) => {
       size += c.length;
       if (size > MAX_BODY) {
-        reject(new HttpError(413, '요청이 너무 큽니다.'));
+        reject(
+          new HttpError(
+            413,
+            `요청 크기가 허용 한도(${Math.round(MAX_BODY / (1024 * 1024))}MB)를 초과했습니다.`
+          )
+        );
         req.destroy();
         return;
       }
@@ -1385,7 +1390,7 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
     sendJson(res, out.ok ? 200 : 400, out);
     return;
   }
-  const jobMatch = p.match(/^\/api\/sd\/jobs\/([\w-]+)(?:\/(image|cancel))?$/);
+  const jobMatch = p.match(/^\/api\/sd\/jobs\/([\w-]+)(?:\/(image|cancel|events))?$/);
   if (jobMatch) {
     const rec = ctx.manager.getJob(jobMatch[1]);
     if (!rec) {
@@ -1394,7 +1399,54 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
     }
     const action = jobMatch[2];
     if (!action && method === 'GET') {
-      sendJson(res, 200, { ...rec.job, stageLabels: SD_STAGE_LABELS, engineState: ctx.manager.state, engineStateLabel: STATE_LABELS[ctx.manager.state] });
+      const lastPreviewRaw = url.searchParams.get('lastPreviewStep');
+      const lastPreviewStep =
+        lastPreviewRaw !== null && lastPreviewRaw.trim() !== '' && Number.isFinite(Number(lastPreviewRaw))
+          ? Math.trunc(Number(lastPreviewRaw))
+          : undefined;
+      const snapJob = ctx.manager.getJobSnapshot(rec.job.id, { lastPreviewStep }) || rec.job;
+      sendJson(res, 200, {
+        ...snapJob,
+        stageLabels: SD_STAGE_LABELS,
+        engineState: ctx.manager.state,
+        engineStateLabel: STATE_LABELS[ctx.manager.state],
+      });
+      return;
+    }
+    if (action === 'events' && method === 'GET') {
+      writeSseHeaders(res);
+      let lastSentPreviewStep = -1;
+      const writeSnapshot = () => {
+        if (res.writableEnded) return;
+        const snapJob = ctx.manager.getJobSnapshot(rec.job.id, { lastPreviewStep: lastSentPreviewStep }) || rec.job;
+        if (snapJob.previewDataUrl && typeof snapJob.previewStep === 'number' && snapJob.previewStep >= 0) {
+          lastSentPreviewStep = snapJob.previewStep;
+        }
+        res.write(
+          `event: job\ndata: ${JSON.stringify({
+            ...snapJob,
+            stageLabels: SD_STAGE_LABELS,
+            engineState: ctx.manager.state,
+            engineStateLabel: STATE_LABELS[ctx.manager.state],
+          })}\n\n`
+        );
+        if (snapJob.status === 'done' || snapJob.status === 'error' || snapJob.status === 'cancelled') {
+          cleanup();
+          if (!res.writableEnded) res.end();
+        }
+      };
+      const onJob = (updated: { id?: string }) => {
+        if (updated && updated.id === rec.job.id) writeSnapshot();
+      };
+      const ticker = setInterval(writeSnapshot, 800);
+      const cleanup = () => {
+        clearInterval(ticker);
+        ctx.manager.off('job', onJob);
+      };
+      ctx.manager.on('job', onJob);
+      req.on('close', cleanup);
+      res.on('close', cleanup);
+      writeSnapshot();
       return;
     }
     if (action === 'image' && method === 'GET') {

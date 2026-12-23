@@ -9,11 +9,12 @@ import {
   Notification,
   protocol,
   screen,
+  session,
   shell,
   Tray,
 } from 'electron';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import type http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -22,6 +23,7 @@ import type { AppContext } from '../src/app';
 import {
   checkDesktopReleaseUpdate,
   downloadAndVerifyDesktopInstaller,
+  verifyFileSha256,
   type DesktopBuildMeta,
   type DesktopUpdateCheckResult,
   type DesktopUpdateProgress,
@@ -529,6 +531,134 @@ function createMainWindow(forceShow = false): BrowserWindow {
   return win;
 }
 
+function registerDesktopCorsHeaders(): void {
+  const trackedRequests = new Map<number, { origin: string; reqHeaders: string; isOptions: boolean }>();
+  const defaultAllowHeaders =
+    'Authorization, Content-Type, Accept, X-Requested-With, Cache-Control, Pragma, User-Agent, Range, X-Title, HTTP-Referer';
+
+  const isLocalServerUrl = (rawUrl: string): boolean => {
+    try {
+      const u = new URL(rawUrl);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return true;
+      const h = u.hostname.toLowerCase();
+      return h === '127.0.0.1' || h === 'localhost' || h === '::1';
+    } catch {
+      return true;
+    }
+  };
+
+  const isRendererOrigin = (originVal?: string | null): boolean => {
+    if (!originVal) return false;
+    return originVal === APP_ORIGIN || originVal.startsWith(`${APP_ORIGIN}/`) || originVal === 'null';
+  };
+
+  session.defaultSession.webRequest.onBeforeSendHeaders(
+    { urls: ['http://*/*', 'https://*/*'] },
+    (details, callback) => {
+      if (isLocalServerUrl(details.url)) {
+        callback({ requestHeaders: details.requestHeaders });
+        return;
+      }
+      const headers = { ...details.requestHeaders };
+      let originKey: string | undefined;
+      let originVal = '';
+      let acrhVal = '';
+      for (const [k, v] of Object.entries(headers)) {
+        const low = k.toLowerCase();
+        if (low === 'origin') {
+          originKey = k;
+          originVal = String(v || '');
+        } else if (low === 'access-control-request-headers') {
+          acrhVal = String(v || '');
+        }
+      }
+      const initiator = details.referrer || '';
+      const fromApp =
+        isRendererOrigin(originVal) ||
+        initiator.startsWith(APP_ORIGIN) ||
+        Boolean(details.webContentsId);
+
+      if (fromApp) {
+        if (trackedRequests.size > 512) trackedRequests.clear();
+        trackedRequests.set(details.id, {
+          origin: originVal && originVal !== 'null' ? originVal : APP_ORIGIN,
+          reqHeaders: acrhVal,
+          isOptions: details.method.toUpperCase() === 'OPTIONS',
+        });
+        // Strip custom-scheme Origin header so external APIs (HuggingFace, Civitai, GitHub) do not reject it.
+        if (originKey && isRendererOrigin(originVal)) {
+          delete headers[originKey];
+        }
+      }
+      callback({ requestHeaders: headers });
+    }
+  );
+
+  session.defaultSession.webRequest.onHeadersReceived(
+    { urls: ['http://*/*', 'https://*/*'] },
+    (details, callback) => {
+      if (isLocalServerUrl(details.url)) {
+        callback({ responseHeaders: details.responseHeaders });
+        return;
+      }
+      const meta = trackedRequests.get(details.id);
+      trackedRequests.delete(details.id);
+      const fromApp =
+        Boolean(meta) ||
+        (details.referrer || '').startsWith(APP_ORIGIN) ||
+        Boolean(details.webContentsId);
+      if (!fromApp) {
+        callback({ responseHeaders: details.responseHeaders });
+        return;
+      }
+
+      const nextHeaders: Record<string, string[]> = {};
+      for (const [k, v] of Object.entries(details.responseHeaders || {})) {
+        const low = k.toLowerCase();
+        if (
+          low === 'access-control-allow-origin' ||
+          low === 'access-control-allow-headers' ||
+          low === 'access-control-allow-methods' ||
+          low === 'access-control-allow-credentials' ||
+          low === 'access-control-expose-headers' ||
+          low === 'access-control-max-age'
+        ) {
+          continue;
+        }
+        nextHeaders[k] = v;
+      }
+
+      const allowOrigin = meta?.origin || APP_ORIGIN;
+      const allowHeaders = meta?.reqHeaders
+        ? `${defaultAllowHeaders}, ${meta.reqHeaders}`
+        : defaultAllowHeaders;
+      nextHeaders['Access-Control-Allow-Origin'] = [allowOrigin];
+      nextHeaders['Access-Control-Allow-Credentials'] = ['true'];
+      nextHeaders['Access-Control-Allow-Methods'] = ['GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS'];
+      nextHeaders['Access-Control-Allow-Headers'] = [allowHeaders];
+      nextHeaders['Access-Control-Expose-Headers'] = ['*'];
+      nextHeaders['Access-Control-Max-Age'] = ['600'];
+
+      const isPreflight = meta?.isOptions || details.method.toUpperCase() === 'OPTIONS';
+      if (isPreflight && details.statusCode >= 400 && details.statusCode < 500) {
+        callback({
+          responseHeaders: nextHeaders,
+          statusLine: 'HTTP/1.1 204 No Content',
+        });
+        return;
+      }
+      callback({ responseHeaders: nextHeaders });
+    }
+  );
+
+  session.defaultSession.webRequest.onErrorOccurred(
+    { urls: ['http://*/*', 'https://*/*'] },
+    (details) => {
+      trackedRequests.delete(details.id);
+    }
+  );
+}
+
 function registerDesktopProtocol(publicDir: string): void {
   const desktopRoot = path.resolve(publicDir, 'desktop');
   protocol.handle(APP_SCHEME, (request) => {
@@ -816,6 +946,19 @@ function registerIpcHandlers(): void {
           onProgress: (p) => sendDesktopUpdateProgress(p),
         });
 
+        // 설치 파일 실행 직전에도 최종 해시를 1회 재확인해 위변조·손상을 차단합니다.
+        const preLaunchCheck = await verifyFileSha256(verified.filePath, expectedSha256);
+        if (!preLaunchCheck.ok) {
+          try {
+            if (existsSync(verified.filePath)) rmSync(verified.filePath, { force: true });
+          } catch {
+            /* 정리 실패 무시 */
+          }
+          throw new Error(
+            `설치 직전 SHA-256 재검증 실패 (기대=${expectedSha256.slice(0, 12)}..., 실제=${preLaunchCheck.actualSha256.slice(0, 12)}...)`
+          );
+        }
+
         sendDesktopUpdateProgress({
           stage: 'launching',
           receivedBytes: verified.sizeBytes,
@@ -1002,6 +1145,19 @@ async function runSmokeVerificationIfRequested(): Promise<void> {
           const parsed = rawMods ? JSON.parse(rawMods) : [];
           if (Array.isArray(parsed)) installedModuleIds = parsed.map((m) => m.moduleId);
         } catch {}
+        const probeCors = async (url, headers) => {
+          try {
+            const r = await fetch(url, { headers });
+            return { ok: true, status: r.status, corsPassed: true };
+          } catch (e) {
+            return { ok: false, status: 0, corsPassed: false, error: e && e.message ? e.message : String(e) };
+          }
+        };
+        const corsChecks = {
+          hfWhoami: await probeCors('https://huggingface.co/api/whoami-v2', { Authorization: 'Bearer hf_invalid_smoke_probe' }),
+          hfModels: await probeCors('https://huggingface.co/api/models?limit=2', {}),
+          civitaiModels: await probeCors('https://civitai.com/api/v1/models?limit=2', { Authorization: 'Bearer invalid_smoke_probe' }),
+        };
         return {
           hasBridge: true,
           closeToTrayDefault: settings.closeToTray,
@@ -1015,6 +1171,7 @@ async function runSmokeVerificationIfRequested(): Promise<void> {
           datasetDesktop: document.documentElement.dataset.ronaDesktop === 'true',
           installedModuleIds,
           origin: location.origin,
+          corsChecks,
         };
       })()`
     );
@@ -1095,6 +1252,7 @@ if (!gotSingleInstanceLock) {
     .whenReady()
     .then(async () => {
       const publicDir = resolvePublicDirForDesktop();
+      registerDesktopCorsHeaders();
       registerDesktopProtocol(publicDir);
       await startEmbeddedPcServer(publicDir);
       registerIpcHandlers();
