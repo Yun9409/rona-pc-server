@@ -7865,7 +7865,275 @@ function createHttpServer(ctx) {
   server.keepAliveTimeout = 65e3;
   return server;
 }
+
+// src/desktopUpdater.ts
+import { createHash as createHash6 } from "node:crypto";
+import { createReadStream as createReadStream3, createWriteStream as createWriteStream3, existsSync as existsSync11, mkdirSync as mkdirSync8, rmSync as rmSync6 } from "node:fs";
+import os4 from "node:os";
+import path11 from "node:path";
+var DESKTOP_RELEASE_API_URL = "https://api.github.com/repos/Yun9409/rona-pc-server/releases/tags/desktop-latest";
+var DESKTOP_RELEASE_FALLBACK_URL = "https://github.com/Yun9409/rona-pc-server/releases/tag/desktop-latest";
+var DESKTOP_UPDATE_SKEW_MS = 2 * 60 * 1e3;
+function normalizeDesktopVersion(raw) {
+  return String(raw || "").trim().replace(/^desktop-v/i, "").replace(/^v/i, "");
+}
+function extractVersionFromDesktopAssetName(assetName, fallbackTag = "") {
+  const m = String(assetName || "").match(/RONA-Desktop-Setup-([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?)\.exe$/i);
+  if (m && m[1]) return normalizeDesktopVersion(m[1]);
+  const generic = String(assetName || "").match(/([0-9]+\.[0-9]+\.[0-9]+)/);
+  if (generic && generic[1]) return normalizeDesktopVersion(generic[1]);
+  return normalizeDesktopVersion(fallbackTag);
+}
+function parseDesktopSha256Sums(text) {
+  const map = /* @__PURE__ */ new Map();
+  for (const rawLine of String(text || "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const m = line.match(/^([a-fA-F0-9]{64})\s+\*?(.+)$/);
+    if (!m) continue;
+    const hash = m[1].toLowerCase();
+    const file = path11.basename(m[2].trim());
+    if (file) map.set(file, hash);
+  }
+  return map;
+}
+function isTrustedDesktopDownloadUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== "https:") return false;
+    const host = u.hostname.toLowerCase();
+    if (host === "github.com") {
+      return /^\/Yun9409\/rona-pc-server\/releases\/download\//i.test(u.pathname);
+    }
+    if (host === "objects.githubusercontent.com" || host === "release-assets.githubusercontent.com" || host === "github-releases.githubusercontent.com") {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+function resolveLatestPublishedAt(release, exeAsset) {
+  const candidates = [exeAsset?.updated_at, release.published_at, release.created_at].filter((v) => typeof v === "string" && v.trim().length > 0);
+  let bestStr = "";
+  let bestMs = -Infinity;
+  for (const c of candidates) {
+    const ms = Date.parse(c);
+    if (Number.isFinite(ms) && ms > bestMs) {
+      bestMs = ms;
+      bestStr = c;
+    }
+  }
+  return bestStr;
+}
+function selectDesktopReleaseAssets(release) {
+  const assets = Array.isArray(release.assets) ? release.assets : [];
+  const exeCandidates = assets.filter(
+    (a) => a && typeof a.name === "string" && /^RONA-Desktop-Setup-.*\.exe$/i.test(a.name) && typeof a.browser_download_url === "string"
+  );
+  exeCandidates.sort((a, b) => {
+    const ta = Date.parse(a.updated_at || "") || 0;
+    const tb = Date.parse(b.updated_at || "") || 0;
+    return tb - ta;
+  });
+  const exeAsset = exeCandidates[0] || null;
+  const shaSumsAsset = assets.find(
+    (a) => a && typeof a.name === "string" && a.name.toLowerCase() === "sha256sums.txt" && typeof a.browser_download_url === "string"
+  ) || null;
+  const latestPublishedAt = resolveLatestPublishedAt(release, exeAsset);
+  const latestVersion = exeAsset ? extractVersionFromDesktopAssetName(exeAsset.name, release.tag_name || "") : normalizeDesktopVersion(release.tag_name || "");
+  return {
+    exeAsset,
+    shaSumsAsset,
+    releaseUrl: release.html_url || DESKTOP_RELEASE_FALLBACK_URL,
+    latestPublishedAt,
+    latestVersion
+  };
+}
+function evaluateDesktopUpdate(input) {
+  const curVer = normalizeDesktopVersion(input.currentVersion);
+  const latVer = normalizeDesktopVersion(input.latestVersion);
+  if (latVer && curVer && latVer !== curVer) {
+    return { hasUpdate: true, reason: "version" };
+  }
+  const skewMs = typeof input.skewMs === "number" && Number.isFinite(input.skewMs) && input.skewMs >= 0 ? input.skewMs : DESKTOP_UPDATE_SKEW_MS;
+  const curMs = Date.parse(input.currentBuiltAt || "");
+  const latMs = Date.parse(input.latestPublishedAt || "");
+  if (Number.isFinite(curMs) && Number.isFinite(latMs) && latMs > curMs + skewMs) {
+    return { hasUpdate: true, reason: "timestamp" };
+  }
+  return { hasUpdate: false, reason: "up_to_date" };
+}
+async function verifyFileSha256(filePath, expectedSha256) {
+  const expected = String(expectedSha256 || "").trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(expected)) {
+    return { ok: false, actualSha256: "" };
+  }
+  const actualSha256 = await new Promise((resolve, reject) => {
+    const hash = createHash6("sha256");
+    const stream = createReadStream3(filePath);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("error", reject);
+    stream.on("end", () => resolve(hash.digest("hex").toLowerCase()));
+  });
+  return {
+    ok: actualSha256 === expected,
+    actualSha256
+  };
+}
+async function checkDesktopReleaseUpdate(opts) {
+  const fetchFn = opts.fetchImpl ?? fetch;
+  const apiUrl = opts.releaseApiUrl || DESKTOP_RELEASE_API_URL;
+  const currentVersion = normalizeDesktopVersion(opts.currentVersion);
+  const currentBuiltAt = opts.currentBuiltAt || "";
+  const res = await fetchFn(apiUrl, {
+    headers: {
+      Accept: "application/vnd.github+json",
+      "User-Agent": `RONA-Desktop/${currentVersion || "1.0"}`
+    },
+    redirect: "follow"
+  });
+  if (!res.ok) {
+    throw new Error(`\uB9B4\uB9AC\uC2A4 \uC870\uD68C \uC2E4\uD328 (${res.status} ${res.statusText})`);
+  }
+  const release = await res.json();
+  const selected = selectDesktopReleaseAssets(release);
+  if (!selected.exeAsset) {
+    throw new Error("\uCD5C\uC2E0 \uB9B4\uB9AC\uC2A4\uC5D0\uC11C RONA-Desktop-Setup-*.exe \uC124\uCE58 \uD30C\uC77C\uC744 \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.");
+  }
+  let expectedSha256 = "";
+  if (selected.shaSumsAsset?.browser_download_url) {
+    const shaRes = await fetchFn(selected.shaSumsAsset.browser_download_url, {
+      headers: { "User-Agent": `RONA-Desktop/${currentVersion || "1.0"}` },
+      redirect: "follow"
+    });
+    if (shaRes.ok) {
+      const shaText = await shaRes.text();
+      const map = parseDesktopSha256Sums(shaText);
+      expectedSha256 = map.get(selected.exeAsset.name) || "";
+    }
+  }
+  const evalRes = evaluateDesktopUpdate({
+    currentVersion,
+    currentBuiltAt,
+    latestVersion: selected.latestVersion,
+    latestPublishedAt: selected.latestPublishedAt
+  });
+  return {
+    ok: true,
+    hasUpdate: evalRes.hasUpdate,
+    reason: evalRes.reason,
+    currentVersion,
+    latestVersion: selected.latestVersion || currentVersion,
+    currentBuiltAt,
+    latestPublishedAt: selected.latestPublishedAt,
+    assetName: selected.exeAsset.name,
+    assetSize: Number(selected.exeAsset.size) || 0,
+    downloadUrl: selected.exeAsset.browser_download_url,
+    expectedSha256,
+    releaseUrl: selected.releaseUrl
+  };
+}
+async function downloadAndVerifyDesktopInstaller(opts) {
+  const fetchFn = opts.fetchImpl ?? fetch;
+  if (!opts.allowUntrustedUrlForTest && !isTrustedDesktopDownloadUrl(opts.downloadUrl)) {
+    throw new Error("\uC2E0\uB8B0\uD560 \uC218 \uC5C6\uB294 \uC5C5\uB370\uC774\uD2B8 \uB2E4\uC6B4\uB85C\uB4DC \uC8FC\uC18C\uC785\uB2C8\uB2E4.");
+  }
+  const expected = String(opts.expectedSha256 || "").trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(expected)) {
+    throw new Error("SHA256SUMS.txt \uD574\uC2DC \uC815\uBCF4\uAC00 \uC5C6\uC5B4 \uC124\uCE58\uB97C \uC911\uB2E8\uD588\uC2B5\uB2C8\uB2E4.");
+  }
+  const baseName = path11.basename(opts.assetName || "RONA-Desktop-Setup.exe").replace(/[^A-Za-z0-9._-]/g, "_");
+  const safeName = baseName.toLowerCase().endsWith(".exe") ? baseName : `${baseName}.exe`;
+  const targetDir = opts.destDir || os4.tmpdir();
+  mkdirSync8(targetDir, { recursive: true });
+  const destPath = path11.join(targetDir, `rona-update-${Date.now()}-${safeName}`);
+  const removeIfExists = () => {
+    try {
+      if (existsSync11(destPath)) rmSync6(destPath, { force: true });
+    } catch {
+    }
+  };
+  try {
+    const res = await fetchFn(opts.downloadUrl, {
+      headers: { "User-Agent": "RONA-Desktop-Updater/1.0" },
+      redirect: "follow"
+    });
+    if (!res.ok || !res.body) {
+      throw new Error(`\uC124\uCE58 \uD30C\uC77C \uB2E4\uC6B4\uB85C\uB4DC \uC2E4\uD328 (${res.status} ${res.statusText})`);
+    }
+    const totalBytes = Number(res.headers.get("content-length") || "0") || 0;
+    let receivedBytes = 0;
+    let lastEmitAt = 0;
+    const writer = createWriteStream3(destPath);
+    const reader = res.body.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          receivedBytes += value.byteLength;
+          if (!writer.write(Buffer.from(value))) {
+            await new Promise((resolve) => writer.once("drain", resolve));
+          }
+          const now = Date.now();
+          if (now - lastEmitAt >= 120 || totalBytes > 0 && receivedBytes >= totalBytes) {
+            lastEmitAt = now;
+            const pct = totalBytes > 0 ? Math.min(99, Math.round(receivedBytes / totalBytes * 100)) : 0;
+            opts.onProgress?.({
+              stage: "downloading",
+              receivedBytes,
+              totalBytes,
+              percent: pct,
+              message: totalBytes > 0 ? `\uC124\uCE58 \uD30C\uC77C \uB2E4\uC6B4\uB85C\uB4DC \uC911 (${pct}%)` : `\uC124\uCE58 \uD30C\uC77C \uB2E4\uC6B4\uB85C\uB4DC \uC911 (${(receivedBytes / (1024 * 1024)).toFixed(1)} MB)`
+            });
+          }
+        }
+      }
+      await new Promise((resolve, reject) => {
+        writer.once("error", reject);
+        writer.end(() => resolve());
+      });
+    } catch (streamErr) {
+      writer.destroy();
+      throw streamErr;
+    }
+    opts.onProgress?.({
+      stage: "verifying",
+      receivedBytes,
+      totalBytes: totalBytes || receivedBytes,
+      percent: 99,
+      message: "SHA-256 \uBB34\uACB0\uC131 \uAC80\uC99D \uC911..."
+    });
+    const verified = await verifyFileSha256(destPath, expected);
+    if (!verified.ok) {
+      removeIfExists();
+      throw new Error(
+        `SHA-256 \uBB34\uACB0\uC131 \uAC80\uC99D \uC2E4\uD328 (\uAE30\uB300=${expected.slice(0, 12)}..., \uC2E4\uC81C=${verified.actualSha256.slice(0, 12)}...)`
+      );
+    }
+    return {
+      filePath: destPath,
+      actualSha256: verified.actualSha256,
+      sizeBytes: receivedBytes
+    };
+  } catch (err) {
+    removeIfExists();
+    const message = err instanceof Error ? err.message : String(err);
+    opts.onProgress?.({
+      stage: "error",
+      receivedBytes: 0,
+      totalBytes: 0,
+      percent: 0,
+      message
+    });
+    throw err;
+  }
+}
 export {
+  DESKTOP_RELEASE_API_URL,
+  DESKTOP_RELEASE_FALLBACK_URL,
+  DESKTOP_UPDATE_SKEW_MS,
   HttpError,
   SERVER_VERSION,
   ServerUpdater,
@@ -7877,6 +8145,7 @@ export {
   buildRuntimeEnv,
   buildSdArgs,
   cancelMobileNode,
+  checkDesktopReleaseUpdate,
   compareVersions,
   configFilePath,
   createContext,
@@ -7891,9 +8160,12 @@ export {
   defaultSyncConfig,
   detectCpu,
   detectGpu,
+  downloadAndVerifyDesktopInstaller,
   ensureRuntimeBinaries,
+  evaluateDesktopUpdate,
   evaluateSdGenerationOntology,
   extractQwen35TokenizerFromGguf,
+  extractVersionFromDesktopAssetName,
   fetchMobileNodeModels,
   filterArgsByHelp,
   generateMobileNodeAiCore,
@@ -7905,6 +8177,7 @@ export {
   installState,
   isQwen35Gguf,
   isSafeRelativePath,
+  isTrustedDesktopDownloadUrl,
   isTrustedUpdateUrl,
   isValidBlobHash,
   isValidSdFlashAttnExpr,
@@ -7916,9 +8189,11 @@ export {
   mergeChatPayload,
   mergeSamplingBody,
   needsQwen35Tokenizer,
+  normalizeDesktopVersion,
   normalizeFsPath,
   normalizeLoraApplyMode,
   normalizeMobileNodeUrl,
+  parseDesktopSha256Sums,
   parseHelpFlags,
   parseNvidiaSmiCsv,
   parseSha256Text,
@@ -7935,6 +8210,7 @@ export {
   recommendedSdPreset8gb,
   resolveAutoSdTokenizer,
   resolveEffectiveLoraApplyMode,
+  resolveLatestPublishedAt,
   resolveModelRef,
   resolvePublicDir,
   runLocalStt,
@@ -7951,9 +8227,11 @@ export {
   saveConfig,
   saveDesktopSettings,
   scanModels,
+  selectDesktopReleaseAssets,
   tokenizeArgs,
   upscaleMobileNodeSd,
   validateLlmPresetPatch,
   validateSdPresetPatch,
-  validateServerEnginePatch
+  validateServerEnginePatch,
+  verifyFileSha256
 };

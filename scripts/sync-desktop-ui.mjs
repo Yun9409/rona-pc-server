@@ -373,8 +373,33 @@ writeFileSync(
   'utf8'
 );
 
+function computeBundleSha256(baseDir) {
+  const hash = createHash('sha256');
+  const allFiles = collectFilesRecursively(baseDir)
+    .filter((entry) => path.basename(entry.name) !== 'desktop-build-meta.json')
+    .sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of allFiles) {
+    hash.update(entry.name);
+    hash.update('\0');
+    hash.update(entry.data);
+  }
+  return hash.digest('hex');
+}
+
+const pkgJson = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
+const buildMeta = {
+  appVersion: String(pkgJson.version || '1.0.0'),
+  builtAt: new Date().toISOString(),
+  releaseTag: 'desktop-latest',
+  webBundleSha256: computeBundleSha256(dest),
+};
+const buildMetaJson = JSON.stringify(buildMeta, null, 2);
+writeFileSync(path.join(dest, 'desktop-build-meta.json'), buildMetaJson, 'utf8');
+mkdirSync(path.join(dest, 'desktop-ui'), { recursive: true });
+writeFileSync(path.join(dest, 'desktop-ui', 'desktop-build-meta.json'), buildMetaJson, 'utf8');
+
 console.log(
-  `[sync-desktop-ui] RONA-AI 및 미니앱 ${catalogModules.length}개 동기화 완료: ${dest} (${catalogModules
+  `[sync-desktop-ui] RONA-AI 및 미니앱 ${catalogModules.length}개 동기화 완료: ${dest} (v${buildMeta.appVersion}, sha256=${buildMeta.webBundleSha256.slice(0, 12)}..., ${catalogModules
     .map((m) => `${m.name} v${m.version}`)
     .join(', ')})`
 );

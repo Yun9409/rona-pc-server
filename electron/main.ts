@@ -12,12 +12,20 @@ import {
   shell,
   Tray,
 } from 'electron';
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import type http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { AppContext } from '../src/app';
+import {
+  checkDesktopReleaseUpdate,
+  downloadAndVerifyDesktopInstaller,
+  type DesktopBuildMeta,
+  type DesktopUpdateCheckResult,
+  type DesktopUpdateProgress,
+} from '../src/desktopUpdater';
 import type { DesktopSettings, DesktopWindowBounds, ServerConfig } from '../src/types';
 import type {
   DesktopPickDirectoryOptions,
@@ -114,6 +122,55 @@ let boundsSaveTimer: NodeJS.Timeout | null = null;
 function resolveRepoRoot(): string {
   return path.resolve(__dirname, '..');
 }
+
+function readDesktopBuildMeta(): DesktopBuildMeta {
+  const candidates = [
+    path.join(resolvePublicDirForDesktop(), 'desktop', 'desktop-build-meta.json'),
+    path.join(resolvePublicDirForDesktop(), 'desktop', 'desktop-ui', 'desktop-build-meta.json'),
+    path.join(__dirname, 'desktop-ui', 'desktop-build-meta.json'),
+    path.join(resolveRepoRoot(), 'desktop-ui', 'desktop-build-meta.json'),
+  ];
+  for (const p of candidates) {
+    if (!existsSync(p)) continue;
+    try {
+      const parsed = JSON.parse(readFileSync(p, 'utf8')) as Partial<DesktopBuildMeta>;
+      if (parsed && typeof parsed.appVersion === 'string') {
+        return {
+          appVersion: parsed.appVersion,
+          builtAt: typeof parsed.builtAt === 'string' ? parsed.builtAt : '',
+          releaseTag: typeof parsed.releaseTag === 'string' ? parsed.releaseTag : 'desktop-latest',
+          webBundleSha256: typeof parsed.webBundleSha256 === 'string' ? parsed.webBundleSha256 : '',
+        };
+      }
+    } catch {
+      /* 다음 후보 시도 */
+    }
+  }
+  const fallbackVersion = serverLib?.SERVER_VERSION || app.getVersion() || '1.0.0';
+  let fallbackBuiltAt = '';
+  try {
+    const exePath = app.getPath('exe');
+    if (exePath && existsSync(exePath)) {
+      fallbackBuiltAt = statSync(exePath).mtime.toISOString();
+    }
+  } catch {
+    /* 무시 */
+  }
+  return {
+    appVersion: fallbackVersion,
+    builtAt: fallbackBuiltAt,
+    releaseTag: 'desktop-latest',
+    webBundleSha256: '',
+  };
+}
+
+function sendDesktopUpdateProgress(progress: DesktopUpdateProgress): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('desktop:update-progress', progress);
+  }
+}
+
+let updateInstallInFlight = false;
 
 function resolvePublicDirForDesktop(): string {
   if (process.env.RONA_PC_SERVER_PUBLIC) {
@@ -295,7 +352,7 @@ function rebuildTrayMenu(): void {
     },
     { type: 'separator' },
     {
-      label: '완전 종료',
+      label: '앱 종료',
       click: () => {
         void performFullQuit();
       },
@@ -435,7 +492,7 @@ function createMainWindow(forceShow = false): BrowserWindow {
         persistDesktopSettings({ trayNoticeShown: true });
         showTrayBalloonOrNotice(
           'RONA Desktop이 시스템 트레이에서 실행 중입니다',
-          '내장 CUDA 서버와 모바일 연동이 유지됩니다. 완전 종료는 트레이 아이콘 우클릭 메뉴에서 선택하세요.'
+          '내장 CUDA 서버와 모바일 연동이 유지됩니다. 종료하려면 트레이 아이콘 우클릭 메뉴에서 앱 종료를 선택하세요.'
         );
       }
     }
@@ -521,9 +578,10 @@ async function buildServerInfoPayload(): Promise<DesktopServerInfo> {
   const snap = serverCtx.manager.snapshot(false);
   const pub = serverLib.publicCatalog(serverCtx.catalog);
   const rt = serverCtx.runtime;
+  const meta = readDesktopBuildMeta();
   return {
     ok: true,
-    version: serverLib.SERVER_VERSION,
+    version: meta.appVersion || serverLib.SERVER_VERSION,
     baseUrl: getLocalBaseUrl(),
     lanUrl: getLanBaseUrl(),
     port: activePort,
@@ -702,6 +760,101 @@ function registerIpcHandlers(): void {
       return { ok: false };
     }
   });
+
+  ipcMain.handle('desktop:check-update', async (): Promise<DesktopUpdateCheckResult> => {
+    const meta = readDesktopBuildMeta();
+    const currentVersion = meta.appVersion || serverLib?.SERVER_VERSION || app.getVersion() || '1.0.0';
+    try {
+      return await checkDesktopReleaseUpdate({
+        currentVersion,
+        currentBuiltAt: meta.builtAt,
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        hasUpdate: false,
+        currentVersion,
+        latestVersion: currentVersion,
+        currentBuiltAt: meta.builtAt,
+        latestPublishedAt: '',
+        assetName: '',
+        assetSize: 0,
+        downloadUrl: '',
+        expectedSha256: '',
+        releaseUrl: 'https://github.com/Yun9409/rona-pc-server/releases/tag/desktop-latest',
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  });
+
+  ipcMain.handle(
+    'desktop:download-and-install-update',
+    async (
+      _event,
+      opts?: { downloadUrl?: string; assetName?: string; expectedSha256?: string }
+    ): Promise<{ ok: boolean; installerPath?: string; error?: string }> => {
+      if (updateInstallInFlight) {
+        return { ok: false, error: '업데이트 다운로드가 이미 진행 중입니다.' };
+      }
+      updateInstallInFlight = true;
+      try {
+        let downloadUrl = opts?.downloadUrl?.trim() || '';
+        let assetName = opts?.assetName?.trim() || '';
+        let expectedSha256 = opts?.expectedSha256?.trim() || '';
+
+        if (!downloadUrl || !expectedSha256) {
+          const meta = readDesktopBuildMeta();
+          const checked = await checkDesktopReleaseUpdate({
+            currentVersion: meta.appVersion || serverLib?.SERVER_VERSION || app.getVersion() || '1.0.0',
+            currentBuiltAt: meta.builtAt,
+          });
+          downloadUrl = checked.downloadUrl;
+          assetName = checked.assetName;
+          expectedSha256 = checked.expectedSha256;
+        }
+
+        const verified = await downloadAndVerifyDesktopInstaller({
+          downloadUrl,
+          assetName,
+          expectedSha256,
+          destDir: os.tmpdir(),
+          onProgress: (p) => sendDesktopUpdateProgress(p),
+        });
+
+        sendDesktopUpdateProgress({
+          stage: 'launching',
+          receivedBytes: verified.sizeBytes,
+          totalBytes: verified.sizeBytes,
+          percent: 100,
+          message: '검증 통과 · 인스톨러를 실행하고 앱을 종료합니다...',
+        });
+
+        const child = spawn(verified.filePath, [], {
+          detached: true,
+          stdio: 'ignore',
+        });
+        child.unref();
+
+        setTimeout(() => {
+          void performFullQuit();
+        }, 350);
+
+        return { ok: true, installerPath: verified.filePath };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        sendDesktopUpdateProgress({
+          stage: 'error',
+          receivedBytes: 0,
+          totalBytes: 0,
+          percent: 0,
+          message: msg,
+        });
+        return { ok: false, error: msg };
+      } finally {
+        updateInstallInFlight = false;
+      }
+    }
+  );
 }
 
 async function startEmbeddedPcServer(publicDir: string): Promise<void> {

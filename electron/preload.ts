@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type { DesktopSettings } from '../src/types';
+import type { DesktopUpdateCheckResult, DesktopUpdateProgress } from '../src/desktopUpdater';
 
 export interface DesktopPickFileFilter {
   name: string;
@@ -103,6 +104,13 @@ export interface RonaDesktopApi {
   rescanModels: () => Promise<DesktopServerInfo['models']>;
   copyServerAddress: () => Promise<{ ok: boolean; url: string }>;
   openExternal: (url: string) => Promise<{ ok: boolean }>;
+  checkDesktopUpdate: () => Promise<DesktopUpdateCheckResult>;
+  downloadAndInstallUpdate: (opts?: {
+    downloadUrl?: string;
+    assetName?: string;
+    expectedSha256?: string;
+  }) => Promise<{ ok: boolean; installerPath?: string; error?: string }>;
+  onDesktopUpdateProgress: (listener: (progress: DesktopUpdateProgress) => void) => () => void;
 }
 
 const desktopApi: RonaDesktopApi = {
@@ -133,6 +141,22 @@ const desktopApi: RonaDesktopApi = {
   rescanModels: () => ipcRenderer.invoke('desktop:rescan-models'),
   copyServerAddress: () => ipcRenderer.invoke('desktop:copy-server-address'),
   openExternal: (url) => ipcRenderer.invoke('desktop:open-external', url),
+  checkDesktopUpdate: () => ipcRenderer.invoke('desktop:check-update'),
+  downloadAndInstallUpdate: (opts) => ipcRenderer.invoke('desktop:download-and-install-update', opts ?? {}),
+  onDesktopUpdateProgress: (listener) => {
+    if (typeof listener !== 'function') return () => {};
+    const handler = (_event: Electron.IpcRendererEvent, progress: DesktopUpdateProgress) => {
+      try {
+        listener(progress);
+      } catch {
+        /* 렌더러 콜백 오류 무시 */
+      }
+    };
+    ipcRenderer.on('desktop:update-progress', handler);
+    return () => {
+      ipcRenderer.removeListener('desktop:update-progress', handler);
+    };
+  },
 };
 
 contextBridge.exposeInMainWorld('ronaDesktop', desktopApi);

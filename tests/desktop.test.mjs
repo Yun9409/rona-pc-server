@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -65,7 +66,162 @@ describe('RONA Desktop 설정 영속화', () => {
     const preloadFile = path.join(repo, 'dist-electron', 'preload.cjs');
     if (existsSync(mainFile)) {
       assert.ok(existsSync(preloadFile));
-      assert.ok(readFileSync(preloadFile, 'utf8').includes('ronaDesktop'));
+      const preloadSrc = readFileSync(preloadFile, 'utf8');
+      assert.ok(preloadSrc.includes('ronaDesktop'));
+      assert.ok(preloadSrc.includes('desktop:check-update'));
+      assert.ok(preloadSrc.includes('desktop:download-and-install-update'));
     }
+  });
+});
+
+describe('RONA Desktop 원클릭 .exe 업데이트 판별 및 SHA-256 검증', () => {
+  it('버전이 다르면 hasUpdate=true (reason=version)를 반환함', () => {
+    const res = lib.evaluateDesktopUpdate({
+      currentVersion: '1.0.12',
+      currentBuiltAt: '2026-12-23T08:00:00.000Z',
+      latestVersion: '1.0.13',
+      latestPublishedAt: '2026-12-23T08:00:30.000Z',
+    });
+    assert.equal(res.hasUpdate, true);
+    assert.equal(res.reason, 'version');
+  });
+
+  it('동일 버전(1.0.12)이라도 latestPublishedAt이 currentBuiltAt + 2분을 초과하면 hasUpdate=true (reason=timestamp)를 반환함', () => {
+    const res = lib.evaluateDesktopUpdate({
+      currentVersion: '1.0.12',
+      currentBuiltAt: '2026-12-23T08:00:00.000Z',
+      latestVersion: '1.0.12',
+      latestPublishedAt: '2026-12-23T08:02:05.000Z',
+    });
+    assert.equal(res.hasUpdate, true);
+    assert.equal(res.reason, 'timestamp');
+  });
+
+  it('동일 버전이고 2분 오차 범위 이내이면 hasUpdate=false (up_to_date)를 반환함', () => {
+    const res = lib.evaluateDesktopUpdate({
+      currentVersion: '1.0.12',
+      currentBuiltAt: '2026-12-23T08:00:00.000Z',
+      latestVersion: '1.0.12',
+      latestPublishedAt: '2026-12-23T08:01:50.000Z',
+    });
+    assert.equal(res.hasUpdate, false);
+    assert.equal(res.reason, 'up_to_date');
+  });
+
+  it('SHA256SUMS.txt 파싱 및 파일 SHA-256 검증이 정상 동작함', async () => {
+    const sampleData = Buffer.from('RONA-Desktop-Installer-Payload-Test-v1.0.12', 'utf8');
+    const goodSha = createHash('sha256').update(sampleData).digest('hex');
+    const sums = lib.parseDesktopSha256Sums(
+      `${goodSha}  RONA-Desktop-Setup-1.0.12.exe\n${'a'.repeat(64)} *other.exe\n`
+    );
+    assert.equal(sums.get('RONA-Desktop-Setup-1.0.12.exe'), goodSha);
+    assert.equal(sums.get('other.exe'), 'a'.repeat(64));
+
+    const testFile = path.join(tmpHome, 'sample.exe');
+    writeFileSync(testFile, sampleData);
+    const okRes = await lib.verifyFileSha256(testFile, goodSha);
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.actualSha256, goodSha);
+
+    const badRes = await lib.verifyFileSha256(testFile, '0'.repeat(64));
+    assert.equal(badRes.ok, false);
+  });
+
+  it('downloadAndVerifyDesktopInstaller는 스트리밍 진행률을 보고하고 SHA-256 불일치 시 다운로드 파일을 즉시 삭제함', async () => {
+    const payload = Buffer.from('fake-nsis-exe-binary-chunks-0123456789abcdef', 'utf8');
+    const goodSha = createHash('sha256').update(payload).digest('hex');
+    const makeMockFetch = () => async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(payload.subarray(0, 16));
+            controller.enqueue(payload.subarray(16));
+            controller.close();
+          },
+        }),
+        {
+          status: 200,
+          headers: { 'content-length': String(payload.length) },
+        }
+      );
+
+    const stages = [];
+    const verified = await lib.downloadAndVerifyDesktopInstaller({
+      downloadUrl: 'https://github.com/Yun9409/rona-pc-server/releases/download/desktop-latest/RONA-Desktop-Setup-1.0.12.exe',
+      assetName: 'RONA-Desktop-Setup-1.0.12.exe',
+      expectedSha256: goodSha,
+      destDir: tmpHome,
+      fetchImpl: makeMockFetch(),
+      onProgress: (p) => stages.push(p.stage),
+    });
+    assert.equal(verified.actualSha256, goodSha);
+    assert.ok(existsSync(verified.filePath));
+    assert.ok(stages.includes('verifying'));
+    rmSync(verified.filePath, { force: true });
+
+    // SHA-256 불일치 시 에러 및 파일 자동 삭제 확인
+    const beforeFiles = new Set(
+      (await import('node:fs')).readdirSync(tmpHome)
+    );
+    await assert.rejects(
+      () =>
+        lib.downloadAndVerifyDesktopInstaller({
+          downloadUrl:
+            'https://github.com/Yun9409/rona-pc-server/releases/download/desktop-latest/RONA-Desktop-Setup-1.0.12.exe',
+          assetName: 'RONA-Desktop-Setup-1.0.12.exe',
+          expectedSha256: 'f'.repeat(64),
+          destDir: tmpHome,
+          fetchImpl: makeMockFetch(),
+        }),
+      /SHA-256 무결성 검증 실패/
+    );
+    const afterFiles = (await import('node:fs')).readdirSync(tmpHome);
+    assert.deepEqual(
+      afterFiles.filter((f) => !beforeFiles.has(f)),
+      []
+    );
+  });
+
+  it('checkDesktopReleaseUpdate가 GitHub 릴리스 JSON과 SHA256SUMS.txt를 조합해 hasUpdate를 판별함', async () => {
+    const expectedSha = 'b'.repeat(64);
+    const mockFetch = async (url) => {
+      if (String(url).includes('SHA256SUMS.txt')) {
+        return new Response(`${expectedSha}  RONA-Desktop-Setup-1.0.12.exe\n`, { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          tag_name: 'desktop-latest',
+          html_url: 'https://github.com/Yun9409/rona-pc-server/releases/tag/desktop-latest',
+          published_at: '2026-12-23T08:00:00Z',
+          assets: [
+            {
+              name: 'RONA-Desktop-Setup-1.0.12.exe',
+              size: 123456789,
+              updated_at: '2026-12-23T09:10:00Z',
+              browser_download_url:
+                'https://github.com/Yun9409/rona-pc-server/releases/download/desktop-latest/RONA-Desktop-Setup-1.0.12.exe',
+            },
+            {
+              name: 'SHA256SUMS.txt',
+              size: 100,
+              browser_download_url:
+                'https://github.com/Yun9409/rona-pc-server/releases/download/desktop-latest/SHA256SUMS.txt',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    };
+
+    const res = await lib.checkDesktopReleaseUpdate({
+      currentVersion: '1.0.12',
+      currentBuiltAt: '2026-12-23T08:00:00Z',
+      fetchImpl: mockFetch,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.hasUpdate, true);
+    assert.equal(res.reason, 'timestamp');
+    assert.equal(res.expectedSha256, expectedSha);
+    assert.equal(res.assetName, 'RONA-Desktop-Setup-1.0.12.exe');
   });
 });

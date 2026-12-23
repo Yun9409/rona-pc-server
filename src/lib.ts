@@ -32,6 +32,28 @@ export { applyLlmSafetyGuards, filterArgsByHelp, parseHelpFlags, tokenizeArgs, g
 export { buildLlamaArgs, mergeSamplingBody, sanitizeChatCompletionBody } from './llmArgs';
 export { buildSdArgs, normalizeLoraApplyMode, resolveEffectiveLoraApplyMode } from './sdArgs';
 export { ServerUpdater, UPDATE_PRESERVED_PATHS, compareVersions, parseSha256Text, isTrustedUpdateUrl } from './updater';
+export {
+  DESKTOP_RELEASE_API_URL,
+  DESKTOP_RELEASE_FALLBACK_URL,
+  DESKTOP_UPDATE_SKEW_MS,
+  checkDesktopReleaseUpdate,
+  downloadAndVerifyDesktopInstaller,
+  evaluateDesktopUpdate,
+  extractVersionFromDesktopAssetName,
+  isTrustedDesktopDownloadUrl,
+  normalizeDesktopVersion,
+  parseDesktopSha256Sums,
+  resolveLatestPublishedAt,
+  selectDesktopReleaseAssets,
+  verifyFileSha256,
+} from './desktopUpdater';
+export type {
+  DesktopBuildMeta,
+  DesktopReleaseAsset,
+  DesktopReleasePayload,
+  DesktopUpdateCheckResult,
+  DesktopUpdateProgress,
+} from './desktopUpdater';
 export { extractQwen35TokenizerFromGguf, isQwen35Gguf, needsQwen35Tokenizer, resolveAutoSdTokenizer } from './sdTokenizer';
 export { scanModels, resolveModelRef, isSafeRelativePath, publicCatalog } from './modelScanner';
 export {
