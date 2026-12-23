@@ -306,20 +306,28 @@ describe('RONA Desktop 원클릭 .exe 업데이트 판별 및 SHA-256 검증', (
     assert.equal(capturedCacheControl, 'no-cache');
   });
 
-  it('package.json NSIS perMachine=false 및 무인 사일런트 업데이트(/S) + 자동 재실행 스크립트 생성 검증', () => {
+  it('package.json NSIS perMachine=false 및 detached .cmd 무인 사일런트 업데이트(/S /currentuser /D=) + 로그 + 자동 재실행/복구 스크립트 검증', () => {
     const pkg = JSON.parse(readFileSync(path.join(repo, 'package.json'), 'utf8'));
     assert.equal(pkg.build?.nsis?.perMachine, false);
 
     const script = lib.buildSilentNsisUpdateScript({
-      installerPath: 'C:\\Temp\\RONA-Desktop-Setup-1.0.23.exe',
+      installerPath: 'C:\\Temp\\RONA-Desktop-Setup-1.0.25.exe',
       relaunchExePath: 'C:\\Users\\test\\AppData\\Local\\Programs\\RONA Desktop\\RONA Desktop.exe',
       relaunchArgs: ['--minimized'],
       waitPid: 12345,
+      extraWaitPids: [22222, 33333],
     });
-    assert.ok(script.includes("ArgumentList '/S' -Wait"));
-    assert.ok(script.includes('Wait-Process -Id $waitPid'));
-    assert.ok(script.includes('Start-Process -FilePath $targetExe'));
+    assert.ok(script.startsWith('@echo off\r\n'), 'BOM 없는 .cmd 스크립트여야 함');
+    assert.equal(script.includes('SilentlyContinue'), false, 'PowerShell SilentlyContinue를 사용하면 안 됨');
+    assert.ok(script.includes('desktop-update.log'));
+    assert.ok(script.includes('RONA_UPD_INSTALL_DIR=C:\\Users\\test\\AppData\\Local\\Programs\\RONA Desktop'));
+    assert.ok(script.includes('RONA_UPD_MAX_WAIT_SEC=20'));
+    assert.ok(script.includes('start "" /wait "!RONA_UPD_INSTALLER!" /S /currentuser /D=!RONA_UPD_INSTALL_DIR!'));
+    assert.ok(script.includes('start "" /D "!RELAUNCH_DIR!" "!RELAUNCH_EXE!" !RONA_UPD_RELAUNCH_ARGS!'));
+    assert.ok(script.includes('"!EXPLORER_EXE!" "!RELAUNCH_EXE!"'));
+    assert.ok(script.includes('[RECOVERY]'));
     assert.ok(script.includes('--minimized'));
+    assert.ok(script.includes('22222 33333'));
   });
 
   it('외부 모델 허브 Node 프록시 도메인 화이트리스트 및 사설 IP 차단 검증', async () => {

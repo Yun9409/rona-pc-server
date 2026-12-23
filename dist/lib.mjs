@@ -2859,7 +2859,7 @@ import path6 from "node:path";
 // src/desktopUpdater.ts
 import { spawn } from "node:child_process";
 import { createHash as createHash4 } from "node:crypto";
-import { createReadStream as createReadStream2, createWriteStream as createWriteStream2, existsSync as existsSync5, mkdirSync as mkdirSync4, rmSync as rmSync2, writeFileSync as writeFileSync4 } from "node:fs";
+import { appendFileSync, createReadStream as createReadStream2, createWriteStream as createWriteStream2, existsSync as existsSync5, mkdirSync as mkdirSync4, rmSync as rmSync2, writeFileSync as writeFileSync4 } from "node:fs";
 import os2 from "node:os";
 import path5 from "node:path";
 var DESKTOP_RELEASE_API_URL = "https://api.github.com/repos/Yun9409/rona-pc-server/releases/tags/desktop-latest";
@@ -3141,74 +3141,439 @@ async function downloadAndVerifyDesktopInstaller(opts) {
     throw err;
   }
 }
-function psSingleQuote(value) {
-  return `'${String(value || "").replace(/'/g, "''")}'`;
+function escapeCmdSetValue(value) {
+  return String(value || "").replace(/[\r\n\0]/g, "").replace(/%/g, "%%");
+}
+function formatCmdRelaunchArgs(args) {
+  if (!Array.isArray(args) || args.length === 0) return "";
+  return args.map((raw) => String(raw || "").replace(/[\r\n\0"]/g, "").trim()).filter(Boolean).map((clean) => /[\s&()^|<>]/.test(clean) ? `"${clean}"` : clean).join(" ");
+}
+function normalizeInstallDirForNsis(rawDir) {
+  const trimmed = String(rawDir || "").trim();
+  if (!trimmed) return "";
+  const resolved = path5.resolve(trimmed);
+  if (/^[A-Za-z]:\\+$/.test(resolved)) {
+    return `${resolved.slice(0, 2)}\\`;
+  }
+  return resolved.replace(/[\\/]+$/, "");
+}
+function defaultDesktopUpdateLogPath() {
+  const localAppData = process.env.LOCALAPPDATA || path5.join(os2.homedir(), "AppData", "Local");
+  return path5.join(localAppData, "rona-pc-server", "desktop-update.log");
+}
+function resolveSilentNsisParams(opts) {
+  const installerPath = path5.resolve(opts.installerPath);
+  const targetExePath = opts.relaunchExePath ? path5.resolve(opts.relaunchExePath) : "";
+  const installDir = opts.installDir ? normalizeInstallDirForNsis(opts.installDir) : targetExePath ? normalizeInstallDirForNsis(path5.dirname(targetExePath)) : "";
+  const targetImageName = targetExePath ? path5.basename(targetExePath) : "RONA Desktop.exe";
+  const relaunchArgsStr = formatCmdRelaunchArgs(opts.relaunchArgs);
+  const waitPid = typeof opts.waitPid === "number" && Number.isFinite(opts.waitPid) && opts.waitPid > 0 ? Math.trunc(opts.waitPid) : 0;
+  const extraPids = Array.from(
+    new Set(
+      (opts.extraWaitPids || []).filter((p) => typeof p === "number" && Number.isFinite(p) && p > 0).map((p) => Math.trunc(p)).filter((p) => p !== waitPid)
+    )
+  );
+  const maxWaitSeconds = typeof opts.maxWaitSeconds === "number" && Number.isFinite(opts.maxWaitSeconds) && opts.maxWaitSeconds >= 1 ? Math.min(120, Math.trunc(opts.maxWaitSeconds)) : 20;
+  const logFilePath = opts.logFilePath ? path5.resolve(opts.logFilePath) : defaultDesktopUpdateLogPath();
+  return {
+    installerPath,
+    installDir,
+    targetExePath,
+    targetImageName,
+    relaunchArgsStr,
+    waitPid,
+    extraWaitPidsStr: extraPids.join(" "),
+    maxWaitSeconds,
+    logFilePath
+  };
 }
 function buildSilentNsisUpdateScript(opts) {
-  const installerQuoted = psSingleQuote(path5.resolve(opts.installerPath));
-  const relaunchQuoted = opts.relaunchExePath ? psSingleQuote(path5.resolve(opts.relaunchExePath)) : "''";
-  const argItems = (opts.relaunchArgs || []).filter((a) => typeof a === "string" && a.length > 0).map(psSingleQuote);
-  const argsExpr = argItems.length > 0 ? `@(${argItems.join(", ")})` : "@()";
-  const waitPid = typeof opts.waitPid === "number" && Number.isFinite(opts.waitPid) && opts.waitPid > 0 ? Math.trunc(opts.waitPid) : 0;
+  const p = resolveSilentNsisParams(opts);
   return [
-    "$ErrorActionPreference = 'SilentlyContinue'",
-    `$installer = ${installerQuoted}`,
-    `$preferredExe = ${relaunchQuoted}`,
-    `$relaunchArgs = ${argsExpr}`,
-    `$waitPid = ${waitPid}`,
-    "if ($waitPid -gt 0) {",
-    "  try { Wait-Process -Id $waitPid -Timeout 25 -ErrorAction SilentlyContinue } catch {}",
-    "}",
-    "Start-Sleep -Milliseconds 900",
-    "if (Test-Path -LiteralPath $installer) {",
-    "  $proc = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru",
-    "  Start-Sleep -Milliseconds 1200",
-    "}",
-    "$candidates = @(",
-    "  $preferredExe,",
-    "  (Join-Path $env:LOCALAPPDATA 'Programs\\RONA Desktop\\RONA Desktop.exe'),",
-    "  (Join-Path $env:LOCALAPPDATA 'Programs\\rona-pc-server\\RONA Desktop.exe')",
-    ") | Where-Object { $_ -and (Test-Path -LiteralPath $_) }",
-    "$targetExe = $candidates | Select-Object -First 1",
-    "if ($targetExe) {",
-    "  $workDir = Split-Path -Parent $targetExe",
-    "  if ($relaunchArgs.Count -gt 0) {",
-    "    Start-Process -FilePath $targetExe -ArgumentList $relaunchArgs -WorkingDirectory $workDir",
-    "  } else {",
-    "    Start-Process -FilePath $targetExe -WorkingDirectory $workDir",
-    "  }",
-    "}",
-    "if (Test-Path -LiteralPath $installer) {",
-    "  Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue",
-    "}",
-    "if ($MyInvocation.MyCommand.Path) {",
-    "  Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue",
-    "}",
+    "@echo off",
+    "chcp 65001 >nul 2>&1",
+    "setlocal EnableExtensions DisableDelayedExpansion",
+    "",
+    `if not defined RONA_UPD_INSTALLER set "RONA_UPD_INSTALLER=${escapeCmdSetValue(p.installerPath)}"`,
+    `if not defined RONA_UPD_INSTALL_DIR set "RONA_UPD_INSTALL_DIR=${escapeCmdSetValue(p.installDir)}"`,
+    `if not defined RONA_UPD_TARGET_EXE set "RONA_UPD_TARGET_EXE=${escapeCmdSetValue(p.targetExePath)}"`,
+    `if not defined RONA_UPD_TARGET_IMAGE set "RONA_UPD_TARGET_IMAGE=${escapeCmdSetValue(p.targetImageName)}"`,
+    `if not defined RONA_UPD_RELAUNCH_ARGS set "RONA_UPD_RELAUNCH_ARGS=${escapeCmdSetValue(p.relaunchArgsStr)}"`,
+    `if not defined RONA_UPD_WAIT_PID set "RONA_UPD_WAIT_PID=${p.waitPid}"`,
+    `if not defined RONA_UPD_EXTRA_PIDS set "RONA_UPD_EXTRA_PIDS=${escapeCmdSetValue(p.extraWaitPidsStr)}"`,
+    `if not defined RONA_UPD_MAX_WAIT_SEC set "RONA_UPD_MAX_WAIT_SEC=${p.maxWaitSeconds}"`,
+    `if not defined RONA_UPD_LOG_FILE set "RONA_UPD_LOG_FILE=${escapeCmdSetValue(p.logFilePath)}"`,
+    "",
+    'if not defined RONA_UPD_LOG_FILE set "RONA_UPD_LOG_FILE=%LOCALAPPDATA%\\rona-pc-server\\desktop-update.log"',
+    'if not defined RONA_UPD_INSTALL_DIR set "RONA_UPD_INSTALL_DIR=%LOCALAPPDATA%\\Programs\\RONA Desktop"',
+    'if not defined RONA_UPD_TARGET_EXE set "RONA_UPD_TARGET_EXE=%RONA_UPD_INSTALL_DIR%\\RONA Desktop.exe"',
+    'if not defined RONA_UPD_TARGET_IMAGE set "RONA_UPD_TARGET_IMAGE=RONA Desktop.exe"',
+    'if not defined RONA_UPD_MAX_WAIT_SEC set "RONA_UPD_MAX_WAIT_SEC=20"',
+    "",
+    'for %%L in ("%RONA_UPD_LOG_FILE%") do set "RONA_UPD_LOG_DIR=%%~dpL"',
+    'if defined RONA_UPD_LOG_DIR if not exist "%RONA_UPD_LOG_DIR%" mkdir "%RONA_UPD_LOG_DIR%" 2>nul',
+    "",
+    'set "SYS32=%SystemRoot%\\System32"',
+    'set "TASKLIST_EXE=%SYS32%\\tasklist.exe"',
+    'set "FINDSTR_EXE=%SYS32%\\findstr.exe"',
+    'set "TASKKILL_EXE=%SYS32%\\taskkill.exe"',
+    'set "PING_EXE=%SYS32%\\ping.exe"',
+    'set "EXPLORER_EXE=%SystemRoot%\\explorer.exe"',
+    'set "META_FILE=%RONA_UPD_INSTALL_DIR%\\resources\\public\\desktop\\desktop-build-meta.json"',
+    'set "SELF_SCRIPT=%~f0"',
+    'set "UPDATE_SUCCEEDED=0"',
+    'set "FILE_CHANGED=0"',
+    'set "NSIS_EXIT=-1"',
+    'set "RELAUNCH_OK=0"',
+    "",
+    "setlocal EnableDelayedExpansion",
+    '>> "!RONA_UPD_LOG_FILE!" echo ========================================================================',
+    '>> "!RONA_UPD_LOG_FILE!" echo [!DATE! !TIME!] [START] Detached .cmd updater started script=!SELF_SCRIPT!',
+    '>> "!RONA_UPD_LOG_FILE!" echo [!DATE! !TIME!] [CONFIG] installer=!RONA_UPD_INSTALLER!',
+    '>> "!RONA_UPD_LOG_FILE!" echo [!DATE! !TIME!] [CONFIG] installDir=!RONA_UPD_INSTALL_DIR!',
+    '>> "!RONA_UPD_LOG_FILE!" echo [!DATE! !TIME!] [CONFIG] targetExe=!RONA_UPD_TARGET_EXE!',
+    '>> "!RONA_UPD_LOG_FILE!" echo [!DATE! !TIME!] [CONFIG] targetImage=!RONA_UPD_TARGET_IMAGE! waitPid=!RONA_UPD_WAIT_PID! extraPids=[!RONA_UPD_EXTRA_PIDS!] maxWaitSec=!RONA_UPD_MAX_WAIT_SEC!',
+    '>> "!RONA_UPD_LOG_FILE!" echo [!DATE! !TIME!] [CONFIG] relaunchArgs=!RONA_UPD_RELAUNCH_ARGS!',
+    "endlocal",
+    "",
+    "rem ---- STEP 1: Record pre-install file fingerprints ----",
+    'call :fingerprint "%RONA_UPD_TARGET_EXE%" PRE_EXE_SIG',
+    'call :fingerprint "%META_FILE%" PRE_META_SIG',
+    "setlocal EnableDelayedExpansion",
+    '>> "!RONA_UPD_LOG_FILE!" echo [!DATE! !TIME!] [PRE-CHECK] preExeSig=!PRE_EXE_SIG! preMetaSig=!PRE_META_SIG!',
+    "endlocal",
+    "",
+    "rem ---- STEP 2: Poll until waitPid, all RONA Desktop.exe, and child server processes exit (max 20s) ----",
+    "setlocal EnableDelayedExpansion",
+    '>> "!RONA_UPD_LOG_FILE!" echo [!DATE! !TIME!] [WAIT] Polling waitPid=!RONA_UPD_WAIT_PID! image=!RONA_UPD_TARGET_IMAGE! extraPids=[!RONA_UPD_EXTRA_PIDS!] maxWaitSec=!RONA_UPD_MAX_WAIT_SEC!',
+    "endlocal",
+    "",
+    'set /a "WAIT_ELAPSED=0"',
+    ":wait_loop",
+    "call :check_processes_running",
+    'if "%PROC_STILL_RUNNING%"=="0" goto :wait_all_exited',
+    "setlocal EnableDelayedExpansion",
+    '>> "!RONA_UPD_LOG_FILE!" echo [!DATE! !TIME!] [WAIT] tick !WAIT_ELAPSED!/!RONA_UPD_MAX_WAIT_SEC!s alive waitPid=!WAIT_PID_ALIVE! targetImage=!TARGET_IMAGE_ALIVE! extraPids=!EXTRA_PID_ALIVE!',
+    "endlocal",
+    "if %WAIT_ELAPSED% GEQ %RONA_UPD_MAX_WAIT_SEC% goto :wait_timeout",
+    'set /a "WAIT_ELAPSED+=1"',
+    '"%PING_EXE%" -n 2 127.0.0.1 >nul 2>&1',
+    "goto :wait_loop",
+    "",
+    ":wait_timeout",
+    "setlocal EnableDelayedExpansion",
+    '>> "!RONA_UPD_LOG_FILE!" echo [!DATE! !TIME!] [WARN] Wait timeout !RONA_UPD_MAX_WAIT_SEC!s reached with processes still running waitPid=!WAIT_PID_ALIVE! targetImage=!TARGET_IMAGE_ALIVE! extraPids=!EXTRA_PID_ALIVE! \u2014 force-closing remaining processes',
+    'if "!WAIT_PID_ALIVE!"=="1" goto :kill_wait_pid',
+    "goto :after_kill_wait_pid",
+    ":kill_wait_pid",
+    '>> "!RONA_UPD_LOG_FILE!" "!TASKLIST_EXE!" /FI "PID eq !RONA_UPD_WAIT_PID!" /FO CSV /NH 2>&1',
+    '>> "!RONA_UPD_LOG_FILE!" "!TASKKILL_EXE!" /F /T /PID !RONA_UPD_WAIT_PID! 2>&1',
+    ":after_kill_wait_pid",
+    'if "!TARGET_IMAGE_ALIVE!"=="1" goto :kill_target_img',
+    "goto :after_kill_target_img",
+    ":kill_target_img",
+    '>> "!RONA_UPD_LOG_FILE!" "!TASKLIST_EXE!" /FI "IMAGENAME eq !RONA_UPD_TARGET_IMAGE!" /FO CSV /NH 2>&1',
+    "if defined USERNAME goto :kill_target_img_user",
+    '>> "!RONA_UPD_LOG_FILE!" "!TASKKILL_EXE!" /F /IM "!RONA_UPD_TARGET_IMAGE!" 2>&1',
+    "goto :after_kill_target_img",
+    ":kill_target_img_user",
+    '>> "!RONA_UPD_LOG_FILE!" "!TASKKILL_EXE!" /F /FI "USERNAME eq !USERNAME!" /IM "!RONA_UPD_TARGET_IMAGE!" 2>&1',
+    ":after_kill_target_img",
+    'if "!EXTRA_PID_ALIVE!"=="1" goto :kill_extra_pids',
+    "goto :after_kill_extra_pids",
+    ":kill_extra_pids",
+    'for %%P in (!RONA_UPD_EXTRA_PIDS!) do >> "!RONA_UPD_LOG_FILE!" "!TASKKILL_EXE!" /F /T /PID %%P 2>&1',
+    ":after_kill_extra_pids",
+    "endlocal",
+    '"%PING_EXE%" -n 3 127.0.0.1 >nul 2>&1',
+    "call :check_processes_running",
+    "setlocal EnableDelayedExpansion",
+    '>> "!RONA_UPD_LOG_FILE!" echo [!DATE! !TIME!] [WAIT] Post-timeout check stillRunning=!PROC_STILL_RUNNING! waitPid=!WAIT_PID_ALIVE! targetImage=!TARGET_IMAGE_ALIVE! extraPids=!EXTRA_PID_ALIVE!',
+    "endlocal",
+    "goto :wait_done",
+    "",
+    ":wait_all_exited",
+    "setlocal EnableDelayedExpansion",
+    '>> "!RONA_UPD_LOG_FILE!" echo [!DATE! !TIME!] [WAIT] All target processes exited cleanly after !WAIT_ELAPSED!s. Settling 1s for OS file handle release...',
+    "endlocal",
+    '"%PING_EXE%" -n 2 127.0.0.1 >nul 2>&1',
+    "",
+    ":wait_done",
+    "rem ---- STEP 3: Run NSIS silent installer (/S /currentuser /D=<installDir>) ----",
+    'if not exist "%RONA_UPD_INSTALLER%" goto :installer_missing',
+    "",
+    "setlocal EnableDelayedExpansion",
+    '>> "!RONA_UPD_LOG_FILE!" echo [!DATE! !TIME!] [NSIS] Executing: "!RONA_UPD_INSTALLER!" /S /currentuser /D=!RONA_UPD_INSTALL_DIR!',
+    'start "" /wait "!RONA_UPD_INSTALLER!" /S /currentuser /D=!RONA_UPD_INSTALL_DIR!',
+    'set "RC=!ERRORLEVEL!"',
+    '>> "!RONA_UPD_LOG_FILE!" echo [!DATE! !TIME!] [NSIS] Installer finished with exitCode=!RC!',
+    'for /f "delims=" %%C in ("!RC!") do (',
+    "  endlocal",
+    '  set "NSIS_EXIT=%%C"',
+    ")",
+    "goto :post_install_check",
+    "",
+    ":installer_missing",
+    'set "NSIS_EXIT=-2"',
+    "setlocal EnableDelayedExpansion",
+    '>> "!RONA_UPD_LOG_FILE!" echo [!DATE! !TIME!] [ERROR] Installer file missing: !RONA_UPD_INSTALLER!. Aborting install and recovering existing app.',
+    "endlocal",
+    "",
+    ":post_install_check",
+    '"%PING_EXE%" -n 2 127.0.0.1 >nul 2>&1',
+    "call :resolve_relaunch_exe",
+    "if not defined RELAUNCH_EXE goto :missing_target_exe",
+    "",
+    'call :fingerprint "%RELAUNCH_EXE%" POST_EXE_SIG',
+    'call :fingerprint "%META_FILE%" POST_META_SIG',
+    "",
+    'set "FILE_CHANGED=0"',
+    'if "%PRE_EXE_SIG%"=="MISSING" if not "%POST_EXE_SIG%"=="MISSING" set "FILE_CHANGED=1"',
+    'if not "%PRE_EXE_SIG%"=="%POST_EXE_SIG%" if not "%POST_EXE_SIG%"=="MISSING" set "FILE_CHANGED=1"',
+    'if not "%PRE_META_SIG%"=="%POST_META_SIG%" if not "%POST_META_SIG%"=="MISSING" set "FILE_CHANGED=1"',
+    "",
+    "setlocal EnableDelayedExpansion",
+    '>> "!RONA_UPD_LOG_FILE!" echo [!DATE! !TIME!] [POST-CHECK] relaunchExe=!RELAUNCH_EXE! nsisExit=!NSIS_EXIT! fileChanged=!FILE_CHANGED! postExeSig=!POST_EXE_SIG! postMetaSig=!POST_META_SIG!',
+    "endlocal",
+    "",
+    'if not "%NSIS_EXIT%"=="0" goto :nsis_failed',
+    'if "%FILE_CHANGED%"=="0" goto :nsis_unchanged',
+    'set "UPDATE_SUCCEEDED=1"',
+    "setlocal EnableDelayedExpansion",
+    '>> "!RONA_UPD_LOG_FILE!" echo [!DATE! !TIME!] [INFO] NSIS silent installation verified exitCode=0 fileChanged=1',
+    "endlocal",
+    "goto :relaunch_app",
+    "",
+    ":nsis_failed",
+    'set "UPDATE_SUCCEEDED=0"',
+    "setlocal EnableDelayedExpansion",
+    '>> "!RONA_UPD_LOG_FILE!" echo [!DATE! !TIME!] [ERROR] NSIS silent install failed with exitCode=!NSIS_EXIT!. Retaining installer and immediately recovering existing app.',
+    "endlocal",
+    "goto :relaunch_app",
+    "",
+    ":nsis_unchanged",
+    'set "UPDATE_SUCCEEDED=0"',
+    "setlocal EnableDelayedExpansion",
+    '>> "!RONA_UPD_LOG_FILE!" echo [!DATE! !TIME!] [WARN] NSIS exited 0 but neither target executable nor build metadata changed preExe=!PRE_EXE_SIG! postExe=!POST_EXE_SIG!. Treating install as unapplied and immediately recovering existing app.',
+    "endlocal",
+    "goto :relaunch_app",
+    "",
+    ":missing_target_exe",
+    'set "UPDATE_SUCCEEDED=0"',
+    "setlocal EnableDelayedExpansion",
+    '>> "!RONA_UPD_LOG_FILE!" echo [!DATE! !TIME!] [ERROR] Could not locate RONA Desktop executable after NSIS run nsisExit=!NSIS_EXIT! targetExe=!RONA_UPD_TARGET_EXE! installDir=!RONA_UPD_INSTALL_DIR!',
+    "endlocal",
+    "goto :cleanup",
+    "",
+    "rem ---- STEP 4: Relaunch app into user interactive desktop session (with explorer.exe fallback) ----",
+    ":relaunch_app",
+    'for %%E in ("%RELAUNCH_EXE%") do (',
+    '  set "RELAUNCH_DIR=%%~dpE"',
+    '  set "RELAUNCH_IMAGE=%%~nxE"',
+    ")",
+    'if "%RELAUNCH_DIR:~-1%"=="\\" if not "%RELAUNCH_DIR:~-2%"==":\\" set "RELAUNCH_DIR=%RELAUNCH_DIR:~0,-1%"',
+    "",
+    "setlocal EnableDelayedExpansion",
+    'if "!UPDATE_SUCCEEDED!"=="1" goto :log_relaunch_new',
+    '>> "!RONA_UPD_LOG_FILE!" echo [!DATE! !TIME!] [RECOVERY] Relaunching existing app to recover server: "!RELAUNCH_EXE!" cwd=!RELAUNCH_DIR! args=!RONA_UPD_RELAUNCH_ARGS!',
+    "goto :do_primary_relaunch",
+    ":log_relaunch_new",
+    '>> "!RONA_UPD_LOG_FILE!" echo [!DATE! !TIME!] [RELAUNCH] Launching updated app: "!RELAUNCH_EXE!" cwd=!RELAUNCH_DIR! args=!RONA_UPD_RELAUNCH_ARGS!',
+    ":do_primary_relaunch",
+    "if defined RONA_UPD_RELAUNCH_ARGS goto :start_with_args",
+    'start "" /D "!RELAUNCH_DIR!" "!RELAUNCH_EXE!"',
+    "goto :after_primary_start",
+    ":start_with_args",
+    'start "" /D "!RELAUNCH_DIR!" "!RELAUNCH_EXE!" !RONA_UPD_RELAUNCH_ARGS!',
+    ":after_primary_start",
+    'set "START_RC=!ERRORLEVEL!"',
+    '>> "!RONA_UPD_LOG_FILE!" echo [!DATE! !TIME!] [RELAUNCH] Primary start /D dispatched exitCode=!START_RC!',
+    'for /f "delims=" %%C in ("!START_RC!") do (',
+    "  endlocal",
+    '  set "START_RC=%%C"',
+    ")",
+    "",
+    'if "%START_RC%"=="0" set "RELAUNCH_OK=1"',
+    '"%PING_EXE%" -n 3 127.0.0.1 >nul 2>&1',
+    'call :is_image_running "%RELAUNCH_IMAGE%" RELAUNCH_RUNNING',
+    'if "%RELAUNCH_RUNNING%"=="1" goto :relaunch_verified',
+    "",
+    "setlocal EnableDelayedExpansion",
+    '>> "!RONA_UPD_LOG_FILE!" echo [!DATE! !TIME!] [WARN] Process "!RELAUNCH_IMAGE!" not detected after start /D startExit=!START_RC!. Invoking explorer.exe desktop-session fallback: "!RELAUNCH_EXE!"',
+    '"!EXPLORER_EXE!" "!RELAUNCH_EXE!"',
+    'set "EXP_RC=!ERRORLEVEL!"',
+    '>> "!RONA_UPD_LOG_FILE!" echo [!DATE! !TIME!] [RELAUNCH] explorer.exe fallback dispatched exitCode=!EXP_RC!',
+    "endlocal",
+    '"%PING_EXE%" -n 3 127.0.0.1 >nul 2>&1',
+    'call :is_image_running "%RELAUNCH_IMAGE%" RELAUNCH_RUNNING',
+    'if "%RELAUNCH_RUNNING%"=="1" set "RELAUNCH_OK=1"',
+    "setlocal EnableDelayedExpansion",
+    '>> "!RONA_UPD_LOG_FILE!" echo [!DATE! !TIME!] [RELAUNCH] Post-fallback process check image=!RELAUNCH_IMAGE! running=!RELAUNCH_RUNNING!',
+    "endlocal",
+    "goto :cleanup",
+    "",
+    ":relaunch_verified",
+    'set "RELAUNCH_OK=1"',
+    "setlocal EnableDelayedExpansion",
+    '>> "!RONA_UPD_LOG_FILE!" echo [!DATE! !TIME!] [RELAUNCH] Verified running process in user session: !RELAUNCH_IMAGE!',
+    "endlocal",
+    "",
+    ":cleanup",
+    'if "%UPDATE_SUCCEEDED%"=="1" goto :cleanup_success',
+    "setlocal EnableDelayedExpansion",
+    '>> "!RONA_UPD_LOG_FILE!" echo [!DATE! !TIME!] [DONE] Update failed or unapplied nsisExit=!NSIS_EXIT! fileChanged=!FILE_CHANGED! relaunchOk=!RELAUNCH_OK!. Installer retained for diagnostics: !RONA_UPD_INSTALLER!',
+    "endlocal",
+    "exit /b 1",
+    "",
+    ":cleanup_success",
+    "setlocal EnableDelayedExpansion",
+    'if not exist "!RONA_UPD_INSTALLER!" goto :after_del_installer',
+    'del /f /q "!RONA_UPD_INSTALLER!" >> "!RONA_UPD_LOG_FILE!" 2>&1',
+    'if exist "!RONA_UPD_INSTALLER!" goto :warn_del_installer',
+    '>> "!RONA_UPD_LOG_FILE!" echo [!DATE! !TIME!] [CLEANUP] Removed installer file: !RONA_UPD_INSTALLER!',
+    "goto :after_del_installer",
+    ":warn_del_installer",
+    '>> "!RONA_UPD_LOG_FILE!" echo [!DATE! !TIME!] [WARN] Could not remove installer file: !RONA_UPD_INSTALLER!',
+    ":after_del_installer",
+    '>> "!RONA_UPD_LOG_FILE!" echo [!DATE! !TIME!] [DONE] Update completed successfully relaunchOk=!RELAUNCH_OK!',
+    "endlocal",
+    'if "%RONA_UPD_KEEP_SCRIPT%"=="1" exit /b 0',
+    '(goto) 2>nul & del /f /q "%~f0" >nul 2>&1 & exit /b 0',
+    "",
+    "rem ---- Helper Subroutines ----",
+    ":check_processes_running",
+    'set "WAIT_PID_ALIVE=0"',
+    'set "TARGET_IMAGE_ALIVE=0"',
+    'set "EXTRA_PID_ALIVE=0"',
+    'set "PROC_STILL_RUNNING=0"',
+    'if "%RONA_UPD_WAIT_PID%"=="" goto :chk_img_step',
+    'if "%RONA_UPD_WAIT_PID%"=="0" goto :chk_img_step',
+    'for /f "usebackq tokens=1,2 delims=," %%A in (`tasklist.exe /FI "PID eq %RONA_UPD_WAIT_PID%" /FO CSV /NH 2^>nul`) do (',
+    '  if "%%~B"=="%RONA_UPD_WAIT_PID%" set "WAIT_PID_ALIVE=1"',
+    ")",
+    ":chk_img_step",
+    'call :is_image_running "%RONA_UPD_TARGET_IMAGE%" TARGET_IMAGE_ALIVE',
+    "if not defined RONA_UPD_EXTRA_PIDS goto :chk_merge_step",
+    "for %%P in (%RONA_UPD_EXTRA_PIDS%) do call :check_single_pid %%P",
+    ":chk_merge_step",
+    'if "%WAIT_PID_ALIVE%"=="1" set "PROC_STILL_RUNNING=1"',
+    'if "%TARGET_IMAGE_ALIVE%"=="1" set "PROC_STILL_RUNNING=1"',
+    'if "%EXTRA_PID_ALIVE%"=="1" set "PROC_STILL_RUNNING=1"',
+    "exit /b 0",
+    "",
+    ":check_single_pid",
+    'for /f "usebackq tokens=1,2 delims=," %%A in (`tasklist.exe /FI "PID eq %~1" /FO CSV /NH 2^>nul`) do (',
+    '  if "%%~B"=="%~1" set "EXTRA_PID_ALIVE=1"',
+    ")",
+    "exit /b 0",
+    "",
+    ":is_image_running",
+    "setlocal DisableDelayedExpansion",
+    'set "CHK_IMG=%~1"',
+    'set "CHK_RES=0"',
+    'if "%CHK_IMG%"=="" goto :is_img_done',
+    "if defined USERNAME goto :is_img_with_user",
+    'for /f "usebackq tokens=1,2 delims=," %%A in (`tasklist.exe /FI "IMAGENAME eq %CHK_IMG%" /FO CSV /NH 2^>nul`) do (',
+    '  if /i "%%~A"=="%CHK_IMG%" set "CHK_RES=1"',
+    ")",
+    "goto :is_img_done",
+    ":is_img_with_user",
+    'for /f "usebackq tokens=1,2 delims=," %%A in (`tasklist.exe /FI "USERNAME eq %USERNAME%" /FI "IMAGENAME eq %CHK_IMG%" /FO CSV /NH 2^>nul`) do (',
+    '  if /i "%%~A"=="%CHK_IMG%" set "CHK_RES=1"',
+    ")",
+    ":is_img_done",
+    'endlocal & set "%~2=%CHK_RES%"',
+    "exit /b 0",
+    "",
+    ":resolve_relaunch_exe",
+    "setlocal EnableDelayedExpansion",
+    'set "CAND_EXE="',
+    'if defined RONA_UPD_TARGET_EXE if exist "!RONA_UPD_TARGET_EXE!" set "CAND_EXE=!RONA_UPD_TARGET_EXE!"',
+    'if not defined CAND_EXE if defined RONA_UPD_INSTALL_DIR if exist "!RONA_UPD_INSTALL_DIR!\\RONA Desktop.exe" set "CAND_EXE=!RONA_UPD_INSTALL_DIR!\\RONA Desktop.exe"',
+    'if not defined CAND_EXE if exist "!LOCALAPPDATA!\\Programs\\RONA Desktop\\RONA Desktop.exe" set "CAND_EXE=!LOCALAPPDATA!\\Programs\\RONA Desktop\\RONA Desktop.exe"',
+    'if not defined CAND_EXE if exist "!LOCALAPPDATA!\\Programs\\rona-pc-server\\RONA Desktop.exe" set "CAND_EXE=!LOCALAPPDATA!\\Programs\\rona-pc-server\\RONA Desktop.exe"',
+    "if not defined CAND_EXE (",
+    "  endlocal",
+    '  set "RELAUNCH_EXE="',
+    "  exit /b 0",
+    ")",
+    'for /f "delims=" %%R in ("!CAND_EXE!") do (',
+    "  endlocal",
+    '  set "RELAUNCH_EXE=%%R"',
+    ")",
+    "exit /b 0",
+    "",
+    ":fingerprint",
+    "setlocal DisableDelayedExpansion",
+    'set "FP_PATH=%~1"',
+    "setlocal EnableDelayedExpansion",
+    'set "FP_SIG=MISSING"',
+    'if "!FP_PATH!"=="" goto :fingerprint_done',
+    'if not exist "!FP_PATH!" goto :fingerprint_done',
+    'set "FP_HASH="',
+    'for /f "usebackq skip=1 tokens=*" %%H in (`certutil.exe -hashfile "!FP_PATH!" SHA256 2^>nul`) do (',
+    '  if not defined FP_HASH set "FP_HASH=%%H"',
+    ")",
+    "if not defined FP_HASH goto :fingerprint_meta",
+    'set "FP_HASH=!FP_HASH: =!"',
+    'if /i "!FP_HASH:~0,8!"=="CertUtil" goto :fingerprint_meta',
+    'set "FP_SIG=sha256:!FP_HASH!"',
+    "goto :fingerprint_done",
+    ":fingerprint_meta",
+    'for %%I in ("!FP_PATH!") do set "FP_SIG=meta:%%~tI_%%~zI"',
+    ":fingerprint_done",
+    'for /f "delims=" %%R in ("!FP_SIG!") do (',
+    "  endlocal",
+    "  endlocal",
+    '  set "%~2=%%R"',
+    ")",
+    "exit /b 0",
     ""
   ].join("\r\n");
 }
 function launchSilentNsisUpdateAndRelaunch(opts) {
-  const dir = opts.tempDir || os2.tmpdir();
-  mkdirSync4(dir, { recursive: true });
-  const scriptPath = path5.join(dir, `rona-desktop-silent-update-${Date.now()}.ps1`);
-  const scriptContent = buildSilentNsisUpdateScript({
+  const effectiveOpts = {
     ...opts,
     waitPid: opts.waitPid ?? process.pid
-  });
-  writeFileSync4(scriptPath, `\uFEFF${scriptContent}`, "utf8");
-  const psExe = process.platform === "win32" ? path5.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe") : "powershell.exe";
-  const executable = existsSync5(psExe) ? psExe : "powershell.exe";
-  const child = spawn(
-    executable,
-    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", scriptPath],
-    {
-      detached: true,
-      stdio: "ignore",
-      windowsHide: true
+  };
+  const params = resolveSilentNsisParams(effectiveOpts);
+  const dir = opts.tempDir || os2.tmpdir();
+  mkdirSync4(dir, { recursive: true });
+  mkdirSync4(path5.dirname(params.logFilePath), { recursive: true });
+  const scriptPath = path5.join(dir, `rona-desktop-silent-update-${Date.now()}.cmd`);
+  const scriptContent = buildSilentNsisUpdateScript(effectiveOpts);
+  writeFileSync4(scriptPath, scriptContent, "utf8");
+  try {
+    appendFileSync(
+      params.logFilePath,
+      `[${(/* @__PURE__ */ new Date()).toISOString()}] [LAUNCHER] Spawning detached .cmd wrapper: script=${scriptPath}, installer=${params.installerPath}, installDir=${params.installDir}, targetExe=${params.targetExePath}, waitPid=${params.waitPid}, extraPids=[${params.extraWaitPidsStr}]\r
+`,
+      "utf8"
+    );
+  } catch {
+  }
+  const comspec = process.platform === "win32" ? path5.join(process.env.SystemRoot || "C:\\Windows", "System32", "cmd.exe") : "cmd.exe";
+  const executable = existsSync5(comspec) ? comspec : process.env.ComSpec || "cmd.exe";
+  const child = spawn(executable, ["/d", "/c", `""${scriptPath}""`], {
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
+    windowsVerbatimArguments: true,
+    env: {
+      ...process.env,
+      RONA_UPD_INSTALLER: params.installerPath,
+      RONA_UPD_INSTALL_DIR: params.installDir,
+      RONA_UPD_TARGET_EXE: params.targetExePath,
+      RONA_UPD_TARGET_IMAGE: params.targetImageName,
+      RONA_UPD_RELAUNCH_ARGS: params.relaunchArgsStr,
+      RONA_UPD_WAIT_PID: String(params.waitPid),
+      RONA_UPD_EXTRA_PIDS: params.extraWaitPidsStr,
+      RONA_UPD_MAX_WAIT_SEC: String(params.maxWaitSeconds),
+      RONA_UPD_LOG_FILE: params.logFilePath
     }
-  );
+  });
   child.unref();
-  return { scriptPath };
+  return { scriptPath, logFilePath: params.logFilePath };
 }
 
 // src/updater.ts
@@ -9189,6 +9554,7 @@ export {
   defaultAuxiliaryConfig,
   defaultConfig,
   defaultDesktopSettings,
+  defaultDesktopUpdateLogPath,
   defaultLlmPreset,
   defaultMobileNodeConfig,
   defaultSdPreset,

@@ -45,6 +45,7 @@ export {
   DESKTOP_UPDATE_SKEW_MS,
   buildSilentNsisUpdateScript,
   checkDesktopReleaseUpdate,
+  defaultDesktopUpdateLogPath,
   downloadAndVerifyDesktopInstaller,
   evaluateDesktopUpdate,
   extractVersionFromDesktopAssetName,

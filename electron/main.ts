@@ -1019,12 +1019,22 @@ function registerIpcHandlers(): void {
           message: '검증 통과 · 무인 사일런트 업데이트(/S)를 시작하고 앱을 자동 재실행합니다...',
         });
 
-        launchSilentNsisUpdateAndRelaunch({
+        const currentExePath = app.getPath('exe');
+        const currentInstallDir = path.dirname(currentExePath);
+        const engineSnap = serverCtx?.manager.snapshot(false);
+        const extraWaitPids = [engineSnap?.llm?.pid, engineSnap?.sd?.pid, engineSnap?.video?.pid].filter(
+          (pid): pid is number => typeof pid === 'number' && Number.isFinite(pid) && pid > 0
+        );
+
+        const launched = launchSilentNsisUpdateAndRelaunch({
           installerPath: verified.filePath,
-          relaunchExePath: app.getPath('exe'),
+          installDir: currentInstallDir,
+          relaunchExePath: currentExePath,
           relaunchArgs: desktopSettings.startMinimizedToTray ? ['--minimized'] : [],
           waitPid: process.pid,
+          extraWaitPids,
         });
+        console.log(`[RONA Desktop] 무인 업데이트 래퍼 실행됨: ${launched.scriptPath} (로그: ${launched.logFilePath})`);
 
         setTimeout(() => {
           void performFullQuit();
@@ -1139,6 +1149,11 @@ async function performFullQuit(): Promise<void> {
       boundsSaveTimer = null;
     }
     try {
+      captureAndSaveWindowBounds();
+    } catch {
+      /* 무시 */
+    }
+    try {
       if (serverCtx) {
         await serverCtx.manager.unloadAll();
       }
@@ -1147,8 +1162,9 @@ async function performFullQuit(): Promise<void> {
     }
     try {
       if (httpServer) {
+        httpServer.closeAllConnections?.();
         await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, 2000);
+          const timer = setTimeout(resolve, 1500);
           httpServer?.close(() => {
             clearTimeout(timer);
             resolve();
@@ -1166,7 +1182,26 @@ async function performFullQuit(): Promise<void> {
     } catch {
       /* 무시 */
     }
+    try {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) {
+          win.destroy();
+        }
+      }
+    } catch {
+      /* 무시 */
+    }
+    try {
+      app.releaseSingleInstanceLock();
+    } catch {
+      /* 무시 */
+    }
     app.quit();
+    if (!IS_SMOKE_TEST) {
+      setTimeout(() => {
+        app.exit(0);
+      }, 2500).unref();
+    }
   })();
   return shutdownPromise;
 }
