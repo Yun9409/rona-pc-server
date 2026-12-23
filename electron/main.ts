@@ -1,0 +1,970 @@
+import {
+  app,
+  BrowserWindow,
+  clipboard,
+  dialog,
+  ipcMain,
+  Menu,
+  nativeImage,
+  Notification,
+  protocol,
+  screen,
+  shell,
+  Tray,
+} from 'electron';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import type http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import type { AppContext } from '../src/app';
+import type { DesktopSettings, DesktopWindowBounds, ServerConfig } from '../src/types';
+import type {
+  DesktopPickDirectoryOptions,
+  DesktopPickFileFilter,
+  DesktopPickFileOptions,
+  DesktopServerInfo,
+} from './preload';
+
+const APP_SCHEME = 'rona-desktop';
+const APP_ORIGIN = `${APP_SCHEME}://app`;
+const DEFAULT_WIDTH = 1280;
+const DEFAULT_HEIGHT = 860;
+const MIN_WIDTH = 960;
+const MIN_HEIGHT = 680;
+const IS_SMOKE_TEST = process.env.RONA_DESKTOP_SMOKE_TEST === '1';
+
+const STATIC_MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.zip': 'application/zip',
+  '.csv': 'text/csv; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.wasm': 'application/wasm',
+};
+
+interface ServerLibModule {
+  SERVER_VERSION: string;
+  createContext: (opts?: {
+    logger?: (msg: string) => void;
+    configOverride?: Partial<ServerConfig>;
+    requestShutdown?: () => Promise<void>;
+  }) => Promise<AppContext>;
+  createHttpServer: (ctx: AppContext) => http.Server;
+  publicCatalog: (catalog: AppContext['catalog']) => {
+    scannedAt: number;
+    counts: Record<string, number>;
+    warnings: string[];
+    models: Array<{
+      id: string;
+      filename: string;
+      displayName: string;
+      category: string;
+      relativePath: string;
+      sizeBytes: number;
+    }>;
+  };
+  defaultDesktopSettings: () => DesktopSettings;
+  sanitizeDesktopSettings: (input: unknown, base?: DesktopSettings) => DesktopSettings;
+  saveConfig: (cfg: ServerConfig) => void;
+}
+
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: APP_SCHEME,
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+      stream: true,
+    },
+  },
+]);
+
+let mainWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
+let serverCtx: AppContext | null = null;
+let httpServer: http.Server | null = null;
+let serverLib: ServerLibModule | null = null;
+let activePort = 8787;
+let desktopSettings: DesktopSettings = {
+  closeToTray: true,
+  startMinimizedToTray: false,
+  launchAtLogin: false,
+  trayNoticeShown: false,
+};
+let isQuitting = false;
+let shutdownPromise: Promise<void> | null = null;
+let boundsSaveTimer: NodeJS.Timeout | null = null;
+
+function resolveRepoRoot(): string {
+  return path.resolve(__dirname, '..');
+}
+
+function resolvePublicDirForDesktop(): string {
+  if (process.env.RONA_PC_SERVER_PUBLIC) {
+    return path.resolve(process.env.RONA_PC_SERVER_PUBLIC);
+  }
+  const candidates = [
+    app.isPackaged ? path.join(process.resourcesPath, 'public') : '',
+    path.join(resolveRepoRoot(), 'public'),
+  ].filter(Boolean);
+  return candidates.find((p) => existsSync(p)) || candidates[0];
+}
+
+function resolveIconPath(): string {
+  const repo = resolveRepoRoot();
+  const candidates = [
+    app.isPackaged ? path.join(process.resourcesPath, 'public', 'desktop', 'icon-512.png') : '',
+    path.join(repo, 'electron', 'assets', 'icon.ico'),
+    path.join(repo, 'electron', 'assets', 'icon.png'),
+    path.join(resolvePublicDirForDesktop(), 'desktop', 'icon-512.png'),
+    path.join(resolvePublicDirForDesktop(), 'desktop', 'icon-192.png'),
+    path.join(repo, '..', 'RONA-AI', 'public', 'icon-512.png'),
+  ].filter(Boolean);
+  return candidates.find((p) => existsSync(p)) || '';
+}
+
+function createAppIconImage(): Electron.NativeImage {
+  const iconPath = resolveIconPath();
+  if (iconPath) {
+    const img = nativeImage.createFromPath(iconPath);
+    if (!img.isEmpty()) return img;
+  }
+  return nativeImage.createEmpty();
+}
+
+function createTrayIconImage(): Electron.NativeImage {
+  const repo = resolveRepoRoot();
+  const pngCandidates = [
+    path.join(repo, 'electron', 'assets', 'icon.png'),
+    path.join(resolvePublicDirForDesktop(), 'desktop', 'favicon-32.png'),
+    path.join(resolvePublicDirForDesktop(), 'desktop', 'icon-192.png'),
+    path.join(repo, 'electron', 'assets', 'icon.ico'),
+    path.join(repo, '..', 'RONA-AI', 'public', 'icon-192.png'),
+  ];
+  for (const p of pngCandidates) {
+    if (!existsSync(p)) continue;
+    const img = nativeImage.createFromPath(p);
+    if (!img.isEmpty()) {
+      return process.platform === 'win32' ? img.resize({ width: 16, height: 16 }) : img.resize({ width: 22, height: 22 });
+    }
+  }
+  return createAppIconImage();
+}
+
+function detectLanIp(): string {
+  const ifaces = os.networkInterfaces();
+  for (const entries of Object.values(ifaces)) {
+    if (!entries) continue;
+    for (const info of entries) {
+      if (info.family === 'IPv4' && !info.internal && !info.address.startsWith('169.254.')) {
+        return info.address;
+      }
+    }
+  }
+  return '127.0.0.1';
+}
+
+function getLocalBaseUrl(): string {
+  return `http://127.0.0.1:${activePort}`;
+}
+
+function getLanBaseUrl(): string {
+  const ip = detectLanIp();
+  return `http://${ip}:${activePort}`;
+}
+
+function persistDesktopSettings(patch: Partial<DesktopSettings>): DesktopSettings {
+  if (!serverLib) {
+    desktopSettings = { ...desktopSettings, ...patch };
+    return desktopSettings;
+  }
+  const next = serverLib.sanitizeDesktopSettings({ ...desktopSettings, ...patch }, desktopSettings);
+  desktopSettings = next;
+  if (serverCtx) {
+    serverCtx.config = { ...serverCtx.config, desktop: next };
+    serverLib.saveConfig(serverCtx.config);
+  }
+  applyLoginItemSettings(next);
+  rebuildTrayMenu();
+  broadcastDesktopSettings();
+  return next;
+}
+
+function applyLoginItemSettings(settings: DesktopSettings): void {
+  if (IS_SMOKE_TEST) return;
+  if (process.platform !== 'win32' && process.platform !== 'darwin') return;
+  try {
+    const args: string[] = [];
+    if (!app.isPackaged) {
+      args.push(resolveRepoRoot());
+    }
+    if (settings.startMinimizedToTray) {
+      args.push('--minimized');
+    }
+    app.setLoginItemSettings({
+      openAtLogin: Boolean(settings.launchAtLogin),
+      args,
+    });
+  } catch (err) {
+    console.warn('[RONA Desktop] 자동 실행 설정 적용 실패:', err instanceof Error ? err.message : err);
+  }
+}
+
+function broadcastDesktopSettings(): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('desktop:settings-changed', desktopSettings);
+  }
+}
+
+function showTrayBalloonOrNotice(title: string, content: string): void {
+  if (IS_SMOKE_TEST) return;
+  try {
+    if (process.platform === 'win32' && tray && !tray.isDestroyed()) {
+      tray.displayBalloon({
+        title,
+        content,
+        iconType: 'info',
+        noSound: true,
+      });
+      return;
+    }
+    if (Notification.isSupported()) {
+      new Notification({ title, body: content }).show();
+    }
+  } catch {
+    /* 알림 미지원 환경 무시 */
+  }
+}
+
+function showAndFocusMainWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createMainWindow(true);
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+function buildTrayTooltip(): string {
+  const backend = (serverCtx?.gpu.backend || 'cuda').toUpperCase();
+  const label = backend === 'CUDA' ? 'CUDA' : backend;
+  return `RONA Desktop · ${label} 서버 실행 중 (포트 ${activePort})`;
+}
+
+function rebuildTrayMenu(): void {
+  if (!tray || tray.isDestroyed()) return;
+  tray.setToolTip(buildTrayTooltip());
+  const menu = Menu.buildFromTemplate([
+    {
+      label: 'RONA 열기',
+      click: () => showAndFocusMainWindow(),
+    },
+    {
+      label: 'PC 서버 주소 복사',
+      click: () => {
+        const url = getLanBaseUrl();
+        clipboard.writeText(url);
+        showTrayBalloonOrNotice('PC 서버 주소 복사됨', `${url}\n모바일 RONA 설정에서 이 주소로 연결할 수 있습니다.`);
+      },
+    },
+    { type: 'separator' },
+    {
+      label: '트레이 상주 유지',
+      type: 'checkbox',
+      checked: desktopSettings.closeToTray,
+      click: (menuItem) => {
+        persistDesktopSettings({ closeToTray: menuItem.checked });
+      },
+    },
+    { type: 'separator' },
+    {
+      label: '완전 종료',
+      click: () => {
+        void performFullQuit();
+      },
+    },
+  ]);
+  tray.setContextMenu(menu);
+}
+
+function setupTray(): void {
+  if (tray && !tray.isDestroyed()) {
+    rebuildTrayMenu();
+    return;
+  }
+  const icon = createTrayIconImage();
+  tray = new Tray(icon);
+  tray.setToolTip(buildTrayTooltip());
+  tray.on('click', () => showAndFocusMainWindow());
+  tray.on('double-click', () => showAndFocusMainWindow());
+  rebuildTrayMenu();
+}
+
+function resolveInitialWindowBounds(): DesktopWindowBounds {
+  const saved = desktopSettings.windowBounds;
+  const width = Math.max(MIN_WIDTH, Math.min(saved?.width ?? DEFAULT_WIDTH, 4096));
+  const height = Math.max(MIN_HEIGHT, Math.min(saved?.height ?? DEFAULT_HEIGHT, 2400));
+  if (typeof saved?.x === 'number' && typeof saved?.y === 'number') {
+    const displays = screen.getAllDisplays();
+    const visibleOnAny = displays.some((d) => {
+      const wa = d.workArea;
+      return (
+        saved.x! + 80 >= wa.x &&
+        saved.x! <= wa.x + wa.width - 80 &&
+        saved.y! + 40 >= wa.y &&
+        saved.y! <= wa.y + wa.height - 40
+      );
+    });
+    if (visibleOnAny) {
+      return {
+        x: saved.x,
+        y: saved.y,
+        width,
+        height,
+        maximized: Boolean(saved.maximized),
+      };
+    }
+  }
+  return { width, height, maximized: Boolean(saved?.maximized) };
+}
+
+function captureAndSaveWindowBounds(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const maximized = mainWindow.isMaximized();
+  const bounds = maximized ? mainWindow.getNormalBounds() : mainWindow.getBounds();
+  if (bounds.width < MIN_WIDTH || bounds.height < MIN_HEIGHT) return;
+  persistDesktopSettings({
+    windowBounds: {
+      x: bounds.x,
+      y: bounds.y,
+      width: bounds.width,
+      height: bounds.height,
+      maximized,
+    },
+  });
+}
+
+function scheduleSaveWindowBounds(): void {
+  if (boundsSaveTimer) clearTimeout(boundsSaveTimer);
+  boundsSaveTimer = setTimeout(() => {
+    boundsSaveTimer = null;
+    captureAndSaveWindowBounds();
+  }, 450);
+}
+
+function isExternalHttpUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const isLoopbackServer =
+      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') &&
+      Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80)) === activePort;
+    return !isLoopbackServer;
+  } catch {
+    return false;
+  }
+}
+
+function createMainWindow(forceShow = false): BrowserWindow {
+  const initialBounds = resolveInitialWindowBounds();
+  const startHidden = !forceShow && (desktopSettings.startMinimizedToTray || process.argv.includes('--minimized'));
+  const appIcon = createAppIconImage();
+
+  const win = new BrowserWindow({
+    title: 'RONA Desktop',
+    width: initialBounds.width,
+    height: initialBounds.height,
+    ...(initialBounds.x !== undefined ? { x: initialBounds.x } : {}),
+    ...(initialBounds.y !== undefined ? { y: initialBounds.y } : {}),
+    minWidth: MIN_WIDTH,
+    minHeight: MIN_HEIGHT,
+    show: false,
+    autoHideMenuBar: true,
+    backgroundColor: '#0F1117',
+    ...(appIcon.isEmpty() ? {} : { icon: appIcon }),
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      spellcheck: false,
+    },
+  });
+
+  Menu.setApplicationMenu(null);
+
+  win.once('ready-to-show', () => {
+    if (startHidden) return;
+    if (initialBounds.maximized) {
+      win.maximize();
+    }
+    win.show();
+    if (!IS_SMOKE_TEST) {
+      win.focus();
+    }
+  });
+
+  win.on('resize', scheduleSaveWindowBounds);
+  win.on('move', scheduleSaveWindowBounds);
+  win.on('maximize', scheduleSaveWindowBounds);
+  win.on('unmaximize', scheduleSaveWindowBounds);
+
+  win.on('close', (event) => {
+    captureAndSaveWindowBounds();
+    if (!isQuitting && desktopSettings.closeToTray) {
+      event.preventDefault();
+      win.hide();
+      if (!desktopSettings.trayNoticeShown) {
+        persistDesktopSettings({ trayNoticeShown: true });
+        showTrayBalloonOrNotice(
+          'RONA Desktop이 시스템 트레이에서 실행 중입니다',
+          '내장 CUDA 서버와 모바일 연동이 유지됩니다. 완전 종료는 트레이 아이콘 우클릭 메뉴에서 선택하세요.'
+        );
+      }
+    }
+  });
+
+  win.on('closed', () => {
+    if (mainWindow === win) mainWindow = null;
+  });
+
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (isExternalHttpUrl(url)) {
+      void shell.openExternal(url);
+    }
+    return { action: 'deny' };
+  });
+
+  win.webContents.on('will-navigate', (event, url) => {
+    if (url.startsWith(`${APP_ORIGIN}/`) || url === APP_ORIGIN) return;
+    if (isExternalHttpUrl(url)) {
+      event.preventDefault();
+      void shell.openExternal(url);
+    }
+  });
+
+  mainWindow = win;
+
+  const desktopIndex = path.join(resolvePublicDirForDesktop(), 'desktop', 'index.html');
+  if (existsSync(desktopIndex)) {
+    void win.loadURL(`${APP_ORIGIN}/`);
+  } else {
+    void win.loadURL(`${getLocalBaseUrl()}/`);
+  }
+
+  return win;
+}
+
+function registerDesktopProtocol(publicDir: string): void {
+  const desktopRoot = path.resolve(publicDir, 'desktop');
+  protocol.handle(APP_SCHEME, (request) => {
+    try {
+      const parsed = new URL(request.url);
+      let decodedPath = decodeURIComponent(parsed.pathname || '/');
+      if (decodedPath.includes('\0')) {
+        return new Response('Bad Request', { status: 400 });
+      }
+      if (decodedPath === '/' || decodedPath === '') {
+        decodedPath = '/index.html';
+      }
+      const target = path.resolve(desktopRoot, `.${decodedPath.startsWith('/') ? decodedPath : `/${decodedPath}`}`);
+      const inside = target === desktopRoot || target.startsWith(desktopRoot + path.sep);
+      if (!inside) {
+        return new Response('Forbidden', { status: 403 });
+      }
+      let finalFile = target;
+      if (!existsSync(finalFile) || !statSync(finalFile).isFile()) {
+        const fallbackIndex = path.join(desktopRoot, 'index.html');
+        if (!path.extname(decodedPath) && existsSync(fallbackIndex)) {
+          finalFile = fallbackIndex;
+        } else {
+          return new Response('Not Found', { status: 404 });
+        }
+      }
+      const ext = path.extname(finalFile).toLowerCase();
+      const body = readFileSync(finalFile);
+      return new Response(body, {
+        status: 200,
+        headers: {
+          'Content-Type': STATIC_MIME[ext] || 'application/octet-stream',
+          'Cache-Control': ext === '.html' ? 'no-store' : 'public, max-age=300',
+        },
+      });
+    } catch (err) {
+      return new Response(err instanceof Error ? err.message : 'Internal Error', { status: 500 });
+    }
+  });
+}
+
+async function buildServerInfoPayload(): Promise<DesktopServerInfo> {
+  if (!serverCtx || !serverLib) {
+    throw new Error('내장 PC 서버가 아직 준비되지 않았습니다.');
+  }
+  const gpu = await serverCtx.refreshGpu();
+  const snap = serverCtx.manager.snapshot(false);
+  const pub = serverLib.publicCatalog(serverCtx.catalog);
+  const rt = serverCtx.runtime;
+  return {
+    ok: true,
+    version: serverLib.SERVER_VERSION,
+    baseUrl: getLocalBaseUrl(),
+    lanUrl: getLanBaseUrl(),
+    port: activePort,
+    authEnabled: serverCtx.config.auth_enabled,
+    authToken: serverCtx.config.auth_token,
+    state: snap.state,
+    stateLabel: snap.stateLabel,
+    gpu: {
+      backend: gpu.backend,
+      deviceName: gpu.deviceName,
+      vramTotalMb: gpu.vramTotalMb,
+      vramFreeMb: gpu.vramFreeMb,
+      vramUsedMb: gpu.vramUsedMb,
+      driverVersion: gpu.driverVersion,
+      computeCap: gpu.computeCap,
+      smArch: gpu.smArch,
+    },
+    cpu: {
+      model: serverCtx.cpu.model,
+      logicalCores: serverCtx.cpu.logicalCores,
+      totalRamMb: serverCtx.cpu.totalRamMb,
+    },
+    runtime: {
+      llamaReady: Boolean(serverCtx.config.llama_binary_path || rt.llamaServerPath),
+      sdReady: Boolean(serverCtx.config.sd_binary_path || rt.sdServerPath),
+      llamaServer: serverCtx.config.llama_binary_path || rt.llamaServerPath,
+      sdServer: serverCtx.config.sd_binary_path || rt.sdServerPath,
+      cudaSource: rt.cuda.source,
+      cudaVersion: rt.cuda.version,
+    },
+    engine: {
+      llmRunning: Boolean(snap.llm.running),
+      llmModelName: snap.llm.modelName || '',
+      sdRunning: Boolean(snap.sd.running),
+      sdModelName: snap.sd.modelName || '',
+    },
+    models: {
+      counts: pub.counts,
+      total: pub.models.length,
+      items: pub.models.map((m) => ({
+        id: m.id,
+        filename: m.filename,
+        displayName: m.displayName,
+        category: m.category,
+        relativePath: m.relativePath,
+        sizeBytes: m.sizeBytes,
+      })),
+    },
+  };
+}
+
+function defaultFiltersForCategory(category?: DesktopPickFileOptions['category']): DesktopPickFileFilter[] {
+  switch (category) {
+    case 'llm':
+      return [
+        { name: 'GGUF 모델', extensions: ['gguf'] },
+        { name: '모든 파일', extensions: ['*'] },
+      ];
+    case 'checkpoints':
+    case 'loras':
+    case 'vae':
+    case 'encoders':
+      return [
+        { name: 'AI 모델 파일', extensions: ['safetensors', 'ckpt', 'gguf', 'pt', 'pth', 'bin', 'json'] },
+        { name: '모든 파일', extensions: ['*'] },
+      ];
+    case 'upscalers':
+      return [
+        { name: '업스케일러 모델', extensions: ['pth', 'pt', 'safetensors', 'bin'] },
+        { name: '모든 파일', extensions: ['*'] },
+      ];
+    case 'media':
+      return [
+        { name: '미디어 파일', extensions: ['mp4', 'mkv', 'webm', 'avi', 'mov', 'mp3', 'wav', 'flac', 'm4a', 'zip', 'cbz'] },
+        { name: '모든 파일', extensions: ['*'] },
+      ];
+    default:
+      return [{ name: '모든 파일', extensions: ['*'] }];
+  }
+}
+
+function registerIpcHandlers(): void {
+  ipcMain.handle('desktop:get-settings', () => desktopSettings);
+
+  ipcMain.handle('desktop:update-settings', (_event, patch: Partial<DesktopSettings>) => {
+    const safePatch: Partial<DesktopSettings> = {};
+    if (patch && typeof patch === 'object') {
+      if (typeof patch.closeToTray === 'boolean') safePatch.closeToTray = patch.closeToTray;
+      if (typeof patch.startMinimizedToTray === 'boolean') safePatch.startMinimizedToTray = patch.startMinimizedToTray;
+      if (typeof patch.launchAtLogin === 'boolean') safePatch.launchAtLogin = patch.launchAtLogin;
+    }
+    return persistDesktopSettings(safePatch);
+  });
+
+  ipcMain.handle('desktop:hide-to-tray', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.hide();
+    }
+  });
+
+  ipcMain.handle('desktop:show-window', () => {
+    showAndFocusMainWindow();
+  });
+
+  ipcMain.handle('desktop:quit-app', async () => {
+    await performFullQuit();
+  });
+
+  ipcMain.handle('desktop:pick-file', async (_event, options?: DesktopPickFileOptions) => {
+    const owner = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    const properties: Array<'openFile' | 'multiSelections'> = ['openFile'];
+    if (options?.multiple) properties.push('multiSelections');
+    const dialogOpts: Electron.OpenDialogOptions = {
+      title: options?.title || '파일 선택',
+      defaultPath: options?.defaultPath,
+      filters: options?.filters?.length ? options.filters : defaultFiltersForCategory(options?.category),
+      properties,
+    };
+    const res = owner ? await dialog.showOpenDialog(owner, dialogOpts) : await dialog.showOpenDialog(dialogOpts);
+    if (res.canceled || !res.filePaths.length) {
+      return { cancelled: true, files: [] };
+    }
+    const files = res.filePaths.map((filePath) => {
+      let sizeBytes = 0;
+      try {
+        sizeBytes = statSync(filePath).size;
+      } catch {
+        /* 무시 */
+      }
+      return {
+        path: filePath,
+        name: path.basename(filePath),
+        sizeBytes,
+      };
+    });
+    return { cancelled: false, files };
+  });
+
+  ipcMain.handle('desktop:pick-directory', async (_event, options?: DesktopPickDirectoryOptions) => {
+    const owner = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    const dialogOpts: Electron.OpenDialogOptions = {
+      title: options?.title || '폴더 선택',
+      defaultPath: options?.defaultPath,
+      properties: ['openDirectory'],
+    };
+    const res = owner ? await dialog.showOpenDialog(owner, dialogOpts) : await dialog.showOpenDialog(dialogOpts);
+    if (res.canceled || !res.filePaths.length) {
+      return { cancelled: true, path: '' };
+    }
+    return { cancelled: false, path: res.filePaths[0] };
+  });
+
+  ipcMain.handle('desktop:get-server-info', () => buildServerInfoPayload());
+
+  ipcMain.handle('desktop:rescan-models', async () => {
+    if (!serverCtx) throw new Error('내장 PC 서버가 준비되지 않았습니다.');
+    serverCtx.rescan();
+    const info = await buildServerInfoPayload();
+    return info.models;
+  });
+
+  ipcMain.handle('desktop:copy-server-address', () => {
+    const url = getLanBaseUrl();
+    clipboard.writeText(url);
+    return { ok: true, url };
+  });
+
+  ipcMain.handle('desktop:open-external', async (_event, rawUrl: string) => {
+    if (typeof rawUrl !== 'string') return { ok: false };
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return { ok: false };
+      await shell.openExternal(parsed.toString());
+      return { ok: true };
+    } catch {
+      return { ok: false };
+    }
+  });
+}
+
+async function startEmbeddedPcServer(publicDir: string): Promise<void> {
+  if (!process.env.RONA_PC_SERVER_HOME) {
+    process.env.RONA_PC_SERVER_HOME = app.isPackaged
+      ? path.join(app.getPath('userData'), 'server-data')
+      : resolveRepoRoot();
+  }
+  mkdirSync(process.env.RONA_PC_SERVER_HOME, { recursive: true });
+  process.env.RONA_PC_SERVER_PUBLIC = publicDir;
+
+  const libPath = path.join(resolveRepoRoot(), 'dist', 'lib.mjs');
+  if (!existsSync(libPath)) {
+    throw new Error(`서버 라이브러리를 찾을 수 없습니다: ${libPath} (npm run desktop:build 를 먼저 실행해 주세요)`);
+  }
+  serverLib = (await import(pathToFileURL(libPath).href)) as ServerLibModule;
+
+  const portEnv = process.env.RONA_DESKTOP_PORT ? Number(process.env.RONA_DESKTOP_PORT) : undefined;
+  const hostEnv = process.env.RONA_DESKTOP_HOST;
+  const configOverride: Partial<ServerConfig> = {
+    ...(typeof portEnv === 'number' && Number.isFinite(portEnv) && portEnv >= 0 ? { port: Math.trunc(portEnv) } : {}),
+    ...(hostEnv ? { host: hostEnv } : {}),
+  };
+
+  serverCtx = await serverLib.createContext({
+    logger: (msg) => console.log(`[RONA Desktop Server] ${msg}`),
+    configOverride: Object.keys(configOverride).length > 0 ? configOverride : undefined,
+    requestShutdown: () => performFullQuit(),
+  });
+
+  desktopSettings = serverLib.sanitizeDesktopSettings(
+    serverCtx.config.desktop,
+    serverLib.defaultDesktopSettings()
+  );
+
+  httpServer = serverLib.createHttpServer(serverCtx);
+  const targetHost = serverCtx.config.host || '0.0.0.0';
+  const targetPort = typeof portEnv === 'number' && Number.isFinite(portEnv) ? Math.trunc(portEnv) : serverCtx.config.port;
+
+  const listenOn = (port: number, host: string) =>
+    new Promise<number>((resolve, reject) => {
+      if (!httpServer) return reject(new Error('HTTP 서버 인스턴스가 없습니다.'));
+      const onError = (err: NodeJS.ErrnoException) => {
+        httpServer?.off('listening', onListening);
+        reject(err);
+      };
+      const onListening = () => {
+        httpServer?.off('error', onError);
+        const addr = httpServer?.address();
+        const boundPort = typeof addr === 'object' && addr ? addr.port : port;
+        resolve(boundPort);
+      };
+      httpServer.once('error', onError);
+      httpServer.once('listening', onListening);
+      httpServer.listen(port, host);
+    });
+
+  try {
+    activePort = await listenOn(targetPort, targetHost);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'EADDRINUSE') {
+      console.warn(`[RONA Desktop] 포트 ${targetPort}이 이미 사용 중이어서 임시 로컬 포트로 자동 전환합니다.`);
+      activePort = await listenOn(0, targetHost);
+    } else {
+      throw err;
+    }
+  }
+
+  console.log(
+    `[RONA Desktop] 내장 PC 서버 기동 완료: ${getLocalBaseUrl()} (LAN: ${getLanBaseUrl()}, GPU: ${serverCtx.gpu.deviceName} · ${serverCtx.gpu.backend.toUpperCase()})`
+  );
+}
+
+async function performFullQuit(): Promise<void> {
+  if (shutdownPromise) return shutdownPromise;
+  isQuitting = true;
+  shutdownPromise = (async () => {
+    if (boundsSaveTimer) {
+      clearTimeout(boundsSaveTimer);
+      boundsSaveTimer = null;
+    }
+    try {
+      if (serverCtx) {
+        await serverCtx.manager.unloadAll();
+      }
+    } catch (err) {
+      console.warn('[RONA Desktop] 엔진 종료 중 오류:', err instanceof Error ? err.message : err);
+    }
+    try {
+      if (httpServer) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 2000);
+          httpServer?.close(() => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
+    } catch {
+      /* 무시 */
+    }
+    try {
+      if (tray && !tray.isDestroyed()) {
+        tray.destroy();
+      }
+      tray = null;
+    } catch {
+      /* 무시 */
+    }
+    app.quit();
+  })();
+  return shutdownPromise;
+}
+
+async function runSmokeVerificationIfRequested(): Promise<void> {
+  const reportPath = process.env.RONA_DESKTOP_SMOKE_REPORT;
+  if (!IS_SMOKE_TEST || !reportPath) return;
+
+  const waitForLoad = () =>
+    new Promise<void>((resolve, reject) => {
+      if (!mainWindow || mainWindow.isDestroyed()) return reject(new Error('mainWindow missing'));
+      if (!mainWindow.webContents.isLoading()) return resolve();
+      const timer = setTimeout(() => reject(new Error('page load timeout')), 15000);
+      mainWindow.webContents.once('did-finish-load', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+
+  try {
+    await waitForLoad();
+    // 1. 내장 HTTP 서버 /api/ping 헬스체크
+    const pingRes = await fetch(`${getLocalBaseUrl()}/api/ping`);
+    const pingJson = (await pingRes.json()) as { ok?: boolean; name?: string };
+
+    // 2. 렌더러 window.ronaDesktop IPC & React 루트 + 4대 미니앱 동기화 확인
+    await new Promise((r) => setTimeout(r, 1200));
+    const rendererCheck = await mainWindow!.webContents.executeJavaScript(
+      `(async () => {
+        const api = window.ronaDesktop;
+        if (!api || !api.isDesktop) return { hasBridge: false };
+        const settings = await api.getDesktopSettings();
+        const serverInfo = await api.getServerInfo();
+        const updated = await api.updateDesktopSettings({ startMinimizedToTray: true });
+        await api.updateDesktopSettings({ startMinimizedToTray: settings.startMinimizedToTray });
+        const rawMods = localStorage.getItem('rona_installed_modules_registry_v1');
+        let installedModuleIds = [];
+        try {
+          const parsed = rawMods ? JSON.parse(rawMods) : [];
+          if (Array.isArray(parsed)) installedModuleIds = parsed.map((m) => m.moduleId);
+        } catch {}
+        return {
+          hasBridge: true,
+          closeToTrayDefault: settings.closeToTray,
+          updatedStartMin: updated.startMinimizedToTray,
+          serverPort: serverInfo.port,
+          serverOk: serverInfo.ok,
+          gpuBackend: serverInfo.gpu.backend,
+          gpuName: serverInfo.gpu.deviceName,
+          hasRoot: Boolean(document.getElementById('root')),
+          rootRendered: Boolean(document.getElementById('root')?.children.length),
+          datasetDesktop: document.documentElement.dataset.ronaDesktop === 'true',
+          installedModuleIds,
+          origin: location.origin,
+        };
+      })()`
+    );
+
+    // 3. closeToTray 창 닫기 가로채기 동작 확인 (close() -> 숨김 유지, 창 파괴 안 됨)
+    mainWindow!.show();
+    const visibleBeforeClose = mainWindow!.isVisible();
+    mainWindow!.close();
+    await new Promise((r) => setTimeout(r, 250));
+    const aliveAfterClose = Boolean(mainWindow && !mainWindow.isDestroyed());
+    const hiddenAfterClose = aliveAfterClose ? !mainWindow!.isVisible() : false;
+
+    const report = {
+      ok:
+        pingRes.status === 200 &&
+        Boolean(pingJson.ok) &&
+        Boolean(rendererCheck?.hasBridge) &&
+        rendererCheck?.closeToTrayDefault === true &&
+        rendererCheck?.updatedStartMin === true &&
+        rendererCheck?.serverOk === true &&
+        visibleBeforeClose === true &&
+        aliveAfterClose === true &&
+        hiddenAfterClose === true &&
+        Boolean(tray && !tray.isDestroyed()),
+      pingStatus: pingRes.status,
+      pingJson,
+      rendererCheck,
+      closeToTrayCheck: {
+        visibleBeforeClose,
+        aliveAfterClose,
+        hiddenAfterClose,
+      },
+      trayCreated: Boolean(tray && !tray.isDestroyed()),
+      activePort,
+    };
+
+    mkdirSync(path.dirname(reportPath), { recursive: true });
+    writeFileSync(reportPath, JSON.stringify(report, null, 2), 'utf8');
+  } catch (err) {
+    mkdirSync(path.dirname(reportPath), { recursive: true });
+    writeFileSync(
+      reportPath,
+      JSON.stringify({ ok: false, error: err instanceof Error ? err.stack || err.message : String(err) }, null, 2),
+      'utf8'
+    );
+  } finally {
+    await performFullQuit();
+  }
+}
+
+const gotSingleInstanceLock = IS_SMOKE_TEST ? true : app.requestSingleInstanceLock();
+
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    showAndFocusMainWindow();
+  });
+
+  app.on('before-quit', (event) => {
+    if (!isQuitting) {
+      event.preventDefault();
+      void performFullQuit();
+    }
+  });
+
+  app.on('window-all-closed', () => {
+    if (isQuitting || !desktopSettings.closeToTray) {
+      void performFullQuit();
+    }
+  });
+
+  app.on('activate', () => {
+    showAndFocusMainWindow();
+  });
+
+  app
+    .whenReady()
+    .then(async () => {
+      const publicDir = resolvePublicDirForDesktop();
+      registerDesktopProtocol(publicDir);
+      await startEmbeddedPcServer(publicDir);
+      registerIpcHandlers();
+      applyLoginItemSettings(desktopSettings);
+      setupTray();
+      createMainWindow(false);
+      if (IS_SMOKE_TEST) {
+        void runSmokeVerificationIfRequested();
+      }
+    })
+    .catch((err) => {
+      console.error('[RONA Desktop] 시작 실패:', err instanceof Error ? err.stack || err.message : err);
+      if (!IS_SMOKE_TEST) {
+        dialog.showErrorBox(
+          'RONA Desktop 시작 오류',
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+      void performFullQuit();
+    });
+}

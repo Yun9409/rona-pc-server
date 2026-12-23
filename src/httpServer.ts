@@ -460,6 +460,16 @@ function serveStatic(ctx: AppContext, url: URL, res: ServerResponse): boolean {
     }
     return false;
   }
+  if (pathname === '/desktop' || pathname === '/desktop/' || pathname.startsWith('/desktop/')) {
+    const desktopRoot = path.join(ctx.publicDir, 'desktop');
+    const rel = pathname === '/desktop' || pathname === '/desktop/' ? '/index.html' : pathname.slice('/desktop'.length);
+    const f = safeJoin(desktopRoot, rel);
+    if (f && existsSync(f) && statSync(f).isFile()) {
+      serveFile(res, f);
+      return true;
+    }
+    return false;
+  }
   if (pathname.startsWith('/bridge/')) {
     const f = safeJoin(path.join(ctx.publicDir, 'bridge'), pathname.slice('/bridge'.length));
     if (f && existsSync(f) && statSync(f).isFile()) {

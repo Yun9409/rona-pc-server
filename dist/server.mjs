@@ -112,6 +112,39 @@ function defaultSdPreset() {
     extra_args: ""
   };
 }
+function defaultDesktopSettings() {
+  return {
+    closeToTray: true,
+    startMinimizedToTray: false,
+    launchAtLogin: false,
+    trayNoticeShown: false
+  };
+}
+function sanitizeDesktopSettings(input, base = defaultDesktopSettings()) {
+  const src = input && typeof input === "object" ? input : {};
+  let windowBounds = base.windowBounds;
+  if (src.windowBounds && typeof src.windowBounds === "object" && !Array.isArray(src.windowBounds)) {
+    const wb = src.windowBounds;
+    const width = Math.round(num(wb.width, base.windowBounds?.width ?? 1280, 960, 8192));
+    const height = Math.round(num(wb.height, base.windowBounds?.height ?? 860, 680, 8192));
+    const x = typeof wb.x === "number" && Number.isFinite(wb.x) ? Math.round(wb.x) : base.windowBounds?.x;
+    const y = typeof wb.y === "number" && Number.isFinite(wb.y) ? Math.round(wb.y) : base.windowBounds?.y;
+    windowBounds = {
+      width,
+      height,
+      ...x !== void 0 ? { x } : {},
+      ...y !== void 0 ? { y } : {},
+      maximized: bool(wb.maximized, Boolean(base.windowBounds?.maximized))
+    };
+  }
+  return {
+    closeToTray: bool(src.closeToTray, base.closeToTray),
+    startMinimizedToTray: bool(src.startMinimizedToTray, base.startMinimizedToTray),
+    launchAtLogin: bool(src.launchAtLogin, base.launchAtLogin),
+    trayNoticeShown: bool(src.trayNoticeShown, Boolean(base.trayNoticeShown)),
+    ...windowBounds ? { windowBounds } : {}
+  };
+}
 function defaultConfig() {
   const root = appRoot();
   return {
@@ -138,7 +171,8 @@ function defaultConfig() {
     llama_binary_prefix_args: [],
     sd_binary_prefix_args: [],
     llm_load_timeout_sec: 600,
-    sd_load_timeout_sec: 600
+    sd_load_timeout_sec: 600,
+    desktop: defaultDesktopSettings()
   };
 }
 function num(v, fallback, min, max) {
@@ -603,7 +637,8 @@ function sanitizeConfig(input, base) {
     llama_binary_prefix_args: strArray(src.llama_binary_prefix_args, base.llama_binary_prefix_args),
     sd_binary_prefix_args: strArray(src.sd_binary_prefix_args, base.sd_binary_prefix_args),
     llm_load_timeout_sec: Math.round(num(src.llm_load_timeout_sec, base.llm_load_timeout_sec, 10, 7200)),
-    sd_load_timeout_sec: Math.round(num(src.sd_load_timeout_sec, base.sd_load_timeout_sec, 10, 7200))
+    sd_load_timeout_sec: Math.round(num(src.sd_load_timeout_sec, base.sd_load_timeout_sec, 10, 7200)),
+    desktop: sanitizeDesktopSettings(src.desktop, base.desktop ?? defaultDesktopSettings())
   };
 }
 function atomicWriteJson(file, data) {
@@ -5700,6 +5735,16 @@ function serveStatic(ctx, url, res) {
   if (pathname === "/settings" || pathname === "/settings/") {
     const f2 = path8.join(ctx.publicDir, "settings", "index.html");
     if (existsSync8(f2)) {
+      serveFile(res, f2);
+      return true;
+    }
+    return false;
+  }
+  if (pathname === "/desktop" || pathname === "/desktop/" || pathname.startsWith("/desktop/")) {
+    const desktopRoot = path8.join(ctx.publicDir, "desktop");
+    const rel = pathname === "/desktop" || pathname === "/desktop/" ? "/index.html" : pathname.slice("/desktop".length);
+    const f2 = safeJoin(desktopRoot, rel);
+    if (f2 && existsSync8(f2) && statSync6(f2).isFile()) {
       serveFile(res, f2);
       return true;
     }

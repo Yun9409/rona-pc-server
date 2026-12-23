@@ -4,6 +4,7 @@
   "description": "RONA용 단독 실행 PC GPU 서버 — LLM과 이미지 생성을 온디맨드로 제공하고 VRAM을 상호배타로 관리합니다.",
   "private": true,
   "type": "module",
+  "main": "dist-electron/main.cjs",
   "license": "MIT",
   "engines": {
     "node": ">=20"
@@ -15,11 +16,56 @@
     "test": "node --test \"tests/*.test.mjs\"",
     "runtime:setup": "node scripts/bundle-runtime.mjs",
     "sync:lana": "node scripts/sync-lana.mjs",
+    "sync:desktop-ui": "node scripts/sync-desktop-ui.mjs",
+    "desktop:build": "tsc --noEmit && node scripts/build.mjs && node scripts/build-electron.mjs",
+    "desktop:dev": "npm run desktop:build && electron .",
+    "desktop:package": "npm run sync:desktop-ui && npm run desktop:build && electron-builder --win --dir",
+    "desktop:installer": "npm run sync:desktop-ui && npm run desktop:build && electron-builder --win nsis",
     "package": "node scripts/package-release.mjs",
     "package:installer": "node scripts/build-installer.mjs"
   },
+  "build": {
+    "appId": "com.rona.desktop",
+    "productName": "RONA Desktop",
+    "directories": {
+      "output": "release/desktop"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "electron/assets/**/*",
+      "public/**/*",
+      "scripts/bundle-runtime.mjs",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "public",
+        "to": "public"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "electron/assets/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    }
+  },
   "devDependencies": {
     "@types/node": "^22.14.0",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
     "esbuild": "^0.25.0",
     "typescript": "^5.9.0"
   }

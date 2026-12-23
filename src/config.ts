@@ -3,6 +3,8 @@ import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import {
   KV_CACHE_TYPES,
+  type DesktopSettings,
+  type DesktopWindowBounds,
   type EngineSettingsServerFields,
   type KvCacheType,
   type LlmPreset,
@@ -81,6 +83,44 @@ export function defaultSdPreset(): SdPreset {
   };
 }
 
+export function defaultDesktopSettings(): DesktopSettings {
+  return {
+    closeToTray: true,
+    startMinimizedToTray: false,
+    launchAtLogin: false,
+    trayNoticeShown: false,
+  };
+}
+
+export function sanitizeDesktopSettings(
+  input: unknown,
+  base: DesktopSettings = defaultDesktopSettings()
+): DesktopSettings {
+  const src = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
+  let windowBounds: DesktopWindowBounds | undefined = base.windowBounds;
+  if (src.windowBounds && typeof src.windowBounds === 'object' && !Array.isArray(src.windowBounds)) {
+    const wb = src.windowBounds as Record<string, unknown>;
+    const width = Math.round(num(wb.width, base.windowBounds?.width ?? 1280, 960, 8192));
+    const height = Math.round(num(wb.height, base.windowBounds?.height ?? 860, 680, 8192));
+    const x = typeof wb.x === 'number' && Number.isFinite(wb.x) ? Math.round(wb.x) : base.windowBounds?.x;
+    const y = typeof wb.y === 'number' && Number.isFinite(wb.y) ? Math.round(wb.y) : base.windowBounds?.y;
+    windowBounds = {
+      width,
+      height,
+      ...(x !== undefined ? { x } : {}),
+      ...(y !== undefined ? { y } : {}),
+      maximized: bool(wb.maximized, Boolean(base.windowBounds?.maximized)),
+    };
+  }
+  return {
+    closeToTray: bool(src.closeToTray, base.closeToTray),
+    startMinimizedToTray: bool(src.startMinimizedToTray, base.startMinimizedToTray),
+    launchAtLogin: bool(src.launchAtLogin, base.launchAtLogin),
+    trayNoticeShown: bool(src.trayNoticeShown, Boolean(base.trayNoticeShown)),
+    ...(windowBounds ? { windowBounds } : {}),
+  };
+}
+
 export function defaultConfig(): ServerConfig {
   const root = appRoot();
   return {
@@ -108,6 +148,7 @@ export function defaultConfig(): ServerConfig {
     sd_binary_prefix_args: [],
     llm_load_timeout_sec: 600,
     sd_load_timeout_sec: 600,
+    desktop: defaultDesktopSettings(),
   };
 }
 
@@ -666,6 +707,7 @@ export function sanitizeConfig(input: unknown, base: ServerConfig): ServerConfig
     sd_binary_prefix_args: strArray(src.sd_binary_prefix_args, base.sd_binary_prefix_args),
     llm_load_timeout_sec: Math.round(num(src.llm_load_timeout_sec, base.llm_load_timeout_sec, 10, 7200)),
     sd_load_timeout_sec: Math.round(num(src.sd_load_timeout_sec, base.sd_load_timeout_sec, 10, 7200)),
+    desktop: sanitizeDesktopSettings(src.desktop, base.desktop ?? defaultDesktopSettings()),
   };
 }
 
@@ -720,6 +762,19 @@ export function saveConfig(
   if (engineDefaults?.llm_default) payload.llm_default = engineDefaults.llm_default;
   if (engineDefaults?.sd_default) payload.sd_default = engineDefaults.sd_default;
   atomicWriteJson(file, payload);
+}
+
+export function loadDesktopSettings(): DesktopSettings {
+  const cfg = loadConfig();
+  return sanitizeDesktopSettings(cfg.desktop, defaultDesktopSettings());
+}
+
+export function saveDesktopSettings(patch: Partial<DesktopSettings>): DesktopSettings {
+  const cfg = loadConfig();
+  const current = sanitizeDesktopSettings(cfg.desktop, defaultDesktopSettings());
+  const next = sanitizeDesktopSettings({ ...current, ...patch }, current);
+  saveConfig({ ...cfg, desktop: next });
+  return next;
 }
 
 export function loadPresets(): PresetStore {

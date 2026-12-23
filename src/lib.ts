@@ -1,5 +1,6 @@
-export { createContext, SERVER_VERSION } from './app';
+export { createContext, resolvePublicDir, SERVER_VERSION } from './app';
 export type { AppContext } from './app';
+export type { DesktopSettings, DesktopWindowBounds, ServerConfig } from './types';
 export { createHttpServer } from './httpServer';
 export { applyLlmSafetyGuards, filterArgsByHelp, parseHelpFlags, tokenizeArgs, groupExtraArgs } from './flagGuard';
 export { buildLlamaArgs, mergeSamplingBody, sanitizeChatCompletionBody } from './llmArgs';
@@ -19,16 +20,21 @@ export { VramManager, HttpError } from './vramManager';
 export {
   configFilePath,
   defaultConfig,
+  defaultDesktopSettings,
   defaultLlmPreset,
   defaultSdPreset,
   isValidSdFlashAttnExpr,
   loadConfig,
+  loadDesktopSettings,
   loadPresets,
   normalizeFsPath,
   presetsFilePath,
   sanitizeConfig,
+  sanitizeDesktopSettings,
   sanitizeLlmPreset,
   sanitizeSdPreset,
+  saveConfig,
+  saveDesktopSettings,
   validateLlmPresetPatch,
   validateSdPresetPatch,
   validateServerEnginePatch,

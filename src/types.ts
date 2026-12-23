@@ -160,6 +160,22 @@ export interface EngineSettingsServerFields {
   ontologyAdviceEnabled: boolean;
 }
 
+export interface DesktopWindowBounds {
+  x?: number;
+  y?: number;
+  width: number;
+  height: number;
+  maximized?: boolean;
+}
+
+export interface DesktopSettings {
+  closeToTray: boolean;
+  startMinimizedToTray: boolean;
+  launchAtLogin: boolean;
+  trayNoticeShown?: boolean;
+  windowBounds?: DesktopWindowBounds;
+}
+
 export interface ServerConfig {
   host: string;
   port: number;
@@ -186,6 +202,7 @@ export interface ServerConfig {
   sd_binary_prefix_args: string[];
   llm_load_timeout_sec: number;
   sd_load_timeout_sec: number;
+  desktop?: DesktopSettings;
 }
 
 export type GpuBackend = 'cuda' | 'rocm' | 'vulkan' | 'cpu';
