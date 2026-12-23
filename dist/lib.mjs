@@ -7999,14 +7999,30 @@ async function verifyFileSha256(filePath, expectedSha256) {
     actualSha256
   };
 }
+function parseGitHubAssetSha256Digest(digest) {
+  const m = String(digest || "").trim().match(/^sha256:([a-fA-F0-9]{64})$/i);
+  return m ? m[1].toLowerCase() : "";
+}
+function appendCacheBustParam(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    u.searchParams.set("t", String(Date.now()));
+    return u.toString();
+  } catch {
+    const sep = rawUrl.includes("?") ? "&" : "?";
+    return `${rawUrl}${sep}t=${Date.now()}`;
+  }
+}
 async function checkDesktopReleaseUpdate(opts) {
   const fetchFn = opts.fetchImpl ?? fetch;
   const apiUrl = opts.releaseApiUrl || DESKTOP_RELEASE_API_URL;
   const currentVersion = normalizeDesktopVersion(opts.currentVersion);
   const currentBuiltAt = opts.currentBuiltAt || "";
-  const res = await fetchFn(apiUrl, {
+  const res = await fetchFn(appendCacheBustParam(apiUrl), {
     headers: {
       Accept: "application/vnd.github+json",
+      "Cache-Control": "no-cache",
+      Pragma: "no-cache",
       "User-Agent": `RONA-Desktop/${currentVersion || "1.0"}`
     },
     redirect: "follow"
@@ -8019,10 +8035,14 @@ async function checkDesktopReleaseUpdate(opts) {
   if (!selected.exeAsset) {
     throw new Error("\uCD5C\uC2E0 \uB9B4\uB9AC\uC2A4\uC5D0\uC11C RONA-Desktop-Setup-*.exe \uC124\uCE58 \uD30C\uC77C\uC744 \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.");
   }
-  let expectedSha256 = "";
-  if (selected.shaSumsAsset?.browser_download_url) {
-    const shaRes = await fetchFn(selected.shaSumsAsset.browser_download_url, {
-      headers: { "User-Agent": `RONA-Desktop/${currentVersion || "1.0"}` },
+  let expectedSha256 = parseGitHubAssetSha256Digest(selected.exeAsset.digest);
+  if (!expectedSha256 && selected.shaSumsAsset?.browser_download_url) {
+    const shaRes = await fetchFn(appendCacheBustParam(selected.shaSumsAsset.browser_download_url), {
+      headers: {
+        "Cache-Control": "no-cache",
+        Pragma: "no-cache",
+        "User-Agent": `RONA-Desktop/${currentVersion || "1.0"}`
+      },
       redirect: "follow"
     });
     if (shaRes.ok) {
@@ -8212,6 +8232,7 @@ export {
   normalizeLoraApplyMode,
   normalizeMobileNodeUrl,
   parseDesktopSha256Sums,
+  parseGitHubAssetSha256Digest,
   parseHelpFlags,
   parseNvidiaSmiCsv,
   parseSha256Text,

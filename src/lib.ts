@@ -43,6 +43,7 @@ export {
   isTrustedDesktopDownloadUrl,
   normalizeDesktopVersion,
   parseDesktopSha256Sums,
+  parseGitHubAssetSha256Digest,
   resolveLatestPublishedAt,
   selectDesktopReleaseAssets,
   verifyFileSha256,

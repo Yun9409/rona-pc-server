@@ -30,6 +30,19 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Inject auto-incrementing Desktop version into package.json
+        shell: pwsh
+        run: |
+          $pkgPath = "package.json"
+          $pkg = Get-Content -Raw $pkgPath | ConvertFrom-Json
+          $basePatch = 12
+          $runNum = [int]"${{ github.run_number }}"
+          $nextVersion = "1.0.$($basePatch + $runNum)"
+          $pkg.version = $nextVersion
+          $pkg | ConvertTo-Json -Depth 16 | Set-Content -Path $pkgPath -Encoding utf8
+          Write-Host "Injected Desktop version: $nextVersion (run_number=$runNum)"
+          "DESKTOP_VERSION=$nextVersion" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       - name: Ensure Electron runtime binary
         shell: pwsh
         run: |
@@ -68,6 +81,24 @@ jobs:
           }
           $lines | Set-Content -Path (Join-Path $dir "SHA256SUMS.txt") -Encoding ascii
           Get-Content (Join-Path $dir "SHA256SUMS.txt")
+
+      - name: Prune older RONA-Desktop-Setup-*.exe assets from target release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.event.inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'desktop-latest' }}"
+          $newExe = "RONA-Desktop-Setup-$($env:DESKTOP_VERSION).exe"
+          $assetsJson = gh release view $tag --json assets 2>$null
+          if ($LASTEXITCODE -eq 0 -and $assetsJson) {
+            $parsed = $assetsJson | ConvertFrom-Json
+            foreach ($a in $parsed.assets) {
+              if ($a.name -like "RONA-Desktop-Setup-*.exe" -and $a.name -ne $newExe) {
+                Write-Host "Deleting outdated release asset: $($a.name)"
+                gh release delete-asset $tag $a.name --yes
+              }
+            }
+          }
 
       - name: Publish RONA Desktop Setup.exe to GitHub Releases
         uses: softprops/action-gh-release@v2

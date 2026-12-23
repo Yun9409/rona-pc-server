@@ -224,4 +224,85 @@ describe('RONA Desktop 원클릭 .exe 업데이트 판별 및 SHA-256 검증', (
     assert.equal(res.expectedSha256, expectedSha);
     assert.equal(res.assetName, 'RONA-Desktop-Setup-1.0.12.exe');
   });
+
+  it('checkDesktopReleaseUpdate는 GitHub asset.digest를 최우선 사용하고 SHA256SUMS.txt 폴백 시 캐시 무력화 쿼리·헤더를 붙임', async () => {
+    const digestHex = 'c'.repeat(64);
+    const staleSumsHex = 'd'.repeat(64);
+    let sumsFetched = false;
+    const resWithDigest = await lib.checkDesktopReleaseUpdate({
+      currentVersion: '1.0.12',
+      currentBuiltAt: '2026-12-23T08:00:00Z',
+      fetchImpl: async (url) => {
+        if (String(url).includes('SHA256SUMS.txt')) {
+          sumsFetched = true;
+          return new Response(`${staleSumsHex}  RONA-Desktop-Setup-1.0.20.exe\n`, { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({
+            tag_name: 'desktop-latest',
+            html_url: 'https://github.com/Yun9409/rona-pc-server/releases/tag/desktop-latest',
+            assets: [
+              {
+                name: 'RONA-Desktop-Setup-1.0.20.exe',
+                size: 123456789,
+                updated_at: '2026-12-23T09:10:00Z',
+                digest: `sha256:${digestHex}`,
+                browser_download_url:
+                  'https://github.com/Yun9409/rona-pc-server/releases/download/desktop-latest/RONA-Desktop-Setup-1.0.20.exe',
+              },
+              {
+                name: 'SHA256SUMS.txt',
+                size: 100,
+                browser_download_url:
+                  'https://github.com/Yun9409/rona-pc-server/releases/download/desktop-latest/SHA256SUMS.txt',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      },
+    });
+    assert.equal(resWithDigest.expectedSha256, digestHex);
+    assert.equal(resWithDigest.latestVersion, '1.0.20');
+    assert.equal(resWithDigest.hasUpdate, true);
+    assert.equal(sumsFetched, false);
+
+    let capturedSumsUrl = '';
+    let capturedCacheControl = '';
+    const resFallback = await lib.checkDesktopReleaseUpdate({
+      currentVersion: '1.0.12',
+      currentBuiltAt: '2026-12-23T08:00:00Z',
+      fetchImpl: async (url, init) => {
+        if (String(url).includes('SHA256SUMS.txt')) {
+          capturedSumsUrl = String(url);
+          capturedCacheControl = String(init?.headers?.['Cache-Control'] || '');
+          return new Response(`${staleSumsHex}  RONA-Desktop-Setup-1.0.21.exe\n`, { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({
+            tag_name: 'desktop-latest',
+            assets: [
+              {
+                name: 'RONA-Desktop-Setup-1.0.21.exe',
+                size: 123456789,
+                updated_at: '2026-12-23T09:10:00Z',
+                browser_download_url:
+                  'https://github.com/Yun9409/rona-pc-server/releases/download/desktop-latest/RONA-Desktop-Setup-1.0.21.exe',
+              },
+              {
+                name: 'SHA256SUMS.txt',
+                size: 100,
+                browser_download_url:
+                  'https://github.com/Yun9409/rona-pc-server/releases/download/desktop-latest/SHA256SUMS.txt',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      },
+    });
+    assert.equal(resFallback.expectedSha256, staleSumsHex);
+    assert.match(capturedSumsUrl, /\?t=\d+/);
+    assert.equal(capturedCacheControl, 'no-cache');
+  });
 });

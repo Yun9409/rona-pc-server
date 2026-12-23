@@ -791,27 +791,22 @@ function registerIpcHandlers(): void {
     'desktop:download-and-install-update',
     async (
       _event,
-      opts?: { downloadUrl?: string; assetName?: string; expectedSha256?: string }
+      _opts?: { downloadUrl?: string; assetName?: string; expectedSha256?: string }
     ): Promise<{ ok: boolean; installerPath?: string; error?: string }> => {
       if (updateInstallInFlight) {
         return { ok: false, error: '업데이트 다운로드가 이미 진행 중입니다.' };
       }
       updateInstallInFlight = true;
       try {
-        let downloadUrl = opts?.downloadUrl?.trim() || '';
-        let assetName = opts?.assetName?.trim() || '';
-        let expectedSha256 = opts?.expectedSha256?.trim() || '';
-
-        if (!downloadUrl || !expectedSha256) {
-          const meta = readDesktopBuildMeta();
-          const checked = await checkDesktopReleaseUpdate({
-            currentVersion: meta.appVersion || serverLib?.SERVER_VERSION || app.getVersion() || '1.0.0',
-            currentBuiltAt: meta.builtAt,
-          });
-          downloadUrl = checked.downloadUrl;
-          assetName = checked.assetName;
-          expectedSha256 = checked.expectedSha256;
-        }
+        // UI가 전달한 이전 해시/URL을 그대로 신뢰하지 않고 항상 최신 릴리스 메타를 1회 재조회해 쌍을 일치시킵니다.
+        const meta = readDesktopBuildMeta();
+        const checked = await checkDesktopReleaseUpdate({
+          currentVersion: meta.appVersion || serverLib?.SERVER_VERSION || app.getVersion() || '1.0.0',
+          currentBuiltAt: meta.builtAt,
+        });
+        const downloadUrl = checked.downloadUrl;
+        const assetName = checked.assetName;
+        const expectedSha256 = checked.expectedSha256;
 
         const verified = await downloadAndVerifyDesktopInstaller({
           downloadUrl,

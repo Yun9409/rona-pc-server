@@ -21,6 +21,7 @@ export interface DesktopReleaseAsset {
   size: number;
   browser_download_url: string;
   updated_at?: string;
+  digest?: string;
 }
 
 export interface DesktopReleasePayload {
@@ -216,6 +217,22 @@ export async function verifyFileSha256(
   };
 }
 
+export function parseGitHubAssetSha256Digest(digest?: string | null): string {
+  const m = String(digest || '').trim().match(/^sha256:([a-fA-F0-9]{64})$/i);
+  return m ? m[1].toLowerCase() : '';
+}
+
+function appendCacheBustParam(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    u.searchParams.set('t', String(Date.now()));
+    return u.toString();
+  } catch {
+    const sep = rawUrl.includes('?') ? '&' : '?';
+    return `${rawUrl}${sep}t=${Date.now()}`;
+  }
+}
+
 export async function checkDesktopReleaseUpdate(opts: {
   currentVersion: string;
   currentBuiltAt: string;
@@ -227,9 +244,11 @@ export async function checkDesktopReleaseUpdate(opts: {
   const currentVersion = normalizeDesktopVersion(opts.currentVersion);
   const currentBuiltAt = opts.currentBuiltAt || '';
 
-  const res = await fetchFn(apiUrl, {
+  const res = await fetchFn(appendCacheBustParam(apiUrl), {
     headers: {
       Accept: 'application/vnd.github+json',
+      'Cache-Control': 'no-cache',
+      Pragma: 'no-cache',
       'User-Agent': `RONA-Desktop/${currentVersion || '1.0'}`,
     },
     redirect: 'follow',
@@ -243,10 +262,14 @@ export async function checkDesktopReleaseUpdate(opts: {
     throw new Error('최신 릴리스에서 RONA-Desktop-Setup-*.exe 설치 파일을 찾지 못했습니다.');
   }
 
-  let expectedSha256 = '';
-  if (selected.shaSumsAsset?.browser_download_url) {
-    const shaRes = await fetchFn(selected.shaSumsAsset.browser_download_url, {
-      headers: { 'User-Agent': `RONA-Desktop/${currentVersion || '1.0'}` },
+  let expectedSha256 = parseGitHubAssetSha256Digest(selected.exeAsset.digest);
+  if (!expectedSha256 && selected.shaSumsAsset?.browser_download_url) {
+    const shaRes = await fetchFn(appendCacheBustParam(selected.shaSumsAsset.browser_download_url), {
+      headers: {
+        'Cache-Control': 'no-cache',
+        Pragma: 'no-cache',
+        'User-Agent': `RONA-Desktop/${currentVersion || '1.0'}`,
+      },
       redirect: 'follow',
     });
     if (shaRes.ok) {
