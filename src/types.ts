@@ -18,7 +18,8 @@ export type ModelCategory =
   | 'loras'
   | 'vae'
   | 'text_encoders'
-  | 'draft_mtp';
+  | 'draft_mtp'
+  | 'upscalers';
 
 export const MODEL_CATEGORIES: ModelCategory[] = [
   'llm',
@@ -28,6 +29,7 @@ export const MODEL_CATEGORIES: ModelCategory[] = [
   'vae',
   'text_encoders',
   'draft_mtp',
+  'upscalers',
 ];
 
 export interface ModelEntry {
@@ -176,6 +178,50 @@ export interface DesktopSettings {
   windowBounds?: DesktopWindowBounds;
 }
 
+export interface MobileNodeConfig {
+  enabled: boolean;
+  baseUrl: string;
+  token: string;
+  label: string;
+  preferMobileAiCore: boolean;
+}
+
+export type AuxiliaryMode = 'local_cuda' | 'mobile_node' | 'same_as_main';
+
+export interface AuxiliaryConfig {
+  mode: AuxiliaryMode;
+  modelId: string;
+}
+
+export interface AudioConfig {
+  sttProvider: 'whisper_local' | 'browser_fallback';
+  whisperBinaryPath: string;
+  whisperModelPath: string;
+  ttsProvider: 'local_tts' | 'browser_fallback';
+  ttsBinaryPath: string;
+  ttsVoice: string;
+}
+
+export interface SdUpscaleRequest {
+  image: string;
+  upscaler_model?: string;
+  upscale_factor?: number;
+  tile_size?: number;
+  sd?: Partial<SdPreset>;
+}
+
+export interface SdUpscaleResult {
+  ok: boolean;
+  b64_json: string;
+  dataUrl: string;
+  mimeType: string;
+  width?: number;
+  height?: number;
+  model: string;
+  elapsedMs: number;
+  warnings: string[];
+}
+
 export interface ServerConfig {
   host: string;
   port: number;
@@ -193,6 +239,7 @@ export interface ServerConfig {
   vae_dirs: string[];
   text_encoder_dirs: string[];
   draft_mtp_dirs: string[];
+  upscaler_dirs?: string[];
   outputs_dir: string;
   runtime_dir: string;
   llama_binary_path: string;
@@ -203,6 +250,9 @@ export interface ServerConfig {
   llm_load_timeout_sec: number;
   sd_load_timeout_sec: number;
   desktop?: DesktopSettings;
+  mobileNode?: MobileNodeConfig;
+  auxiliary?: AuxiliaryConfig;
+  audio?: AudioConfig;
 }
 
 export type GpuBackend = 'cuda' | 'rocm' | 'vulkan' | 'cpu';

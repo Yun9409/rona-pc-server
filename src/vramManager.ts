@@ -26,6 +26,8 @@ import {
   type SdJob,
   type SdJobStage,
   type SdPreset,
+  type SdUpscaleRequest,
+  type SdUpscaleResult,
   type ServerConfig,
   type VideoGenerateRequest,
   type VideoJob,
@@ -1940,6 +1942,169 @@ export class VramManager extends EventEmitter {
       if (outcome === 'done') this.setVideoStage(rec, 'done', 100);
       else if (outcome === 'error') this.setVideoStage(rec, 'error', job.percent);
       else this.setVideoStage(rec, 'cancelled', job.percent);
+      this.current = null;
+      this.setState('IDLE');
+      release();
+    }
+  }
+
+  /** PC CUDA sd-server를 통해 이미지를 업스케일합니다 (POST /sdcpp/v1/upscale). */
+  async upscaleImage(req: SdUpscaleRequest, outerSignal?: AbortSignal): Promise<SdUpscaleResult> {
+    const rawImg = (req.image || '').trim();
+    if (!rawImg) throw new HttpError(400, '업스케일할 원본 이미지(image)가 필요합니다.');
+    const commaIdx = rawImg.indexOf(',');
+    const imgB64 = commaIdx >= 0 ? rawImg.slice(commaIdx + 1) : rawImg;
+
+    const release = await this.acquire();
+    const ac = new AbortController();
+    const onOuterAbort = () => ac.abort();
+    if (outerSignal) {
+      if (outerSignal.aborted) ac.abort();
+      else outerSignal.addEventListener('abort', onOuterAbort, { once: true });
+    }
+    const startedAt = Date.now();
+    const cfg = this.deps.getConfig();
+    const catalog = this.deps.getCatalog();
+    const upscalerRef = (req.upscaler_model || '').trim();
+    const upscalerEntry = upscalerRef
+      ? resolveModelRef(catalog, upscalerRef, ['upscalers'])
+      : catalog.models.find((m) => m.category === 'upscalers') ?? null;
+
+    try {
+      this.current = { kind: 'sd', abort: () => ac.abort() };
+      if (this.llm) {
+        this.clearIdleTimer();
+        this.setState('UNLOADING');
+        const oldLlm = this.llm;
+        this.llm = null;
+        await this.stopProc(oldLlm);
+      }
+      if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+
+      const { binary, prefix, env } = this.sdBinary();
+      const probe = await probeSupportedFlags(binary, prefix, env);
+      const preset = sanitizeSdPreset(req.sd, this.deps.getPresets().sd_default);
+      const argInput = {
+        host: '127.0.0.1',
+        port: 0,
+        upscalerModelPath: upscalerEntry?.absolutePath,
+        preset,
+        probe,
+      };
+      const builtKey = buildSdArgs(argInput);
+      const key = createHash('sha1').update(`upscale:${JSON.stringify(builtKey.args)}`).digest('hex');
+
+      if (!this.sd || this.sd.exited || this.sd.key !== key) {
+        if (this.sd) {
+          this.clearSdTimer();
+          this.setState('UNLOADING');
+          const oldSd = this.sd;
+          this.sd = null;
+          await this.stopProc(oldSd);
+        }
+        this.setState('SD_LOADING');
+        const port = await findFreePort();
+        const built = buildSdArgs({ ...argInput, port });
+        this.log(`sd-server 업스케일 실행 인자: ${built.args.join(' ')}`);
+        const proc = this.spawnManaged({
+          kind: 'sd',
+          binary,
+          prefixArgs: prefix,
+          args: built.args,
+          env,
+          port,
+          key,
+          modelId: upscalerEntry?.id || 'upscaler',
+          modelName: upscalerEntry?.displayName || upscalerRef || 'upscaler',
+        });
+        this.sd = proc;
+        try {
+          await this.waitReady(proc, () => tcpReady(port), cfg.sd_load_timeout_sec * 1000, ac.signal, '업스케일 엔진');
+        } catch (err) {
+          await this.stopProc(proc);
+          if (this.sd === proc) this.sd = null;
+          throw err;
+        }
+      }
+
+      const sdProc = this.sd as ManagedProc;
+      this.setState('SD_GENERATING');
+      const payload: Record<string, unknown> = {
+        image: imgB64,
+        upscale_factor: typeof req.upscale_factor === 'number' && Number.isFinite(req.upscale_factor) ? req.upscale_factor : 2,
+        tile_size: typeof req.tile_size === 'number' && Number.isFinite(req.tile_size) ? req.tile_size : 128,
+      };
+      if (upscalerEntry?.filename || upscalerRef) {
+        payload.upscaler_model = upscalerEntry?.filename || upscalerRef;
+      }
+
+      const upRes = await httpRequest({
+        port: sdProc.port,
+        method: 'POST',
+        path: '/sdcpp/v1/upscale',
+        body: payload,
+        signal: ac.signal,
+        timeoutMs: 300_000,
+      });
+      if (upRes.status < 200 || upRes.status >= 300) {
+        throw new HttpError(upRes.status, `PC 업스케일 요청 실패 (HTTP ${upRes.status}): ${upRes.text.slice(0, 240)}`);
+      }
+      let parsed = JSON.parse(upRes.text) as Record<string, unknown>;
+      const jobId = String(parsed.job_id || parsed.id || '').trim();
+      if (jobId) {
+        const pollPath = String(parsed.poll_url || `/sdcpp/v1/jobs/${encodeURIComponent(jobId)}`);
+        for (;;) {
+          if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+          const pollRes = await httpRequest({ port: sdProc.port, method: 'GET', path: pollPath, signal: ac.signal, timeoutMs: 15_000 });
+          if (pollRes.status < 200 || pollRes.status >= 300) {
+            throw new HttpError(pollRes.status, `업스케일 상태 조회 실패 (HTTP ${pollRes.status})`);
+          }
+          parsed = JSON.parse(pollRes.text) as Record<string, unknown>;
+          const st = String(parsed.status || '').toLowerCase();
+          if (st === 'completed' || st === 'done' || st === 'succeeded') break;
+          if (st === 'failed' || st === 'error' || st === 'cancelled') {
+            throw new HttpError(500, 'PC 업스케일 작업이 실패했습니다.');
+          }
+          await new Promise((r) => setTimeout(r, 300));
+        }
+      }
+
+      const resultObj = parsed.result && typeof parsed.result === 'object' ? (parsed.result as Record<string, unknown>) : null;
+      const imgsArr = Array.isArray(resultObj?.images) ? (resultObj.images as Array<Record<string, unknown>>) : [];
+      const dataArr = Array.isArray(parsed.data) ? (parsed.data as Array<Record<string, unknown>>) : [];
+      const b64 = String(
+        resultObj?.b64_json ||
+          imgsArr[0]?.b64_json ||
+          parsed.b64_json ||
+          dataArr[0]?.b64_json ||
+          ''
+      ).trim();
+      if (!b64) {
+        throw new HttpError(502, '업스케일 결과 이미지 데이터를 받지 못했습니다.');
+      }
+
+      return {
+        ok: true,
+        b64_json: b64,
+        dataUrl: `data:image/png;base64,${b64}`,
+        mimeType: 'image/png',
+        width: typeof parsed.width === 'number' ? parsed.width : undefined,
+        height: typeof parsed.height === 'number' ? parsed.height : undefined,
+        model: upscalerEntry?.displayName || upscalerRef || 'sd-server-upscale',
+        elapsedMs: Date.now() - startedAt,
+        warnings: builtKey.warnings,
+      };
+    } finally {
+      outerSignal?.removeEventListener('abort', onOuterAbort);
+      if (this.sd && cfg.sd_unload_grace_sec <= 0) {
+        const proc = this.sd;
+        this.sd = null;
+        await this.stopProc(proc).catch(() => undefined);
+      } else if (this.sd && cfg.sd_unload_grace_sec > 0) {
+        this.clearSdTimer();
+        this.sdResidentUntil = Date.now() + cfg.sd_unload_grace_sec * 1000;
+        this.sdTimer = setTimeout(() => void this.sdGraceUnload(), cfg.sd_unload_grace_sec * 1000);
+      }
       this.current = null;
       this.setState('IDLE');
       release();

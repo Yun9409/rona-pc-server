@@ -3,9 +3,16 @@ import { createReadStream, existsSync, readdirSync, readFileSync, statSync } fro
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
 import { SERVER_VERSION, type AppContext } from './app';
+import { getAudioStatus, runLocalStt, runLocalTts } from './audioRuntime';
 import {
+  defaultAudioConfig,
+  defaultAuxiliaryConfig,
+  defaultMobileNodeConfig,
   mergePresetPayload,
+  sanitizeAudioConfig,
+  sanitizeAuxiliaryConfig,
   sanitizeLlmPreset,
+  sanitizeMobileNodeConfig,
   sanitizeSdPreset,
   validateLlmPresetPatch,
   validateSdPresetPatch,
@@ -14,9 +21,18 @@ import {
 import { ensureRuntimeBinaries, installState, runtimeDirSize } from './cudaRuntime';
 import { applyLlmSafetyGuards } from './flagGuard';
 import { mergeSamplingBody } from './llmArgs';
+import {
+  cancelMobileNode,
+  fetchMobileNodeModels,
+  generateMobileNodeAiCore,
+  generateMobileNodeSd,
+  pingMobileNode,
+  proxyMobileNodeLlmChat,
+  upscaleMobileNodeSd,
+} from './mobileNodeClient';
 import { publicCatalog, toPublic } from './modelScanner';
 import { getOntologyCatalog } from './ontology/matcher';
-import { SD_STAGE_LABELS, VIDEO_STAGE_LABELS, type SdGenerateRequest, type VideoGenerateRequest } from './types';
+import { SD_STAGE_LABELS, VIDEO_STAGE_LABELS, type SdGenerateRequest, type SdUpscaleRequest, type VideoGenerateRequest } from './types';
 import { UPDATE_PRESERVED_PATHS } from './updater';
 import { HttpError, STATE_LABELS } from './vramManager';
 
@@ -961,6 +977,292 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
     const body = await readJson(req);
     const job = ctx.manager.createSdJob(normalizeSdBody(body));
     sendJson(res, 202, { id: job.id, job });
+    return;
+  }
+  if (method === 'POST' && p === '/api/sd/upscale') {
+    const body = await readJson(req);
+    const clientAbort = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) clientAbort.abort();
+    });
+    const upReq: SdUpscaleRequest = {
+      image: pickString(body, 'image', 'image_b64', 'dataUrl') || '',
+      upscaler_model: pickString(body, 'upscaler_model', 'upscalerModel', 'model'),
+      upscale_factor: pickNumber(body, 'upscale_factor', 'upscaleFactor', 'scale'),
+      tile_size: pickNumber(body, 'tile_size', 'tileSize'),
+      sd: body.sd && typeof body.sd === 'object' ? (body.sd as SdUpscaleRequest['sd']) : undefined,
+    };
+    const result = await ctx.manager.upscaleImage(upReq, clientAbort.signal);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  // ───────────── 모바일 노드 프록시 (/api/mobile-node/*) ─────────────
+  if (method === 'GET' && p === '/api/mobile-node/status') {
+    const mobileCfg = sanitizeMobileNodeConfig(ctx.config.mobileNode, defaultMobileNodeConfig());
+    const ping = mobileCfg.baseUrl
+      ? await pingMobileNode(mobileCfg, { timeoutMs: 4500 })
+      : { ok: false, reachable: false, latencyMs: 0, baseUrl: '', error: '모바일 노드 주소가 설정되어 있지 않습니다.' };
+    sendJson(res, 200, {
+      ok: true,
+      config: {
+        enabled: mobileCfg.enabled,
+        baseUrl: mobileCfg.baseUrl,
+        label: mobileCfg.label,
+        preferMobileAiCore: mobileCfg.preferMobileAiCore,
+        hasToken: Boolean(mobileCfg.token),
+      },
+      ping,
+      auxiliary: sanitizeAuxiliaryConfig(ctx.config.auxiliary, defaultAuxiliaryConfig()),
+    });
+    return;
+  }
+  if (method === 'POST' && p === '/api/mobile-node/config') {
+    const body = await readJson(req);
+    const prevMobile = sanitizeMobileNodeConfig(ctx.config.mobileNode, defaultMobileNodeConfig());
+    const nextMobile = sanitizeMobileNodeConfig(
+      {
+        ...prevMobile,
+        ...(body.mobileNode && typeof body.mobileNode === 'object' ? (body.mobileNode as Record<string, unknown>) : body),
+      },
+      prevMobile
+    );
+    const patch: Record<string, unknown> = { mobileNode: nextMobile };
+    if (body.auxiliary && typeof body.auxiliary === 'object') {
+      const prevAux = sanitizeAuxiliaryConfig(ctx.config.auxiliary, defaultAuxiliaryConfig());
+      patch.auxiliary = sanitizeAuxiliaryConfig(body.auxiliary, prevAux);
+    }
+    if (body.audio && typeof body.audio === 'object') {
+      const prevAudio = sanitizeAudioConfig(ctx.config.audio, defaultAudioConfig());
+      patch.audio = sanitizeAudioConfig(body.audio, prevAudio);
+    }
+    ctx.applyConfig(patch as never);
+    const ping = nextMobile.baseUrl
+      ? await pingMobileNode(nextMobile, { timeoutMs: 5000 })
+      : { ok: false, reachable: false, latencyMs: 0, baseUrl: '' };
+    sendJson(res, 200, {
+      ok: true,
+      config: {
+        enabled: nextMobile.enabled,
+        baseUrl: nextMobile.baseUrl,
+        label: nextMobile.label,
+        preferMobileAiCore: nextMobile.preferMobileAiCore,
+        hasToken: Boolean(nextMobile.token),
+      },
+      ping,
+      auxiliary: ctx.config.auxiliary,
+      audio: ctx.config.audio,
+    });
+    return;
+  }
+  if (method === 'GET' && p === '/api/mobile-node/models') {
+    const data = await fetchMobileNodeModels(ctx.config.mobileNode);
+    sendJson(res, 200, data);
+    return;
+  }
+  if (method === 'POST' && p === '/api/mobile-node/llm/chat') {
+    const body = await readJson(req);
+    const clientAbort = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) clientAbort.abort();
+    });
+    await proxyMobileNodeLlmChat(ctx.config.mobileNode, body, res, clientAbort.signal);
+    return;
+  }
+  if (method === 'POST' && p === '/api/mobile-node/aicore/generate') {
+    const body = await readJson(req);
+    const clientAbort = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) clientAbort.abort();
+    });
+    const data = await generateMobileNodeAiCore(ctx.config.mobileNode, body, { signal: clientAbort.signal });
+    sendJson(res, 200, data);
+    return;
+  }
+  if (method === 'POST' && p === '/api/mobile-node/sd/generate') {
+    const body = await readJson(req);
+    const clientAbort = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) clientAbort.abort();
+    });
+    const data = await generateMobileNodeSd(ctx.config.mobileNode, body, { signal: clientAbort.signal });
+    sendJson(res, 200, data);
+    return;
+  }
+  if (method === 'POST' && p === '/api/mobile-node/sd/upscale') {
+    const body = await readJson(req);
+    const clientAbort = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) clientAbort.abort();
+    });
+    const data = await upscaleMobileNodeSd(ctx.config.mobileNode, body, { signal: clientAbort.signal });
+    sendJson(res, 200, data);
+    return;
+  }
+  if (method === 'POST' && p === '/api/mobile-node/cancel') {
+    const data = await cancelMobileNode(ctx.config.mobileNode);
+    sendJson(res, 200, data);
+    return;
+  }
+
+  // ───────────── PC 보조 LLM (AI Core 대체 · 모바일 위임) ─────────────
+  if (method === 'POST' && p === '/api/auxiliary/generate') {
+    const body = await readJson(req);
+    const auxCfg = sanitizeAuxiliaryConfig(ctx.config.auxiliary, defaultAuxiliaryConfig());
+    const mobileCfg = sanitizeMobileNodeConfig(ctx.config.mobileNode, defaultMobileNodeConfig());
+    const reqMode = pickString(body, 'mode');
+    const effMode =
+      reqMode === 'local_cuda' || reqMode === 'mobile_node' || reqMode === 'same_as_main' ? reqMode : auxCfg.mode;
+    const clientAbort = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) clientAbort.abort();
+    });
+
+    let fallbackFrom: string | undefined;
+    if (effMode === 'mobile_node' && mobileCfg.enabled && mobileCfg.baseUrl && mobileCfg.preferMobileAiCore) {
+      try {
+        const aiCoreRes = await generateMobileNodeAiCore(mobileCfg, body, {
+          signal: clientAbort.signal,
+          timeoutMs: 90_000,
+        });
+        sendJson(res, 200, {
+          ok: true,
+          provider: 'mobile_aicore',
+          text: typeof aiCoreRes.text === 'string' ? aiCoreRes.text : '',
+          thinking: typeof aiCoreRes.thinking === 'string' ? aiCoreRes.thinking : '',
+          model: typeof aiCoreRes.model === 'string' ? aiCoreRes.model : 'mobile-aicore',
+        });
+        return;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          if (!res.writableEnded) res.end();
+          return;
+        }
+        fallbackFrom = err instanceof Error ? err.message : String(err);
+        ctx.logger(`모바일 AI Core 위임 실패로 PC 로컬 CUDA LLM으로 폴백합니다: ${fallbackFrom}`);
+      }
+    }
+
+    const rawMsgs = Array.isArray(body.messages) ? (body.messages as Array<Record<string, unknown>>) : [];
+    const messages: Array<{ role: string; content: string }> = [];
+    const sys = pickString(body, 'systemInstruction', 'system');
+    if (sys) messages.push({ role: 'system', content: sys });
+    for (const m of rawMsgs) {
+      if (m && typeof m.role === 'string' && typeof m.content === 'string') {
+        messages.push({ role: m.role, content: m.content });
+      }
+    }
+    const prompt = pickString(body, 'prompt');
+    if (messages.length === 0 && prompt) {
+      messages.push({ role: 'user', content: prompt });
+    }
+    if (messages.length === 0) {
+      sendError(res, 400, '보조 작업에 전달할 메시지 또는 프롬프트가 비어 있습니다.');
+      return;
+    }
+
+    const modelRef =
+      effMode === 'local_cuda'
+        ? pickString(body, 'model', 'modelId') || auxCfg.modelId || undefined
+        : pickString(body, 'model', 'modelId') || undefined;
+
+    await ctx.manager.withLlm({ modelRef, signal: clientAbort.signal }, async ({ port, preset, model, signal }) => {
+      const chatPayload = mergeSamplingBody(
+        {
+          model: model.displayName,
+          messages,
+          stream: false,
+          ...(typeof body.temperature === 'number' ? { temperature: body.temperature } : {}),
+          ...(typeof body.max_tokens === 'number'
+            ? { max_tokens: body.max_tokens }
+            : typeof body.maxOutputTokens === 'number'
+              ? { max_tokens: body.maxOutputTokens }
+              : {}),
+          ...(body.jsonMode === true ? { response_format: { type: 'json_object' } } : {}),
+        },
+        preset
+      );
+      const dataBuf = Buffer.from(JSON.stringify(chatPayload), 'utf8');
+      const llmJson = await new Promise<Record<string, unknown>>((resolve, reject) => {
+        const up = http.request(
+          {
+            host: '127.0.0.1',
+            port,
+            method: 'POST',
+            path: '/v1/chat/completions',
+            agent: false,
+            headers: { 'Content-Type': 'application/json', 'Content-Length': dataBuf.length },
+          },
+          (upRes) => {
+            const chunks: Buffer[] = [];
+            upRes.on('data', (c: Buffer) => chunks.push(c));
+            upRes.on('end', () => {
+              const rawText = Buffer.concat(chunks).toString('utf8');
+              const code = upRes.statusCode || 502;
+              if (code < 200 || code >= 300) {
+                reject(new HttpError(code, `보조 LLM 실행 오류 (HTTP ${code}): ${rawText.slice(0, 200)}`));
+                return;
+              }
+              try {
+                resolve(JSON.parse(rawText) as Record<string, unknown>);
+              } catch {
+                reject(new HttpError(502, '보조 LLM 응답 JSON을 해석하지 못했습니다.'));
+              }
+            });
+            upRes.on('error', reject);
+          }
+        );
+        const onAbort = () => up.destroy(new DOMException('Aborted', 'AbortError'));
+        signal.addEventListener('abort', onAbort, { once: true });
+        up.on('error', (e) => {
+          signal.removeEventListener('abort', onAbort);
+          reject(e);
+        });
+        up.on('close', () => signal.removeEventListener('abort', onAbort));
+        up.write(dataBuf);
+        up.end();
+      });
+
+      const choices = Array.isArray(llmJson.choices) ? (llmJson.choices as Array<Record<string, unknown>>) : [];
+      const firstMsg =
+        choices[0]?.message && typeof choices[0].message === 'object'
+          ? (choices[0].message as Record<string, unknown>)
+          : {};
+      sendJson(res, 200, {
+        ok: true,
+        provider: 'pc_local_cuda',
+        text: typeof firstMsg.content === 'string' ? firstMsg.content : '',
+        thinking: typeof firstMsg.reasoning_content === 'string' ? firstMsg.reasoning_content : '',
+        model: model.displayName,
+        ...(fallbackFrom ? { fallbackFrom } : {}),
+      });
+    });
+    return;
+  }
+
+  // ───────────── PC 음성 런타임 (STT / TTS · 브라우저 폴백) ─────────────
+  if (method === 'GET' && p === '/api/audio/status') {
+    sendJson(res, 200, getAudioStatus(ctx.config));
+    return;
+  }
+  if (method === 'POST' && p === '/api/audio/stt') {
+    const body = await readJson(req);
+    const out = await runLocalStt(ctx.config, {
+      audioBase64: pickString(body, 'audioBase64', 'audio'),
+      mimeType: pickString(body, 'mimeType'),
+      language: pickString(body, 'language'),
+    });
+    sendJson(res, out.ok ? 200 : 400, out);
+    return;
+  }
+  if (method === 'POST' && p === '/api/audio/tts') {
+    const body = await readJson(req);
+    const out = await runLocalTts(ctx.config, {
+      text: pickString(body, 'text'),
+      voice: pickString(body, 'voice'),
+      rate: pickNumber(body, 'rate'),
+    });
+    sendJson(res, out.ok ? 200 : 400, out);
     return;
   }
   const jobMatch = p.match(/^\/api\/sd\/jobs\/([\w-]+)(?:\/(image|cancel))?$/);

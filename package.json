@@ -17,6 +17,7 @@
     "runtime:setup": "node scripts/bundle-runtime.mjs",
     "sync:lana": "node scripts/sync-lana.mjs",
     "sync:desktop-ui": "node scripts/sync-desktop-ui.mjs",
+    "desktop:sync-ui": "node scripts/sync-desktop-ui.mjs",
     "desktop:build": "tsc --noEmit && node scripts/build.mjs && node scripts/build-electron.mjs",
     "desktop:dev": "npm run desktop:build && electron .",
     "desktop:package": "npm run sync:desktop-ui && npm run desktop:build && electron-builder --win --dir",

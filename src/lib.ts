@@ -1,7 +1,27 @@
 export { createContext, resolvePublicDir, SERVER_VERSION } from './app';
 export type { AppContext } from './app';
-export type { DesktopSettings, DesktopWindowBounds, ServerConfig } from './types';
+export type {
+  AudioConfig,
+  AuxiliaryConfig,
+  AuxiliaryMode,
+  DesktopSettings,
+  DesktopWindowBounds,
+  MobileNodeConfig,
+  SdUpscaleRequest,
+  SdUpscaleResult,
+  ServerConfig,
+} from './types';
 export { createHttpServer } from './httpServer';
+export { getAudioStatus, runLocalStt, runLocalTts } from './audioRuntime';
+export {
+  cancelMobileNode,
+  fetchMobileNodeModels,
+  generateMobileNodeAiCore,
+  generateMobileNodeSd,
+  normalizeMobileNodeUrl,
+  pingMobileNode,
+  upscaleMobileNodeSd,
+} from './mobileNodeClient';
 export { applyLlmSafetyGuards, filterArgsByHelp, parseHelpFlags, tokenizeArgs, groupExtraArgs } from './flagGuard';
 export { buildLlamaArgs, mergeSamplingBody, sanitizeChatCompletionBody } from './llmArgs';
 export { buildSdArgs, normalizeLoraApplyMode, resolveEffectiveLoraApplyMode } from './sdArgs';
@@ -19,9 +39,12 @@ export { detectGpu, detectCpu, parseNvidiaSmiCsv, recommendedLlmPreset, recommen
 export { VramManager, HttpError } from './vramManager';
 export {
   configFilePath,
+  defaultAudioConfig,
+  defaultAuxiliaryConfig,
   defaultConfig,
   defaultDesktopSettings,
   defaultLlmPreset,
+  defaultMobileNodeConfig,
   defaultSdPreset,
   isValidSdFlashAttnExpr,
   loadConfig,
@@ -29,9 +52,12 @@ export {
   loadPresets,
   normalizeFsPath,
   presetsFilePath,
+  sanitizeAudioConfig,
+  sanitizeAuxiliaryConfig,
   sanitizeConfig,
   sanitizeDesktopSettings,
   sanitizeLlmPreset,
+  sanitizeMobileNodeConfig,
   sanitizeSdPreset,
   saveConfig,
   saveDesktopSettings,

@@ -5,7 +5,7 @@ import { normalizeFsPath } from './config';
 import { getOntologyCatalog, matchModelOntology } from './ontology/matcher';
 import type { ModelCatalog, ModelCategory, ModelEntry, PublicModelEntry, ServerConfig, VideoModelBundleInfo } from './types';
 
-const ALL_EXTS = new Set(['.gguf', '.safetensors', '.ckpt', '.pt']);
+const ALL_EXTS = new Set(['.gguf', '.safetensors', '.ckpt', '.pt', '.pth']);
 const GGUF_ONLY: ModelCategory[] = ['llm', 'draft_mtp'];
 const MAX_DEPTH = 6;
 const MAX_FILES = 20000;
@@ -22,6 +22,9 @@ const COMFY_SUBDIRS: Array<{ dir: string; category: ModelCategory }> = [
   { dir: 'tokenizers', category: 'text_encoders' },
   { dir: 'llm', category: 'llm' },
   { dir: 'LLM', category: 'llm' },
+  { dir: 'upscale_models', category: 'upscalers' },
+  { dir: 'upscalers', category: 'upscalers' },
+  { dir: 'esrgan', category: 'upscalers' },
 ];
 
 function isAllowedModelFile(category: ModelCategory, filename: string, ext: string): boolean {
@@ -81,6 +84,7 @@ function collectRoots(config: ServerConfig): { roots: ScanRoot[]; warnings: stri
   config.vae_dirs.forEach((d) => add(d, 'vae'));
   config.text_encoder_dirs.forEach((d) => add(d, 'text_encoders'));
   config.draft_mtp_dirs.forEach((d) => add(d, 'draft_mtp'));
+  (config.upscaler_dirs ?? []).forEach((d) => add(d, 'upscalers'));
   return { roots, warnings };
 }
 

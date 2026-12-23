@@ -17,6 +17,7 @@ usage: sd-server [options]
   --llm PATH
   --clip_vision PATH
   --tokenizer PATH
+  --upscale-model PATH
   --lora-model-dir DIR
   --model-dir DIR
   --listen-ip IP
@@ -256,6 +257,17 @@ setTimeout(() => {
       const list = scanLoras().map(({ name, path: p, display_path }) => ({ name, path: p, display_path }));
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(list));
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/sdcpp/v1/upscale') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+        if (logDir) writeFileSync(`${logDir}/sd-upscale-body.json`, JSON.stringify(body));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ b64_json: PNG_1x1, width: 2, height: 2 }));
+      });
       return;
     }
     if (req.method === 'POST' && (req.url === '/sdapi/v1/txt2img' || req.url === '/sdapi/v1/img2img')) {

@@ -145,6 +145,59 @@ function sanitizeDesktopSettings(input, base = defaultDesktopSettings()) {
     ...windowBounds ? { windowBounds } : {}
   };
 }
+function defaultMobileNodeConfig() {
+  return {
+    enabled: false,
+    baseUrl: "",
+    token: "",
+    label: "\uB0B4 \uBAA8\uBC14\uC77C \uAE30\uAE30",
+    preferMobileAiCore: true
+  };
+}
+function sanitizeMobileNodeConfig(input, base = defaultMobileNodeConfig()) {
+  const src = input && typeof input === "object" ? input : {};
+  return {
+    enabled: bool(src.enabled, base.enabled),
+    baseUrl: str(src.baseUrl, base.baseUrl).trim().replace(/\/+$/, ""),
+    token: str(src.token, base.token).trim(),
+    label: str(src.label, base.label).trim() || base.label,
+    preferMobileAiCore: bool(src.preferMobileAiCore, base.preferMobileAiCore)
+  };
+}
+function defaultAuxiliaryConfig() {
+  return {
+    mode: "local_cuda",
+    modelId: ""
+  };
+}
+function sanitizeAuxiliaryConfig(input, base = defaultAuxiliaryConfig()) {
+  const src = input && typeof input === "object" ? input : {};
+  return {
+    mode: oneOf(src.mode, ["local_cuda", "mobile_node", "same_as_main"], base.mode),
+    modelId: str(src.modelId, base.modelId).trim()
+  };
+}
+function defaultAudioConfig() {
+  return {
+    sttProvider: "browser_fallback",
+    whisperBinaryPath: "",
+    whisperModelPath: "",
+    ttsProvider: "browser_fallback",
+    ttsBinaryPath: "",
+    ttsVoice: ""
+  };
+}
+function sanitizeAudioConfig(input, base = defaultAudioConfig()) {
+  const src = input && typeof input === "object" ? input : {};
+  return {
+    sttProvider: oneOf(src.sttProvider, ["whisper_local", "browser_fallback"], base.sttProvider),
+    whisperBinaryPath: normPathStr(src.whisperBinaryPath, base.whisperBinaryPath),
+    whisperModelPath: normPathStr(src.whisperModelPath, base.whisperModelPath),
+    ttsProvider: oneOf(src.ttsProvider, ["local_tts", "browser_fallback"], base.ttsProvider),
+    ttsBinaryPath: normPathStr(src.ttsBinaryPath, base.ttsBinaryPath),
+    ttsVoice: str(src.ttsVoice, base.ttsVoice).trim()
+  };
+}
 function defaultConfig() {
   const root = appRoot();
   return {
@@ -164,6 +217,7 @@ function defaultConfig() {
     vae_dirs: [],
     text_encoder_dirs: [],
     draft_mtp_dirs: [],
+    upscaler_dirs: [],
     outputs_dir: path.join(root, "outputs"),
     runtime_dir: path.join(root, "runtime"),
     llama_binary_path: "",
@@ -172,7 +226,10 @@ function defaultConfig() {
     sd_binary_prefix_args: [],
     llm_load_timeout_sec: 600,
     sd_load_timeout_sec: 600,
-    desktop: defaultDesktopSettings()
+    desktop: defaultDesktopSettings(),
+    mobileNode: defaultMobileNodeConfig(),
+    auxiliary: defaultAuxiliaryConfig(),
+    audio: defaultAudioConfig()
   };
 }
 function num(v, fallback, min, max) {
@@ -630,6 +687,7 @@ function sanitizeConfig(input, base) {
     vae_dirs: pathArray(src.vae_dirs, base.vae_dirs),
     text_encoder_dirs: pathArray(src.text_encoder_dirs, base.text_encoder_dirs),
     draft_mtp_dirs: pathArray(src.draft_mtp_dirs, base.draft_mtp_dirs),
+    upscaler_dirs: pathArray(src.upscaler_dirs, base.upscaler_dirs ?? []),
     outputs_dir: normPathStr(src.outputs_dir, base.outputs_dir) || base.outputs_dir,
     runtime_dir: normPathStr(src.runtime_dir, base.runtime_dir) || base.runtime_dir,
     llama_binary_path: normPathStr(src.llama_binary_path, base.llama_binary_path),
@@ -638,7 +696,10 @@ function sanitizeConfig(input, base) {
     sd_binary_prefix_args: strArray(src.sd_binary_prefix_args, base.sd_binary_prefix_args),
     llm_load_timeout_sec: Math.round(num(src.llm_load_timeout_sec, base.llm_load_timeout_sec, 10, 7200)),
     sd_load_timeout_sec: Math.round(num(src.sd_load_timeout_sec, base.sd_load_timeout_sec, 10, 7200)),
-    desktop: sanitizeDesktopSettings(src.desktop, base.desktop ?? defaultDesktopSettings())
+    desktop: sanitizeDesktopSettings(src.desktop, base.desktop ?? defaultDesktopSettings()),
+    mobileNode: sanitizeMobileNodeConfig(src.mobileNode, base.mobileNode ?? defaultMobileNodeConfig()),
+    auxiliary: sanitizeAuxiliaryConfig(src.auxiliary, base.auxiliary ?? defaultAuxiliaryConfig()),
+    audio: sanitizeAudioConfig(src.audio, base.audio ?? defaultAudioConfig())
   };
 }
 function atomicWriteJson(file, data) {
@@ -1916,7 +1977,7 @@ function evaluateSdGenerationOntology(input) {
 }
 
 // src/modelScanner.ts
-var ALL_EXTS = /* @__PURE__ */ new Set([".gguf", ".safetensors", ".ckpt", ".pt"]);
+var ALL_EXTS = /* @__PURE__ */ new Set([".gguf", ".safetensors", ".ckpt", ".pt", ".pth"]);
 var GGUF_ONLY = ["llm", "draft_mtp"];
 var MAX_DEPTH = 6;
 var MAX_FILES = 2e4;
@@ -1930,7 +1991,10 @@ var COMFY_SUBDIRS = [
   { dir: "text_encoders", category: "text_encoders" },
   { dir: "tokenizers", category: "text_encoders" },
   { dir: "llm", category: "llm" },
-  { dir: "LLM", category: "llm" }
+  { dir: "LLM", category: "llm" },
+  { dir: "upscale_models", category: "upscalers" },
+  { dir: "upscalers", category: "upscalers" },
+  { dir: "esrgan", category: "upscalers" }
 ];
 function isAllowedModelFile(category, filename, ext) {
   if (ALL_EXTS.has(ext)) {
@@ -1980,6 +2044,7 @@ function collectRoots(config) {
   config.vae_dirs.forEach((d) => add(d, "vae"));
   config.text_encoder_dirs.forEach((d) => add(d, "text_encoders"));
   config.draft_mtp_dirs.forEach((d) => add(d, "draft_mtp"));
+  (config.upscaler_dirs ?? []).forEach((d) => add(d, "upscalers"));
   return { roots, warnings };
 }
 function scanModels(config) {
@@ -2914,12 +2979,26 @@ function buildLlamaArgs(input) {
   if (p.enable_thinking === "on" || p.enable_thinking === "off") {
     add(["--chat-template-kwargs"], JSON.stringify({ enable_thinking: p.enable_thinking === "on" }));
   }
-  for (const group of groupExtraArgs(p.extra_args)) g.push(group);
+  const strippedHexagon = [];
+  for (const group of groupExtraArgs(p.extra_args)) {
+    const flag = (group[0] || "").toLowerCase();
+    const joined = group.join(" ").toLowerCase();
+    const isHexagonOnly = flag.includes("hexagon") || flag.includes("htp") || (flag === "--device" || flag === "-dev" || flag === "--backend") && /hexagon|htp|cdsp/.test(joined);
+    if (isHexagonOnly) {
+      strippedHexagon.push(group[0]);
+      continue;
+    }
+    g.push(group);
+  }
   const filtered = filterArgsByHelp(g, probe);
   const args = filtered.args;
-  const droppedFlags = [...unsupported, ...filtered.droppedFlags];
-  if (droppedFlags.length > 0) {
-    warnings.push(`\uD604\uC7AC llama-server\uAC00 \uC9C0\uC6D0\uD558\uC9C0 \uC54A\uC544 \uC81C\uC678\uD55C \uC635\uC158: ${[...new Set(droppedFlags)].join(", ")}`);
+  const droppedFlags = [...unsupported, ...filtered.droppedFlags, ...strippedHexagon];
+  if (strippedHexagon.length > 0) {
+    warnings.push(`PC CUDA \uACBD\uB85C\uC5D0\uC11C Android Hexagon \uC804\uC6A9 \uC635\uC158\uC744 \uC81C\uC678\uD588\uC2B5\uB2C8\uB2E4: ${[...new Set(strippedHexagon)].join(", ")}`);
+  }
+  const nonHex = [.../* @__PURE__ */ new Set([...unsupported, ...filtered.droppedFlags])];
+  if (nonHex.length > 0) {
+    warnings.push(`\uD604\uC7AC llama-server\uAC00 \uC9C0\uC6D0\uD558\uC9C0 \uC54A\uC544 \uC81C\uC678\uD55C \uC635\uC158: ${nonHex.join(", ")}`);
   }
   return { args, warnings, droppedFlags, preset: p };
 }
@@ -3109,6 +3188,7 @@ function buildSdArgs(input) {
   addPath(["--llm"], input.llmEncoderPath);
   addPath(["--clip_vision"], input.clipVisionPath);
   addPath(["--tokenizer"], input.tokenizerPath);
+  addPath(["--upscale-model"], input.upscalerModelPath);
   addPath(["--lora-model-dir"], input.loraDir);
   if (!input.loraDir && Array.isArray(input.modelDirs) && input.modelDirs.length > 0) {
     const seen = /* @__PURE__ */ new Set();
@@ -3165,13 +3245,29 @@ function buildSdArgs(input) {
     else add(["--lora-apply-mode"], loraMode);
   }
   if (p.threads > 0) add(["--threads", "-t"], p.threads);
-  for (const group of extraGroups) g.push(group);
+  const strippedHexagon = [];
+  for (const group of extraGroups) {
+    const flag = (group[0] || "").toLowerCase();
+    const joined = group.join(" ").toLowerCase();
+    const isHexagonOnly = flag.includes("hexagon") || flag.includes("htp") || flag === "--cdsp" || (flag === "--backend" || flag === "--device" || flag === "-dev") && /hexagon|htp|cdsp/.test(joined);
+    if (isHexagonOnly) {
+      strippedHexagon.push(group[0]);
+      continue;
+    }
+    g.push(group);
+  }
   const filtered = filterArgsByHelp(g, probe);
   const args = filtered.args;
-  const droppedFlags = [...unsupported, ...filtered.droppedFlags];
+  const droppedFlags = [...unsupported, ...filtered.droppedFlags, ...strippedHexagon];
   const warnings = [];
-  if (droppedFlags.length > 0) {
-    warnings.push(`\uD604\uC7AC sd-server\uAC00 \uC9C0\uC6D0\uD558\uC9C0 \uC54A\uC544 \uC81C\uC678\uD55C \uC635\uC158: ${[...new Set(droppedFlags)].join(", ")}`);
+  if (strippedHexagon.length > 0) {
+    warnings.push(`PC CUDA \uACBD\uB85C\uC5D0\uC11C Android Hexagon \uC804\uC6A9 \uC635\uC158\uC744 \uC81C\uC678\uD588\uC2B5\uB2C8\uB2E4: ${[...new Set(strippedHexagon)].join(", ")}`);
+  }
+  if (droppedFlags.length > strippedHexagon.length) {
+    const nonHex = [.../* @__PURE__ */ new Set([...unsupported, ...filtered.droppedFlags])];
+    if (nonHex.length > 0) {
+      warnings.push(`\uD604\uC7AC sd-server\uAC00 \uC9C0\uC6D0\uD558\uC9C0 \uC54A\uC544 \uC81C\uC678\uD55C \uC635\uC158: ${nonHex.join(", ")}`);
+    }
   }
   return { args, warnings, droppedFlags };
 }
@@ -5151,6 +5247,154 @@ ${this.tail(proc)}`);
       release();
     }
   }
+  /** PC CUDA sd-server를 통해 이미지를 업스케일합니다 (POST /sdcpp/v1/upscale). */
+  async upscaleImage(req, outerSignal) {
+    const rawImg = (req.image || "").trim();
+    if (!rawImg) throw new HttpError(400, "\uC5C5\uC2A4\uCF00\uC77C\uD560 \uC6D0\uBCF8 \uC774\uBBF8\uC9C0(image)\uAC00 \uD544\uC694\uD569\uB2C8\uB2E4.");
+    const commaIdx = rawImg.indexOf(",");
+    const imgB64 = commaIdx >= 0 ? rawImg.slice(commaIdx + 1) : rawImg;
+    const release = await this.acquire();
+    const ac = new AbortController();
+    const onOuterAbort = () => ac.abort();
+    if (outerSignal) {
+      if (outerSignal.aborted) ac.abort();
+      else outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+    }
+    const startedAt = Date.now();
+    const cfg = this.deps.getConfig();
+    const catalog = this.deps.getCatalog();
+    const upscalerRef = (req.upscaler_model || "").trim();
+    const upscalerEntry = upscalerRef ? resolveModelRef(catalog, upscalerRef, ["upscalers"]) : catalog.models.find((m) => m.category === "upscalers") ?? null;
+    try {
+      this.current = { kind: "sd", abort: () => ac.abort() };
+      if (this.llm) {
+        this.clearIdleTimer();
+        this.setState("UNLOADING");
+        const oldLlm = this.llm;
+        this.llm = null;
+        await this.stopProc(oldLlm);
+      }
+      if (ac.signal.aborted) throw new DOMException("Aborted", "AbortError");
+      const { binary, prefix, env } = this.sdBinary();
+      const probe = await probeSupportedFlags(binary, prefix, env);
+      const preset = sanitizeSdPreset(req.sd, this.deps.getPresets().sd_default);
+      const argInput = {
+        host: "127.0.0.1",
+        port: 0,
+        upscalerModelPath: upscalerEntry?.absolutePath,
+        preset,
+        probe
+      };
+      const builtKey = buildSdArgs(argInput);
+      const key = createHash4("sha1").update(`upscale:${JSON.stringify(builtKey.args)}`).digest("hex");
+      if (!this.sd || this.sd.exited || this.sd.key !== key) {
+        if (this.sd) {
+          this.clearSdTimer();
+          this.setState("UNLOADING");
+          const oldSd = this.sd;
+          this.sd = null;
+          await this.stopProc(oldSd);
+        }
+        this.setState("SD_LOADING");
+        const port = await findFreePort();
+        const built = buildSdArgs({ ...argInput, port });
+        this.log(`sd-server \uC5C5\uC2A4\uCF00\uC77C \uC2E4\uD589 \uC778\uC790: ${built.args.join(" ")}`);
+        const proc = this.spawnManaged({
+          kind: "sd",
+          binary,
+          prefixArgs: prefix,
+          args: built.args,
+          env,
+          port,
+          key,
+          modelId: upscalerEntry?.id || "upscaler",
+          modelName: upscalerEntry?.displayName || upscalerRef || "upscaler"
+        });
+        this.sd = proc;
+        try {
+          await this.waitReady(proc, () => tcpReady(port), cfg.sd_load_timeout_sec * 1e3, ac.signal, "\uC5C5\uC2A4\uCF00\uC77C \uC5D4\uC9C4");
+        } catch (err) {
+          await this.stopProc(proc);
+          if (this.sd === proc) this.sd = null;
+          throw err;
+        }
+      }
+      const sdProc = this.sd;
+      this.setState("SD_GENERATING");
+      const payload = {
+        image: imgB64,
+        upscale_factor: typeof req.upscale_factor === "number" && Number.isFinite(req.upscale_factor) ? req.upscale_factor : 2,
+        tile_size: typeof req.tile_size === "number" && Number.isFinite(req.tile_size) ? req.tile_size : 128
+      };
+      if (upscalerEntry?.filename || upscalerRef) {
+        payload.upscaler_model = upscalerEntry?.filename || upscalerRef;
+      }
+      const upRes = await httpRequest({
+        port: sdProc.port,
+        method: "POST",
+        path: "/sdcpp/v1/upscale",
+        body: payload,
+        signal: ac.signal,
+        timeoutMs: 3e5
+      });
+      if (upRes.status < 200 || upRes.status >= 300) {
+        throw new HttpError(upRes.status, `PC \uC5C5\uC2A4\uCF00\uC77C \uC694\uCCAD \uC2E4\uD328 (HTTP ${upRes.status}): ${upRes.text.slice(0, 240)}`);
+      }
+      let parsed = JSON.parse(upRes.text);
+      const jobId = String(parsed.job_id || parsed.id || "").trim();
+      if (jobId) {
+        const pollPath = String(parsed.poll_url || `/sdcpp/v1/jobs/${encodeURIComponent(jobId)}`);
+        for (; ; ) {
+          if (ac.signal.aborted) throw new DOMException("Aborted", "AbortError");
+          const pollRes = await httpRequest({ port: sdProc.port, method: "GET", path: pollPath, signal: ac.signal, timeoutMs: 15e3 });
+          if (pollRes.status < 200 || pollRes.status >= 300) {
+            throw new HttpError(pollRes.status, `\uC5C5\uC2A4\uCF00\uC77C \uC0C1\uD0DC \uC870\uD68C \uC2E4\uD328 (HTTP ${pollRes.status})`);
+          }
+          parsed = JSON.parse(pollRes.text);
+          const st = String(parsed.status || "").toLowerCase();
+          if (st === "completed" || st === "done" || st === "succeeded") break;
+          if (st === "failed" || st === "error" || st === "cancelled") {
+            throw new HttpError(500, "PC \uC5C5\uC2A4\uCF00\uC77C \uC791\uC5C5\uC774 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4.");
+          }
+          await new Promise((r) => setTimeout(r, 300));
+        }
+      }
+      const resultObj = parsed.result && typeof parsed.result === "object" ? parsed.result : null;
+      const imgsArr = Array.isArray(resultObj?.images) ? resultObj.images : [];
+      const dataArr = Array.isArray(parsed.data) ? parsed.data : [];
+      const b64 = String(
+        resultObj?.b64_json || imgsArr[0]?.b64_json || parsed.b64_json || dataArr[0]?.b64_json || ""
+      ).trim();
+      if (!b64) {
+        throw new HttpError(502, "\uC5C5\uC2A4\uCF00\uC77C \uACB0\uACFC \uC774\uBBF8\uC9C0 \uB370\uC774\uD130\uB97C \uBC1B\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.");
+      }
+      return {
+        ok: true,
+        b64_json: b64,
+        dataUrl: `data:image/png;base64,${b64}`,
+        mimeType: "image/png",
+        width: typeof parsed.width === "number" ? parsed.width : void 0,
+        height: typeof parsed.height === "number" ? parsed.height : void 0,
+        model: upscalerEntry?.displayName || upscalerRef || "sd-server-upscale",
+        elapsedMs: Date.now() - startedAt,
+        warnings: builtKey.warnings
+      };
+    } finally {
+      outerSignal?.removeEventListener("abort", onOuterAbort);
+      if (this.sd && cfg.sd_unload_grace_sec <= 0) {
+        const proc = this.sd;
+        this.sd = null;
+        await this.stopProc(proc).catch(() => void 0);
+      } else if (this.sd && cfg.sd_unload_grace_sec > 0) {
+        this.clearSdTimer();
+        this.sdResidentUntil = Date.now() + cfg.sd_unload_grace_sec * 1e3;
+        this.sdTimer = setTimeout(() => void this.sdGraceUnload(), cfg.sd_unload_grace_sec * 1e3);
+      }
+      this.current = null;
+      this.setState("IDLE");
+      release();
+    }
+  }
   // ───────────── 수동 제어 / 상태 ─────────────
   /** 진행 중인 작업을 중단하고 LLM·SD·영상 프로세스를 모두 종료합니다. */
   async unloadAll() {
@@ -5342,9 +5586,514 @@ async function createContext(opts = {}) {
 
 // src/httpServer.ts
 import { timingSafeEqual } from "node:crypto";
-import { createReadStream as createReadStream2, existsSync as existsSync8, readdirSync as readdirSync3, readFileSync as readFileSync5, statSync as statSync6 } from "node:fs";
-import http2 from "node:http";
+import { createReadStream as createReadStream2, existsSync as existsSync9, readdirSync as readdirSync3, readFileSync as readFileSync6, statSync as statSync6 } from "node:fs";
+import http3 from "node:http";
+import path9 from "node:path";
+
+// src/audioRuntime.ts
+import { execFile as execFile5 } from "node:child_process";
+import { existsSync as existsSync8, mkdtempSync, readFileSync as readFileSync5, rmSync as rmSync5, writeFileSync as writeFileSync5 } from "node:fs";
+import os3 from "node:os";
 import path8 from "node:path";
+import { promisify } from "node:util";
+var execFileAsync = promisify(execFile5);
+function findFirstExisting(candidates) {
+  for (const c of candidates) {
+    if (c && existsSync8(c)) return c;
+  }
+  return "";
+}
+function detectWhisperBinary(cfg, runtimeDir) {
+  const exe = process.platform === "win32" ? ".exe" : "";
+  const candidates = [
+    cfg.whisperBinaryPath,
+    path8.join(runtimeDir, `whisper-cli${exe}`),
+    path8.join(runtimeDir, "whisper", `whisper-cli${exe}`),
+    path8.join(runtimeDir, `whisper-server${exe}`),
+    path8.join(runtimeDir, `main${exe}`)
+  ];
+  return findFirstExisting(candidates);
+}
+function detectTtsBinary(cfg, runtimeDir) {
+  const exe = process.platform === "win32" ? ".exe" : "";
+  const candidates = [
+    cfg.ttsBinaryPath,
+    path8.join(runtimeDir, "piper", `piper${exe}`),
+    path8.join(runtimeDir, `piper${exe}`),
+    path8.join(runtimeDir, "sherpa-onnx", `sherpa-onnx-offline-tts${exe}`),
+    path8.join(runtimeDir, `sherpa-onnx-offline-tts${exe}`)
+  ];
+  return findFirstExisting(candidates);
+}
+function getAudioStatus(serverCfg) {
+  const audio = serverCfg.audio ?? {
+    sttProvider: "browser_fallback",
+    whisperBinaryPath: "",
+    whisperModelPath: "",
+    ttsProvider: "browser_fallback",
+    ttsBinaryPath: "",
+    ttsVoice: ""
+  };
+  const whisperBin = detectWhisperBinary(audio, serverCfg.runtime_dir);
+  const whisperModel = audio.whisperModelPath && existsSync8(audio.whisperModelPath) ? audio.whisperModelPath : "";
+  const sttAvailable = Boolean(whisperBin && whisperModel);
+  const ttsBin = detectTtsBinary(audio, serverCfg.runtime_dir);
+  const windowsSapiAvailable = process.platform === "win32" && audio.ttsProvider === "local_tts";
+  const ttsEngine = ttsBin ? "binary" : windowsSapiAvailable ? "windows_sapi" : "browser_fallback";
+  const ttsAvailable = ttsEngine !== "browser_fallback";
+  return {
+    ok: true,
+    stt: {
+      provider: sttAvailable && audio.sttProvider === "whisper_local" ? "whisper_local" : "browser_fallback",
+      available: sttAvailable,
+      binaryPath: whisperBin,
+      modelPath: whisperModel,
+      fallback: sttAvailable ? null : "browser",
+      message: sttAvailable ? "\uB85C\uCEEC Whisper \uC74C\uC131 \uC778\uC2DD \uBC14\uC774\uB108\uB9AC\uAC00 \uC900\uBE44\uB418\uC5C8\uC2B5\uB2C8\uB2E4." : "\uB85C\uCEEC Whisper \uBC14\uC774\uB108\uB9AC \uB610\uB294 \uBAA8\uB378\uC774 \uC124\uC815\uB418\uC9C0 \uC54A\uC544 \uBE0C\uB77C\uC6B0\uC800 Web Speech API \uD3F4\uBC31\uC744 \uC0AC\uC6A9\uD569\uB2C8\uB2E4."
+    },
+    tts: {
+      provider: ttsAvailable && audio.ttsProvider === "local_tts" ? "local_tts" : "browser_fallback",
+      available: ttsAvailable,
+      engine: ttsEngine,
+      binaryPath: ttsBin,
+      voice: audio.ttsVoice || "",
+      fallback: ttsAvailable ? null : "browser",
+      message: ttsEngine === "binary" ? "\uB85C\uCEEC TTS \uBC14\uC774\uB108\uB9AC\uAC00 \uC900\uBE44\uB418\uC5C8\uC2B5\uB2C8\uB2E4." : ttsEngine === "windows_sapi" ? "Windows \uB0B4\uC7A5 \uC74C\uC131 \uD569\uC131(SAPI)\uC744 \uC0AC\uC6A9\uD569\uB2C8\uB2E4." : "\uB85C\uCEEC TTS \uBBF8\uC124\uC815 \uC0C1\uD0DC\uC5EC\uC11C \uBE0C\uB77C\uC6B0\uC800 Web Speech API \uD3F4\uBC31\uC744 \uC0AC\uC6A9\uD569\uB2C8\uB2E4."
+    }
+  };
+}
+async function runLocalStt(serverCfg, body) {
+  const status = getAudioStatus(serverCfg);
+  if (!status.stt.available || status.stt.provider !== "whisper_local") {
+    return {
+      ok: true,
+      provider: "browser_fallback",
+      fallback: "browser",
+      message: status.stt.message
+    };
+  }
+  const rawAudio = (body.audioBase64 || "").trim();
+  if (!rawAudio) {
+    return {
+      ok: false,
+      provider: "whisper_local",
+      message: "\uC778\uC2DD\uD560 \uC624\uB514\uC624 \uB370\uC774\uD130(audioBase64)\uAC00 \uBE44\uC5B4 \uC788\uC2B5\uB2C8\uB2E4."
+    };
+  }
+  const commaIdx = rawAudio.indexOf(",");
+  const b64 = commaIdx >= 0 ? rawAudio.slice(commaIdx + 1) : rawAudio;
+  const tmpDir = mkdtempSync(path8.join(os3.tmpdir(), "rona-stt-"));
+  try {
+    const ext = (body.mimeType || "").includes("wav") ? ".wav" : ".webm";
+    const inFile = path8.join(tmpDir, `input${ext}`);
+    const outPrefix = path8.join(tmpDir, "transcript");
+    writeFileSync5(inFile, Buffer.from(b64, "base64"));
+    const args = ["-m", status.stt.modelPath, "-f", inFile, "-otxt", "-of", outPrefix, "--no-timestamps"];
+    if (body.language && /^[a-z]{2,5}$/i.test(body.language.trim())) {
+      args.push("-l", body.language.trim());
+    }
+    const { stdout } = await execFileAsync(status.stt.binaryPath, args, {
+      timeout: 6e4,
+      windowsHide: true,
+      maxBuffer: 4 * 1024 * 1024
+    });
+    const txtFile = `${outPrefix}.txt`;
+    const text = existsSync8(txtFile) ? readFileSync5(txtFile, "utf8").trim() : stdout.trim();
+    return {
+      ok: true,
+      provider: "whisper_local",
+      text
+    };
+  } catch (err) {
+    return {
+      ok: true,
+      provider: "browser_fallback",
+      fallback: "browser",
+      message: `\uB85C\uCEEC Whisper \uC2E4\uD589 \uC2E4\uD328\uB85C \uBE0C\uB77C\uC6B0\uC800 \uD3F4\uBC31\uC744 \uC548\uB0B4\uD569\uB2C8\uB2E4: ${err instanceof Error ? err.message : String(err)}`
+    };
+  } finally {
+    rmSync5(tmpDir, { recursive: true, force: true });
+  }
+}
+async function runLocalTts(serverCfg, body) {
+  const text = (body.text || "").trim();
+  if (!text) {
+    return {
+      ok: false,
+      provider: "browser_fallback",
+      message: "\uD569\uC131\uD560 \uD14D\uC2A4\uD2B8\uAC00 \uBE44\uC5B4 \uC788\uC2B5\uB2C8\uB2E4."
+    };
+  }
+  const status = getAudioStatus(serverCfg);
+  if (!status.tts.available || status.tts.provider !== "local_tts") {
+    return {
+      ok: true,
+      provider: "browser_fallback",
+      engine: "browser_fallback",
+      fallback: "browser",
+      message: status.tts.message
+    };
+  }
+  const tmpDir = mkdtempSync(path8.join(os3.tmpdir(), "rona-tts-"));
+  try {
+    const outWav = path8.join(tmpDir, "speech.wav");
+    if (status.tts.engine === "binary" && status.tts.binaryPath) {
+      const args = ["--output_file", outWav];
+      if (body.voice || status.tts.voice) {
+        args.push("--model", (body.voice || status.tts.voice).trim());
+      }
+      await new Promise((resolve, reject) => {
+        const child = execFile5(
+          status.tts.binaryPath,
+          args,
+          { timeout: 3e4, windowsHide: true },
+          (err) => err ? reject(err) : resolve()
+        );
+        child.stdin?.end(text, "utf8");
+      });
+      if (existsSync8(outWav)) {
+        return {
+          ok: true,
+          provider: "local_tts",
+          engine: "binary",
+          audioBase64: readFileSync5(outWav).toString("base64"),
+          mimeType: "audio/wav"
+        };
+      }
+    } else if (status.tts.engine === "windows_sapi" && process.platform === "win32") {
+      const voice = (body.voice || status.tts.voice || "").trim();
+      const rate = typeof body.rate === "number" && Number.isFinite(body.rate) ? Math.max(-10, Math.min(10, Math.round(body.rate))) : 0;
+      const textFile = path8.join(tmpDir, "input.txt");
+      writeFileSync5(textFile, text, "utf8");
+      const psScript = [
+        "Add-Type -AssemblyName System.Speech;",
+        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer;",
+        voice ? `try { $s.SelectVoice($env:RONA_TTS_VOICE) } catch {};` : "",
+        `$s.Rate = ${rate};`,
+        "$s.SetOutputToWaveFile($env:RONA_TTS_OUT);",
+        "$txt = Get-Content -LiteralPath $env:RONA_TTS_IN -Raw -Encoding UTF8;",
+        "$s.Speak($txt);",
+        "$s.Dispose();"
+      ].filter(Boolean).join(" ");
+      await execFileAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", psScript], {
+        timeout: 25e3,
+        windowsHide: true,
+        env: {
+          ...process.env,
+          RONA_TTS_IN: textFile,
+          RONA_TTS_OUT: outWav,
+          ...voice ? { RONA_TTS_VOICE: voice } : {}
+        }
+      });
+      if (existsSync8(outWav)) {
+        return {
+          ok: true,
+          provider: "local_tts",
+          engine: "windows_sapi",
+          audioBase64: readFileSync5(outWav).toString("base64"),
+          mimeType: "audio/wav"
+        };
+      }
+    }
+    return {
+      ok: true,
+      provider: "browser_fallback",
+      engine: "browser_fallback",
+      fallback: "browser",
+      message: "\uB85C\uCEEC \uC74C\uC131 \uCD9C\uB825 \uD30C\uC77C\uC774 \uC0DD\uC131\uB418\uC9C0 \uC54A\uC544 \uBE0C\uB77C\uC6B0\uC800 \uD3F4\uBC31\uC744 \uC548\uB0B4\uD569\uB2C8\uB2E4."
+    };
+  } catch (err) {
+    return {
+      ok: true,
+      provider: "browser_fallback",
+      engine: "browser_fallback",
+      fallback: "browser",
+      message: `\uB85C\uCEEC TTS \uC2E4\uD589 \uC2E4\uD328\uB85C \uBE0C\uB77C\uC6B0\uC800 \uD3F4\uBC31\uC744 \uC548\uB0B4\uD569\uB2C8\uB2E4: ${err instanceof Error ? err.message : String(err)}`
+    };
+  } finally {
+    rmSync5(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// src/mobileNodeClient.ts
+import http2 from "node:http";
+import https from "node:https";
+function normalizeMobileNodeUrl(raw) {
+  const trimmed = (raw || "").trim().replace(/\/+$/, "");
+  if (!trimmed) return "";
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return `http://${trimmed}`;
+}
+function assertConfigured(cfg) {
+  const baseUrl = normalizeMobileNodeUrl(cfg?.baseUrl || "");
+  if (!baseUrl) {
+    throw new HttpError(400, "\uBAA8\uBC14\uC77C \uB178\uB4DC \uC8FC\uC18C\uAC00 \uC124\uC815\uB418\uC5B4 \uC788\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.");
+  }
+  try {
+    const parsed = new URL(baseUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error("unsupported protocol");
+    }
+  } catch {
+    throw new HttpError(400, "\uBAA8\uBC14\uC77C \uB178\uB4DC \uC8FC\uC18C \uD615\uC2DD\uC774 \uC62C\uBC14\uB974\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.");
+  }
+  return { baseUrl, token: (cfg?.token || "").trim() };
+}
+function rawRequest(baseUrl, token, method, reqPath, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const fullUrl = new URL(reqPath, `${baseUrl}/`);
+    const isHttps = fullUrl.protocol === "https:";
+    const transport = isHttps ? https : http2;
+    const payload = opts.body !== void 0 ? Buffer.from(typeof opts.body === "string" ? opts.body : JSON.stringify(opts.body), "utf8") : null;
+    const headers = {};
+    if (opts.requireAuth !== false && token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    if (payload) {
+      headers["Content-Type"] = "application/json; charset=utf-8";
+      headers["Content-Length"] = String(payload.length);
+    }
+    const req = transport.request(
+      fullUrl,
+      {
+        method,
+        headers,
+        timeout: opts.timeoutMs ?? 6e4
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          resolve({
+            status: res.statusCode || 502,
+            contentType: String(res.headers["content-type"] || "application/json; charset=utf-8"),
+            buf: Buffer.concat(chunks)
+          });
+        });
+        res.on("error", reject);
+      }
+    );
+    const onAbort = () => req.destroy(new DOMException("Aborted", "AbortError"));
+    if (opts.signal) {
+      if (opts.signal.aborted) {
+        req.destroy(new DOMException("Aborted", "AbortError"));
+        return;
+      }
+      opts.signal.addEventListener("abort", onAbort, { once: true });
+    }
+    req.on("timeout", () => {
+      req.destroy(new HttpError(504, "\uBAA8\uBC14\uC77C \uB178\uB4DC \uC751\uB2F5 \uC2DC\uAC04\uC774 \uCD08\uACFC\uB418\uC5C8\uC2B5\uB2C8\uB2E4."));
+    });
+    req.on("error", (err) => {
+      if (opts.signal) opts.signal.removeEventListener("abort", onAbort);
+      if (err instanceof HttpError) {
+        reject(err);
+        return;
+      }
+      if (err instanceof DOMException && err.name === "AbortError") {
+        reject(err);
+        return;
+      }
+      reject(new HttpError(502, `\uBAA8\uBC14\uC77C \uB178\uB4DC\uC5D0 \uC5F0\uACB0\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4: ${err.message}`));
+    });
+    req.on("close", () => {
+      if (opts.signal) opts.signal.removeEventListener("abort", onAbort);
+    });
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+function parseJsonOrThrow(status, buf, fallbackMsg) {
+  const text = buf.toString("utf8");
+  let parsed = null;
+  try {
+    const v = text ? JSON.parse(text) : null;
+    if (v && typeof v === "object" && !Array.isArray(v)) parsed = v;
+  } catch {
+    parsed = null;
+  }
+  if (status < 200 || status >= 300) {
+    const errObj = parsed?.error && typeof parsed.error === "object" ? parsed.error : null;
+    const msg = typeof errObj?.message === "string" && errObj.message || typeof parsed?.message === "string" && parsed.message || (status === 401 ? "\uBAA8\uBC14\uC77C \uB178\uB4DC \uC778\uC99D\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4. Bearer \uD1A0\uD070\uC744 \uD655\uC778\uD574 \uC8FC\uC138\uC694." : `${fallbackMsg} (HTTP ${status})`);
+    const code = typeof errObj?.code === "string" ? errObj.code : void 0;
+    throw new HttpError(status, msg, code);
+  }
+  return parsed ?? { ok: true };
+}
+async function pingMobileNode(cfg, opts = {}) {
+  const baseUrl = normalizeMobileNodeUrl(cfg?.baseUrl || "");
+  if (!baseUrl) {
+    return {
+      ok: false,
+      reachable: false,
+      latencyMs: 0,
+      baseUrl: "",
+      error: "\uBAA8\uBC14\uC77C \uB178\uB4DC \uC8FC\uC18C\uAC00 \uC124\uC815\uB418\uC5B4 \uC788\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4."
+    };
+  }
+  const t0 = Date.now();
+  try {
+    const res = await rawRequest(baseUrl, (cfg?.token || "").trim(), "GET", "/api/node/ping", {
+      timeoutMs: opts.timeoutMs ?? 5e3,
+      signal: opts.signal,
+      requireAuth: false
+    });
+    const parsed = parseJsonOrThrow(res.status, res.buf, "\uBAA8\uBC14\uC77C \uB178\uB4DC \uC0C1\uD0DC \uC870\uD68C \uC2E4\uD328");
+    const caps = parsed.capabilities && typeof parsed.capabilities === "object" ? parsed.capabilities : {};
+    const runObj = parsed.running && typeof parsed.running === "object" ? parsed.running : {};
+    return {
+      ok: Boolean(parsed.ok ?? true),
+      reachable: true,
+      latencyMs: Date.now() - t0,
+      baseUrl,
+      deviceName: typeof parsed.deviceName === "string" ? parsed.deviceName : void 0,
+      soc: typeof parsed.soc === "string" ? parsed.soc : void 0,
+      port: typeof parsed.port === "number" ? parsed.port : void 0,
+      tokenRequired: typeof parsed.tokenRequired === "boolean" ? parsed.tokenRequired : true,
+      batteryPercent: typeof parsed.batteryPercent === "number" ? parsed.batteryPercent : void 0,
+      thermalStatus: typeof parsed.thermalStatus === "number" ? parsed.thermalStatus : void 0,
+      capabilities: {
+        llm: Boolean(caps.llm),
+        sd: Boolean(caps.sd),
+        upscale: Boolean(caps.upscale),
+        aiCore: Boolean(caps.aiCore)
+      },
+      running: {
+        llm: Boolean(runObj.llm),
+        sd: Boolean(runObj.sd)
+      }
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      reachable: false,
+      latencyMs: Date.now() - t0,
+      baseUrl,
+      error: err instanceof Error ? err.message : String(err)
+    };
+  }
+}
+async function fetchMobileNodeModels(cfg, opts = {}) {
+  const { baseUrl, token } = assertConfigured(cfg);
+  const res = await rawRequest(baseUrl, token, "GET", "/api/node/models", {
+    timeoutMs: opts.timeoutMs ?? 12e3,
+    signal: opts.signal
+  });
+  return parseJsonOrThrow(res.status, res.buf, "\uBAA8\uBC14\uC77C \uB178\uB4DC \uBAA8\uB378 \uBAA9\uB85D \uC870\uD68C \uC2E4\uD328");
+}
+async function generateMobileNodeAiCore(cfg, body, opts = {}) {
+  const { baseUrl, token } = assertConfigured(cfg);
+  const res = await rawRequest(baseUrl, token, "POST", "/api/node/aicore/generate", {
+    body,
+    timeoutMs: opts.timeoutMs ?? 12e4,
+    signal: opts.signal
+  });
+  return parseJsonOrThrow(res.status, res.buf, "\uBAA8\uBC14\uC77C AI Core \uC694\uCCAD \uC2E4\uD328");
+}
+async function generateMobileNodeSd(cfg, body, opts = {}) {
+  const { baseUrl, token } = assertConfigured(cfg);
+  const res = await rawRequest(baseUrl, token, "POST", "/api/node/sd/generate", {
+    body,
+    timeoutMs: opts.timeoutMs ?? 3e5,
+    signal: opts.signal
+  });
+  return parseJsonOrThrow(res.status, res.buf, "\uBAA8\uBC14\uC77C SD \uC0DD\uC131 \uC2E4\uD328");
+}
+async function upscaleMobileNodeSd(cfg, body, opts = {}) {
+  const { baseUrl, token } = assertConfigured(cfg);
+  const res = await rawRequest(baseUrl, token, "POST", "/api/node/sd/upscale", {
+    body,
+    timeoutMs: opts.timeoutMs ?? 3e5,
+    signal: opts.signal
+  });
+  return parseJsonOrThrow(res.status, res.buf, "\uBAA8\uBC14\uC77C \uC5C5\uC2A4\uCF00\uC77C \uC2E4\uD328");
+}
+async function cancelMobileNode(cfg) {
+  const { baseUrl, token } = assertConfigured(cfg);
+  const res = await rawRequest(baseUrl, token, "POST", "/api/node/cancel", {
+    body: {},
+    timeoutMs: 8e3
+  });
+  return parseJsonOrThrow(res.status, res.buf, "\uBAA8\uBC14\uC77C \uC791\uC5C5 \uCDE8\uC18C \uC2E4\uD328");
+}
+async function proxyMobileNodeLlmChat(cfg, body, res, signal) {
+  const { baseUrl, token } = assertConfigured(cfg);
+  const stream = body.stream === true;
+  const fullUrl = new URL("/api/node/llm/chat", `${baseUrl}/`);
+  const transport = fullUrl.protocol === "https:" ? https : http2;
+  const payload = Buffer.from(JSON.stringify(body), "utf8");
+  await new Promise((resolve, reject) => {
+    const headers = {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": String(payload.length)
+    };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const upReq = transport.request(
+      fullUrl,
+      { method: "POST", headers, timeout: 3e5 },
+      (upRes) => {
+        const status = upRes.statusCode || 502;
+        const ok = status >= 200 && status < 300;
+        if (!ok || !stream) {
+          const chunks = [];
+          upRes.on("data", (c) => chunks.push(c));
+          upRes.on("end", () => {
+            const buf = Buffer.concat(chunks);
+            if (!res.headersSent) {
+              res.writeHead(status, {
+                "Content-Type": String(upRes.headers["content-type"] || "application/json; charset=utf-8"),
+                "Content-Length": buf.length,
+                "Cache-Control": "no-store"
+              });
+            }
+            if (!res.writableEnded) res.end(buf);
+            resolve();
+          });
+          upRes.on("error", reject);
+          return;
+        }
+        if (!res.headersSent) {
+          res.writeHead(200, {
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache, no-transform",
+            Connection: "keep-alive"
+          });
+        }
+        upRes.on("data", (c) => {
+          if (!res.writableEnded) res.write(c);
+        });
+        upRes.on("end", () => {
+          if (!res.writableEnded) res.end();
+          resolve();
+        });
+        upRes.on("error", reject);
+      }
+    );
+    const onAbort = () => {
+      upReq.destroy(new DOMException("Aborted", "AbortError"));
+      void cancelMobileNode(cfg).catch(() => void 0);
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    upReq.on("timeout", () => upReq.destroy(new HttpError(504, "\uBAA8\uBC14\uC77C LLM \uC751\uB2F5 \uC2DC\uAC04\uC774 \uCD08\uACFC\uB418\uC5C8\uC2B5\uB2C8\uB2E4.")));
+    upReq.on("error", (err) => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      reject(err instanceof HttpError ? err : new HttpError(502, `\uBAA8\uBC14\uC77C LLM \uC5F0\uACB0 \uC2E4\uD328: ${err.message}`));
+    });
+    upReq.on("close", () => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+    });
+    upReq.write(payload);
+    upReq.end();
+  });
+}
+
+// src/httpServer.ts
 var MAX_BODY = 96 * 1024 * 1024;
 var MIME = {
   ".html": "text/html; charset=utf-8",
@@ -5588,7 +6337,7 @@ async function handleChat(ctx, req, res) {
       const payload = mergeSamplingBody({ ...body, model: model.displayName }, preset);
       const data = Buffer.from(JSON.stringify(payload));
       await new Promise((resolve, reject) => {
-        const up = http2.request(
+        const up = http3.request(
           {
             host: "127.0.0.1",
             port,
@@ -5696,13 +6445,13 @@ function safeJoin(root, rel) {
     return null;
   }
   if (decoded.includes("\0")) return null;
-  const target = path8.resolve(root, `.${decoded.startsWith("/") ? decoded : `/${decoded}`}`);
-  const base = path8.resolve(root);
-  if (target !== base && !target.startsWith(base + path8.sep)) return null;
+  const target = path9.resolve(root, `.${decoded.startsWith("/") ? decoded : `/${decoded}`}`);
+  const base = path9.resolve(root);
+  if (target !== base && !target.startsWith(base + path9.sep)) return null;
   return target;
 }
 function serveFile(res, file, extraHeaders = {}, req) {
-  const ext = path8.extname(file).toLowerCase();
+  const ext = path9.extname(file).toLowerCase();
   const st = statSync6(file);
   const contentType = MIME[ext] || "application/octet-stream";
   const rangeHeader = req?.headers.range;
@@ -5737,7 +6486,7 @@ function serveFile(res, file, extraHeaders = {}, req) {
 }
 var BRIDGE_TAG = '<script src="/bridge/pc-rona-bridge.js"></script>';
 function serveLanaIndex(res, file) {
-  let html = readFileSync5(file, "utf8");
+  let html = readFileSync6(file, "utf8");
   if (!html.includes("pc-rona-bridge.js")) {
     html = /<head[^>]*>/i.test(html) ? html.replace(/<head[^>]*>/i, (m) => `${m}
     ${BRIDGE_TAG}`) : `${BRIDGE_TAG}
@@ -5750,35 +6499,35 @@ ${html}`;
 function serveStatic(ctx, url, res) {
   const pathname = url.pathname;
   if (pathname === "/settings" || pathname === "/settings/") {
-    const f2 = path8.join(ctx.publicDir, "settings", "index.html");
-    if (existsSync8(f2)) {
+    const f2 = path9.join(ctx.publicDir, "settings", "index.html");
+    if (existsSync9(f2)) {
       serveFile(res, f2);
       return true;
     }
     return false;
   }
   if (pathname === "/desktop" || pathname === "/desktop/" || pathname.startsWith("/desktop/")) {
-    const desktopRoot = path8.join(ctx.publicDir, "desktop");
+    const desktopRoot = path9.join(ctx.publicDir, "desktop");
     const rel = pathname === "/desktop" || pathname === "/desktop/" ? "/index.html" : pathname.slice("/desktop".length);
     const f2 = safeJoin(desktopRoot, rel);
-    if (f2 && existsSync8(f2) && statSync6(f2).isFile()) {
+    if (f2 && existsSync9(f2) && statSync6(f2).isFile()) {
       serveFile(res, f2);
       return true;
     }
     return false;
   }
   if (pathname.startsWith("/bridge/")) {
-    const f2 = safeJoin(path8.join(ctx.publicDir, "bridge"), pathname.slice("/bridge".length));
-    if (f2 && existsSync8(f2) && statSync6(f2).isFile()) {
+    const f2 = safeJoin(path9.join(ctx.publicDir, "bridge"), pathname.slice("/bridge".length));
+    if (f2 && existsSync9(f2) && statSync6(f2).isFile()) {
       serveFile(res, f2, { "Cache-Control": "no-store" });
       return true;
     }
     return false;
   }
-  const lanaRoot = path8.join(ctx.publicDir, "lana");
+  const lanaRoot = path9.join(ctx.publicDir, "lana");
   if (pathname === "/" || pathname === "/index.html") {
-    const f2 = path8.join(lanaRoot, "index.html");
-    if (existsSync8(f2)) {
+    const f2 = path9.join(lanaRoot, "index.html");
+    if (existsSync9(f2)) {
       serveLanaIndex(res, f2);
       return true;
     }
@@ -5791,7 +6540,7 @@ function serveStatic(ctx, url, res) {
     return true;
   }
   const f = safeJoin(lanaRoot, pathname);
-  if (f && existsSync8(f) && statSync6(f).isFile()) {
+  if (f && existsSync9(f) && statSync6(f).isFile()) {
     serveFile(res, f);
     return true;
   }
@@ -5800,15 +6549,15 @@ function serveStatic(ctx, url, res) {
 var OUTPUT_NAME = /^[A-Za-z0-9._ \-()\uAC00-\uD7A3]+\.(png|jpg|jpeg|webp|webm|mp4|avi)$/i;
 function listOutputs(ctx, limit, offset) {
   const dir = ctx.config.outputs_dir;
-  if (!existsSync8(dir)) return { total: 0, items: [] };
+  if (!existsSync9(dir)) return { total: 0, items: [] };
   const files = readdirSync3(dir).filter((n) => OUTPUT_NAME.test(n)).map((n) => {
-    const st = statSync6(path8.join(dir, n));
+    const st = statSync6(path9.join(dir, n));
     return { name: n, mtime: st.mtimeMs, size: st.size };
   }).sort((a, b) => b.mtime - a.mtime);
   const items = files.slice(offset, offset + limit).map((f) => {
     let meta = {};
     try {
-      meta = JSON.parse(readFileSync5(path8.join(dir, `${f.name}.json`), "utf8"));
+      meta = JSON.parse(readFileSync6(path9.join(dir, `${f.name}.json`), "utf8"));
     } catch {
     }
     return { file: f.name, url: `/outputs/${encodeURIComponent(f.name)}`, sizeBytes: f.size, createdAt: new Date(f.mtime).toISOString(), ...meta };
@@ -6206,6 +6955,266 @@ async function route(ctx, req, res) {
     sendJson(res, 202, { id: job.id, job });
     return;
   }
+  if (method === "POST" && p === "/api/sd/upscale") {
+    const body = await readJson(req);
+    const clientAbort = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) clientAbort.abort();
+    });
+    const upReq = {
+      image: pickString(body, "image", "image_b64", "dataUrl") || "",
+      upscaler_model: pickString(body, "upscaler_model", "upscalerModel", "model"),
+      upscale_factor: pickNumber(body, "upscale_factor", "upscaleFactor", "scale"),
+      tile_size: pickNumber(body, "tile_size", "tileSize"),
+      sd: body.sd && typeof body.sd === "object" ? body.sd : void 0
+    };
+    const result = await ctx.manager.upscaleImage(upReq, clientAbort.signal);
+    sendJson(res, 200, result);
+    return;
+  }
+  if (method === "GET" && p === "/api/mobile-node/status") {
+    const mobileCfg = sanitizeMobileNodeConfig(ctx.config.mobileNode, defaultMobileNodeConfig());
+    const ping = mobileCfg.baseUrl ? await pingMobileNode(mobileCfg, { timeoutMs: 4500 }) : { ok: false, reachable: false, latencyMs: 0, baseUrl: "", error: "\uBAA8\uBC14\uC77C \uB178\uB4DC \uC8FC\uC18C\uAC00 \uC124\uC815\uB418\uC5B4 \uC788\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4." };
+    sendJson(res, 200, {
+      ok: true,
+      config: {
+        enabled: mobileCfg.enabled,
+        baseUrl: mobileCfg.baseUrl,
+        label: mobileCfg.label,
+        preferMobileAiCore: mobileCfg.preferMobileAiCore,
+        hasToken: Boolean(mobileCfg.token)
+      },
+      ping,
+      auxiliary: sanitizeAuxiliaryConfig(ctx.config.auxiliary, defaultAuxiliaryConfig())
+    });
+    return;
+  }
+  if (method === "POST" && p === "/api/mobile-node/config") {
+    const body = await readJson(req);
+    const prevMobile = sanitizeMobileNodeConfig(ctx.config.mobileNode, defaultMobileNodeConfig());
+    const nextMobile = sanitizeMobileNodeConfig(
+      {
+        ...prevMobile,
+        ...body.mobileNode && typeof body.mobileNode === "object" ? body.mobileNode : body
+      },
+      prevMobile
+    );
+    const patch = { mobileNode: nextMobile };
+    if (body.auxiliary && typeof body.auxiliary === "object") {
+      const prevAux = sanitizeAuxiliaryConfig(ctx.config.auxiliary, defaultAuxiliaryConfig());
+      patch.auxiliary = sanitizeAuxiliaryConfig(body.auxiliary, prevAux);
+    }
+    if (body.audio && typeof body.audio === "object") {
+      const prevAudio = sanitizeAudioConfig(ctx.config.audio, defaultAudioConfig());
+      patch.audio = sanitizeAudioConfig(body.audio, prevAudio);
+    }
+    ctx.applyConfig(patch);
+    const ping = nextMobile.baseUrl ? await pingMobileNode(nextMobile, { timeoutMs: 5e3 }) : { ok: false, reachable: false, latencyMs: 0, baseUrl: "" };
+    sendJson(res, 200, {
+      ok: true,
+      config: {
+        enabled: nextMobile.enabled,
+        baseUrl: nextMobile.baseUrl,
+        label: nextMobile.label,
+        preferMobileAiCore: nextMobile.preferMobileAiCore,
+        hasToken: Boolean(nextMobile.token)
+      },
+      ping,
+      auxiliary: ctx.config.auxiliary,
+      audio: ctx.config.audio
+    });
+    return;
+  }
+  if (method === "GET" && p === "/api/mobile-node/models") {
+    const data = await fetchMobileNodeModels(ctx.config.mobileNode);
+    sendJson(res, 200, data);
+    return;
+  }
+  if (method === "POST" && p === "/api/mobile-node/llm/chat") {
+    const body = await readJson(req);
+    const clientAbort = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) clientAbort.abort();
+    });
+    await proxyMobileNodeLlmChat(ctx.config.mobileNode, body, res, clientAbort.signal);
+    return;
+  }
+  if (method === "POST" && p === "/api/mobile-node/aicore/generate") {
+    const body = await readJson(req);
+    const clientAbort = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) clientAbort.abort();
+    });
+    const data = await generateMobileNodeAiCore(ctx.config.mobileNode, body, { signal: clientAbort.signal });
+    sendJson(res, 200, data);
+    return;
+  }
+  if (method === "POST" && p === "/api/mobile-node/sd/generate") {
+    const body = await readJson(req);
+    const clientAbort = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) clientAbort.abort();
+    });
+    const data = await generateMobileNodeSd(ctx.config.mobileNode, body, { signal: clientAbort.signal });
+    sendJson(res, 200, data);
+    return;
+  }
+  if (method === "POST" && p === "/api/mobile-node/sd/upscale") {
+    const body = await readJson(req);
+    const clientAbort = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) clientAbort.abort();
+    });
+    const data = await upscaleMobileNodeSd(ctx.config.mobileNode, body, { signal: clientAbort.signal });
+    sendJson(res, 200, data);
+    return;
+  }
+  if (method === "POST" && p === "/api/mobile-node/cancel") {
+    const data = await cancelMobileNode(ctx.config.mobileNode);
+    sendJson(res, 200, data);
+    return;
+  }
+  if (method === "POST" && p === "/api/auxiliary/generate") {
+    const body = await readJson(req);
+    const auxCfg = sanitizeAuxiliaryConfig(ctx.config.auxiliary, defaultAuxiliaryConfig());
+    const mobileCfg = sanitizeMobileNodeConfig(ctx.config.mobileNode, defaultMobileNodeConfig());
+    const reqMode = pickString(body, "mode");
+    const effMode = reqMode === "local_cuda" || reqMode === "mobile_node" || reqMode === "same_as_main" ? reqMode : auxCfg.mode;
+    const clientAbort = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) clientAbort.abort();
+    });
+    let fallbackFrom;
+    if (effMode === "mobile_node" && mobileCfg.enabled && mobileCfg.baseUrl && mobileCfg.preferMobileAiCore) {
+      try {
+        const aiCoreRes = await generateMobileNodeAiCore(mobileCfg, body, {
+          signal: clientAbort.signal,
+          timeoutMs: 9e4
+        });
+        sendJson(res, 200, {
+          ok: true,
+          provider: "mobile_aicore",
+          text: typeof aiCoreRes.text === "string" ? aiCoreRes.text : "",
+          thinking: typeof aiCoreRes.thinking === "string" ? aiCoreRes.thinking : "",
+          model: typeof aiCoreRes.model === "string" ? aiCoreRes.model : "mobile-aicore"
+        });
+        return;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          if (!res.writableEnded) res.end();
+          return;
+        }
+        fallbackFrom = err instanceof Error ? err.message : String(err);
+        ctx.logger(`\uBAA8\uBC14\uC77C AI Core \uC704\uC784 \uC2E4\uD328\uB85C PC \uB85C\uCEEC CUDA LLM\uC73C\uB85C \uD3F4\uBC31\uD569\uB2C8\uB2E4: ${fallbackFrom}`);
+      }
+    }
+    const rawMsgs = Array.isArray(body.messages) ? body.messages : [];
+    const messages = [];
+    const sys = pickString(body, "systemInstruction", "system");
+    if (sys) messages.push({ role: "system", content: sys });
+    for (const m of rawMsgs) {
+      if (m && typeof m.role === "string" && typeof m.content === "string") {
+        messages.push({ role: m.role, content: m.content });
+      }
+    }
+    const prompt = pickString(body, "prompt");
+    if (messages.length === 0 && prompt) {
+      messages.push({ role: "user", content: prompt });
+    }
+    if (messages.length === 0) {
+      sendError(res, 400, "\uBCF4\uC870 \uC791\uC5C5\uC5D0 \uC804\uB2EC\uD560 \uBA54\uC2DC\uC9C0 \uB610\uB294 \uD504\uB86C\uD504\uD2B8\uAC00 \uBE44\uC5B4 \uC788\uC2B5\uB2C8\uB2E4.");
+      return;
+    }
+    const modelRef = effMode === "local_cuda" ? pickString(body, "model", "modelId") || auxCfg.modelId || void 0 : pickString(body, "model", "modelId") || void 0;
+    await ctx.manager.withLlm({ modelRef, signal: clientAbort.signal }, async ({ port, preset, model, signal }) => {
+      const chatPayload = mergeSamplingBody(
+        {
+          model: model.displayName,
+          messages,
+          stream: false,
+          ...typeof body.temperature === "number" ? { temperature: body.temperature } : {},
+          ...typeof body.max_tokens === "number" ? { max_tokens: body.max_tokens } : typeof body.maxOutputTokens === "number" ? { max_tokens: body.maxOutputTokens } : {},
+          ...body.jsonMode === true ? { response_format: { type: "json_object" } } : {}
+        },
+        preset
+      );
+      const dataBuf = Buffer.from(JSON.stringify(chatPayload), "utf8");
+      const llmJson = await new Promise((resolve, reject) => {
+        const up = http3.request(
+          {
+            host: "127.0.0.1",
+            port,
+            method: "POST",
+            path: "/v1/chat/completions",
+            agent: false,
+            headers: { "Content-Type": "application/json", "Content-Length": dataBuf.length }
+          },
+          (upRes) => {
+            const chunks = [];
+            upRes.on("data", (c) => chunks.push(c));
+            upRes.on("end", () => {
+              const rawText = Buffer.concat(chunks).toString("utf8");
+              const code = upRes.statusCode || 502;
+              if (code < 200 || code >= 300) {
+                reject(new HttpError(code, `\uBCF4\uC870 LLM \uC2E4\uD589 \uC624\uB958 (HTTP ${code}): ${rawText.slice(0, 200)}`));
+                return;
+              }
+              try {
+                resolve(JSON.parse(rawText));
+              } catch {
+                reject(new HttpError(502, "\uBCF4\uC870 LLM \uC751\uB2F5 JSON\uC744 \uD574\uC11D\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4."));
+              }
+            });
+            upRes.on("error", reject);
+          }
+        );
+        const onAbort = () => up.destroy(new DOMException("Aborted", "AbortError"));
+        signal.addEventListener("abort", onAbort, { once: true });
+        up.on("error", (e) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(e);
+        });
+        up.on("close", () => signal.removeEventListener("abort", onAbort));
+        up.write(dataBuf);
+        up.end();
+      });
+      const choices = Array.isArray(llmJson.choices) ? llmJson.choices : [];
+      const firstMsg = choices[0]?.message && typeof choices[0].message === "object" ? choices[0].message : {};
+      sendJson(res, 200, {
+        ok: true,
+        provider: "pc_local_cuda",
+        text: typeof firstMsg.content === "string" ? firstMsg.content : "",
+        thinking: typeof firstMsg.reasoning_content === "string" ? firstMsg.reasoning_content : "",
+        model: model.displayName,
+        ...fallbackFrom ? { fallbackFrom } : {}
+      });
+    });
+    return;
+  }
+  if (method === "GET" && p === "/api/audio/status") {
+    sendJson(res, 200, getAudioStatus(ctx.config));
+    return;
+  }
+  if (method === "POST" && p === "/api/audio/stt") {
+    const body = await readJson(req);
+    const out = await runLocalStt(ctx.config, {
+      audioBase64: pickString(body, "audioBase64", "audio"),
+      mimeType: pickString(body, "mimeType"),
+      language: pickString(body, "language")
+    });
+    sendJson(res, out.ok ? 200 : 400, out);
+    return;
+  }
+  if (method === "POST" && p === "/api/audio/tts") {
+    const body = await readJson(req);
+    const out = await runLocalTts(ctx.config, {
+      text: pickString(body, "text"),
+      voice: pickString(body, "voice"),
+      rate: pickNumber(body, "rate")
+    });
+    sendJson(res, out.ok ? 200 : 400, out);
+    return;
+  }
   const jobMatch = p.match(/^\/api\/sd\/jobs\/([\w-]+)(?:\/(image|cancel))?$/);
   if (jobMatch) {
     const rec = ctx.manager.getJob(jobMatch[1]);
@@ -6219,7 +7228,7 @@ async function route(ctx, req, res) {
       return;
     }
     if (action === "image" && method === "GET") {
-      if (rec.job.status !== "done" || !rec.imagePath || !existsSync8(rec.imagePath)) {
+      if (rec.job.status !== "done" || !rec.imagePath || !existsSync9(rec.imagePath)) {
         sendError(res, 404, "\uC544\uC9C1 \uC0DD\uC131\uB41C \uC774\uBBF8\uC9C0\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4.");
         return;
       }
@@ -6260,7 +7269,7 @@ async function route(ctx, req, res) {
       return;
     }
     if (action === "file" && method === "GET") {
-      if (rec.job.status !== "done" || !rec.filePath || !existsSync8(rec.filePath)) {
+      if (rec.job.status !== "done" || !rec.filePath || !existsSync9(rec.filePath)) {
         sendError(res, 404, "\uC544\uC9C1 \uC0DD\uC131\uB41C \uC601\uC0C1 \uD30C\uC77C\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.");
         return;
       }
@@ -6287,8 +7296,8 @@ async function route(ctx, req, res) {
     } catch {
       name = "";
     }
-    const full = path8.join(ctx.config.outputs_dir, name);
-    if (!OUTPUT_NAME.test(name) || !existsSync8(full)) {
+    const full = path9.join(ctx.config.outputs_dir, name);
+    if (!OUTPUT_NAME.test(name) || !existsSync9(full)) {
       sendError(res, 404, "\uD30C\uC77C\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
       return;
     }
@@ -6299,7 +7308,7 @@ async function route(ctx, req, res) {
   sendError(res, 404, "\uC694\uCCAD\uD55C \uACBD\uB85C\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
 }
 function createHttpServer(ctx) {
-  const server = http2.createServer((req, res) => {
+  const server = http3.createServer((req, res) => {
     route(ctx, req, res).catch((err) => {
       if (err instanceof HttpError) {
         sendError(res, err.status, err.message, void 0, err.code);
@@ -6325,20 +7334,28 @@ export {
   buildLlamaArgs,
   buildRuntimeEnv,
   buildSdArgs,
+  cancelMobileNode,
   compareVersions,
   configFilePath,
   createContext,
   createHttpServer,
+  defaultAudioConfig,
+  defaultAuxiliaryConfig,
   defaultConfig,
   defaultDesktopSettings,
   defaultLlmPreset,
+  defaultMobileNodeConfig,
   defaultSdPreset,
   detectCpu,
   detectGpu,
   ensureRuntimeBinaries,
   evaluateSdGenerationOntology,
   extractQwen35TokenizerFromGguf,
+  fetchMobileNodeModels,
   filterArgsByHelp,
+  generateMobileNodeAiCore,
+  generateMobileNodeSd,
+  getAudioStatus,
   getOntologyCatalog,
   groupExtraArgs,
   inferVariantTagFromName,
@@ -6355,11 +7372,13 @@ export {
   needsQwen35Tokenizer,
   normalizeFsPath,
   normalizeLoraApplyMode,
+  normalizeMobileNodeUrl,
   parseHelpFlags,
   parseNvidiaSmiCsv,
   parseSha256Text,
   pickLlamaAssets,
   pickSdAssets,
+  pingMobileNode,
   presetsFilePath,
   probeCuda,
   probeRuntime,
@@ -6372,15 +7391,21 @@ export {
   resolveEffectiveLoraApplyMode,
   resolveModelRef,
   resolvePublicDir,
+  runLocalStt,
+  runLocalTts,
+  sanitizeAudioConfig,
+  sanitizeAuxiliaryConfig,
   sanitizeChatCompletionBody,
   sanitizeConfig,
   sanitizeDesktopSettings,
   sanitizeLlmPreset,
+  sanitizeMobileNodeConfig,
   sanitizeSdPreset,
   saveConfig,
   saveDesktopSettings,
   scanModels,
   tokenizeArgs,
+  upscaleMobileNodeSd,
   validateLlmPresetPatch,
   validateSdPresetPatch,
   validateServerEnginePatch

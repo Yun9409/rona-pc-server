@@ -16,6 +16,7 @@ export interface SdArgsInput {
   llmEncoderPath?: string;
   clipVisionPath?: string;
   tokenizerPath?: string;
+  upscalerModelPath?: string;
   loraDir?: string;
   modelDirs?: string[];
   preset: SdPreset;
@@ -127,6 +128,7 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
   addPath(['--llm'], input.llmEncoderPath);
   addPath(['--clip_vision'], input.clipVisionPath);
   addPath(['--tokenizer'], input.tokenizerPath);
+  addPath(['--upscale-model'], input.upscalerModelPath);
   addPath(['--lora-model-dir'], input.loraDir);
   if (!input.loraDir && Array.isArray(input.modelDirs) && input.modelDirs.length > 0) {
     const seen = new Set<string>();
@@ -197,14 +199,34 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
 
   if (p.threads > 0) add(['--threads', '-t'], p.threads);
 
-  for (const group of extraGroups) g.push(group);
+  const strippedHexagon: string[] = [];
+  for (const group of extraGroups) {
+    const flag = (group[0] || '').toLowerCase();
+    const joined = group.join(' ').toLowerCase();
+    const isHexagonOnly =
+      flag.includes('hexagon') ||
+      flag.includes('htp') ||
+      flag === '--cdsp' ||
+      ((flag === '--backend' || flag === '--device' || flag === '-dev') && /hexagon|htp|cdsp/.test(joined));
+    if (isHexagonOnly) {
+      strippedHexagon.push(group[0]);
+      continue;
+    }
+    g.push(group);
+  }
 
   const filtered = filterArgsByHelp(g, probe);
   const args = filtered.args;
-  const droppedFlags = [...unsupported, ...filtered.droppedFlags];
+  const droppedFlags = [...unsupported, ...filtered.droppedFlags, ...strippedHexagon];
   const warnings: string[] = [];
-  if (droppedFlags.length > 0) {
-    warnings.push(`현재 sd-server가 지원하지 않아 제외한 옵션: ${[...new Set(droppedFlags)].join(', ')}`);
+  if (strippedHexagon.length > 0) {
+    warnings.push(`PC CUDA 경로에서 Android Hexagon 전용 옵션을 제외했습니다: ${[...new Set(strippedHexagon)].join(', ')}`);
+  }
+  if (droppedFlags.length > strippedHexagon.length) {
+    const nonHex = [...new Set([...unsupported, ...filtered.droppedFlags])];
+    if (nonHex.length > 0) {
+      warnings.push(`현재 sd-server가 지원하지 않아 제외한 옵션: ${nonHex.join(', ')}`);
+    }
   }
   return { args, warnings, droppedFlags };
 }

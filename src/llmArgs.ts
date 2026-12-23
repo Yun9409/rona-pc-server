@@ -101,14 +101,31 @@ export function buildLlamaArgs(input: LlamaArgsInput): LlamaArgsResult {
     add(['--chat-template-kwargs'], JSON.stringify({ enable_thinking: p.enable_thinking === 'on' }));
   }
 
-  // 사용자 추가 인자
-  for (const group of groupExtraArgs(p.extra_args)) g.push(group);
+  // 사용자 추가 인자 (PC CUDA 경로에서 Android Hexagon 전용 플래그 차단)
+  const strippedHexagon: string[] = [];
+  for (const group of groupExtraArgs(p.extra_args)) {
+    const flag = (group[0] || '').toLowerCase();
+    const joined = group.join(' ').toLowerCase();
+    const isHexagonOnly =
+      flag.includes('hexagon') ||
+      flag.includes('htp') ||
+      ((flag === '--device' || flag === '-dev' || flag === '--backend') && /hexagon|htp|cdsp/.test(joined));
+    if (isHexagonOnly) {
+      strippedHexagon.push(group[0]);
+      continue;
+    }
+    g.push(group);
+  }
 
   const filtered = filterArgsByHelp(g, probe);
   const args = filtered.args;
-  const droppedFlags = [...unsupported, ...filtered.droppedFlags];
-  if (droppedFlags.length > 0) {
-    warnings.push(`현재 llama-server가 지원하지 않아 제외한 옵션: ${[...new Set(droppedFlags)].join(', ')}`);
+  const droppedFlags = [...unsupported, ...filtered.droppedFlags, ...strippedHexagon];
+  if (strippedHexagon.length > 0) {
+    warnings.push(`PC CUDA 경로에서 Android Hexagon 전용 옵션을 제외했습니다: ${[...new Set(strippedHexagon)].join(', ')}`);
+  }
+  const nonHex = [...new Set([...unsupported, ...filtered.droppedFlags])];
+  if (nonHex.length > 0) {
+    warnings.push(`현재 llama-server가 지원하지 않아 제외한 옵션: ${nonHex.join(', ')}`);
   }
   return { args, warnings, droppedFlags, preset: p };
 }

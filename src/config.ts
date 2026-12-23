@@ -3,11 +3,15 @@ import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import {
   KV_CACHE_TYPES,
+  type AudioConfig,
+  type AuxiliaryConfig,
+  type AuxiliaryMode,
   type DesktopSettings,
   type DesktopWindowBounds,
   type EngineSettingsServerFields,
   type KvCacheType,
   type LlmPreset,
+  type MobileNodeConfig,
   type PresetStore,
   type SdLoraApplyMode,
   type SdPreset,
@@ -121,6 +125,74 @@ export function sanitizeDesktopSettings(
   };
 }
 
+export function defaultMobileNodeConfig(): MobileNodeConfig {
+  return {
+    enabled: false,
+    baseUrl: '',
+    token: '',
+    label: '내 모바일 기기',
+    preferMobileAiCore: true,
+  };
+}
+
+export function sanitizeMobileNodeConfig(
+  input: unknown,
+  base: MobileNodeConfig = defaultMobileNodeConfig()
+): MobileNodeConfig {
+  const src = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
+  return {
+    enabled: bool(src.enabled, base.enabled),
+    baseUrl: str(src.baseUrl, base.baseUrl).trim().replace(/\/+$/, ''),
+    token: str(src.token, base.token).trim(),
+    label: str(src.label, base.label).trim() || base.label,
+    preferMobileAiCore: bool(src.preferMobileAiCore, base.preferMobileAiCore),
+  };
+}
+
+export function defaultAuxiliaryConfig(): AuxiliaryConfig {
+  return {
+    mode: 'local_cuda',
+    modelId: '',
+  };
+}
+
+export function sanitizeAuxiliaryConfig(
+  input: unknown,
+  base: AuxiliaryConfig = defaultAuxiliaryConfig()
+): AuxiliaryConfig {
+  const src = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
+  return {
+    mode: oneOf<AuxiliaryMode>(src.mode, ['local_cuda', 'mobile_node', 'same_as_main'] as const, base.mode),
+    modelId: str(src.modelId, base.modelId).trim(),
+  };
+}
+
+export function defaultAudioConfig(): AudioConfig {
+  return {
+    sttProvider: 'browser_fallback',
+    whisperBinaryPath: '',
+    whisperModelPath: '',
+    ttsProvider: 'browser_fallback',
+    ttsBinaryPath: '',
+    ttsVoice: '',
+  };
+}
+
+export function sanitizeAudioConfig(
+  input: unknown,
+  base: AudioConfig = defaultAudioConfig()
+): AudioConfig {
+  const src = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
+  return {
+    sttProvider: oneOf(src.sttProvider, ['whisper_local', 'browser_fallback'] as const, base.sttProvider),
+    whisperBinaryPath: normPathStr(src.whisperBinaryPath, base.whisperBinaryPath),
+    whisperModelPath: normPathStr(src.whisperModelPath, base.whisperModelPath),
+    ttsProvider: oneOf(src.ttsProvider, ['local_tts', 'browser_fallback'] as const, base.ttsProvider),
+    ttsBinaryPath: normPathStr(src.ttsBinaryPath, base.ttsBinaryPath),
+    ttsVoice: str(src.ttsVoice, base.ttsVoice).trim(),
+  };
+}
+
 export function defaultConfig(): ServerConfig {
   const root = appRoot();
   return {
@@ -140,6 +212,7 @@ export function defaultConfig(): ServerConfig {
     vae_dirs: [],
     text_encoder_dirs: [],
     draft_mtp_dirs: [],
+    upscaler_dirs: [],
     outputs_dir: path.join(root, 'outputs'),
     runtime_dir: path.join(root, 'runtime'),
     llama_binary_path: '',
@@ -149,6 +222,9 @@ export function defaultConfig(): ServerConfig {
     llm_load_timeout_sec: 600,
     sd_load_timeout_sec: 600,
     desktop: defaultDesktopSettings(),
+    mobileNode: defaultMobileNodeConfig(),
+    auxiliary: defaultAuxiliaryConfig(),
+    audio: defaultAudioConfig(),
   };
 }
 
@@ -699,6 +775,7 @@ export function sanitizeConfig(input: unknown, base: ServerConfig): ServerConfig
     vae_dirs: pathArray(src.vae_dirs, base.vae_dirs),
     text_encoder_dirs: pathArray(src.text_encoder_dirs, base.text_encoder_dirs),
     draft_mtp_dirs: pathArray(src.draft_mtp_dirs, base.draft_mtp_dirs),
+    upscaler_dirs: pathArray(src.upscaler_dirs, base.upscaler_dirs ?? []),
     outputs_dir: normPathStr(src.outputs_dir, base.outputs_dir) || base.outputs_dir,
     runtime_dir: normPathStr(src.runtime_dir, base.runtime_dir) || base.runtime_dir,
     llama_binary_path: normPathStr(src.llama_binary_path, base.llama_binary_path),
@@ -708,6 +785,9 @@ export function sanitizeConfig(input: unknown, base: ServerConfig): ServerConfig
     llm_load_timeout_sec: Math.round(num(src.llm_load_timeout_sec, base.llm_load_timeout_sec, 10, 7200)),
     sd_load_timeout_sec: Math.round(num(src.sd_load_timeout_sec, base.sd_load_timeout_sec, 10, 7200)),
     desktop: sanitizeDesktopSettings(src.desktop, base.desktop ?? defaultDesktopSettings()),
+    mobileNode: sanitizeMobileNodeConfig(src.mobileNode, base.mobileNode ?? defaultMobileNodeConfig()),
+    auxiliary: sanitizeAuxiliaryConfig(src.auxiliary, base.auxiliary ?? defaultAuxiliaryConfig()),
+    audio: sanitizeAudioConfig(src.audio, base.audio ?? defaultAudioConfig()),
   };
 }
 
