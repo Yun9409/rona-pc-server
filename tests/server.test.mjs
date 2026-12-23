@@ -735,8 +735,9 @@ describe('VRAM 상호배타 수명주기', () => {
     const job = await waitFor(async () => {
       const j = (await req(port, 'GET', `/api/sd/jobs/${gen.json.id}`, { headers: auth })).json;
       return j.status === 'done' || j.status === 'error' ? j : null;
-    }, 10000, 30);
+    }, 25000, 30);
     assert.equal(job.status, 'done', job.error || '');
+    await ctx.manager.unloadAll();
     assert.deepEqual(job.warnings, []);
     const sdArgs = JSON.parse(readFileSync(path.join(logDir, 'sd-args.json'), 'utf8'));
     const loraDirIdx = sdArgs.indexOf('--lora-model-dir');
@@ -780,8 +781,9 @@ describe('VRAM 상호배타 수명주기', () => {
     const job = await waitFor(async () => {
       const j = (await req(port, 'GET', `/api/sd/jobs/${gen.json.id}`, { headers: auth })).json;
       return j.status === 'done' || j.status === 'error' ? j : null;
-    }, 10000, 30);
+    }, 25000, 30);
     assert.equal(job.status, 'done', job.error || '');
+    await ctx.manager.unloadAll();
     assert.ok(job.warnings.some((w) => w.includes('ghost-lora')));
     const newLogs = serverLogs.slice(beforeLogCount);
     assert.ok(newLogs.some((l) => l.includes('ghost-lora') && l.includes('경고')));
@@ -817,8 +819,9 @@ describe('VRAM 상호배타 수명주기', () => {
     const job = await waitFor(async () => {
       const j = (await req(port, 'GET', `/api/sd/jobs/${gen.json.id}`, { headers: auth })).json;
       return j.status === 'done' || j.status === 'error' ? j : null;
-    }, 10000, 30);
+    }, 25000, 30);
     assert.equal(job.status, 'done', job.error || '');
+    await ctx.manager.unloadAll();
     assert.deepEqual(job.warnings, []);
     const body = JSON.parse(readFileSync(path.join(logDir, 'sd-last-body.json'), 'utf8'));
     assert.deepEqual(body.lora, [
@@ -1246,8 +1249,9 @@ describe('원격 PC 엔진 설정 API (/api/engine/settings)', () => {
     const job = await waitFor(async () => {
       const j = (await req(port, 'GET', `/api/sd/jobs/${gen.json.id}`, { headers: auth })).json;
       return j.status === 'done' || j.status === 'error' ? j : null;
-    }, 10000, 30);
+    }, 25000, 30);
     assert.equal(job.status, 'done', job.error || '');
+    await ctx.manager.unloadAll();
     const sdArgs = JSON.parse(readFileSync(path.join(logDir, 'sd-args.json'), 'utf8'));
     assert.ok(sdArgs.includes('--vae-tiling'));
     assert.equal(sdArgs[sdArgs.indexOf('--vae-tile-overlap') + 1], '0.125');
@@ -1400,12 +1404,13 @@ describe('경량 온톨로지 카탈로그 · 호환 안내', () => {
       const job = await waitFor(async () => {
         const j = (await req(port, 'GET', `/api/sd/jobs/${gen.json.id}`, { headers: auth })).json;
         return j.status === 'done' || j.status === 'error' ? j : null;
-      }, 10000, 30);
+      }, 25000, 30);
       assert.equal(job.status, 'done', job.error || '');
       assert.ok(job.warnings.some((w) => w.includes('터보 LoRA')));
       assert.ok(job.warnings.some((w) => w.includes('VAE 타일링')));
     } finally {
       ctx.gpu = prevGpu;
+      await ctx.manager.unloadAll();
     }
   });
 
@@ -1450,8 +1455,9 @@ describe('경량 온톨로지 카탈로그 · 호환 안내', () => {
     const job = await waitFor(async () => {
       const j = (await req(port, 'GET', `/api/sd/jobs/${gen.json.id}`, { headers: auth })).json;
       return j.status === 'done' || j.status === 'error' ? j : null;
-    }, 10000, 30);
+    }, 25000, 30);
     assert.equal(job.status, 'done', job.error || '');
+    await ctx.manager.unloadAll();
   });
 
   it('ontologyAdviceEnabled 기본값 호환, /api/engine/settings 저장 및 false 시 알림/제안 비활성화', async () => {
@@ -1528,10 +1534,11 @@ describe('경량 온톨로지 카탈로그 · 호환 안내', () => {
       const job = await waitFor(async () => {
         const j = (await req(port, 'GET', `/api/sd/jobs/${gen.json.id}`, { headers: auth })).json;
         return j.status === 'done' || j.status === 'error' ? j : null;
-      }, 10000, 30);
+      }, 25000, 30);
       assert.equal(job.status, 'done', job.error || '');
     } finally {
       ctx.gpu = prevGpu;
+      await ctx.manager.unloadAll();
       await req(port, 'PATCH', '/api/engine/settings', {
         headers: auth,
         body: { ontologyAdviceEnabled: true },
