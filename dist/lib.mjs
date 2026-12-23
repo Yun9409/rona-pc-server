@@ -7722,9 +7722,27 @@ data: ${JSON.stringify(ev)}
     }
     if (method === "PUT") {
       const rawBuf = await readBody(req);
-      const mimeType = String(req.headers["content-type"] || "application/octet-stream");
+      const rawContentType = String(req.headers["content-type"] || "application/octet-stream");
+      let payloadBuf = rawBuf;
+      let mimeType = rawContentType;
+      if (/^application\/json\b/i.test(rawContentType)) {
+        let parsed;
+        try {
+          parsed = JSON.parse(rawBuf.toString("utf8"));
+        } catch {
+          sendError(res, 400, "JSON \uBC14\uC774\uB108\uB9AC \uC5C5\uB85C\uB4DC \uBCF8\uBB38\uC774 \uC62C\uBC14\uB974\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.");
+          return;
+        }
+        const b64 = typeof parsed.base64 === "string" ? parsed.base64.trim() : "";
+        if (!b64) {
+          sendError(res, 400, "base64 \uD544\uB4DC\uAC00 \uBE44\uC5B4 \uC788\uC2B5\uB2C8\uB2E4.");
+          return;
+        }
+        payloadBuf = Buffer.from(b64, "base64");
+        mimeType = typeof parsed.mimeType === "string" && parsed.mimeType.trim() ? parsed.mimeType.trim() : "application/octet-stream";
+      }
       try {
-        const saved = ctx.syncStore.writeBlob(sha256, rawBuf, mimeType);
+        const saved = ctx.syncStore.writeBlob(sha256, payloadBuf, mimeType);
         sendJson(res, 200, saved);
       } catch (err) {
         sendError(res, 400, err instanceof Error ? err.message : String(err));

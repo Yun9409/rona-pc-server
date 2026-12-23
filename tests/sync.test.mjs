@@ -235,6 +235,29 @@ describe('RONA Sync 실시간 양방향 동기화 허브', () => {
     assert.deepEqual(got.buf, sample);
   });
 
+  it('PUT /api/sync/blobs/:sha256 JSON({ base64, mimeType }) 업로드를 검증·저장·조회하고 해시 불일치를 차단함', async () => {
+    const sample = Buffer.from('rona-android-webview-json-blob-payload-v2', 'utf8');
+    const sha = createHash('sha256').update(sample).digest('hex');
+
+    const badJsonPut = await req(port, 'PUT', `/api/sync/blobs/${sha}`, {
+      headers: authHeaders,
+      body: { base64: Buffer.from('tampered', 'utf8').toString('base64'), mimeType: 'image/webp' },
+    });
+    assert.equal(badJsonPut.status, 400);
+
+    const putOk = await req(port, 'PUT', `/api/sync/blobs/${sha}`, {
+      headers: authHeaders,
+      body: { base64: sample.toString('base64'), mimeType: 'image/webp' },
+    });
+    assert.equal(putOk.status, 200);
+    assert.equal(putOk.json.deduplicated, false);
+
+    const got = await req(port, 'GET', `/api/sync/blobs/${sha}`, { headers: authHeaders });
+    assert.equal(got.status, 200);
+    assert.equal(got.headers['content-type'], 'image/webp');
+    assert.deepEqual(got.buf, sample);
+  });
+
   it('GET /api/sync/events SSE 스트림이 push 직후 변경 알림을 브로드캐스트함', async () => {
     const received = await new Promise((resolve, reject) => {
       const sseReq = http.request(

@@ -1328,9 +1328,30 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
     }
     if (method === 'PUT') {
       const rawBuf = await readBody(req);
-      const mimeType = String(req.headers['content-type'] || 'application/octet-stream');
+      const rawContentType = String(req.headers['content-type'] || 'application/octet-stream');
+      let payloadBuf = rawBuf;
+      let mimeType = rawContentType;
+      if (/^application\/json\b/i.test(rawContentType)) {
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(rawBuf.toString('utf8')) as Record<string, unknown>;
+        } catch {
+          sendError(res, 400, 'JSON 바이너리 업로드 본문이 올바르지 않습니다.');
+          return;
+        }
+        const b64 = typeof parsed.base64 === 'string' ? parsed.base64.trim() : '';
+        if (!b64) {
+          sendError(res, 400, 'base64 필드가 비어 있습니다.');
+          return;
+        }
+        payloadBuf = Buffer.from(b64, 'base64');
+        mimeType =
+          typeof parsed.mimeType === 'string' && parsed.mimeType.trim()
+            ? parsed.mimeType.trim()
+            : 'application/octet-stream';
+      }
       try {
-        const saved = ctx.syncStore.writeBlob(sha256, rawBuf, mimeType);
+        const saved = ctx.syncStore.writeBlob(sha256, payloadBuf, mimeType);
         sendJson(res, 200, saved);
       } catch (err) {
         sendError(res, 400, err instanceof Error ? err.message : String(err));
