@@ -4,6 +4,11 @@ import { createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmS
 import os from 'node:os';
 import path from 'node:path';
 import { appRoot } from './config';
+import {
+  checkDesktopReleaseUpdate,
+  downloadAndVerifyDesktopInstaller,
+  launchSilentNsisUpdateAndRelaunch,
+} from './desktopUpdater';
 
 export type UpdateStage =
   | 'idle'
@@ -77,6 +82,10 @@ export interface UpdaterOptions {
   platform?: NodeJS.Platform;
   logger?: (msg: string) => void;
   launchInstaller?: (filePath: string, args: string[]) => void;
+  desktopMode?: boolean;
+  desktopBuiltAt?: string;
+  desktopExePath?: string;
+  desktopLaunchArgs?: () => string[];
 }
 
 const DEFAULT_REPO = 'Yun9409/rona-pc-server';
@@ -197,6 +206,10 @@ export class ServerUpdater {
   private readonly platform: NodeJS.Platform;
   private readonly logger: (msg: string) => void;
   private readonly launchInstaller?: (filePath: string, args: string[]) => void;
+  private readonly desktopMode: boolean;
+  private readonly desktopBuiltAt: string;
+  private readonly desktopExePath: string;
+  private readonly desktopLaunchArgs?: () => string[];
 
   private downloadedFilePath: string | null = null;
   private state: UpdateState;
@@ -210,6 +223,10 @@ export class ServerUpdater {
     this.platform = opts.platform || process.platform;
     this.logger = opts.logger ?? (() => undefined);
     this.launchInstaller = opts.launchInstaller;
+    this.desktopMode = Boolean(opts.desktopMode);
+    this.desktopBuiltAt = opts.desktopBuiltAt || '';
+    this.desktopExePath = opts.desktopExePath || '';
+    this.desktopLaunchArgs = opts.desktopLaunchArgs;
 
     this.state = {
       status: 'idle',
@@ -297,6 +314,76 @@ export class ServerUpdater {
       error: null,
       message: '최신 릴리스 정보를 확인하는 중입니다...',
     };
+    if (this.desktopMode) {
+      try {
+        const checked = await checkDesktopReleaseUpdate({
+          currentVersion: this.state.currentVersion,
+          currentBuiltAt: this.desktopBuiltAt,
+        });
+        const checkedAt = new Date().toISOString();
+        if (!checked.hasUpdate) {
+          this.downloadedFilePath = null;
+          this.state = {
+            ...this.state,
+            status: 'up_to_date',
+            latestVersion: checked.latestVersion,
+            tagName: 'desktop-latest',
+            updateAvailable: false,
+            releaseUrl: checked.releaseUrl,
+            publishedAt: checked.latestPublishedAt || null,
+            releaseNotes: '',
+            assetName: checked.assetName || null,
+            assetSize: checked.assetSize || 0,
+            downloadUrl: checked.downloadUrl || null,
+            expectedSha256: checked.expectedSha256 || null,
+            actualSha256: null,
+            downloadedReady: false,
+            progressPercent: 0,
+            downloadedBytes: 0,
+            totalBytes: 0,
+            message: `현재 최신 버전(v${this.state.currentVersion})을 사용 중입니다.`,
+            error: null,
+            checkedAt,
+          };
+          return this.getStatus();
+        }
+        this.state = {
+          ...this.state,
+          status: 'available',
+          latestVersion: checked.latestVersion,
+          tagName: 'desktop-latest',
+          updateAvailable: true,
+          releaseUrl: checked.releaseUrl,
+          publishedAt: checked.latestPublishedAt || null,
+          releaseNotes: '',
+          assetName: checked.assetName || null,
+          assetSize: checked.assetSize || 0,
+          downloadUrl: checked.downloadUrl || null,
+          expectedSha256: checked.expectedSha256 || null,
+          actualSha256: null,
+          downloadedReady: false,
+          progressPercent: 0,
+          downloadedBytes: 0,
+          totalBytes: checked.assetSize || 0,
+          message: `새 버전 v${checked.latestVersion}을 무인 사일런트 설치할 수 있습니다.`,
+          error: null,
+          checkedAt,
+        };
+        return this.getStatus();
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        const msg = `업데이트 확인 중 오류가 발생했습니다: ${detail}`;
+        this.logger(`데스크톱 업데이트 확인 실패: ${detail}`);
+        this.state = {
+          ...this.state,
+          status: 'error',
+          error: msg,
+          message: msg,
+          checkedAt: new Date().toISOString(),
+        };
+        return this.getStatus();
+      }
+    }
     const url = `${this.apiBaseUrl}/repos/${this.repo}/releases/latest`;
     try {
       const res = await this.fetchWithRedirect(url, 15000);
@@ -431,6 +518,54 @@ export class ServerUpdater {
   private async runDownload(opts: { autoApply?: boolean; onReady?: () => void }): Promise<void> {
     let partFile = '';
     try {
+      if (this.desktopMode) {
+        const checked = await checkDesktopReleaseUpdate({
+          currentVersion: this.state.currentVersion,
+          currentBuiltAt: this.desktopBuiltAt,
+        });
+        if (!checked.downloadUrl || !checked.assetName || !checked.expectedSha256) {
+          throw new Error('최신 Desktop 설치 파일 또는 SHA-256 정보를 확인하지 못했습니다.');
+        }
+        const verified = await downloadAndVerifyDesktopInstaller({
+          downloadUrl: checked.downloadUrl,
+          assetName: checked.assetName,
+          expectedSha256: checked.expectedSha256,
+          destDir: this.tempDir,
+          onProgress: (p) => {
+            this.state = {
+              ...this.state,
+              status: p.stage === 'verifying' ? 'verifying' : 'downloading',
+              downloadedBytes: p.receivedBytes,
+              totalBytes: p.totalBytes || checked.assetSize || 0,
+              progressPercent: p.percent,
+              message: p.message,
+            };
+          },
+        });
+        this.downloadedFilePath = verified.filePath;
+        this.state = {
+          ...this.state,
+          status: 'ready',
+          latestVersion: checked.latestVersion,
+          assetName: checked.assetName,
+          assetSize: checked.assetSize || verified.sizeBytes,
+          downloadUrl: checked.downloadUrl,
+          expectedSha256: checked.expectedSha256,
+          actualSha256: verified.actualSha256,
+          downloadedReady: true,
+          progressPercent: 100,
+          downloadedBytes: verified.sizeBytes,
+          totalBytes: verified.sizeBytes,
+          message: `v${checked.latestVersion} 설치 파일 검증이 완료되었습니다.`,
+          error: null,
+        };
+        this.logger(`데스크톱 업데이트 파일 검증 완료: ${checked.assetName} (SHA256 일치)`);
+        if (opts.autoApply && opts.onReady) {
+          opts.onReady();
+        }
+        return;
+      }
+
       if (!this.state.downloadUrl || !this.state.updateAvailable) {
         this.state = { ...this.state, status: 'idle' };
         const checked = await this.check();
@@ -582,17 +717,21 @@ export class ServerUpdater {
       ...this.state,
       status: 'applying',
       error: null,
-      message: '업데이트 설치 프로그램을 실행하고 서버를 안전하게 재시작합니다...',
+      message: this.desktopMode
+        ? '무인 사일런트 업데이트(/S)를 실행하고 RONA Desktop을 자동 재시작합니다...'
+        : '업데이트 설치 프로그램을 실행하고 서버를 안전하게 재시작합니다...',
     };
 
-    const installerArgs = [
-      '/VERYSILENT',
-      '/SUPPRESSMSGBOXES',
-      '/NORESTART',
-      '/SP-',
-      `/DIR=${this.appDir}`,
-      '/LAUNCHSERVER',
-    ];
+    const installerArgs = this.desktopMode
+      ? ['/S']
+      : [
+          '/VERYSILENT',
+          '/SUPPRESSMSGBOXES',
+          '/NORESTART',
+          '/SP-',
+          `/DIR=${this.appDir}`,
+          '/LAUNCHSERVER',
+        ];
 
     setTimeout(() => {
       void (async () => {
@@ -606,6 +745,14 @@ export class ServerUpdater {
           this.logger(`검증된 설치 프로그램을 실행합니다: ${path.basename(filePath)}`);
           if (this.launchInstaller) {
             this.launchInstaller(filePath, installerArgs);
+          } else if (this.desktopMode) {
+            launchSilentNsisUpdateAndRelaunch({
+              installerPath: filePath,
+              relaunchExePath: this.desktopExePath || undefined,
+              relaunchArgs: this.desktopLaunchArgs?.() || [],
+              waitPid: process.pid,
+              tempDir: this.tempDir,
+            });
           } else {
             const child = spawn(filePath, installerArgs, {
               detached: true,

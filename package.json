@@ -58,6 +58,7 @@
     },
     "nsis": {
       "artifactName": "RONA-Desktop-Setup-${version}.${ext}",
+      "perMachine": false,
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,

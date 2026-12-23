@@ -296,4 +296,73 @@ describe('RONA Sync 실시간 양방향 동기화 허브', () => {
     });
     assert.ok(String(received).includes('galleryMeta'));
   });
+
+  it('deleted: true 툼스톤 영구 전파 시 구버전 레코드 재부활을 차단하고, 첫인사 중복 말풍선을 정리함', async () => {
+    // 1) 캐릭터 생성 후 deleted: true 로 삭제
+    await req(port, 'POST', '/api/sync/push', {
+      headers: authHeaders,
+      body: {
+        deviceId: 'phone-a',
+        changes: [
+          {
+            id: 'char:char-aria-01',
+            namespace: 'characters',
+            updatedAt: 10000,
+            payload: { kind: 'character', data: { id: 'char-aria-01', name: '아리아 (샘플 캐릭터)' } },
+          },
+        ],
+      },
+    });
+    const delPush = await req(port, 'POST', '/api/sync/push', {
+      headers: authHeaders,
+      body: {
+        deviceId: 'phone-a',
+        changes: [
+          { id: 'char:char-aria-01', namespace: 'characters', updatedAt: 12000, deleted: true },
+        ],
+      },
+    });
+    assert.equal(delPush.status, 200);
+    assert.equal(delPush.json.records[0].deleted, true);
+    assert.ok(delPush.json.records[0].deletedAt >= 12000);
+
+    // 다른 기기가 오래된 updatedAt으로 아리아를 다시 밀어 올려도 무시됨
+    const zombiePush = await req(port, 'POST', '/api/sync/push', {
+      headers: authHeaders,
+      body: {
+        deviceId: 'pc-b',
+        changes: [
+          {
+            id: 'char:char-aria-01',
+            namespace: 'characters',
+            updatedAt: 11000,
+            payload: { kind: 'character', data: { id: 'char-aria-01', name: '아리아 (샘플 캐릭터)' } },
+          },
+        ],
+      },
+    });
+    assert.equal(zombiePush.status, 200);
+    assert.equal(zombiePush.json.skipped, 1);
+
+    // 2) 서로 다른 init-* ID를 가진 중복 첫인사 말풍선 정리 확인
+    const merged = lib.mergeChatPayload(
+      {
+        messages: [
+          { id: 'init-char-aria-01-100', role: 'assistant', content: '안녕하세요!', createdAt: '시작', greetingIndex: 0 },
+          { id: 'init-char-aria-01-200', role: 'assistant', content: '안녕하세요!', createdAt: '시작', greetingIndex: 0 },
+        ],
+      },
+      {
+        messages: [
+          { id: 'init-char-aria-01-300', role: 'assistant', content: '안녕하세요!', createdAt: '시작', greetingIndex: 0 },
+          { id: 'u1', role: 'user', content: '반가워', timestamp: 500 },
+        ],
+      },
+      1000,
+      2000
+    );
+    assert.equal(merged.messages.length, 2);
+    assert.equal(merged.messages[0].content, '안녕하세요!');
+    assert.equal(merged.messages[1].id, 'u1');
+  });
 });

@@ -242,6 +242,7 @@ export interface SyncRecord {
   id: string;
   namespace: SyncNamespace;
   updatedAt: number;
+  deleted?: boolean;
   deletedAt?: number;
   deviceId: string;
   cursor: number;
@@ -252,6 +253,7 @@ export interface SyncPushChange {
   id: string;
   namespace: SyncNamespace;
   updatedAt: number;
+  deleted?: boolean;
   deletedAt?: number;
   payload?: unknown;
 }
@@ -388,6 +390,8 @@ export interface SdGenerateRequest {
   tokenizer?: string;
   loras?: SdLoraRef[];
   init_image?: string;
+  ref_images?: string[];
+  img_cfg?: number;
   denoising_strength?: number;
   sd?: Partial<SdPreset>;
 }

@@ -171,6 +171,36 @@ setTimeout(() => {
       );
       return;
     }
+    if (req.method === 'POST' && req.url === '/sdcpp/v1/img_gen' && process.env.MOCK_SD_ENABLE_IMG_GEN === '1') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+        if (logDir) writeFileSync(`${logDir}/sd-last-img-gen-body.json`, JSON.stringify(body));
+        const hasInputImg = Boolean(body.init_image) || (Array.isArray(body.ref_images) && body.ref_images.length > 0);
+        const imgCfg = body.sample_params?.guidance?.img_cfg;
+        if (!hasInputImg && imgCfg !== undefined && Number(imgCfg) !== 1) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'sample.guidance.img_cfg is not supported by this model with these inputs' } }));
+          return;
+        }
+        vidSeq += 1;
+        const id = `job_mock_img_${vidSeq}`;
+        vidJobs.set(id, {
+          id,
+          kind: 'img_gen',
+          status: 'completed',
+          cancel_requested: false,
+          step: Number(body.sample_params?.sample_steps || 4),
+          total: Number(body.sample_params?.sample_steps || 4),
+          format: 'png',
+          resultB64: PNG_1x1,
+        });
+        res.writeHead(202, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id, kind: 'img_gen', status: 'queued', poll_url: `/sdcpp/v1/jobs/${id}` }));
+      });
+      return;
+    }
     if (req.method === 'POST' && req.url === '/sdcpp/v1/vid_gen') {
       const chunks = [];
       req.on('data', (c) => chunks.push(c));
@@ -230,24 +260,36 @@ setTimeout(() => {
         return;
       }
       if (!jobMatch[2] && req.method === 'GET') {
-        const payload = {
-          id: job.id,
-          kind: 'vid_gen',
-          status: job.status,
-          cancel_requested: job.cancel_requested,
-          preview: job.status === 'generating' ? { pass: 1, step: job.step, total_steps: job.total } : null,
-          result:
-            job.status === 'completed'
-              ? {
-                  output_format: job.format,
-                  mime_type: job.format === 'webm' ? 'video/webm' : 'video/x-msvideo',
-                  fps: job.fps,
-                  frame_count: job.frames,
-                  b64_json: WEBM_STUB_B64,
-                }
-              : null,
-          error: job.status === 'cancelled' ? { code: 'cancelled', message: 'job cancelled by client' } : null,
-        };
+        const payload =
+          job.kind === 'img_gen'
+            ? {
+                id: job.id,
+                kind: 'img_gen',
+                status: job.status,
+                result: {
+                  output_format: 'png',
+                  mime_type: 'image/png',
+                  images: [{ b64_json: job.resultB64 || PNG_1x1 }],
+                },
+              }
+            : {
+                id: job.id,
+                kind: 'vid_gen',
+                status: job.status,
+                cancel_requested: job.cancel_requested,
+                preview: job.status === 'generating' ? { pass: 1, step: job.step, total_steps: job.total } : null,
+                result:
+                  job.status === 'completed'
+                    ? {
+                        output_format: job.format,
+                        mime_type: job.format === 'webm' ? 'video/webm' : 'video/x-msvideo',
+                        fps: job.fps,
+                        frame_count: job.frames,
+                        b64_json: WEBM_STUB_B64,
+                      }
+                    : null,
+                error: job.status === 'cancelled' ? { code: 'cancelled', message: 'job cancelled by client' } : null,
+              };
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(payload));
         return;

@@ -13,7 +13,6 @@ import {
   shell,
   Tray,
 } from 'electron';
-import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import type http from 'node:http';
 import os from 'node:os';
@@ -23,12 +22,20 @@ import type { AppContext } from '../src/app';
 import {
   checkDesktopReleaseUpdate,
   downloadAndVerifyDesktopInstaller,
+  launchSilentNsisUpdateAndRelaunch,
   verifyFileSha256,
   type DesktopBuildMeta,
   type DesktopUpdateCheckResult,
   type DesktopUpdateProgress,
 } from '../src/desktopUpdater';
+import {
+  executeExternalHttpFetch,
+  executeImageProxyRequest,
+  type ExternalHttpFetchRequest,
+  type ImageProxyRequestBody,
+} from '../src/externalHttpProxy';
 import type { DesktopSettings, DesktopWindowBounds, ServerConfig } from '../src/types';
+import type { UpdaterOptions } from '../src/updater';
 import type {
   DesktopPickDirectoryOptions,
   DesktopPickFileFilter,
@@ -71,7 +78,9 @@ interface ServerLibModule {
   createContext: (opts?: {
     logger?: (msg: string) => void;
     configOverride?: Partial<ServerConfig>;
+    updaterOptions?: Partial<UpdaterOptions>;
     requestShutdown?: () => Promise<void>;
+    appVersion?: string;
   }) => Promise<AppContext>;
   createHttpServer: (ctx: AppContext) => http.Server;
   publicCatalog: (catalog: AppContext['catalog']) => {
@@ -661,12 +670,51 @@ function registerDesktopCorsHeaders(): void {
 
 function registerDesktopProtocol(publicDir: string): void {
   const desktopRoot = path.resolve(publicDir, 'desktop');
-  protocol.handle(APP_SCHEME, (request) => {
+  protocol.handle(APP_SCHEME, async (request) => {
     try {
       const parsed = new URL(request.url);
       let decodedPath = decodeURIComponent(parsed.pathname || '/');
       if (decodedPath.includes('\0')) {
         return new Response('Bad Request', { status: 400 });
+      }
+      // 외부 모델 허브·토큰 검증 프록시 요청은 Electron 메인 프로세스 Node fetch로 직접 수행 (CORS 완전 우회)
+      if (request.method.toUpperCase() === 'POST' && decodedPath === '/api/image/proxy') {
+        let proxyBody: ImageProxyRequestBody = {};
+        try {
+          proxyBody = (await request.json()) as ImageProxyRequestBody;
+        } catch {
+          return new Response(JSON.stringify({ error: '잘못된 프록시 요청 JSON입니다.' }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json; charset=utf-8' },
+          });
+        }
+        const proxied = await executeImageProxyRequest(proxyBody);
+        return new Response(JSON.stringify(proxied.json), {
+          status: proxied.status,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+          },
+        });
+      }
+      if (request.method.toUpperCase() === 'POST' && decodedPath === '/api/hub/proxy') {
+        let fetchReq: ExternalHttpFetchRequest | null = null;
+        try {
+          fetchReq = (await request.json()) as ExternalHttpFetchRequest;
+        } catch {
+          return new Response(JSON.stringify({ ok: false, error: '잘못된 요청 JSON입니다.' }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json; charset=utf-8' },
+          });
+        }
+        const proxied = await executeExternalHttpFetch(fetchReq);
+        return new Response(JSON.stringify(proxied), {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+          },
+        });
       }
       if (decodedPath === '/' || decodedPath === '') {
         decodedPath = '/index.html';
@@ -891,6 +939,10 @@ function registerIpcHandlers(): void {
     }
   });
 
+  ipcMain.handle('desktop:http-fetch', async (_event, req: ExternalHttpFetchRequest) => {
+    return executeExternalHttpFetch(req || { url: '' });
+  });
+
   ipcMain.handle('desktop:check-update', async (): Promise<DesktopUpdateCheckResult> => {
     const meta = readDesktopBuildMeta();
     const currentVersion = meta.appVersion || serverLib?.SERVER_VERSION || app.getVersion() || '1.0.0';
@@ -964,14 +1016,15 @@ function registerIpcHandlers(): void {
           receivedBytes: verified.sizeBytes,
           totalBytes: verified.sizeBytes,
           percent: 100,
-          message: '검증 통과 · 인스톨러를 실행하고 앱을 종료합니다...',
+          message: '검증 통과 · 무인 사일런트 업데이트(/S)를 시작하고 앱을 자동 재실행합니다...',
         });
 
-        const child = spawn(verified.filePath, [], {
-          detached: true,
-          stdio: 'ignore',
+        launchSilentNsisUpdateAndRelaunch({
+          installerPath: verified.filePath,
+          relaunchExePath: app.getPath('exe'),
+          relaunchArgs: desktopSettings.startMinimizedToTray ? ['--minimized'] : [],
+          waitPid: process.pid,
         });
-        child.unref();
 
         setTimeout(() => {
           void performFullQuit();
@@ -1017,9 +1070,19 @@ async function startEmbeddedPcServer(publicDir: string): Promise<void> {
     ...(hostEnv ? { host: hostEnv } : {}),
   };
 
+  const desktopMeta = readDesktopBuildMeta();
+  const effectiveDesktopVersion = desktopMeta.appVersion || serverLib.SERVER_VERSION;
   serverCtx = await serverLib.createContext({
     logger: (msg) => console.log(`[RONA Desktop Server] ${msg}`),
     configOverride: Object.keys(configOverride).length > 0 ? configOverride : undefined,
+    appVersion: effectiveDesktopVersion,
+    updaterOptions: {
+      desktopMode: true,
+      currentVersion: effectiveDesktopVersion,
+      desktopBuiltAt: desktopMeta.builtAt,
+      desktopExePath: app.getPath('exe'),
+      desktopLaunchArgs: () => (desktopSettings.startMinimizedToTray ? ['--minimized'] : []),
+    },
     requestShutdown: () => performFullQuit(),
   });
 
@@ -1145,18 +1208,32 @@ async function runSmokeVerificationIfRequested(): Promise<void> {
           const parsed = rawMods ? JSON.parse(rawMods) : [];
           if (Array.isArray(parsed)) installedModuleIds = parsed.map((m) => m.moduleId);
         } catch {}
-        const probeCors = async (url, headers) => {
+        const probeIpc = async (url, headers) => {
           try {
-            const r = await fetch(url, { headers });
-            return { ok: true, status: r.status, corsPassed: true };
+            const r = await api.httpFetch({ url, method: 'GET', headers, timeoutMs: 12000 });
+            return { ok: true, status: r.status, ipcPassed: r.status > 0 && !r.error, error: r.error || '' };
           } catch (e) {
-            return { ok: false, status: 0, corsPassed: false, error: e && e.message ? e.message : String(e) };
+            return { ok: false, status: 0, ipcPassed: false, error: e && e.message ? e.message : String(e) };
+          }
+        };
+        const probeProxy = async (targetUrl, token) => {
+          try {
+            const r = await fetch('/api/image/proxy', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ targetUrl, method: 'GET', token }),
+            });
+            return { ok: true, status: r.status, proxyPassed: r.status > 0 };
+          } catch (e) {
+            return { ok: false, status: 0, proxyPassed: false, error: e && e.message ? e.message : String(e) };
           }
         };
         const corsChecks = {
-          hfWhoami: await probeCors('https://huggingface.co/api/whoami-v2', { Authorization: 'Bearer hf_invalid_smoke_probe' }),
-          hfModels: await probeCors('https://huggingface.co/api/models?limit=2', {}),
-          civitaiModels: await probeCors('https://civitai.com/api/v1/models?limit=2', { Authorization: 'Bearer invalid_smoke_probe' }),
+          hfWhoamiIpc: await probeIpc('https://huggingface.co/api/whoami-v2', { Authorization: 'Bearer hf_invalid_smoke_probe' }),
+          hfModelsIpc: await probeIpc('https://huggingface.co/api/models?limit=2', {}),
+          civitaiMeIpc: await probeIpc('https://civitai.com/api/v1/me', { Authorization: 'Bearer invalid_smoke_probe' }),
+          civitaiModelsProxy: await probeProxy('https://civitai.com/api/v1/models?limit=2', ''),
+          hfModelsProxy: await probeProxy('https://huggingface.co/api/models?limit=2', ''),
         };
         return {
           hasBridge: true,

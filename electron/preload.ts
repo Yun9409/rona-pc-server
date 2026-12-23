@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type { DesktopSettings } from '../src/types';
 import type { DesktopUpdateCheckResult, DesktopUpdateProgress } from '../src/desktopUpdater';
+import type { ExternalHttpFetchRequest, ExternalHttpFetchResponse } from '../src/externalHttpProxy';
 
 export interface DesktopPickFileFilter {
   name: string;
@@ -104,6 +105,7 @@ export interface RonaDesktopApi {
   rescanModels: () => Promise<DesktopServerInfo['models']>;
   copyServerAddress: () => Promise<{ ok: boolean; url: string }>;
   openExternal: (url: string) => Promise<{ ok: boolean }>;
+  httpFetch: (req: ExternalHttpFetchRequest) => Promise<ExternalHttpFetchResponse>;
   checkDesktopUpdate: () => Promise<DesktopUpdateCheckResult>;
   downloadAndInstallUpdate: (opts?: {
     downloadUrl?: string;
@@ -141,6 +143,7 @@ const desktopApi: RonaDesktopApi = {
   rescanModels: () => ipcRenderer.invoke('desktop:rescan-models'),
   copyServerAddress: () => ipcRenderer.invoke('desktop:copy-server-address'),
   openExternal: (url) => ipcRenderer.invoke('desktop:open-external', url),
+  httpFetch: (req) => ipcRenderer.invoke('desktop:http-fetch', req),
   checkDesktopUpdate: () => ipcRenderer.invoke('desktop:check-update'),
   downloadAndInstallUpdate: (opts) => ipcRenderer.invoke('desktop:download-and-install-update', opts ?? {}),
   onDesktopUpdateProgress: (listener) => {

@@ -13,6 +13,7 @@ import { VramManager } from './vramManager';
 export const SERVER_VERSION = '1.0.10';
 
 export interface AppContext {
+  appVersion: string;
   config: ServerConfig;
   presets: PresetStore;
   catalog: ModelCatalog;
@@ -47,9 +48,11 @@ export async function createContext(
     configOverride?: Partial<ServerConfig>;
     updaterOptions?: Partial<UpdaterOptions>;
     requestShutdown?: () => Promise<void>;
+    appVersion?: string;
   } = {}
 ): Promise<AppContext> {
   const logger = opts.logger ?? ((m: string) => console.log(`[rona-pc-server] ${m}`));
+  const effectiveVersion = (opts.appVersion || opts.updaterOptions?.currentVersion || SERVER_VERSION).trim();
   let config = loadConfig();
   if (opts.configOverride) config = sanitizeConfig({ ...config, ...opts.configOverride }, config);
   const presets = loadPresets();
@@ -61,6 +64,7 @@ export async function createContext(
   const syncStore = new SyncStore(syncDir);
 
   const ctx: AppContext = {
+    appVersion: effectiveVersion,
     config,
     presets,
     catalog: scanModels(config),
@@ -70,7 +74,7 @@ export async function createContext(
     manager: undefined as unknown as VramManager,
     syncStore,
     updater: new ServerUpdater({
-      currentVersion: SERVER_VERSION,
+      currentVersion: effectiveVersion,
       logger,
       ...(opts.updaterOptions || {}),
     }),

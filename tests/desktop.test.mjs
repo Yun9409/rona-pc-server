@@ -305,4 +305,48 @@ describe('RONA Desktop 원클릭 .exe 업데이트 판별 및 SHA-256 검증', (
     assert.match(capturedSumsUrl, /\?t=\d+/);
     assert.equal(capturedCacheControl, 'no-cache');
   });
+
+  it('package.json NSIS perMachine=false 및 무인 사일런트 업데이트(/S) + 자동 재실행 스크립트 생성 검증', () => {
+    const pkg = JSON.parse(readFileSync(path.join(repo, 'package.json'), 'utf8'));
+    assert.equal(pkg.build?.nsis?.perMachine, false);
+
+    const script = lib.buildSilentNsisUpdateScript({
+      installerPath: 'C:\\Temp\\RONA-Desktop-Setup-1.0.23.exe',
+      relaunchExePath: 'C:\\Users\\test\\AppData\\Local\\Programs\\RONA Desktop\\RONA Desktop.exe',
+      relaunchArgs: ['--minimized'],
+      waitPid: 12345,
+    });
+    assert.ok(script.includes("ArgumentList '/S' -Wait"));
+    assert.ok(script.includes('Wait-Process -Id $waitPid'));
+    assert.ok(script.includes('Start-Process -FilePath $targetExe'));
+    assert.ok(script.includes('--minimized'));
+  });
+
+  it('외부 모델 허브 Node 프록시 도메인 화이트리스트 및 사설 IP 차단 검증', async () => {
+    assert.equal(lib.isAllowedExternalProxyUrl('https://huggingface.co/api/whoami-v2').ok, true);
+    assert.equal(lib.isAllowedExternalProxyUrl('https://civitai.com/api/v1/me').ok, true);
+    assert.equal(lib.isAllowedExternalProxyUrl('https://api.github.com/repos/Yun9409/rona-pc-server').ok, true);
+    assert.equal(lib.isAllowedExternalProxyUrl('http://huggingface.co/api/whoami-v2').ok, false);
+    assert.equal(lib.isAllowedExternalProxyUrl('https://127.0.0.1/secret').ok, false);
+    assert.equal(lib.isAllowedExternalProxyUrl('https://evil.example.com/steal').ok, false);
+
+    let capturedAuth = '';
+    const proxied = await lib.executeImageProxyRequest(
+      {
+        targetUrl: 'https://huggingface.co/api/whoami-v2',
+        method: 'GET',
+        token: 'hf_test_token_123',
+      },
+      async (_url, init) => {
+        capturedAuth = String(init?.headers?.Authorization || '');
+        return new Response(JSON.stringify({ name: 'rona-tester' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+    );
+    assert.equal(proxied.status, 200);
+    assert.equal(capturedAuth, 'Bearer hf_test_token_123');
+    assert.equal(proxied.json.data.name, 'rona-tester');
+  });
 });

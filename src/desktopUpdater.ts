@@ -1,5 +1,6 @@
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { createReadStream, createWriteStream, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { createReadStream, createWriteStream, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -417,4 +418,99 @@ export async function downloadAndVerifyDesktopInstaller(opts: {
     });
     throw err;
   }
+}
+
+function psSingleQuote(value: string): string {
+  return `'${String(value || '').replace(/'/g, "''")}'`;
+}
+
+export interface SilentNsisLaunchOptions {
+  installerPath: string;
+  relaunchExePath?: string;
+  relaunchArgs?: string[];
+  waitPid?: number;
+  tempDir?: string;
+}
+
+/**
+ * Windows NSIS 무인 사일런트 업데이트(/S) 실행 후 설치 완료 직후 RONA Desktop.exe를 자동 재실행하는
+ * PowerShell 래퍼 스크립트를 생성합니다.
+ */
+export function buildSilentNsisUpdateScript(opts: SilentNsisLaunchOptions): string {
+  const installerQuoted = psSingleQuote(path.resolve(opts.installerPath));
+  const relaunchQuoted = opts.relaunchExePath ? psSingleQuote(path.resolve(opts.relaunchExePath)) : "''";
+  const argItems = (opts.relaunchArgs || []).filter((a) => typeof a === 'string' && a.length > 0).map(psSingleQuote);
+  const argsExpr = argItems.length > 0 ? `@(${argItems.join(', ')})` : '@()';
+  const waitPid =
+    typeof opts.waitPid === 'number' && Number.isFinite(opts.waitPid) && opts.waitPid > 0
+      ? Math.trunc(opts.waitPid)
+      : 0;
+
+  return [
+    "$ErrorActionPreference = 'SilentlyContinue'",
+    `$installer = ${installerQuoted}`,
+    `$preferredExe = ${relaunchQuoted}`,
+    `$relaunchArgs = ${argsExpr}`,
+    `$waitPid = ${waitPid}`,
+    'if ($waitPid -gt 0) {',
+    '  try { Wait-Process -Id $waitPid -Timeout 25 -ErrorAction SilentlyContinue } catch {}',
+    '}',
+    'Start-Sleep -Milliseconds 900',
+    'if (Test-Path -LiteralPath $installer) {',
+    "  $proc = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru",
+    '  Start-Sleep -Milliseconds 1200',
+    '}',
+    '$candidates = @(',
+    '  $preferredExe,',
+    "  (Join-Path $env:LOCALAPPDATA 'Programs\\RONA Desktop\\RONA Desktop.exe'),",
+    "  (Join-Path $env:LOCALAPPDATA 'Programs\\rona-pc-server\\RONA Desktop.exe')",
+    ') | Where-Object { $_ -and (Test-Path -LiteralPath $_) }',
+    '$targetExe = $candidates | Select-Object -First 1',
+    'if ($targetExe) {',
+    '  $workDir = Split-Path -Parent $targetExe',
+    '  if ($relaunchArgs.Count -gt 0) {',
+    '    Start-Process -FilePath $targetExe -ArgumentList $relaunchArgs -WorkingDirectory $workDir',
+    '  } else {',
+    '    Start-Process -FilePath $targetExe -WorkingDirectory $workDir',
+    '  }',
+    '}',
+    'if (Test-Path -LiteralPath $installer) {',
+    '  Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue',
+    '}',
+    'if ($MyInvocation.MyCommand.Path) {',
+    '  Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue',
+    '}',
+    '',
+  ].join('\r\n');
+}
+
+export function launchSilentNsisUpdateAndRelaunch(opts: SilentNsisLaunchOptions): {
+  scriptPath: string;
+} {
+  const dir = opts.tempDir || os.tmpdir();
+  mkdirSync(dir, { recursive: true });
+  const scriptPath = path.join(dir, `rona-desktop-silent-update-${Date.now()}.ps1`);
+  const scriptContent = buildSilentNsisUpdateScript({
+    ...opts,
+    waitPid: opts.waitPid ?? process.pid,
+  });
+  writeFileSync(scriptPath, `\uFEFF${scriptContent}`, 'utf8');
+
+  const psExe =
+    process.platform === 'win32'
+      ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+      : 'powershell.exe';
+  const executable = existsSync(psExe) ? psExe : 'powershell.exe';
+
+  const child = spawn(
+    executable,
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptPath],
+    {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    }
+  );
+  child.unref();
+  return { scriptPath };
 }

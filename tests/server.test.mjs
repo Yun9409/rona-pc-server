@@ -1873,4 +1873,52 @@ describe('PC 서버 실제 영상 생성 백엔드 (VIDEO 상호배제 · 인증
     await waitFor(() => ctx.manager.state === 'IDLE', 5000, 30);
     assert.equal(ctx.manager.snapshot().video.running, false);
   });
+
+  it('/sdcpp/v1/img_gen txt2img 요청(CFG=2.0 / 6.5) 시 guidance.img_cfg를 보내지 않으며, img_cfg는 init_image/ref_images + 명시적 값일 때만 포함', async () => {
+    // 1) 순수 헬퍼 검증
+    const g2 = lib.buildSdcppGuidance({ cfgScale: 2.0, hasInputImage: false });
+    assert.equal(g2.txt_cfg, 2.0);
+    assert.equal('img_cfg' in g2, false);
+
+    const g65 = lib.buildSdcppGuidance({ cfgScale: 6.5, distilledGuidance: 3.5, hasInputImage: false });
+    assert.equal(g65.txt_cfg, 6.5);
+    assert.equal(g65.distilled_guidance, 3.5);
+    assert.equal('img_cfg' in g65, false);
+
+    // init_image가 있어도 img_cfg가 명시되지 않으면 생략
+    const gInitNoImgCfg = lib.buildSdcppGuidance({ cfgScale: 6.5, hasInputImage: true });
+    assert.equal('img_cfg' in gInitNoImgCfg, false);
+
+    // init_image/ref_images가 있고 img_cfg가 명시된 경우에만 포함
+    const gInitWithImgCfg = lib.buildSdcppGuidance({ cfgScale: 6.5, hasInputImage: true, imgCfg: 1.5 });
+    assert.equal(gInitWithImgCfg.txt_cfg, 6.5);
+    assert.equal(gInitWithImgCfg.img_cfg, 1.5);
+
+    // 2) 실제 /sdcpp/v1/img_gen 엔드포인트 통합 검증 (CFG=2.0 및 CFG=6.5)
+    const prevFlag = process.env.MOCK_SD_ENABLE_IMG_GEN;
+    process.env.MOCK_SD_ENABLE_IMG_GEN = '1';
+    try {
+      await ctx.manager.unloadAll();
+      const auth = { Authorization: 'Bearer test-token-1234', 'X-Forwarded-For': '192.168.0.88' };
+      for (const cfg of [2.0, 6.5]) {
+        const res = await req(port, 'POST', '/api/sd/generate', {
+          headers: auth,
+          body: { prompt: `cfg test ${cfg}`, model: 'sdxl-base.safetensors', cfg_scale: cfg, steps: 2 },
+        });
+        assert.equal(res.status, 202, res.text);
+        const done = await waitFor(async () => {
+          const j = (await req(port, 'GET', `/api/sd/jobs/${res.json.id}`, { headers: auth })).json;
+          return j.status === 'done' || j.status === 'error' ? j : null;
+        }, 12000, 40);
+        assert.equal(done.status, 'done', done.error || '');
+        const sent = JSON.parse(readFileSync(path.join(logDir, 'sd-last-img-gen-body.json'), 'utf8'));
+        assert.equal(sent.sample_params?.guidance?.txt_cfg, cfg);
+        assert.equal('img_cfg' in (sent.sample_params?.guidance || {}), false);
+      }
+    } finally {
+      if (prevFlag === undefined) delete process.env.MOCK_SD_ENABLE_IMG_GEN;
+      else process.env.MOCK_SD_ENABLE_IMG_GEN = prevFlag;
+      await ctx.manager.unloadAll();
+    }
+  });
 });

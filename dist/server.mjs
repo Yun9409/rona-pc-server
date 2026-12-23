@@ -1,8 +1,8 @@
 import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);
 
 // src/app.ts
-import { existsSync as existsSync8, mkdirSync as mkdirSync7 } from "node:fs";
-import path8 from "node:path";
+import { existsSync as existsSync9, mkdirSync as mkdirSync8 } from "node:fs";
+import path9 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/config.ts
@@ -2321,6 +2321,32 @@ function messageUpdatedAt(m) {
   }
   return 0;
 }
+function isGreetingLikeMessage(m) {
+  const role = typeof m.role === "string" ? m.role : "";
+  if (role !== "assistant") return false;
+  const id = typeof m.id === "string" ? m.id : "";
+  const createdAt = typeof m.createdAt === "string" ? m.createdAt.trim() : "";
+  return id.startsWith("init-") || createdAt === "\uC2DC\uC791" || typeof m.greetingIndex === "number" && Number.isFinite(m.greetingIndex);
+}
+function dedupeGreetingMessages(messages) {
+  const out = [];
+  const seenGreetingContents = /* @__PURE__ */ new Set();
+  for (const m of messages) {
+    const role = typeof m.role === "string" ? m.role : "";
+    const normContent = typeof m.content === "string" ? m.content.trim() : "";
+    const greetingLike = isGreetingLikeMessage(m);
+    if (greetingLike && normContent) {
+      if (seenGreetingContents.has(normContent)) continue;
+      seenGreetingContents.add(normContent);
+    }
+    const prev = out[out.length - 1];
+    if (prev && role === "assistant" && prev.role === "assistant" && normContent && typeof prev.content === "string" && prev.content.trim() === normContent && (greetingLike || isGreetingLikeMessage(prev))) {
+      continue;
+    }
+    out.push(m);
+  }
+  return out;
+}
 function mergeChatPayload(existingPayload, incomingPayload, existingUpdatedAt, incomingUpdatedAt) {
   if (!isPlainObj(existingPayload) || !isPlainObj(incomingPayload)) {
     return incomingUpdatedAt >= existingUpdatedAt ? incomingPayload : existingPayload;
@@ -2356,12 +2382,14 @@ function mergeChatPayload(existingPayload, incomingPayload, existingUpdatedAt, i
   };
   ingest(exMsgs);
   ingest(inMsgs);
-  const mergedMessages = Array.from(byId.values()).sort((a, b) => {
-    const ta = messageTimestamp(a.msg, a.order);
-    const tb = messageTimestamp(b.msg, b.order);
-    if (ta !== tb) return ta - tb;
-    return a.order - b.order;
-  }).map((entry) => entry.msg);
+  const mergedMessages = dedupeGreetingMessages(
+    Array.from(byId.values()).sort((a, b) => {
+      const ta = messageTimestamp(a.msg, a.order);
+      const tb = messageTimestamp(b.msg, b.order);
+      if (ta !== tb) return ta - tb;
+      return a.order - b.order;
+    }).map((entry) => entry.msg)
+  );
   return {
     ...baseMeta,
     messages: mergedMessages
@@ -2405,14 +2433,15 @@ var SyncStore = class {
           if (isPlainObj(bucket)) {
             for (const [id, rec] of Object.entries(bucket)) {
               if (!isPlainObj(rec)) continue;
+              const deletedAtVal = typeof rec.deletedAt === "number" && rec.deletedAt > 0 ? rec.deletedAt : rec.deleted === true ? typeof rec.updatedAt === "number" && rec.updatedAt > 0 ? rec.updatedAt : 1 : void 0;
               records[ns][id] = {
                 id,
                 namespace: ns,
                 updatedAt: typeof rec.updatedAt === "number" ? rec.updatedAt : 0,
-                ...typeof rec.deletedAt === "number" && rec.deletedAt > 0 ? { deletedAt: rec.deletedAt } : {},
+                ...deletedAtVal ? { deleted: true, deletedAt: deletedAtVal } : {},
                 deviceId: typeof rec.deviceId === "string" ? rec.deviceId : "unknown",
                 cursor: typeof rec.cursor === "number" ? rec.cursor : 0,
-                payload: rec.payload
+                payload: deletedAtVal ? null : rec.payload
               };
             }
           }
@@ -2531,7 +2560,7 @@ var SyncStore = class {
         continue;
       }
       const incomingUpdatedAt = typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt) && raw.updatedAt > 0 ? Math.round(raw.updatedAt) : now;
-      const incomingDeletedAt = typeof raw.deletedAt === "number" && Number.isFinite(raw.deletedAt) && raw.deletedAt > 0 ? Math.round(raw.deletedAt) : void 0;
+      const incomingDeletedAt = typeof raw.deletedAt === "number" && Number.isFinite(raw.deletedAt) && raw.deletedAt > 0 ? Math.round(raw.deletedAt) : raw.deleted === true ? Math.max(incomingUpdatedAt, now) : void 0;
       const bucket = this.state.records[raw.namespace];
       const existing = bucket[id];
       if (!existing) {
@@ -2540,7 +2569,7 @@ var SyncStore = class {
           id,
           namespace: raw.namespace,
           updatedAt: incomingDeletedAt ? Math.max(incomingUpdatedAt, incomingDeletedAt) : incomingUpdatedAt,
-          ...incomingDeletedAt ? { deletedAt: incomingDeletedAt } : {},
+          ...incomingDeletedAt ? { deleted: true, deletedAt: incomingDeletedAt } : {},
           deviceId: cleanDevice,
           cursor: this.state.cursor,
           payload: incomingDeletedAt ? null : raw.payload
@@ -2553,13 +2582,15 @@ var SyncStore = class {
       }
       if (incomingDeletedAt) {
         const existingEffTs = Math.max(existing.updatedAt, existing.deletedAt || 0);
-        if (incomingDeletedAt >= existingEffTs) {
+        if (incomingDeletedAt >= existingEffTs || !existing.deletedAt) {
           this.state.cursor += 1;
+          const tombTs = Math.max(incomingDeletedAt, existingEffTs);
           const tomb = {
             id,
             namespace: raw.namespace,
-            updatedAt: incomingDeletedAt,
-            deletedAt: incomingDeletedAt,
+            updatedAt: tombTs,
+            deleted: true,
+            deletedAt: tombTs,
             deviceId: cleanDevice,
             cursor: this.state.cursor,
             payload: null
@@ -2699,11 +2730,368 @@ var SyncStore = class {
 };
 
 // src/updater.ts
+import { spawn as spawn2 } from "node:child_process";
+import { createHash as createHash5 } from "node:crypto";
+import { createWriteStream as createWriteStream3, existsSync as existsSync6, mkdirSync as mkdirSync5, readFileSync as readFileSync4, renameSync as renameSync3, rmSync as rmSync3 } from "node:fs";
+import os3 from "node:os";
+import path6 from "node:path";
+
+// src/desktopUpdater.ts
 import { spawn } from "node:child_process";
 import { createHash as createHash4 } from "node:crypto";
-import { createWriteStream as createWriteStream2, existsSync as existsSync5, mkdirSync as mkdirSync4, readFileSync as readFileSync4, renameSync as renameSync3, rmSync as rmSync2 } from "node:fs";
+import { createReadStream as createReadStream2, createWriteStream as createWriteStream2, existsSync as existsSync5, mkdirSync as mkdirSync4, rmSync as rmSync2, writeFileSync as writeFileSync4 } from "node:fs";
 import os2 from "node:os";
 import path5 from "node:path";
+var DESKTOP_RELEASE_API_URL = "https://api.github.com/repos/Yun9409/rona-pc-server/releases/tags/desktop-latest";
+var DESKTOP_RELEASE_FALLBACK_URL = "https://github.com/Yun9409/rona-pc-server/releases/tag/desktop-latest";
+var DESKTOP_UPDATE_SKEW_MS = 2 * 60 * 1e3;
+function normalizeDesktopVersion(raw) {
+  return String(raw || "").trim().replace(/^desktop-v/i, "").replace(/^v/i, "");
+}
+function extractVersionFromDesktopAssetName(assetName, fallbackTag = "") {
+  const m = String(assetName || "").match(/RONA-Desktop-Setup-([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?)\.exe$/i);
+  if (m && m[1]) return normalizeDesktopVersion(m[1]);
+  const generic = String(assetName || "").match(/([0-9]+\.[0-9]+\.[0-9]+)/);
+  if (generic && generic[1]) return normalizeDesktopVersion(generic[1]);
+  return normalizeDesktopVersion(fallbackTag);
+}
+function parseDesktopSha256Sums(text) {
+  const map = /* @__PURE__ */ new Map();
+  for (const rawLine of String(text || "").split(/\r?\n/)) {
+    const line2 = rawLine.trim();
+    if (!line2 || line2.startsWith("#")) continue;
+    const m = line2.match(/^([a-fA-F0-9]{64})\s+\*?(.+)$/);
+    if (!m) continue;
+    const hash = m[1].toLowerCase();
+    const file = path5.basename(m[2].trim());
+    if (file) map.set(file, hash);
+  }
+  return map;
+}
+function isTrustedDesktopDownloadUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== "https:") return false;
+    const host = u.hostname.toLowerCase();
+    if (host === "github.com") {
+      return /^\/Yun9409\/rona-pc-server\/releases\/download\//i.test(u.pathname);
+    }
+    if (host === "objects.githubusercontent.com" || host === "release-assets.githubusercontent.com" || host === "github-releases.githubusercontent.com") {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+function resolveLatestPublishedAt(release, exeAsset) {
+  const candidates = [exeAsset?.updated_at, release.published_at, release.created_at].filter((v) => typeof v === "string" && v.trim().length > 0);
+  let bestStr = "";
+  let bestMs = -Infinity;
+  for (const c of candidates) {
+    const ms = Date.parse(c);
+    if (Number.isFinite(ms) && ms > bestMs) {
+      bestMs = ms;
+      bestStr = c;
+    }
+  }
+  return bestStr;
+}
+function selectDesktopReleaseAssets(release) {
+  const assets = Array.isArray(release.assets) ? release.assets : [];
+  const exeCandidates = assets.filter(
+    (a) => a && typeof a.name === "string" && /^RONA-Desktop-Setup-.*\.exe$/i.test(a.name) && typeof a.browser_download_url === "string"
+  );
+  exeCandidates.sort((a, b) => {
+    const ta = Date.parse(a.updated_at || "") || 0;
+    const tb = Date.parse(b.updated_at || "") || 0;
+    return tb - ta;
+  });
+  const exeAsset = exeCandidates[0] || null;
+  const shaSumsAsset = assets.find(
+    (a) => a && typeof a.name === "string" && a.name.toLowerCase() === "sha256sums.txt" && typeof a.browser_download_url === "string"
+  ) || null;
+  const latestPublishedAt = resolveLatestPublishedAt(release, exeAsset);
+  const latestVersion = exeAsset ? extractVersionFromDesktopAssetName(exeAsset.name, release.tag_name || "") : normalizeDesktopVersion(release.tag_name || "");
+  return {
+    exeAsset,
+    shaSumsAsset,
+    releaseUrl: release.html_url || DESKTOP_RELEASE_FALLBACK_URL,
+    latestPublishedAt,
+    latestVersion
+  };
+}
+function evaluateDesktopUpdate(input) {
+  const curVer = normalizeDesktopVersion(input.currentVersion);
+  const latVer = normalizeDesktopVersion(input.latestVersion);
+  if (latVer && curVer && latVer !== curVer) {
+    return { hasUpdate: true, reason: "version" };
+  }
+  const skewMs = typeof input.skewMs === "number" && Number.isFinite(input.skewMs) && input.skewMs >= 0 ? input.skewMs : DESKTOP_UPDATE_SKEW_MS;
+  const curMs = Date.parse(input.currentBuiltAt || "");
+  const latMs = Date.parse(input.latestPublishedAt || "");
+  if (Number.isFinite(curMs) && Number.isFinite(latMs) && latMs > curMs + skewMs) {
+    return { hasUpdate: true, reason: "timestamp" };
+  }
+  return { hasUpdate: false, reason: "up_to_date" };
+}
+async function verifyFileSha256(filePath, expectedSha256) {
+  const expected = String(expectedSha256 || "").trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(expected)) {
+    return { ok: false, actualSha256: "" };
+  }
+  const actualSha256 = await new Promise((resolve, reject) => {
+    const hash = createHash4("sha256");
+    const stream = createReadStream2(filePath);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("error", reject);
+    stream.on("end", () => resolve(hash.digest("hex").toLowerCase()));
+  });
+  return {
+    ok: actualSha256 === expected,
+    actualSha256
+  };
+}
+function parseGitHubAssetSha256Digest(digest) {
+  const m = String(digest || "").trim().match(/^sha256:([a-fA-F0-9]{64})$/i);
+  return m ? m[1].toLowerCase() : "";
+}
+function appendCacheBustParam(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    u.searchParams.set("t", String(Date.now()));
+    return u.toString();
+  } catch {
+    const sep = rawUrl.includes("?") ? "&" : "?";
+    return `${rawUrl}${sep}t=${Date.now()}`;
+  }
+}
+async function checkDesktopReleaseUpdate(opts) {
+  const fetchFn = opts.fetchImpl ?? fetch;
+  const apiUrl = opts.releaseApiUrl || DESKTOP_RELEASE_API_URL;
+  const currentVersion = normalizeDesktopVersion(opts.currentVersion);
+  const currentBuiltAt = opts.currentBuiltAt || "";
+  const res = await fetchFn(appendCacheBustParam(apiUrl), {
+    headers: {
+      Accept: "application/vnd.github+json",
+      "Cache-Control": "no-cache",
+      Pragma: "no-cache",
+      "User-Agent": `RONA-Desktop/${currentVersion || "1.0"}`
+    },
+    redirect: "follow"
+  });
+  if (!res.ok) {
+    throw new Error(`\uB9B4\uB9AC\uC2A4 \uC870\uD68C \uC2E4\uD328 (${res.status} ${res.statusText})`);
+  }
+  const release = await res.json();
+  const selected = selectDesktopReleaseAssets(release);
+  if (!selected.exeAsset) {
+    throw new Error("\uCD5C\uC2E0 \uB9B4\uB9AC\uC2A4\uC5D0\uC11C RONA-Desktop-Setup-*.exe \uC124\uCE58 \uD30C\uC77C\uC744 \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.");
+  }
+  let expectedSha256 = parseGitHubAssetSha256Digest(selected.exeAsset.digest);
+  if (!expectedSha256 && selected.shaSumsAsset?.browser_download_url) {
+    const shaRes = await fetchFn(appendCacheBustParam(selected.shaSumsAsset.browser_download_url), {
+      headers: {
+        "Cache-Control": "no-cache",
+        Pragma: "no-cache",
+        "User-Agent": `RONA-Desktop/${currentVersion || "1.0"}`
+      },
+      redirect: "follow"
+    });
+    if (shaRes.ok) {
+      const shaText = await shaRes.text();
+      const map = parseDesktopSha256Sums(shaText);
+      expectedSha256 = map.get(selected.exeAsset.name) || "";
+    }
+  }
+  const evalRes = evaluateDesktopUpdate({
+    currentVersion,
+    currentBuiltAt,
+    latestVersion: selected.latestVersion,
+    latestPublishedAt: selected.latestPublishedAt
+  });
+  return {
+    ok: true,
+    hasUpdate: evalRes.hasUpdate,
+    reason: evalRes.reason,
+    currentVersion,
+    latestVersion: selected.latestVersion || currentVersion,
+    currentBuiltAt,
+    latestPublishedAt: selected.latestPublishedAt,
+    assetName: selected.exeAsset.name,
+    assetSize: Number(selected.exeAsset.size) || 0,
+    downloadUrl: selected.exeAsset.browser_download_url,
+    expectedSha256,
+    releaseUrl: selected.releaseUrl
+  };
+}
+async function downloadAndVerifyDesktopInstaller(opts) {
+  const fetchFn = opts.fetchImpl ?? fetch;
+  if (!opts.allowUntrustedUrlForTest && !isTrustedDesktopDownloadUrl(opts.downloadUrl)) {
+    throw new Error("\uC2E0\uB8B0\uD560 \uC218 \uC5C6\uB294 \uC5C5\uB370\uC774\uD2B8 \uB2E4\uC6B4\uB85C\uB4DC \uC8FC\uC18C\uC785\uB2C8\uB2E4.");
+  }
+  const expected = String(opts.expectedSha256 || "").trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(expected)) {
+    throw new Error("SHA256SUMS.txt \uD574\uC2DC \uC815\uBCF4\uAC00 \uC5C6\uC5B4 \uC124\uCE58\uB97C \uC911\uB2E8\uD588\uC2B5\uB2C8\uB2E4.");
+  }
+  const baseName = path5.basename(opts.assetName || "RONA-Desktop-Setup.exe").replace(/[^A-Za-z0-9._-]/g, "_");
+  const safeName = baseName.toLowerCase().endsWith(".exe") ? baseName : `${baseName}.exe`;
+  const targetDir = opts.destDir || os2.tmpdir();
+  mkdirSync4(targetDir, { recursive: true });
+  const destPath = path5.join(targetDir, `rona-update-${Date.now()}-${safeName}`);
+  const removeIfExists = () => {
+    try {
+      if (existsSync5(destPath)) rmSync2(destPath, { force: true });
+    } catch {
+    }
+  };
+  try {
+    const res = await fetchFn(opts.downloadUrl, {
+      headers: { "User-Agent": "RONA-Desktop-Updater/1.0" },
+      redirect: "follow"
+    });
+    if (!res.ok || !res.body) {
+      throw new Error(`\uC124\uCE58 \uD30C\uC77C \uB2E4\uC6B4\uB85C\uB4DC \uC2E4\uD328 (${res.status} ${res.statusText})`);
+    }
+    const totalBytes = Number(res.headers.get("content-length") || "0") || 0;
+    let receivedBytes = 0;
+    let lastEmitAt = 0;
+    const writer = createWriteStream2(destPath);
+    const reader = res.body.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          receivedBytes += value.byteLength;
+          if (!writer.write(Buffer.from(value))) {
+            await new Promise((resolve) => writer.once("drain", resolve));
+          }
+          const now = Date.now();
+          if (now - lastEmitAt >= 120 || totalBytes > 0 && receivedBytes >= totalBytes) {
+            lastEmitAt = now;
+            const pct = totalBytes > 0 ? Math.min(99, Math.round(receivedBytes / totalBytes * 100)) : 0;
+            opts.onProgress?.({
+              stage: "downloading",
+              receivedBytes,
+              totalBytes,
+              percent: pct,
+              message: totalBytes > 0 ? `\uC124\uCE58 \uD30C\uC77C \uB2E4\uC6B4\uB85C\uB4DC \uC911 (${pct}%)` : `\uC124\uCE58 \uD30C\uC77C \uB2E4\uC6B4\uB85C\uB4DC \uC911 (${(receivedBytes / (1024 * 1024)).toFixed(1)} MB)`
+            });
+          }
+        }
+      }
+      await new Promise((resolve, reject) => {
+        writer.once("error", reject);
+        writer.end(() => resolve());
+      });
+    } catch (streamErr) {
+      writer.destroy();
+      throw streamErr;
+    }
+    opts.onProgress?.({
+      stage: "verifying",
+      receivedBytes,
+      totalBytes: totalBytes || receivedBytes,
+      percent: 99,
+      message: "SHA-256 \uBB34\uACB0\uC131 \uAC80\uC99D \uC911..."
+    });
+    const verified = await verifyFileSha256(destPath, expected);
+    if (!verified.ok) {
+      removeIfExists();
+      throw new Error(
+        `SHA-256 \uBB34\uACB0\uC131 \uAC80\uC99D \uC2E4\uD328 (\uAE30\uB300=${expected.slice(0, 12)}..., \uC2E4\uC81C=${verified.actualSha256.slice(0, 12)}...)`
+      );
+    }
+    return {
+      filePath: destPath,
+      actualSha256: verified.actualSha256,
+      sizeBytes: receivedBytes
+    };
+  } catch (err) {
+    removeIfExists();
+    const message = err instanceof Error ? err.message : String(err);
+    opts.onProgress?.({
+      stage: "error",
+      receivedBytes: 0,
+      totalBytes: 0,
+      percent: 0,
+      message
+    });
+    throw err;
+  }
+}
+function psSingleQuote(value) {
+  return `'${String(value || "").replace(/'/g, "''")}'`;
+}
+function buildSilentNsisUpdateScript(opts) {
+  const installerQuoted = psSingleQuote(path5.resolve(opts.installerPath));
+  const relaunchQuoted = opts.relaunchExePath ? psSingleQuote(path5.resolve(opts.relaunchExePath)) : "''";
+  const argItems = (opts.relaunchArgs || []).filter((a) => typeof a === "string" && a.length > 0).map(psSingleQuote);
+  const argsExpr = argItems.length > 0 ? `@(${argItems.join(", ")})` : "@()";
+  const waitPid = typeof opts.waitPid === "number" && Number.isFinite(opts.waitPid) && opts.waitPid > 0 ? Math.trunc(opts.waitPid) : 0;
+  return [
+    "$ErrorActionPreference = 'SilentlyContinue'",
+    `$installer = ${installerQuoted}`,
+    `$preferredExe = ${relaunchQuoted}`,
+    `$relaunchArgs = ${argsExpr}`,
+    `$waitPid = ${waitPid}`,
+    "if ($waitPid -gt 0) {",
+    "  try { Wait-Process -Id $waitPid -Timeout 25 -ErrorAction SilentlyContinue } catch {}",
+    "}",
+    "Start-Sleep -Milliseconds 900",
+    "if (Test-Path -LiteralPath $installer) {",
+    "  $proc = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru",
+    "  Start-Sleep -Milliseconds 1200",
+    "}",
+    "$candidates = @(",
+    "  $preferredExe,",
+    "  (Join-Path $env:LOCALAPPDATA 'Programs\\RONA Desktop\\RONA Desktop.exe'),",
+    "  (Join-Path $env:LOCALAPPDATA 'Programs\\rona-pc-server\\RONA Desktop.exe')",
+    ") | Where-Object { $_ -and (Test-Path -LiteralPath $_) }",
+    "$targetExe = $candidates | Select-Object -First 1",
+    "if ($targetExe) {",
+    "  $workDir = Split-Path -Parent $targetExe",
+    "  if ($relaunchArgs.Count -gt 0) {",
+    "    Start-Process -FilePath $targetExe -ArgumentList $relaunchArgs -WorkingDirectory $workDir",
+    "  } else {",
+    "    Start-Process -FilePath $targetExe -WorkingDirectory $workDir",
+    "  }",
+    "}",
+    "if (Test-Path -LiteralPath $installer) {",
+    "  Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue",
+    "}",
+    "if ($MyInvocation.MyCommand.Path) {",
+    "  Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue",
+    "}",
+    ""
+  ].join("\r\n");
+}
+function launchSilentNsisUpdateAndRelaunch(opts) {
+  const dir = opts.tempDir || os2.tmpdir();
+  mkdirSync4(dir, { recursive: true });
+  const scriptPath = path5.join(dir, `rona-desktop-silent-update-${Date.now()}.ps1`);
+  const scriptContent = buildSilentNsisUpdateScript({
+    ...opts,
+    waitPid: opts.waitPid ?? process.pid
+  });
+  writeFileSync4(scriptPath, `\uFEFF${scriptContent}`, "utf8");
+  const psExe = process.platform === "win32" ? path5.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe") : "powershell.exe";
+  const executable = existsSync5(psExe) ? psExe : "powershell.exe";
+  const child = spawn(
+    executable,
+    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", scriptPath],
+    {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true
+    }
+  );
+  child.unref();
+  return { scriptPath };
+}
+
+// src/updater.ts
 var UPDATE_PRESERVED_PATHS = [
   "config.json",
   "presets.json",
@@ -2795,7 +3183,7 @@ function pickInstallerAndChecksum(assets) {
   return { installer, digestSha256, checksumAsset };
 }
 function sanitizeFileName(name) {
-  const base = path5.basename(name).replace(/[^A-Za-z0-9._-]/g, "_");
+  const base = path6.basename(name).replace(/[^A-Za-z0-9._-]/g, "_");
   return base || "RONA-PC-Server-Setup.exe";
 }
 var ServerUpdater = class {
@@ -2807,17 +3195,25 @@ var ServerUpdater = class {
   platform;
   logger;
   launchInstaller;
+  desktopMode;
+  desktopBuiltAt;
+  desktopExePath;
+  desktopLaunchArgs;
   downloadedFilePath = null;
   state;
   constructor(opts) {
     this.repo = (opts.repo || process.env.RONA_UPDATE_REPO || DEFAULT_REPO).trim();
     this.apiBaseUrl = (opts.apiBaseUrl || process.env.RONA_UPDATE_API_BASE || "https://api.github.com").replace(/\/+$/, "");
     this.allowLoopback = opts.allowLoopback ?? Boolean(process.env.RONA_UPDATE_API_BASE);
-    this.tempDir = opts.tempDir || path5.join(os2.tmpdir(), "rona-pc-server-update");
+    this.tempDir = opts.tempDir || path6.join(os3.tmpdir(), "rona-pc-server-update");
     this.appDir = opts.appDir || appRoot();
     this.platform = opts.platform || process.platform;
     this.logger = opts.logger ?? (() => void 0);
     this.launchInstaller = opts.launchInstaller;
+    this.desktopMode = Boolean(opts.desktopMode);
+    this.desktopBuiltAt = opts.desktopBuiltAt || "";
+    this.desktopExePath = opts.desktopExePath || "";
+    this.desktopLaunchArgs = opts.desktopLaunchArgs;
     this.state = {
       status: "idle",
       platformSupported: this.platform === "win32",
@@ -2844,7 +3240,7 @@ var ServerUpdater = class {
     };
   }
   getStatus() {
-    const ready = Boolean(this.downloadedFilePath && existsSync5(this.downloadedFilePath));
+    const ready = Boolean(this.downloadedFilePath && existsSync6(this.downloadedFilePath));
     return {
       ...this.state,
       downloadedReady: ready && (this.state.status === "ready" || this.state.status === "applying"),
@@ -2899,6 +3295,76 @@ var ServerUpdater = class {
       error: null,
       message: "\uCD5C\uC2E0 \uB9B4\uB9AC\uC2A4 \uC815\uBCF4\uB97C \uD655\uC778\uD558\uB294 \uC911\uC785\uB2C8\uB2E4..."
     };
+    if (this.desktopMode) {
+      try {
+        const checked = await checkDesktopReleaseUpdate({
+          currentVersion: this.state.currentVersion,
+          currentBuiltAt: this.desktopBuiltAt
+        });
+        const checkedAt = (/* @__PURE__ */ new Date()).toISOString();
+        if (!checked.hasUpdate) {
+          this.downloadedFilePath = null;
+          this.state = {
+            ...this.state,
+            status: "up_to_date",
+            latestVersion: checked.latestVersion,
+            tagName: "desktop-latest",
+            updateAvailable: false,
+            releaseUrl: checked.releaseUrl,
+            publishedAt: checked.latestPublishedAt || null,
+            releaseNotes: "",
+            assetName: checked.assetName || null,
+            assetSize: checked.assetSize || 0,
+            downloadUrl: checked.downloadUrl || null,
+            expectedSha256: checked.expectedSha256 || null,
+            actualSha256: null,
+            downloadedReady: false,
+            progressPercent: 0,
+            downloadedBytes: 0,
+            totalBytes: 0,
+            message: `\uD604\uC7AC \uCD5C\uC2E0 \uBC84\uC804(v${this.state.currentVersion})\uC744 \uC0AC\uC6A9 \uC911\uC785\uB2C8\uB2E4.`,
+            error: null,
+            checkedAt
+          };
+          return this.getStatus();
+        }
+        this.state = {
+          ...this.state,
+          status: "available",
+          latestVersion: checked.latestVersion,
+          tagName: "desktop-latest",
+          updateAvailable: true,
+          releaseUrl: checked.releaseUrl,
+          publishedAt: checked.latestPublishedAt || null,
+          releaseNotes: "",
+          assetName: checked.assetName || null,
+          assetSize: checked.assetSize || 0,
+          downloadUrl: checked.downloadUrl || null,
+          expectedSha256: checked.expectedSha256 || null,
+          actualSha256: null,
+          downloadedReady: false,
+          progressPercent: 0,
+          downloadedBytes: 0,
+          totalBytes: checked.assetSize || 0,
+          message: `\uC0C8 \uBC84\uC804 v${checked.latestVersion}\uC744 \uBB34\uC778 \uC0AC\uC77C\uB7F0\uD2B8 \uC124\uCE58\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4.`,
+          error: null,
+          checkedAt
+        };
+        return this.getStatus();
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        const msg = `\uC5C5\uB370\uC774\uD2B8 \uD655\uC778 \uC911 \uC624\uB958\uAC00 \uBC1C\uC0DD\uD588\uC2B5\uB2C8\uB2E4: ${detail}`;
+        this.logger(`\uB370\uC2A4\uD06C\uD1B1 \uC5C5\uB370\uC774\uD2B8 \uD655\uC778 \uC2E4\uD328: ${detail}`);
+        this.state = {
+          ...this.state,
+          status: "error",
+          error: msg,
+          message: msg,
+          checkedAt: (/* @__PURE__ */ new Date()).toISOString()
+        };
+        return this.getStatus();
+      }
+    }
     const url = `${this.apiBaseUrl}/repos/${this.repo}/releases/latest`;
     try {
       const res = await this.fetchWithRedirect(url, 15e3);
@@ -3022,6 +3488,53 @@ var ServerUpdater = class {
   async runDownload(opts) {
     let partFile = "";
     try {
+      if (this.desktopMode) {
+        const checked = await checkDesktopReleaseUpdate({
+          currentVersion: this.state.currentVersion,
+          currentBuiltAt: this.desktopBuiltAt
+        });
+        if (!checked.downloadUrl || !checked.assetName || !checked.expectedSha256) {
+          throw new Error("\uCD5C\uC2E0 Desktop \uC124\uCE58 \uD30C\uC77C \uB610\uB294 SHA-256 \uC815\uBCF4\uB97C \uD655\uC778\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.");
+        }
+        const verified = await downloadAndVerifyDesktopInstaller({
+          downloadUrl: checked.downloadUrl,
+          assetName: checked.assetName,
+          expectedSha256: checked.expectedSha256,
+          destDir: this.tempDir,
+          onProgress: (p) => {
+            this.state = {
+              ...this.state,
+              status: p.stage === "verifying" ? "verifying" : "downloading",
+              downloadedBytes: p.receivedBytes,
+              totalBytes: p.totalBytes || checked.assetSize || 0,
+              progressPercent: p.percent,
+              message: p.message
+            };
+          }
+        });
+        this.downloadedFilePath = verified.filePath;
+        this.state = {
+          ...this.state,
+          status: "ready",
+          latestVersion: checked.latestVersion,
+          assetName: checked.assetName,
+          assetSize: checked.assetSize || verified.sizeBytes,
+          downloadUrl: checked.downloadUrl,
+          expectedSha256: checked.expectedSha256,
+          actualSha256: verified.actualSha256,
+          downloadedReady: true,
+          progressPercent: 100,
+          downloadedBytes: verified.sizeBytes,
+          totalBytes: verified.sizeBytes,
+          message: `v${checked.latestVersion} \uC124\uCE58 \uD30C\uC77C \uAC80\uC99D\uC774 \uC644\uB8CC\uB418\uC5C8\uC2B5\uB2C8\uB2E4.`,
+          error: null
+        };
+        this.logger(`\uB370\uC2A4\uD06C\uD1B1 \uC5C5\uB370\uC774\uD2B8 \uD30C\uC77C \uAC80\uC99D \uC644\uB8CC: ${checked.assetName} (SHA256 \uC77C\uCE58)`);
+        if (opts.autoApply && opts.onReady) {
+          opts.onReady();
+        }
+        return;
+      }
       if (!this.state.downloadUrl || !this.state.updateAvailable) {
         this.state = { ...this.state, status: "idle" };
         const checked = await this.check();
@@ -3049,19 +3562,19 @@ var ServerUpdater = class {
         totalBytes: this.state.assetSize || 0,
         message: `${assetName} \uB0B4\uB824\uBC1B\uB294 \uC911...`
       };
-      mkdirSync4(this.tempDir, { recursive: true });
+      mkdirSync5(this.tempDir, { recursive: true });
       const safeName = sanitizeFileName(assetName);
-      const finalFile = path5.join(this.tempDir, safeName);
+      const finalFile = path6.join(this.tempDir, safeName);
       partFile = `${finalFile}.part`;
-      rmSync2(partFile, { force: true });
+      rmSync3(partFile, { force: true });
       const res = await this.fetchWithRedirect(downloadUrl, 10 * 60 * 1e3);
       if (!res.ok || !res.body) {
         throw new Error(`\uC124\uCE58 \uD30C\uC77C\uC744 \uB0B4\uB824\uBC1B\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4. (HTTP ${res.status})`);
       }
       const headerTotal = Number(res.headers.get("content-length") || 0);
       const totalBytes = headerTotal > 0 ? headerTotal : this.state.assetSize || 0;
-      const hasher = createHash4("sha256");
-      const ws = createWriteStream2(partFile);
+      const hasher = createHash5("sha256");
+      const ws = createWriteStream3(partFile);
       let downloaded = 0;
       try {
         const reader = res.body.getReader();
@@ -3105,10 +3618,10 @@ var ServerUpdater = class {
       };
       const actualSha256 = hasher.digest("hex").toLowerCase();
       if (actualSha256 !== expectedSha256.toLowerCase()) {
-        rmSync2(partFile, { force: true });
+        rmSync3(partFile, { force: true });
         throw new Error("\uB2E4\uC6B4\uB85C\uB4DC\uD55C \uC124\uCE58 \uD30C\uC77C\uC758 SHA256 \uAC80\uC99D\uC5D0 \uC2E4\uD328\uD574 \uC5C5\uB370\uC774\uD2B8\uB97C \uC911\uB2E8\uD588\uC2B5\uB2C8\uB2E4.");
       }
-      rmSync2(finalFile, { force: true });
+      rmSync3(finalFile, { force: true });
       renameSync3(partFile, finalFile);
       partFile = "";
       this.downloadedFilePath = finalFile;
@@ -3126,7 +3639,7 @@ var ServerUpdater = class {
         opts.onReady();
       }
     } catch (err) {
-      if (partFile) rmSync2(partFile, { force: true });
+      if (partFile) rmSync3(partFile, { force: true });
       const msg = err instanceof Error ? err.message : String(err);
       this.logger(`\uC5C5\uB370\uC774\uD2B8 \uB2E4\uC6B4\uB85C\uB4DC \uC2E4\uD328: ${msg}`);
       this.state = {
@@ -3144,15 +3657,15 @@ var ServerUpdater = class {
       throw new Error("\uC778\uC571 \uC790\uB3D9 \uC5C5\uB370\uC774\uD2B8 \uC124\uCE58\uB294 Windows \uD658\uACBD\uC5D0\uC11C\uB9CC \uC9C0\uC6D0\uD569\uB2C8\uB2E4.");
     }
     const filePath = this.downloadedFilePath;
-    if (this.state.status !== "ready" || !filePath || !existsSync5(filePath)) {
+    if (this.state.status !== "ready" || !filePath || !existsSync6(filePath)) {
       throw new Error("\uBA3C\uC800 \uC5C5\uB370\uC774\uD2B8 \uC124\uCE58 \uD30C\uC77C\uC744 \uB0B4\uB824\uBC1B\uACE0 \uAC80\uC99D\uC744 \uC644\uB8CC\uD574 \uC8FC\uC138\uC694.");
     }
     if (!this.state.expectedSha256) {
       throw new Error("\uAC80\uC99D \uAE30\uC900 SHA256 \uAC12\uC774 \uC5C6\uC5B4 \uC124\uCE58\uB97C \uC2DC\uC791\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
     }
-    const recheck = createHash4("sha256").update(readFileSync4(filePath)).digest("hex").toLowerCase();
+    const recheck = createHash5("sha256").update(readFileSync4(filePath)).digest("hex").toLowerCase();
     if (recheck !== this.state.expectedSha256.toLowerCase()) {
-      rmSync2(filePath, { force: true });
+      rmSync3(filePath, { force: true });
       this.downloadedFilePath = null;
       const msg = "\uC124\uCE58 \uC9C1\uC804 \uD30C\uC77C \uBB34\uACB0\uC131 \uC7AC\uAC80\uC99D\uC5D0 \uC2E4\uD328\uD574 \uC5C5\uB370\uC774\uD2B8\uB97C \uC911\uB2E8\uD588\uC2B5\uB2C8\uB2E4.";
       this.state = { ...this.state, status: "error", error: msg, message: msg, downloadedReady: false };
@@ -3162,9 +3675,9 @@ var ServerUpdater = class {
       ...this.state,
       status: "applying",
       error: null,
-      message: "\uC5C5\uB370\uC774\uD2B8 \uC124\uCE58 \uD504\uB85C\uADF8\uB7A8\uC744 \uC2E4\uD589\uD558\uACE0 \uC11C\uBC84\uB97C \uC548\uC804\uD558\uAC8C \uC7AC\uC2DC\uC791\uD569\uB2C8\uB2E4..."
+      message: this.desktopMode ? "\uBB34\uC778 \uC0AC\uC77C\uB7F0\uD2B8 \uC5C5\uB370\uC774\uD2B8(/S)\uB97C \uC2E4\uD589\uD558\uACE0 RONA Desktop\uC744 \uC790\uB3D9 \uC7AC\uC2DC\uC791\uD569\uB2C8\uB2E4..." : "\uC5C5\uB370\uC774\uD2B8 \uC124\uCE58 \uD504\uB85C\uADF8\uB7A8\uC744 \uC2E4\uD589\uD558\uACE0 \uC11C\uBC84\uB97C \uC548\uC804\uD558\uAC8C \uC7AC\uC2DC\uC791\uD569\uB2C8\uB2E4..."
     };
-    const installerArgs = [
+    const installerArgs = this.desktopMode ? ["/S"] : [
       "/VERYSILENT",
       "/SUPPRESSMSGBOXES",
       "/NORESTART",
@@ -3181,11 +3694,19 @@ var ServerUpdater = class {
           this.logger(`\uC5C5\uB370\uC774\uD2B8 \uC804 \uC5D4\uC9C4 \uC885\uB8CC \uC911 \uACBD\uACE0: ${e instanceof Error ? e.message : String(e)}`);
         }
         try {
-          this.logger(`\uAC80\uC99D\uB41C \uC124\uCE58 \uD504\uB85C\uADF8\uB7A8\uC744 \uC2E4\uD589\uD569\uB2C8\uB2E4: ${path5.basename(filePath)}`);
+          this.logger(`\uAC80\uC99D\uB41C \uC124\uCE58 \uD504\uB85C\uADF8\uB7A8\uC744 \uC2E4\uD589\uD569\uB2C8\uB2E4: ${path6.basename(filePath)}`);
           if (this.launchInstaller) {
             this.launchInstaller(filePath, installerArgs);
+          } else if (this.desktopMode) {
+            launchSilentNsisUpdateAndRelaunch({
+              installerPath: filePath,
+              relaunchExePath: this.desktopExePath || void 0,
+              relaunchArgs: this.desktopLaunchArgs?.() || [],
+              waitPid: process.pid,
+              tempDir: this.tempDir
+            });
           } else {
-            const child = spawn(filePath, installerArgs, {
+            const child = spawn2(filePath, installerArgs, {
               detached: true,
               stdio: "ignore",
               windowsHide: false
@@ -3208,13 +3729,13 @@ var ServerUpdater = class {
 };
 
 // src/vramManager.ts
-import { execFile as execFile4, spawn as spawn2 } from "node:child_process";
-import { createHash as createHash5, randomBytes as randomBytes2 } from "node:crypto";
+import { execFile as execFile4, spawn as spawn3 } from "node:child_process";
+import { createHash as createHash6, randomBytes as randomBytes2 } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { copyFileSync, existsSync as existsSync7, linkSync, mkdirSync as mkdirSync6, rmSync as rmSync4, writeFileSync as writeFileSync5 } from "node:fs";
+import { copyFileSync, existsSync as existsSync8, linkSync, mkdirSync as mkdirSync7, rmSync as rmSync5, writeFileSync as writeFileSync6 } from "node:fs";
 import http from "node:http";
 import net from "node:net";
-import path7 from "node:path";
+import path8 from "node:path";
 
 // src/flagGuard.ts
 import { execFile as execFile3 } from "node:child_process";
@@ -3704,8 +4225,8 @@ function buildSdArgs(input) {
 }
 
 // src/sdTokenizer.ts
-import { closeSync, existsSync as existsSync6, fstatSync, mkdirSync as mkdirSync5, openSync, readFileSync as readFileSync5, readSync, renameSync as renameSync4, rmSync as rmSync3, statSync as statSync6, writeFileSync as writeFileSync4 } from "node:fs";
-import path6 from "node:path";
+import { closeSync, existsSync as existsSync7, fstatSync, mkdirSync as mkdirSync6, openSync, readFileSync as readFileSync5, readSync, renameSync as renameSync4, rmSync as rmSync4, statSync as statSync6, writeFileSync as writeFileSync5 } from "node:fs";
+import path7 from "node:path";
 var QWEN35_PRE_REGEX = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 var QWEN35_HF_URL = "https://huggingface.co/Qwen/Qwen3.5-9B/resolve/main/tokenizer.json";
 var GGUF_SCALAR_SIZE = { 0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8 };
@@ -3816,7 +4337,7 @@ var GgufReader = class {
   }
 };
 function isQwen35Gguf(filePath) {
-  if (!filePath.toLowerCase().endsWith(".gguf") || !existsSync6(filePath)) return false;
+  if (!filePath.toLowerCase().endsWith(".gguf") || !existsSync7(filePath)) return false;
   let r = null;
   try {
     if (statSync6(filePath).size < 64) return false;
@@ -3844,7 +4365,7 @@ function isQwen35Gguf(filePath) {
   }
 }
 function extractQwen35TokenizerFromGguf(ggufPath, outPath) {
-  if (!ggufPath.toLowerCase().endsWith(".gguf") || !existsSync6(ggufPath)) return false;
+  if (!ggufPath.toLowerCase().endsWith(".gguf") || !existsSync7(ggufPath)) return false;
   let r = null;
   try {
     if (statSync6(ggufPath).size < 1024) return false;
@@ -3948,9 +4469,9 @@ function extractQwen35TokenizerFromGguf(ggufPath, outPath) {
         })
       }
     };
-    mkdirSync5(path6.dirname(outPath), { recursive: true });
+    mkdirSync6(path7.dirname(outPath), { recursive: true });
     const tmp = `${outPath}.tmp.${process.pid}.${Date.now()}`;
-    writeFileSync4(tmp, JSON.stringify(doc), "utf8");
+    writeFileSync5(tmp, JSON.stringify(doc), "utf8");
     renameSync4(tmp, outPath);
     return true;
   } catch {
@@ -3961,7 +4482,7 @@ function extractQwen35TokenizerFromGguf(ggufPath, outPath) {
 }
 function isValidQwen35TokenizerFile(filePath) {
   try {
-    if (!existsSync6(filePath) || statSync6(filePath).size < 1024 * 1024) return false;
+    if (!existsSync7(filePath) || statSync6(filePath).size < 1024 * 1024) return false;
     const j = JSON.parse(readFileSync5(filePath, "utf8"));
     return j?.model?.type === "BPE" && Boolean(j.model.vocab) && Object.keys(j.model.vocab).length >= 2e5;
   } catch {
@@ -3986,12 +4507,12 @@ async function downloadQwen35Tokenizer(outPath, signal) {
     if (parsed?.model?.type !== "BPE" || !parsed.model.vocab || Object.keys(parsed.model.vocab).length < 2e5) {
       return false;
     }
-    mkdirSync5(path6.dirname(outPath), { recursive: true });
-    writeFileSync4(tmp, text, "utf8");
+    mkdirSync6(path7.dirname(outPath), { recursive: true });
+    writeFileSync5(tmp, text, "utf8");
     renameSync4(tmp, outPath);
     return true;
   } catch {
-    rmSync3(tmp, { force: true });
+    rmSync4(tmp, { force: true });
     return false;
   } finally {
     clearTimeout(timer);
@@ -4019,7 +4540,7 @@ async function resolveAutoSdTokenizer(opts) {
       return { path: cand.absolutePath };
     }
   }
-  const cached = path6.join(opts.runtimeDir, "tokenizers", "qwen35-tokenizer.json");
+  const cached = path7.join(opts.runtimeDir, "tokenizers", "qwen35-tokenizer.json");
   if (isValidQwen35TokenizerFile(cached)) {
     return { path: cached };
   }
@@ -4049,6 +4570,20 @@ async function resolveAutoSdTokenizer(opts) {
 }
 
 // src/vramManager.ts
+function buildSdcppGuidance(opts) {
+  const guidanceObj = {
+    txt_cfg: opts.cfgScale
+  };
+  if (opts.hasInputImage && typeof opts.imgCfg === "number" && Number.isFinite(opts.imgCfg)) {
+    guidanceObj.img_cfg = opts.imgCfg;
+  }
+  if (typeof opts.distilledGuidance === "number" && Number.isFinite(opts.distilledGuidance)) {
+    guidanceObj.distilled_guidance = opts.distilledGuidance;
+  } else if (typeof opts.guidance === "number" && Number.isFinite(opts.guidance)) {
+    guidanceObj.distilled_guidance = opts.guidance;
+  }
+  return guidanceObj;
+}
 var HttpError = class extends Error {
   status;
   code;
@@ -4216,11 +4751,11 @@ var VramManager = class extends EventEmitter {
     return prev.then(() => release);
   }
   spawnManaged(opts) {
-    const child = spawn2(opts.binary, [...opts.prefixArgs, ...opts.args], {
+    const child = spawn3(opts.binary, [...opts.prefixArgs, ...opts.args], {
       env: opts.env,
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
-      cwd: path7.dirname(opts.binary)
+      cwd: path8.dirname(opts.binary)
     });
     let resolveExit;
     const exitPromise = new Promise((r) => {
@@ -4312,7 +4847,7 @@ ${this.tail(proc)}`);
     const cfg = this.deps.getConfig();
     const rt = this.deps.getRuntime();
     const binary = cfg.llama_binary_path || rt.llamaServerPath;
-    if (!binary || !existsSync7(binary)) {
+    if (!binary || !existsSync8(binary)) {
       throw new HttpError(503, "llama-server\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4. \uC124\uC815 \uD654\uBA74\uC5D0\uC11C [\uB7F0\uD0C0\uC784 \uC900\uBE44]\uB97C \uBA3C\uC800 \uC2E4\uD589\uD574 \uC8FC\uC138\uC694.");
     }
     return { binary, prefix: cfg.llama_binary_prefix_args, env: buildRuntimeEnv(process.env, rt, binary) };
@@ -4321,7 +4856,7 @@ ${this.tail(proc)}`);
     const cfg = this.deps.getConfig();
     const rt = this.deps.getRuntime();
     const binary = cfg.sd_binary_path || rt.sdServerPath;
-    if (!binary || !existsSync7(binary)) {
+    if (!binary || !existsSync8(binary)) {
       throw new HttpError(503, "sd-server\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4. \uC124\uC815 \uD654\uBA74\uC5D0\uC11C [\uB7F0\uD0C0\uC784 \uC900\uBE44]\uB97C \uBA3C\uC800 \uC2E4\uD589\uD574 \uC8FC\uC138\uC694.");
     }
     return { binary, prefix: cfg.sd_binary_prefix_args, env: buildRuntimeEnv(process.env, rt, binary) };
@@ -4439,7 +4974,7 @@ ${this.tail(proc)}`);
       preset,
       probe
     });
-    const key = createHash5("sha1").update(JSON.stringify(probeArgs.args)).digest("hex");
+    const key = createHash6("sha1").update(JSON.stringify(probeArgs.args)).digest("hex");
     this.lastLlmWarnings = probeArgs.warnings;
     if (this.llm && !this.llm.exited && this.llm.key === key) {
       return { port: this.llm.port, preset: probeArgs.preset };
@@ -4599,7 +5134,7 @@ ${this.tail(proc)}`);
         initialWarnings.push(msg);
         continue;
       }
-      if (!existsSync7(entry.absolutePath)) {
+      if (!existsSync8(entry.absolutePath)) {
         const msg = `\uD65C\uC131 LoRA \uD30C\uC77C\uC774 \uB514\uC2A4\uD06C\uC5D0 \uC5C6\uC5B4 \uC801\uC6A9\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4: ${entry.relativePath}`;
         this.log(`\uACBD\uACE0: ${msg}`);
         initialWarnings.push(msg);
@@ -4819,7 +5354,7 @@ ${this.tail(proc)}`);
     }
     const valid = [];
     for (const item of rec.loras) {
-      if (!existsSync7(item.entry.absolutePath)) {
+      if (!existsSync8(item.entry.absolutePath)) {
         const msg = `\uD65C\uC131 LoRA \uD30C\uC77C\uC774 \uB514\uC2A4\uD06C\uC5D0 \uC5C6\uC5B4 \uC801\uC6A9\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4: ${item.entry.relativePath}`;
         this.log(`\uACBD\uACE0: ${msg}`);
         warnings.push(msg);
@@ -4837,7 +5372,7 @@ ${this.tail(proc)}`);
     const uniqueRoots = [];
     const seenRoots = /* @__PURE__ */ new Set();
     for (const { entry } of valid) {
-      const root = normalizeFsPath(entry.rootPath || path7.dirname(entry.absolutePath));
+      const root = normalizeFsPath(entry.rootPath || path8.dirname(entry.absolutePath));
       const key = normKey(root);
       if (!seenRoots.has(key)) {
         seenRoots.add(key);
@@ -4847,21 +5382,21 @@ ${this.tail(proc)}`);
     if (uniqueRoots.length === 1) {
       const loraDir = uniqueRoots[0];
       const items2 = valid.map(({ entry, weight }) => {
-        const rel = normalizeSlashPath(path7.relative(loraDir, normalizeFsPath(entry.absolutePath)));
+        const rel = normalizeSlashPath(path8.relative(loraDir, normalizeFsPath(entry.absolutePath)));
         return { entry, weight, sdPath: rel, relativePath: rel };
       });
       return { loraDir, modelDirs: [], stagedDir: null, items: items2, warnings };
     }
     const canUseMultiModelDir = (!probe || !probe.ok || probe.flags.has("--model-dir")) && uniqueRoots.every((r) => {
-      const base = path7.basename(r).toLowerCase();
-      const parent = normalizeFsPath(path7.dirname(r));
+      const base = path8.basename(r).toLowerCase();
+      const parent = normalizeFsPath(path8.dirname(r));
       return (base === "loras" || base === "lora") && parent !== "" && normKey(parent) !== normKey(r);
     });
     if (canUseMultiModelDir) {
       const modelDirs = [];
       const seenParents = /* @__PURE__ */ new Set();
       for (const r of uniqueRoots) {
-        const parent = normalizeFsPath(path7.dirname(r));
+        const parent = normalizeFsPath(path8.dirname(r));
         const pk = normKey(parent);
         if (!seenParents.has(pk)) {
           seenParents.add(pk);
@@ -4870,21 +5405,21 @@ ${this.tail(proc)}`);
       }
       const primaryParentKey = normKey(modelDirs[0]);
       const items2 = valid.map(({ entry, weight }) => {
-        const root = normalizeFsPath(entry.rootPath || path7.dirname(entry.absolutePath));
-        const rel = normalizeSlashPath(path7.relative(root, normalizeFsPath(entry.absolutePath)));
-        const isPrimary = normKey(path7.dirname(root)) === primaryParentKey && path7.basename(root).toLowerCase() === "loras";
+        const root = normalizeFsPath(entry.rootPath || path8.dirname(entry.absolutePath));
+        const rel = normalizeSlashPath(path8.relative(root, normalizeFsPath(entry.absolutePath)));
+        const isPrimary = normKey(path8.dirname(root)) === primaryParentKey && path8.basename(root).toLowerCase() === "loras";
         const sdPath = isPrimary ? rel : `${computeSdServerRootId(root)}/${rel}`;
         return { entry, weight, sdPath, relativePath: rel };
       });
       return { loraDir: null, modelDirs, stagedDir: null, items: items2, warnings };
     }
-    const stagedDir = normalizeFsPath(path7.join(workDir, "lora-links", rec.job.id));
-    mkdirSync6(stagedDir, { recursive: true });
+    const stagedDir = normalizeFsPath(path8.join(workDir, "lora-links", rec.job.id));
+    mkdirSync7(stagedDir, { recursive: true });
     const items = [];
     const usedNames = /* @__PURE__ */ new Set();
     for (const { entry, weight } of valid) {
-      const ext = path7.extname(entry.filename);
-      const baseStem = path7.basename(entry.filename, ext);
+      const ext = path8.extname(entry.filename);
+      const baseStem = path8.basename(entry.filename, ext);
       let stem = baseStem;
       let n = 1;
       while (usedNames.has(`${stem}${ext}`.toLowerCase())) {
@@ -4893,7 +5428,7 @@ ${this.tail(proc)}`);
       }
       const fileName = `${stem}${ext}`;
       usedNames.add(fileName.toLowerCase());
-      const dest = path7.join(stagedDir, fileName);
+      const dest = path8.join(stagedDir, fileName);
       let ok = false;
       try {
         linkSync(entry.absolutePath, dest);
@@ -5090,7 +5625,7 @@ ${this.tail(proc)}`);
         probe
       };
       const keyArgs = buildSdArgs(argInput);
-      const key = createHash5("sha1").update(JSON.stringify(keyArgs.args)).digest("hex");
+      const key = createHash6("sha1").update(JSON.stringify(keyArgs.args)).digest("hex");
       this.lastSdWarnings = keyArgs.warnings;
       job.warnings.push(...keyArgs.warnings);
       if (this.sd && !this.sd.exited && this.sd.key === key) {
@@ -5211,15 +5746,15 @@ ${this.tail(proc)}`);
         this.enterJobPhase(rec, "conditioning");
         let b64 = "";
         let useLegacyTxt2Img = false;
-        const guidanceObj = {
-          txt_cfg: body.cfg_scale,
-          img_cfg: body.cfg_scale
-        };
-        if (typeof body.distilled_guidance === "number") {
-          guidanceObj.distilled_guidance = body.distilled_guidance;
-        } else if (typeof body.guidance === "number") {
-          guidanceObj.distilled_guidance = body.guidance;
-        }
+        const hasRefImages = Array.isArray(rec.req.ref_images) && rec.req.ref_images.length > 0;
+        const hasInputImage = Boolean(rec.req.init_image) || hasRefImages;
+        const guidanceObj = buildSdcppGuidance({
+          cfgScale: Number(body.cfg_scale),
+          distilledGuidance: typeof body.distilled_guidance === "number" ? body.distilled_guidance : void 0,
+          guidance: typeof body.guidance === "number" ? body.guidance : void 0,
+          hasInputImage,
+          imgCfg: typeof rec.req.img_cfg === "number" ? rec.req.img_cfg : void 0
+        });
         const sampleParamsObj = {
           sample_steps: job.totalSteps,
           guidance: guidanceObj
@@ -5256,6 +5791,9 @@ ${this.tail(proc)}`);
         if (rec.req.init_image) {
           imgGenBody.init_image = String(rec.req.init_image).replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/i, "");
           imgGenBody.strength = typeof rec.req.denoising_strength === "number" ? rec.req.denoising_strength : 0.65;
+        }
+        if (hasRefImages && Array.isArray(rec.req.ref_images)) {
+          imgGenBody.ref_images = rec.req.ref_images.filter((x) => typeof x === "string" && x.trim().length > 0).map((x) => x.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/i, ""));
         }
         const submitRes = await httpRequest({
           port: sdProc.port,
@@ -5374,12 +5912,12 @@ ${this.tail(sdProc)}`);
           }
         }
         if (!b64) throw new Error("\uC774\uBBF8\uC9C0 \uC0DD\uC131 \uACB0\uACFC\uAC00 \uBE44\uC5B4 \uC788\uC2B5\uB2C8\uB2E4.");
-        mkdirSync6(cfg.outputs_dir, { recursive: true });
+        mkdirSync7(cfg.outputs_dir, { recursive: true });
         const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[-:T]/g, "").slice(0, 14);
         const file = `rona-${stamp}-${job.id.slice(-6)}.png`;
-        const full = path7.join(cfg.outputs_dir, file);
-        writeFileSync5(full, Buffer.from(b64, "base64"));
-        writeFileSync5(
+        const full = path8.join(cfg.outputs_dir, file);
+        writeFileSync6(full, Buffer.from(b64, "base64"));
+        writeFileSync6(
           `${full}.json`,
           JSON.stringify(
             {
@@ -5435,7 +5973,7 @@ ${this.tail(sdProc)}`);
       } catch (e) {
         this.log(`SD \uC815\uB9AC \uC911 \uC624\uB958: ${e instanceof Error ? e.message : String(e)}`);
       }
-      if (stagedLoraDir) rmSync4(stagedLoraDir, { recursive: true, force: true });
+      if (stagedLoraDir) rmSync5(stagedLoraDir, { recursive: true, force: true });
       job.status = outcome;
       job.finishedAt = Date.now();
       if (job.startedAt) job.elapsedMs = job.finishedAt - job.startedAt;
@@ -5475,7 +6013,7 @@ ${this.tail(sdProc)}`);
     const cfg = this.deps.getConfig();
     const rt = this.deps.getRuntime();
     const binary = cfg.sd_binary_path || rt.sdServerPath;
-    const runtimeReady = Boolean(binary && existsSync7(binary));
+    const runtimeReady = Boolean(binary && existsSync8(binary));
     const candidates = scanVideoModelBundles(this.deps.getCatalog());
     const models = candidates.map((c) => c.info);
     const detectedModels = Array.from(
@@ -5816,6 +6354,11 @@ ${this.tail(sdProc)}`);
       try {
         const cfgScale = typeof rec.req.cfg_scale === "number" && Number.isFinite(rec.req.cfg_scale) ? rec.req.cfg_scale : 5;
         const flowShift = typeof rec.req.flow_shift === "number" && Number.isFinite(rec.req.flow_shift) ? rec.req.flow_shift : 3;
+        const vidGuidance = buildSdcppGuidance({
+          cfgScale,
+          hasInputImage: Boolean(rec.req.init_image),
+          imgCfg: typeof rec.req.img_cfg === "number" ? rec.req.img_cfg : void 0
+        });
         const body = {
           prompt: rec.req.prompt,
           negative_prompt: rec.req.negative_prompt || "",
@@ -5829,10 +6372,7 @@ ${this.tail(sdProc)}`);
             sample_method: "euler",
             sample_steps: job.totalSteps,
             flow_shift: flowShift,
-            guidance: {
-              txt_cfg: cfgScale,
-              img_cfg: cfgScale
-            }
+            guidance: vidGuidance
           },
           vae_tiling_params: {
             enabled: true,
@@ -5891,15 +6431,15 @@ ${this.tail(proc)}`);
               ext = ".webp";
               mimeType = "image/webp";
             }
-            mkdirSync6(cfg.outputs_dir, { recursive: true });
+            mkdirSync7(cfg.outputs_dir, { recursive: true });
             const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[-:T]/g, "").slice(0, 14);
             const file = `rona-vid-${stamp}-${job.id.slice(-6)}${ext}`;
-            const full = path7.join(cfg.outputs_dir, file);
-            writeFileSync5(full, buf);
+            const full = path8.join(cfg.outputs_dir, file);
+            writeFileSync6(full, buf);
             if (polled.result?.fps && polled.result.fps > 0) job.fps = polled.result.fps;
             if (polled.result?.frame_count && polled.result.frame_count > 0) job.frameCount = polled.result.frame_count;
             job.durationSec = Number((job.frameCount / Math.max(1, job.fps)).toFixed(2));
-            writeFileSync5(
+            writeFileSync6(
               `${full}.json`,
               JSON.stringify(
                 {
@@ -6011,7 +6551,7 @@ ${this.tail(proc)}`);
         probe
       };
       const builtKey = buildSdArgs(argInput);
-      const key = createHash5("sha1").update(`upscale:${JSON.stringify(builtKey.args)}`).digest("hex");
+      const key = createHash6("sha1").update(`upscale:${JSON.stringify(builtKey.args)}`).digest("hex");
       if (!this.sd || this.sd.exited || this.sd.key !== key) {
         if (this.sd) {
           this.clearSdTimer();
@@ -6233,22 +6773,24 @@ ${this.tail(proc)}`);
 // src/app.ts
 var SERVER_VERSION = "1.0.10";
 function resolvePublicDir() {
-  if (process.env.RONA_PC_SERVER_PUBLIC) return path8.resolve(process.env.RONA_PC_SERVER_PUBLIC);
-  const here = path8.dirname(fileURLToPath(import.meta.url));
-  const candidates = [path8.resolve(here, "..", "public"), path8.resolve(here, "public"), path8.join(appRoot(), "public")];
-  return candidates.find((c) => existsSync8(c)) || candidates[0];
+  if (process.env.RONA_PC_SERVER_PUBLIC) return path9.resolve(process.env.RONA_PC_SERVER_PUBLIC);
+  const here = path9.dirname(fileURLToPath(import.meta.url));
+  const candidates = [path9.resolve(here, "..", "public"), path9.resolve(here, "public"), path9.join(appRoot(), "public")];
+  return candidates.find((c) => existsSync9(c)) || candidates[0];
 }
 async function createContext(opts = {}) {
   const logger = opts.logger ?? ((m) => console.log(`[rona-pc-server] ${m}`));
+  const effectiveVersion = (opts.appVersion || opts.updaterOptions?.currentVersion || SERVER_VERSION).trim();
   let config = loadConfig();
   if (opts.configOverride) config = sanitizeConfig({ ...config, ...opts.configOverride }, config);
   const presets = loadPresets();
   const gpu = await detectGpu();
   const cpu = detectCpu();
-  mkdirSync7(config.outputs_dir, { recursive: true });
-  const syncDir = path8.join(path8.dirname(config.outputs_dir), "sync");
+  mkdirSync8(config.outputs_dir, { recursive: true });
+  const syncDir = path9.join(path9.dirname(config.outputs_dir), "sync");
   const syncStore = new SyncStore(syncDir);
   const ctx = {
+    appVersion: effectiveVersion,
     config,
     presets,
     catalog: scanModels(config),
@@ -6258,7 +6800,7 @@ async function createContext(opts = {}) {
     manager: void 0,
     syncStore,
     updater: new ServerUpdater({
-      currentVersion: SERVER_VERSION,
+      currentVersion: effectiveVersion,
       logger,
       ...opts.updaterOptions || {}
     }),
@@ -6286,7 +6828,7 @@ async function createContext(opts = {}) {
       const merged = sanitizeConfig({ ...prev, ...next }, prev);
       ctx.config = merged;
       saveConfig(merged);
-      mkdirSync7(merged.outputs_dir, { recursive: true });
+      mkdirSync8(merged.outputs_dir, { recursive: true });
       ctx.rescan();
       ctx.refreshRuntime();
       ctx.manager.rescheduleIdle();
@@ -6314,20 +6856,20 @@ async function createContext(opts = {}) {
 
 // src/httpServer.ts
 import { timingSafeEqual } from "node:crypto";
-import { createReadStream as createReadStream2, existsSync as existsSync10, readdirSync as readdirSync4, readFileSync as readFileSync7, statSync as statSync7 } from "node:fs";
+import { createReadStream as createReadStream3, existsSync as existsSync11, readdirSync as readdirSync4, readFileSync as readFileSync7, statSync as statSync7 } from "node:fs";
 import http3 from "node:http";
-import path10 from "node:path";
+import path11 from "node:path";
 
 // src/audioRuntime.ts
 import { execFile as execFile5 } from "node:child_process";
-import { existsSync as existsSync9, mkdtempSync, readFileSync as readFileSync6, rmSync as rmSync5, writeFileSync as writeFileSync6 } from "node:fs";
-import os3 from "node:os";
-import path9 from "node:path";
+import { existsSync as existsSync10, mkdtempSync, readFileSync as readFileSync6, rmSync as rmSync6, writeFileSync as writeFileSync7 } from "node:fs";
+import os4 from "node:os";
+import path10 from "node:path";
 import { promisify } from "node:util";
 var execFileAsync = promisify(execFile5);
 function findFirstExisting(candidates) {
   for (const c of candidates) {
-    if (c && existsSync9(c)) return c;
+    if (c && existsSync10(c)) return c;
   }
   return "";
 }
@@ -6335,10 +6877,10 @@ function detectWhisperBinary(cfg, runtimeDir) {
   const exe = process.platform === "win32" ? ".exe" : "";
   const candidates = [
     cfg.whisperBinaryPath,
-    path9.join(runtimeDir, `whisper-cli${exe}`),
-    path9.join(runtimeDir, "whisper", `whisper-cli${exe}`),
-    path9.join(runtimeDir, `whisper-server${exe}`),
-    path9.join(runtimeDir, `main${exe}`)
+    path10.join(runtimeDir, `whisper-cli${exe}`),
+    path10.join(runtimeDir, "whisper", `whisper-cli${exe}`),
+    path10.join(runtimeDir, `whisper-server${exe}`),
+    path10.join(runtimeDir, `main${exe}`)
   ];
   return findFirstExisting(candidates);
 }
@@ -6346,10 +6888,10 @@ function detectTtsBinary(cfg, runtimeDir) {
   const exe = process.platform === "win32" ? ".exe" : "";
   const candidates = [
     cfg.ttsBinaryPath,
-    path9.join(runtimeDir, "piper", `piper${exe}`),
-    path9.join(runtimeDir, `piper${exe}`),
-    path9.join(runtimeDir, "sherpa-onnx", `sherpa-onnx-offline-tts${exe}`),
-    path9.join(runtimeDir, `sherpa-onnx-offline-tts${exe}`)
+    path10.join(runtimeDir, "piper", `piper${exe}`),
+    path10.join(runtimeDir, `piper${exe}`),
+    path10.join(runtimeDir, "sherpa-onnx", `sherpa-onnx-offline-tts${exe}`),
+    path10.join(runtimeDir, `sherpa-onnx-offline-tts${exe}`)
   ];
   return findFirstExisting(candidates);
 }
@@ -6363,7 +6905,7 @@ function getAudioStatus(serverCfg) {
     ttsVoice: ""
   };
   const whisperBin = detectWhisperBinary(audio, serverCfg.runtime_dir);
-  const whisperModel = audio.whisperModelPath && existsSync9(audio.whisperModelPath) ? audio.whisperModelPath : "";
+  const whisperModel = audio.whisperModelPath && existsSync10(audio.whisperModelPath) ? audio.whisperModelPath : "";
   const sttAvailable = Boolean(whisperBin && whisperModel);
   const ttsBin = detectTtsBinary(audio, serverCfg.runtime_dir);
   const windowsSapiAvailable = process.platform === "win32" && audio.ttsProvider === "local_tts";
@@ -6410,12 +6952,12 @@ async function runLocalStt(serverCfg, body) {
   }
   const commaIdx = rawAudio.indexOf(",");
   const b64 = commaIdx >= 0 ? rawAudio.slice(commaIdx + 1) : rawAudio;
-  const tmpDir = mkdtempSync(path9.join(os3.tmpdir(), "rona-stt-"));
+  const tmpDir = mkdtempSync(path10.join(os4.tmpdir(), "rona-stt-"));
   try {
     const ext = (body.mimeType || "").includes("wav") ? ".wav" : ".webm";
-    const inFile = path9.join(tmpDir, `input${ext}`);
-    const outPrefix = path9.join(tmpDir, "transcript");
-    writeFileSync6(inFile, Buffer.from(b64, "base64"));
+    const inFile = path10.join(tmpDir, `input${ext}`);
+    const outPrefix = path10.join(tmpDir, "transcript");
+    writeFileSync7(inFile, Buffer.from(b64, "base64"));
     const args = ["-m", status.stt.modelPath, "-f", inFile, "-otxt", "-of", outPrefix, "--no-timestamps"];
     if (body.language && /^[a-z]{2,5}$/i.test(body.language.trim())) {
       args.push("-l", body.language.trim());
@@ -6426,7 +6968,7 @@ async function runLocalStt(serverCfg, body) {
       maxBuffer: 4 * 1024 * 1024
     });
     const txtFile = `${outPrefix}.txt`;
-    const text = existsSync9(txtFile) ? readFileSync6(txtFile, "utf8").trim() : stdout.trim();
+    const text = existsSync10(txtFile) ? readFileSync6(txtFile, "utf8").trim() : stdout.trim();
     return {
       ok: true,
       provider: "whisper_local",
@@ -6440,7 +6982,7 @@ async function runLocalStt(serverCfg, body) {
       message: `\uB85C\uCEEC Whisper \uC2E4\uD589 \uC2E4\uD328\uB85C \uBE0C\uB77C\uC6B0\uC800 \uD3F4\uBC31\uC744 \uC548\uB0B4\uD569\uB2C8\uB2E4: ${err instanceof Error ? err.message : String(err)}`
     };
   } finally {
-    rmSync5(tmpDir, { recursive: true, force: true });
+    rmSync6(tmpDir, { recursive: true, force: true });
   }
 }
 async function runLocalTts(serverCfg, body) {
@@ -6462,9 +7004,9 @@ async function runLocalTts(serverCfg, body) {
       message: status.tts.message
     };
   }
-  const tmpDir = mkdtempSync(path9.join(os3.tmpdir(), "rona-tts-"));
+  const tmpDir = mkdtempSync(path10.join(os4.tmpdir(), "rona-tts-"));
   try {
-    const outWav = path9.join(tmpDir, "speech.wav");
+    const outWav = path10.join(tmpDir, "speech.wav");
     if (status.tts.engine === "binary" && status.tts.binaryPath) {
       const args = ["--output_file", outWav];
       if (body.voice || status.tts.voice) {
@@ -6479,7 +7021,7 @@ async function runLocalTts(serverCfg, body) {
         );
         child.stdin?.end(text, "utf8");
       });
-      if (existsSync9(outWav)) {
+      if (existsSync10(outWav)) {
         return {
           ok: true,
           provider: "local_tts",
@@ -6491,8 +7033,8 @@ async function runLocalTts(serverCfg, body) {
     } else if (status.tts.engine === "windows_sapi" && process.platform === "win32") {
       const voice = (body.voice || status.tts.voice || "").trim();
       const rate = typeof body.rate === "number" && Number.isFinite(body.rate) ? Math.max(-10, Math.min(10, Math.round(body.rate))) : 0;
-      const textFile = path9.join(tmpDir, "input.txt");
-      writeFileSync6(textFile, text, "utf8");
+      const textFile = path10.join(tmpDir, "input.txt");
+      writeFileSync7(textFile, text, "utf8");
       const psScript = [
         "Add-Type -AssemblyName System.Speech;",
         "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer;",
@@ -6513,7 +7055,7 @@ async function runLocalTts(serverCfg, body) {
           ...voice ? { RONA_TTS_VOICE: voice } : {}
         }
       });
-      if (existsSync9(outWav)) {
+      if (existsSync10(outWav)) {
         return {
           ok: true,
           provider: "local_tts",
@@ -6539,7 +7081,7 @@ async function runLocalTts(serverCfg, body) {
       message: `\uB85C\uCEEC TTS \uC2E4\uD589 \uC2E4\uD328\uB85C \uBE0C\uB77C\uC6B0\uC800 \uD3F4\uBC31\uC744 \uC548\uB0B4\uD569\uB2C8\uB2E4: ${err instanceof Error ? err.message : String(err)}`
     };
   } finally {
-    rmSync5(tmpDir, { recursive: true, force: true });
+    rmSync6(tmpDir, { recursive: true, force: true });
   }
 }
 
@@ -6821,6 +7363,277 @@ async function proxyMobileNodeLlmChat(cfg, body, res, signal) {
   });
 }
 
+// src/externalHttpProxy.ts
+import net2 from "node:net";
+var ALLOWED_EXTERNAL_PROXY_DOMAINS = [
+  "huggingface.co",
+  "hf.co",
+  "civitai.com",
+  "github.com",
+  "githubusercontent.com",
+  "openrouter.ai",
+  "openai.com",
+  "googleapis.com",
+  "anthropic.com",
+  "novelai.net"
+];
+function isPrivateOrBlockedIp(hostname) {
+  const clean = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (clean === "localhost" || clean === "::1" || clean.endsWith(".local") || clean.endsWith(".internal")) {
+    return true;
+  }
+  const ipVer = net2.isIP(clean);
+  if (ipVer === 4) {
+    const parts = clean.split(".").map((p) => Number(p));
+    if (parts[0] === 127 || parts[0] === 10 || parts[0] === 0) return true;
+    if (parts[0] === 169 && parts[1] === 254) return true;
+    if (parts[0] === 192 && parts[1] === 168) return true;
+    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+    return false;
+  }
+  if (ipVer === 6) {
+    if (clean === "::1" || clean.startsWith("fc") || clean.startsWith("fd") || clean.startsWith("fe80:")) {
+      return true;
+    }
+  }
+  return false;
+}
+function isAllowedExternalProxyUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || "").trim());
+  } catch {
+    return { ok: false, reason: "\uC62C\uBC14\uB978 URL \uD615\uC2DD\uC774 \uC544\uB2D9\uB2C8\uB2E4." };
+  }
+  if (parsed.protocol !== "https:") {
+    return { ok: false, reason: "\uC678\uBD80 \uBAA8\uB378 \uD5C8\uBE0C \uD504\uB85D\uC2DC\uB294 HTTPS \uC8FC\uC18C\uB9CC \uD5C8\uC6A9\uD569\uB2C8\uB2E4." };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!host || isPrivateOrBlockedIp(host)) {
+    return { ok: false, reason: "\uB85C\uCEEC \uB610\uB294 \uC0AC\uC124 \uB124\uD2B8\uC6CC\uD06C \uC8FC\uC18C\uB294 \uD504\uB85D\uC2DC\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4." };
+  }
+  const allowed = ALLOWED_EXTERNAL_PROXY_DOMAINS.some(
+    (domain) => host === domain || host.endsWith(`.${domain}`)
+  );
+  if (!allowed) {
+    return {
+      ok: false,
+      reason: `\uD5C8\uC6A9\uB418\uC9C0 \uC54A\uC740 \uC678\uBD80 \uB3C4\uBA54\uC778\uC785\uB2C8\uB2E4: ${host}`
+    };
+  }
+  return { ok: true, parsed };
+}
+function sanitizeOutgoingHeaders(rawHeaders) {
+  const out = {};
+  if (!rawHeaders || typeof rawHeaders !== "object") return out;
+  for (const [k, v] of Object.entries(rawHeaders)) {
+    if (typeof v !== "string") continue;
+    const low = k.toLowerCase().trim();
+    if (!low || low === "host" || low === "origin" || low === "connection" || low === "content-length" || low === "transfer-encoding") {
+      continue;
+    }
+    out[k.trim()] = v;
+  }
+  return out;
+}
+var MAX_PROXY_RESPONSE_BYTES = 24 * 1024 * 1024;
+async function executeExternalHttpFetch(req, fetchImpl = fetch) {
+  const check = isAllowedExternalProxyUrl(req.url);
+  if (!check.ok || !check.parsed) {
+    return {
+      ok: false,
+      status: 403,
+      statusText: "Forbidden",
+      contentType: "application/json",
+      headers: {},
+      isBinary: false,
+      error: check.reason || "\uD5C8\uC6A9\uB418\uC9C0 \uC54A\uC740 \uC694\uCCAD \uC8FC\uC18C\uC785\uB2C8\uB2E4."
+    };
+  }
+  const method = req.method === "POST" ? "POST" : req.method === "HEAD" ? "HEAD" : "GET";
+  const headers = sanitizeOutgoingHeaders(req.headers);
+  if (!Object.keys(headers).some((k) => k.toLowerCase() === "user-agent")) {
+    headers["User-Agent"] = "RONA-Desktop/1.0";
+  }
+  const timeoutMs = typeof req.timeoutMs === "number" && Number.isFinite(req.timeoutMs) && req.timeoutMs > 0 ? Math.min(req.timeoutMs, 18e4) : 3e4;
+  try {
+    let currentUrl = check.parsed.toString();
+    let response = null;
+    for (let hop = 0; hop <= 5; hop += 1) {
+      const hopParsed = new URL(currentUrl);
+      if (hopParsed.protocol !== "https:" || isPrivateOrBlockedIp(hopParsed.hostname)) {
+        return {
+          ok: false,
+          status: 403,
+          statusText: "Forbidden",
+          contentType: "application/json",
+          headers: {},
+          isBinary: false,
+          error: "\uB9AC\uB2E4\uC774\uB809\uD2B8 \uB300\uC0C1\uC774 \uC548\uC804\uD558\uC9C0 \uC54A\uC544 \uC694\uCCAD\uC744 \uC911\uB2E8\uD588\uC2B5\uB2C8\uB2E4."
+        };
+      }
+      const hopHeaders = hop > 0 && hopParsed.hostname.toLowerCase() !== check.parsed.hostname.toLowerCase() ? Object.fromEntries(
+        Object.entries(headers).filter(([k]) => k.toLowerCase() !== "authorization")
+      ) : headers;
+      response = await fetchImpl(currentUrl, {
+        method,
+        headers: hopHeaders,
+        body: method === "POST" ? req.body : void 0,
+        redirect: "manual",
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+      if (response.status >= 300 && response.status < 400) {
+        const loc = response.headers.get("location");
+        if (!loc) break;
+        currentUrl = new URL(loc, currentUrl).toString();
+        continue;
+      }
+      break;
+    }
+    if (!response) {
+      return {
+        ok: false,
+        status: 502,
+        statusText: "Bad Gateway",
+        contentType: "application/json",
+        headers: {},
+        isBinary: false,
+        error: "\uC678\uBD80 \uC11C\uBC84 \uC751\uB2F5\uC744 \uBC1B\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4."
+      };
+    }
+    const resHeaders = {};
+    response.headers.forEach((v, k) => {
+      resHeaders[k.toLowerCase()] = v;
+    });
+    const contentType = resHeaders["content-type"] || "";
+    const isBinary = Boolean(req.expectBinary) || contentType.includes("zip") || contentType.includes("octet-stream") || contentType.startsWith("image/");
+    if (method === "HEAD") {
+      return {
+        ok: response.ok,
+        status: response.status,
+        statusText: response.statusText || "",
+        contentType,
+        headers: resHeaders,
+        isBinary: false,
+        text: ""
+      };
+    }
+    const rawBuf = Buffer.from(await response.arrayBuffer());
+    if (rawBuf.byteLength > MAX_PROXY_RESPONSE_BYTES) {
+      return {
+        ok: false,
+        status: 413,
+        statusText: "Payload Too Large",
+        contentType: "application/json",
+        headers: resHeaders,
+        isBinary: false,
+        error: "\uC678\uBD80 \uC751\uB2F5 \uD06C\uAE30\uAC00 \uD5C8\uC6A9 \uD55C\uB3C4\uB97C \uCD08\uACFC\uD588\uC2B5\uB2C8\uB2E4."
+      };
+    }
+    if (isBinary) {
+      return {
+        ok: response.ok,
+        status: response.status,
+        statusText: response.statusText || "",
+        contentType: contentType || "application/octet-stream",
+        headers: resHeaders,
+        base64: rawBuf.toString("base64"),
+        isBinary: true
+      };
+    }
+    return {
+      ok: response.ok,
+      status: response.status,
+      statusText: response.statusText || "",
+      contentType: contentType || "application/json",
+      headers: resHeaders,
+      text: rawBuf.toString("utf8"),
+      isBinary: false
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      status: 502,
+      statusText: "Bad Gateway",
+      contentType: "application/json",
+      headers: {},
+      isBinary: false,
+      error: msg
+    };
+  }
+}
+async function executeImageProxyRequest(body, fetchImpl = fetch) {
+  const targetUrl = typeof body.targetUrl === "string" ? body.targetUrl.trim() : "";
+  if (!targetUrl) {
+    return { status: 400, json: { error: "\uC694\uCCAD \uB300\uC0C1 URL(targetUrl)\uC774 \uD544\uC694\uD569\uB2C8\uB2E4." } };
+  }
+  const method = body.method === "GET" ? "GET" : "POST";
+  const headers = {
+    Accept: body.expectBinary ? "*/*" : "application/json",
+    ...method === "POST" ? { "Content-Type": "application/json" } : {},
+    ...sanitizeOutgoingHeaders(body.extraHeaders)
+  };
+  const cleanToken = typeof body.token === "string" ? body.token.trim().replace(/^Bearer\s+/i, "").trim() : "";
+  if (cleanToken) {
+    headers.Authorization = `Bearer ${cleanToken}`;
+  }
+  if (targetUrl.toLowerCase().includes("openrouter.ai")) {
+    headers["HTTP-Referer"] = "https://kora-studio.local";
+    headers["X-Title"] = "Kora Studio";
+  }
+  const out = await executeExternalHttpFetch(
+    {
+      url: targetUrl,
+      method,
+      headers,
+      body: method === "POST" && body.payload !== void 0 ? JSON.stringify(body.payload) : void 0,
+      expectBinary: Boolean(body.expectBinary),
+      timeoutMs: body.timeoutMs ?? 6e4
+    },
+    fetchImpl
+  );
+  if (out.error && out.status >= 400 && !out.text && !out.base64) {
+    return { status: out.status, json: { error: out.error } };
+  }
+  if (!out.ok) {
+    const preview = (out.text || out.error || out.statusText || "").slice(0, 260);
+    return {
+      status: out.status || 502,
+      json: { error: `HTTP ${out.status}${preview ? `: ${preview}` : ""}` }
+    };
+  }
+  if (out.isBinary && out.base64 !== void 0) {
+    return {
+      status: 200,
+      json: {
+        isBinary: true,
+        contentType: out.contentType || "application/octet-stream",
+        base64: out.base64
+      }
+    };
+  }
+  let parsedData = out.text ?? "";
+  if (typeof out.text === "string" && out.text.trim()) {
+    try {
+      parsedData = JSON.parse(out.text);
+    } catch {
+      parsedData = out.text;
+    }
+  } else {
+    parsedData = {};
+  }
+  return {
+    status: 200,
+    json: {
+      isBinary: false,
+      contentType: out.contentType || "application/json",
+      data: parsedData,
+      ...out.headers.link ? { linkHeader: out.headers.link } : {}
+    }
+  };
+}
+
 // src/httpServer.ts
 var MAX_BODY = 128 * 1024 * 1024;
 var MIME = {
@@ -6964,6 +7777,8 @@ function normalizeSdBody(body) {
       enabled: typeof l.enabled === "boolean" ? l.enabled : void 0
     })),
     init_image: pickString(body, "init_image", "initImage", "init_image_data_url"),
+    ref_images: Array.isArray(body.ref_images) ? body.ref_images.filter((x) => typeof x === "string" && x.trim().length > 0) : Array.isArray(body.refImages) ? body.refImages.filter((x) => typeof x === "string" && x.trim().length > 0) : void 0,
+    img_cfg: pickNumber(body, "img_cfg", "imgCfg"),
     denoising_strength: pickNumber(body, "denoising_strength", "denoisingStrength"),
     sd: body.sd && typeof body.sd === "object" ? body.sd : void 0
   };
@@ -7005,7 +7820,7 @@ async function buildStatus(ctx, withLogs) {
   return {
     ok: true,
     name: "rona-pc-server",
-    version: SERVER_VERSION,
+    version: ctx.appVersion || SERVER_VERSION,
     uptimeSec: Math.round((Date.now() - ctx.startedAt) / 1e3),
     state: snap.state,
     stateLabel: snap.stateLabel,
@@ -7178,13 +7993,13 @@ function safeJoin(root, rel) {
     return null;
   }
   if (decoded.includes("\0")) return null;
-  const target = path10.resolve(root, `.${decoded.startsWith("/") ? decoded : `/${decoded}`}`);
-  const base = path10.resolve(root);
-  if (target !== base && !target.startsWith(base + path10.sep)) return null;
+  const target = path11.resolve(root, `.${decoded.startsWith("/") ? decoded : `/${decoded}`}`);
+  const base = path11.resolve(root);
+  if (target !== base && !target.startsWith(base + path11.sep)) return null;
   return target;
 }
 function serveFile(res, file, extraHeaders = {}, req) {
-  const ext = path10.extname(file).toLowerCase();
+  const ext = path11.extname(file).toLowerCase();
   const st = statSync7(file);
   const contentType = MIME[ext] || "application/octet-stream";
   const rangeHeader = req?.headers.range;
@@ -7203,7 +8018,7 @@ function serveFile(res, file, extraHeaders = {}, req) {
           "Cache-Control": ext === ".html" ? "no-store" : "public, max-age=300",
           ...extraHeaders
         });
-        createReadStream2(file, { start, end }).pipe(res);
+        createReadStream3(file, { start, end }).pipe(res);
         return;
       }
     }
@@ -7215,7 +8030,7 @@ function serveFile(res, file, extraHeaders = {}, req) {
     "Cache-Control": ext === ".html" ? "no-store" : "public, max-age=300",
     ...extraHeaders
   });
-  createReadStream2(file).pipe(res);
+  createReadStream3(file).pipe(res);
 }
 var BRIDGE_TAG = '<script src="/bridge/pc-rona-bridge.js"></script>';
 function serveLanaIndex(res, file) {
@@ -7232,35 +8047,35 @@ ${html}`;
 function serveStatic(ctx, url, res) {
   const pathname = url.pathname;
   if (pathname === "/settings" || pathname === "/settings/") {
-    const f2 = path10.join(ctx.publicDir, "settings", "index.html");
-    if (existsSync10(f2)) {
+    const f2 = path11.join(ctx.publicDir, "settings", "index.html");
+    if (existsSync11(f2)) {
       serveFile(res, f2);
       return true;
     }
     return false;
   }
   if (pathname === "/desktop" || pathname === "/desktop/" || pathname.startsWith("/desktop/")) {
-    const desktopRoot = path10.join(ctx.publicDir, "desktop");
+    const desktopRoot = path11.join(ctx.publicDir, "desktop");
     const rel = pathname === "/desktop" || pathname === "/desktop/" ? "/index.html" : pathname.slice("/desktop".length);
     const f2 = safeJoin(desktopRoot, rel);
-    if (f2 && existsSync10(f2) && statSync7(f2).isFile()) {
+    if (f2 && existsSync11(f2) && statSync7(f2).isFile()) {
       serveFile(res, f2);
       return true;
     }
     return false;
   }
   if (pathname.startsWith("/bridge/")) {
-    const f2 = safeJoin(path10.join(ctx.publicDir, "bridge"), pathname.slice("/bridge".length));
-    if (f2 && existsSync10(f2) && statSync7(f2).isFile()) {
+    const f2 = safeJoin(path11.join(ctx.publicDir, "bridge"), pathname.slice("/bridge".length));
+    if (f2 && existsSync11(f2) && statSync7(f2).isFile()) {
       serveFile(res, f2, { "Cache-Control": "no-store" });
       return true;
     }
     return false;
   }
-  const lanaRoot = path10.join(ctx.publicDir, "lana");
+  const lanaRoot = path11.join(ctx.publicDir, "lana");
   if (pathname === "/" || pathname === "/index.html") {
-    const f2 = path10.join(lanaRoot, "index.html");
-    if (existsSync10(f2)) {
+    const f2 = path11.join(lanaRoot, "index.html");
+    if (existsSync11(f2)) {
       serveLanaIndex(res, f2);
       return true;
     }
@@ -7273,7 +8088,7 @@ function serveStatic(ctx, url, res) {
     return true;
   }
   const f = safeJoin(lanaRoot, pathname);
-  if (f && existsSync10(f) && statSync7(f).isFile()) {
+  if (f && existsSync11(f) && statSync7(f).isFile()) {
     serveFile(res, f);
     return true;
   }
@@ -7282,15 +8097,15 @@ function serveStatic(ctx, url, res) {
 var OUTPUT_NAME = /^[A-Za-z0-9._ \-()\uAC00-\uD7A3]+\.(png|jpg|jpeg|webp|webm|mp4|avi)$/i;
 function listOutputs(ctx, limit, offset) {
   const dir = ctx.config.outputs_dir;
-  if (!existsSync10(dir)) return { total: 0, items: [] };
+  if (!existsSync11(dir)) return { total: 0, items: [] };
   const files = readdirSync4(dir).filter((n) => OUTPUT_NAME.test(n)).map((n) => {
-    const st = statSync7(path10.join(dir, n));
+    const st = statSync7(path11.join(dir, n));
     return { name: n, mtime: st.mtimeMs, size: st.size };
   }).sort((a, b) => b.mtime - a.mtime);
   const items = files.slice(offset, offset + limit).map((f) => {
     let meta = {};
     try {
-      meta = JSON.parse(readFileSync7(path10.join(dir, `${f.name}.json`), "utf8"));
+      meta = JSON.parse(readFileSync7(path11.join(dir, `${f.name}.json`), "utf8"));
     } catch {
     }
     return { file: f.name, url: `/outputs/${encodeURIComponent(f.name)}`, sizeBytes: f.size, createdAt: new Date(f.mtime).toISOString(), ...meta };
@@ -7308,7 +8123,7 @@ async function route(ctx, req, res) {
     return;
   }
   if (p === "/api/ping") {
-    sendJson(res, 200, { ok: true, name: "rona-pc-server", version: SERVER_VERSION, authRequired: ctx.config.auth_enabled });
+    sendJson(res, 200, { ok: true, name: "rona-pc-server", version: ctx.appVersion || SERVER_VERSION, authRequired: ctx.config.auth_enabled });
     return;
   }
   const protectedPath = p.startsWith("/api/") || p.startsWith("/v1/") || p.startsWith("/outputs/");
@@ -7924,6 +8739,18 @@ async function route(ctx, req, res) {
     });
     return;
   }
+  if (method === "POST" && p === "/api/image/proxy") {
+    const body = await readJson(req);
+    const proxied = await executeImageProxyRequest(body);
+    sendJson(res, proxied.status, proxied.json);
+    return;
+  }
+  if (method === "POST" && p === "/api/hub/proxy") {
+    const body = await readJson(req);
+    const proxied = await executeExternalHttpFetch(body);
+    sendJson(res, proxied.status || 200, proxied);
+    return;
+  }
   if (method === "GET" && p === "/api/sync/status") {
     const syncCfg = sanitizeSyncConfig(ctx.config.sync, defaultSyncConfig());
     sendJson(res, 200, {
@@ -8119,7 +8946,7 @@ data: ${JSON.stringify({
       return;
     }
     if (action === "image" && method === "GET") {
-      if (rec.job.status !== "done" || !rec.imagePath || !existsSync10(rec.imagePath)) {
+      if (rec.job.status !== "done" || !rec.imagePath || !existsSync11(rec.imagePath)) {
         sendError(res, 404, "\uC544\uC9C1 \uC0DD\uC131\uB41C \uC774\uBBF8\uC9C0\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4.");
         return;
       }
@@ -8160,7 +8987,7 @@ data: ${JSON.stringify({
       return;
     }
     if (action === "file" && method === "GET") {
-      if (rec.job.status !== "done" || !rec.filePath || !existsSync10(rec.filePath)) {
+      if (rec.job.status !== "done" || !rec.filePath || !existsSync11(rec.filePath)) {
         sendError(res, 404, "\uC544\uC9C1 \uC0DD\uC131\uB41C \uC601\uC0C1 \uD30C\uC77C\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.");
         return;
       }
@@ -8187,8 +9014,8 @@ data: ${JSON.stringify({
     } catch {
       name = "";
     }
-    const full = path10.join(ctx.config.outputs_dir, name);
-    if (!OUTPUT_NAME.test(name) || !existsSync10(full)) {
+    const full = path11.join(ctx.config.outputs_dir, name);
+    if (!OUTPUT_NAME.test(name) || !existsSync11(full)) {
       sendError(res, 404, "\uD30C\uC77C\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
       return;
     }

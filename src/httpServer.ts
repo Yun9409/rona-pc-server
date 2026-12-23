@@ -43,6 +43,12 @@ import {
   type SyncPushChange,
   type VideoGenerateRequest,
 } from './types';
+import {
+  executeExternalHttpFetch,
+  executeImageProxyRequest,
+  type ExternalHttpFetchRequest,
+  type ImageProxyRequestBody,
+} from './externalHttpProxy';
 import { UPDATE_PRESERVED_PATHS } from './updater';
 import { HttpError, STATE_LABELS } from './vramManager';
 
@@ -202,6 +208,12 @@ function normalizeSdBody(body: Record<string, unknown>): SdGenerateRequest {
         enabled: typeof l.enabled === 'boolean' ? l.enabled : undefined,
       })),
     init_image: pickString(body, 'init_image', 'initImage', 'init_image_data_url'),
+    ref_images: Array.isArray(body.ref_images)
+      ? body.ref_images.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      : Array.isArray(body.refImages)
+        ? body.refImages.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+        : undefined,
+    img_cfg: pickNumber(body, 'img_cfg', 'imgCfg'),
     denoising_strength: pickNumber(body, 'denoising_strength', 'denoisingStrength'),
     sd: body.sd && typeof body.sd === 'object' ? (body.sd as SdGenerateRequest['sd']) : undefined,
   };
@@ -247,7 +259,7 @@ async function buildStatus(ctx: AppContext, withLogs: boolean) {
   return {
     ok: true,
     name: 'rona-pc-server',
-    version: SERVER_VERSION,
+    version: ctx.appVersion || SERVER_VERSION,
     uptimeSec: Math.round((Date.now() - ctx.startedAt) / 1000),
     state: snap.state,
     stateLabel: snap.stateLabel,
@@ -573,7 +585,7 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
   }
 
   if (p === '/api/ping') {
-    sendJson(res, 200, { ok: true, name: 'rona-pc-server', version: SERVER_VERSION, authRequired: ctx.config.auth_enabled });
+    sendJson(res, 200, { ok: true, name: 'rona-pc-server', version: ctx.appVersion || SERVER_VERSION, authRequired: ctx.config.auth_enabled });
     return;
   }
 
@@ -1252,6 +1264,20 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
         ...(fallbackFrom ? { fallbackFrom } : {}),
       });
     });
+    return;
+  }
+
+  // ───────────── 외부 모델 허브 / 토큰 검증 Node 프록시 (/api/image/proxy, /api/hub/proxy) ─────────────
+  if (method === 'POST' && p === '/api/image/proxy') {
+    const body = (await readJson(req)) as ImageProxyRequestBody;
+    const proxied = await executeImageProxyRequest(body);
+    sendJson(res, proxied.status, proxied.json);
+    return;
+  }
+  if (method === 'POST' && p === '/api/hub/proxy') {
+    const body = (await readJson(req)) as unknown as ExternalHttpFetchRequest;
+    const proxied = await executeExternalHttpFetch(body);
+    sendJson(res, proxied.status || 200, proxied);
     return;
   }
 

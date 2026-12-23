@@ -36,6 +36,31 @@ import {
 } from './types';
 import { defaultSdPreset, normalizeFsPath, sanitizeSdPreset } from './config';
 
+export function buildSdcppGuidance(opts: {
+  cfgScale: number;
+  distilledGuidance?: number;
+  guidance?: number;
+  hasInputImage: boolean;
+  imgCfg?: number;
+}): Record<string, unknown> {
+  const guidanceObj: Record<string, unknown> = {
+    txt_cfg: opts.cfgScale,
+  };
+  if (
+    opts.hasInputImage &&
+    typeof opts.imgCfg === 'number' &&
+    Number.isFinite(opts.imgCfg)
+  ) {
+    guidanceObj.img_cfg = opts.imgCfg;
+  }
+  if (typeof opts.distilledGuidance === 'number' && Number.isFinite(opts.distilledGuidance)) {
+    guidanceObj.distilled_guidance = opts.distilledGuidance;
+  } else if (typeof opts.guidance === 'number' && Number.isFinite(opts.guidance)) {
+    guidanceObj.distilled_guidance = opts.guidance;
+  }
+  return guidanceObj;
+}
+
 export class HttpError extends Error {
   status: number;
   code?: string;
@@ -1438,15 +1463,15 @@ export class VramManager extends EventEmitter {
         // 우선 현대식 sd-server 비동기 API(/sdcpp/v1/img_gen + /sdcpp/v1/jobs/:id)를 시도해
         // 실시간 중간 스텝 미리보기(preview: 'proj')와 정확한 단계별 DiT 타이머를 수집합니다.
         let useLegacyTxt2Img = false;
-        const guidanceObj: Record<string, unknown> = {
-          txt_cfg: body.cfg_scale,
-          img_cfg: body.cfg_scale,
-        };
-        if (typeof body.distilled_guidance === 'number') {
-          guidanceObj.distilled_guidance = body.distilled_guidance;
-        } else if (typeof body.guidance === 'number') {
-          guidanceObj.distilled_guidance = body.guidance;
-        }
+        const hasRefImages = Array.isArray(rec.req.ref_images) && rec.req.ref_images.length > 0;
+        const hasInputImage = Boolean(rec.req.init_image) || hasRefImages;
+        const guidanceObj = buildSdcppGuidance({
+          cfgScale: Number(body.cfg_scale),
+          distilledGuidance: typeof body.distilled_guidance === 'number' ? body.distilled_guidance : undefined,
+          guidance: typeof body.guidance === 'number' ? body.guidance : undefined,
+          hasInputImage,
+          imgCfg: typeof rec.req.img_cfg === 'number' ? rec.req.img_cfg : undefined,
+        });
         const sampleParamsObj: Record<string, unknown> = {
           sample_steps: job.totalSteps,
           guidance: guidanceObj,
@@ -1483,6 +1508,11 @@ export class VramManager extends EventEmitter {
         if (rec.req.init_image) {
           imgGenBody.init_image = String(rec.req.init_image).replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/i, '');
           imgGenBody.strength = typeof rec.req.denoising_strength === 'number' ? rec.req.denoising_strength : 0.65;
+        }
+        if (hasRefImages && Array.isArray(rec.req.ref_images)) {
+          imgGenBody.ref_images = rec.req.ref_images
+            .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+            .map((x) => x.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/i, ''));
         }
 
         // 구형 Mock/sd-server에서 /sdcpp/v1/img_gen 미지원 시 즉시 /sdapi/v1/txt2img 폴백하도록 짧은 타임아웃 적용
@@ -2117,6 +2147,14 @@ export class VramManager extends EventEmitter {
       try {
         const cfgScale = typeof rec.req.cfg_scale === 'number' && Number.isFinite(rec.req.cfg_scale) ? rec.req.cfg_scale : 5.0;
         const flowShift = typeof rec.req.flow_shift === 'number' && Number.isFinite(rec.req.flow_shift) ? rec.req.flow_shift : 3.0;
+        const vidGuidance = buildSdcppGuidance({
+          cfgScale,
+          hasInputImage: Boolean(rec.req.init_image),
+          imgCfg:
+            typeof (rec.req as { img_cfg?: number }).img_cfg === 'number'
+              ? (rec.req as { img_cfg?: number }).img_cfg
+              : undefined,
+        });
         const body: Record<string, unknown> = {
           prompt: rec.req.prompt,
           negative_prompt: rec.req.negative_prompt || '',
@@ -2130,10 +2168,7 @@ export class VramManager extends EventEmitter {
             sample_method: 'euler',
             sample_steps: job.totalSteps,
             flow_shift: flowShift,
-            guidance: {
-              txt_cfg: cfgScale,
-              img_cfg: cfgScale,
-            },
+            guidance: vidGuidance,
           },
           vae_tiling_params: {
             enabled: true,

@@ -36,11 +36,13 @@ export {
   DESKTOP_RELEASE_API_URL,
   DESKTOP_RELEASE_FALLBACK_URL,
   DESKTOP_UPDATE_SKEW_MS,
+  buildSilentNsisUpdateScript,
   checkDesktopReleaseUpdate,
   downloadAndVerifyDesktopInstaller,
   evaluateDesktopUpdate,
   extractVersionFromDesktopAssetName,
   isTrustedDesktopDownloadUrl,
+  launchSilentNsisUpdateAndRelaunch,
   normalizeDesktopVersion,
   parseDesktopSha256Sums,
   parseGitHubAssetSha256Digest,
@@ -54,7 +56,19 @@ export type {
   DesktopReleasePayload,
   DesktopUpdateCheckResult,
   DesktopUpdateProgress,
+  SilentNsisLaunchOptions,
 } from './desktopUpdater';
+export {
+  ALLOWED_EXTERNAL_PROXY_DOMAINS,
+  executeExternalHttpFetch,
+  executeImageProxyRequest,
+  isAllowedExternalProxyUrl,
+} from './externalHttpProxy';
+export type {
+  ExternalHttpFetchRequest,
+  ExternalHttpFetchResponse,
+  ImageProxyRequestBody,
+} from './externalHttpProxy';
 export { extractQwen35TokenizerFromGguf, isQwen35Gguf, needsQwen35Tokenizer, resolveAutoSdTokenizer } from './sdTokenizer';
 export { scanModels, resolveModelRef, isSafeRelativePath, publicCatalog } from './modelScanner';
 export {
@@ -65,7 +79,7 @@ export {
 } from './ontology/matcher';
 export { probeCuda, probeRuntime, buildRuntimeEnv, pickLlamaAssets, pickSdAssets, ensureRuntimeBinaries, installState } from './cudaRuntime';
 export { detectGpu, detectCpu, parseNvidiaSmiCsv, recommendedLlmPreset, recommendedSdPreset, recommendedLlmPreset8gb, recommendedSdPreset8gb } from './gpu';
-export { VramManager, HttpError } from './vramManager';
+export { VramManager, HttpError, buildSdcppGuidance } from './vramManager';
 export {
   configFilePath,
   defaultAudioConfig,

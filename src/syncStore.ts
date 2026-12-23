@@ -79,10 +79,51 @@ function messageUpdatedAt(m: Record<string, unknown>): number {
   return 0;
 }
 
+function isGreetingLikeMessage(m: Record<string, unknown>): boolean {
+  const role = typeof m.role === 'string' ? m.role : '';
+  if (role !== 'assistant') return false;
+  const id = typeof m.id === 'string' ? m.id : '';
+  const createdAt = typeof m.createdAt === 'string' ? m.createdAt.trim() : '';
+  return (
+    id.startsWith('init-') ||
+    createdAt === '시작' ||
+    (typeof m.greetingIndex === 'number' && Number.isFinite(m.greetingIndex))
+  );
+}
+
+function dedupeGreetingMessages(messages: Record<string, unknown>[]): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  const seenGreetingContents = new Set<string>();
+  for (const m of messages) {
+    const role = typeof m.role === 'string' ? m.role : '';
+    const normContent = typeof m.content === 'string' ? m.content.trim() : '';
+    const greetingLike = isGreetingLikeMessage(m);
+    if (greetingLike && normContent) {
+      if (seenGreetingContents.has(normContent)) continue;
+      seenGreetingContents.add(normContent);
+    }
+    const prev = out[out.length - 1];
+    if (
+      prev &&
+      role === 'assistant' &&
+      prev.role === 'assistant' &&
+      normContent &&
+      typeof prev.content === 'string' &&
+      prev.content.trim() === normContent &&
+      (greetingLike || isGreetingLikeMessage(prev))
+    ) {
+      continue;
+    }
+    out.push(m);
+  }
+  return out;
+}
+
 /**
  * 채팅 세션 payload를 충돌 안전 병합합니다:
  * - 메시지 ID 단위 append-only 합집합 병합 (PC와 모바일에서 번갈아 채팅해도 메시지 유실 0건)
  * - 동일 메시지 ID의 수정/삭제(deletedAt)만 updatedAt/deletedAt 기준 LWW 처리
+ * - 기기별 init-* 첫인사 말풍선 중복 증식 자동 정리
  */
 export function mergeChatPayload(
   existingPayload: unknown,
@@ -133,14 +174,16 @@ export function mergeChatPayload(
   ingest(exMsgs);
   ingest(inMsgs);
 
-  const mergedMessages = Array.from(byId.values())
-    .sort((a, b) => {
-      const ta = messageTimestamp(a.msg, a.order);
-      const tb = messageTimestamp(b.msg, b.order);
-      if (ta !== tb) return ta - tb;
-      return a.order - b.order;
-    })
-    .map((entry) => entry.msg);
+  const mergedMessages = dedupeGreetingMessages(
+    Array.from(byId.values())
+      .sort((a, b) => {
+        const ta = messageTimestamp(a.msg, a.order);
+        const tb = messageTimestamp(b.msg, b.order);
+        if (ta !== tb) return ta - tb;
+        return a.order - b.order;
+      })
+      .map((entry) => entry.msg)
+  );
 
   return {
     ...baseMeta,
@@ -190,14 +233,20 @@ export class SyncStore {
           if (isPlainObj(bucket)) {
             for (const [id, rec] of Object.entries(bucket)) {
               if (!isPlainObj(rec)) continue;
+              const deletedAtVal =
+                typeof rec.deletedAt === 'number' && rec.deletedAt > 0
+                  ? rec.deletedAt
+                  : rec.deleted === true
+                    ? (typeof rec.updatedAt === 'number' && rec.updatedAt > 0 ? rec.updatedAt : 1)
+                    : undefined;
               records[ns][id] = {
                 id,
                 namespace: ns,
                 updatedAt: typeof rec.updatedAt === 'number' ? rec.updatedAt : 0,
-                ...(typeof rec.deletedAt === 'number' && rec.deletedAt > 0 ? { deletedAt: rec.deletedAt } : {}),
+                ...(deletedAtVal ? { deleted: true, deletedAt: deletedAtVal } : {}),
                 deviceId: typeof rec.deviceId === 'string' ? rec.deviceId : 'unknown',
                 cursor: typeof rec.cursor === 'number' ? rec.cursor : 0,
-                payload: rec.payload,
+                payload: deletedAtVal ? null : rec.payload,
               };
             }
           }
@@ -338,7 +387,9 @@ export class SyncStore {
       const incomingDeletedAt =
         typeof raw.deletedAt === 'number' && Number.isFinite(raw.deletedAt) && raw.deletedAt > 0
           ? Math.round(raw.deletedAt)
-          : undefined;
+          : raw.deleted === true
+            ? Math.max(incomingUpdatedAt, now)
+            : undefined;
 
       const bucket = this.state.records[raw.namespace];
       const existing = bucket[id];
@@ -349,7 +400,7 @@ export class SyncStore {
           id,
           namespace: raw.namespace,
           updatedAt: incomingDeletedAt ? Math.max(incomingUpdatedAt, incomingDeletedAt) : incomingUpdatedAt,
-          ...(incomingDeletedAt ? { deletedAt: incomingDeletedAt } : {}),
+          ...(incomingDeletedAt ? { deleted: true, deletedAt: incomingDeletedAt } : {}),
           deviceId: cleanDevice,
           cursor: this.state.cursor,
           payload: incomingDeletedAt ? null : raw.payload,
@@ -364,13 +415,15 @@ export class SyncStore {
       // 명시적 삭제 tombstone 처리
       if (incomingDeletedAt) {
         const existingEffTs = Math.max(existing.updatedAt, existing.deletedAt || 0);
-        if (incomingDeletedAt >= existingEffTs) {
+        if (incomingDeletedAt >= existingEffTs || !existing.deletedAt) {
           this.state.cursor += 1;
+          const tombTs = Math.max(incomingDeletedAt, existingEffTs);
           const tomb: SyncRecord = {
             id,
             namespace: raw.namespace,
-            updatedAt: incomingDeletedAt,
-            deletedAt: incomingDeletedAt,
+            updatedAt: tombTs,
+            deleted: true,
+            deletedAt: tombTs,
             deviceId: cleanDevice,
             cursor: this.state.cursor,
             payload: null,
@@ -385,7 +438,7 @@ export class SyncStore {
         continue;
       }
 
-      // 기존 tombstone보다 오래된 업데이트는 무시
+      // 기존 tombstone보다 오래된 업데이트는 무시 (삭제 툼스톤 영구 우선)
       if (existing.deletedAt && incomingUpdatedAt <= existing.deletedAt) {
         skipped += 1;
         continue;
