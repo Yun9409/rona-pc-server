@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import {
   KV_CACHE_TYPES,
+  SYNC_NAMESPACES,
   type AudioConfig,
   type AuxiliaryConfig,
   type AuxiliaryMode,
@@ -16,6 +17,8 @@ import {
   type SdLoraApplyMode,
   type SdPreset,
   type ServerConfig,
+  type SyncConfig,
+  type SyncNamespace,
 } from './types';
 
 export function appRoot(): string {
@@ -193,6 +196,32 @@ export function sanitizeAudioConfig(
   };
 }
 
+export function defaultSyncConfig(): SyncConfig {
+  return {
+    enabled: true,
+    namespaces: [...SYNC_NAMESPACES],
+    syncGalleryBlobs: true,
+  };
+}
+
+export function sanitizeSyncConfig(
+  input: unknown,
+  base: SyncConfig = defaultSyncConfig()
+): SyncConfig {
+  const src = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
+  let namespaces = base.namespaces;
+  if (Array.isArray(src.namespaces)) {
+    const valid = src.namespaces
+      .filter((v): v is SyncNamespace => typeof v === 'string' && (SYNC_NAMESPACES as readonly string[]).includes(v));
+    namespaces = [...new Set(valid)];
+  }
+  return {
+    enabled: bool(src.enabled, base.enabled),
+    namespaces,
+    syncGalleryBlobs: bool(src.syncGalleryBlobs, base.syncGalleryBlobs),
+  };
+}
+
 export function defaultConfig(): ServerConfig {
   const root = appRoot();
   return {
@@ -225,6 +254,7 @@ export function defaultConfig(): ServerConfig {
     mobileNode: defaultMobileNodeConfig(),
     auxiliary: defaultAuxiliaryConfig(),
     audio: defaultAudioConfig(),
+    sync: defaultSyncConfig(),
   };
 }
 
@@ -788,6 +818,7 @@ export function sanitizeConfig(input: unknown, base: ServerConfig): ServerConfig
     mobileNode: sanitizeMobileNodeConfig(src.mobileNode, base.mobileNode ?? defaultMobileNodeConfig()),
     auxiliary: sanitizeAuxiliaryConfig(src.auxiliary, base.auxiliary ?? defaultAuxiliaryConfig()),
     audio: sanitizeAudioConfig(src.audio, base.audio ?? defaultAudioConfig()),
+    sync: sanitizeSyncConfig(src.sync, base.sync ?? defaultSyncConfig()),
   };
 }
 

@@ -8,12 +8,14 @@ import {
   defaultAudioConfig,
   defaultAuxiliaryConfig,
   defaultMobileNodeConfig,
+  defaultSyncConfig,
   mergePresetPayload,
   sanitizeAudioConfig,
   sanitizeAuxiliaryConfig,
   sanitizeLlmPreset,
   sanitizeMobileNodeConfig,
   sanitizeSdPreset,
+  sanitizeSyncConfig,
   validateLlmPresetPatch,
   validateSdPresetPatch,
   validateServerEnginePatch,
@@ -32,7 +34,15 @@ import {
 } from './mobileNodeClient';
 import { publicCatalog, toPublic } from './modelScanner';
 import { getOntologyCatalog } from './ontology/matcher';
-import { SD_STAGE_LABELS, VIDEO_STAGE_LABELS, type SdGenerateRequest, type SdUpscaleRequest, type VideoGenerateRequest } from './types';
+import { isValidBlobHash, isValidSyncNamespace } from './syncStore';
+import {
+  SD_STAGE_LABELS,
+  VIDEO_STAGE_LABELS,
+  type SdGenerateRequest,
+  type SdUpscaleRequest,
+  type SyncPushChange,
+  type VideoGenerateRequest,
+} from './types';
 import { UPDATE_PRESERVED_PATHS } from './updater';
 import { HttpError, STATE_LABELS } from './vramManager';
 
@@ -61,7 +71,7 @@ const MIME: Record<string, string> = {
 
 function setCors(res: ServerResponse) {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
   res.setHeader('Access-Control-Allow-Private-Network', 'true');
   res.setHeader('Access-Control-Max-Age', '600');
@@ -1238,6 +1248,95 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
       });
     });
     return;
+  }
+
+  // ───────────── RONA Sync 실시간 양방향 동기화 허브 (/api/sync/*) ─────────────
+  if (method === 'GET' && p === '/api/sync/status') {
+    const syncCfg = sanitizeSyncConfig(ctx.config.sync, defaultSyncConfig());
+    sendJson(res, 200, {
+      ...ctx.syncStore.getStatus(),
+      config: syncCfg,
+    });
+    return;
+  }
+  if (method === 'POST' && p === '/api/sync/pull') {
+    const body = await readJson(req);
+    const sinceCursor = pickNumber(body, 'sinceCursor', 'since_cursor') ?? 0;
+    const namespaces = Array.isArray(body.namespaces) ? body.namespaces.filter(isValidSyncNamespace) : undefined;
+    sendJson(res, 200, ctx.syncStore.pull({ sinceCursor, namespaces }));
+    return;
+  }
+  if (method === 'POST' && p === '/api/sync/push') {
+    const body = await readJson(req);
+    const deviceId = pickString(body, 'deviceId', 'device_id') || 'unknown';
+    const changes = Array.isArray(body.changes) ? (body.changes as SyncPushChange[]) : [];
+    const result = ctx.syncStore.push(deviceId, changes);
+    sendJson(res, 200, result);
+    return;
+  }
+  if (method === 'GET' && p === '/api/sync/events') {
+    writeSseHeaders(res);
+    const st = ctx.syncStore.getStatus();
+    res.write(`event: ready\ndata: ${JSON.stringify({ cursor: st.cursor, lastUpdatedAt: st.lastUpdatedAt })}\n\n`);
+    const unsub = ctx.syncStore.subscribe((ev) => {
+      if (!res.writableEnded) {
+        res.write(`event: sync\ndata: ${JSON.stringify(ev)}\n\n`);
+      }
+    });
+    const heartbeat = setInterval(() => {
+      if (!res.writableEnded) res.write(': ping\n\n');
+    }, 25_000);
+    const cleanup = () => {
+      clearInterval(heartbeat);
+      unsub();
+    };
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    return;
+  }
+  const blobMatch = p.match(/^\/api\/sync\/blobs\/([a-fA-F0-9]{64})$/);
+  if (blobMatch) {
+    const sha256 = blobMatch[1].toLowerCase();
+    if (!isValidBlobHash(sha256)) {
+      sendError(res, 400, '올바르지 않은 SHA-256 해시입니다.');
+      return;
+    }
+    if (method === 'HEAD') {
+      const info = ctx.syncStore.hasBlob(sha256);
+      if (!info.exists) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Length': info.sizeBytes, 'Cache-Control': 'public, max-age=31536000, immutable' });
+      res.end();
+      return;
+    }
+    if (method === 'GET') {
+      const blob = ctx.syncStore.readBlob(sha256);
+      if (!blob) {
+        sendError(res, 404, '요청한 바이너리 애셋을 찾을 수 없습니다.');
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': blob.mimeType,
+        'Content-Length': blob.buffer.length,
+        'Cache-Control': 'public, max-age=31536000, immutable',
+      });
+      res.end(blob.buffer);
+      return;
+    }
+    if (method === 'PUT') {
+      const rawBuf = await readBody(req);
+      const mimeType = String(req.headers['content-type'] || 'application/octet-stream');
+      try {
+        const saved = ctx.syncStore.writeBlob(sha256, rawBuf, mimeType);
+        sendJson(res, 200, saved);
+      } catch (err) {
+        sendError(res, 400, err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
   }
 
   // ───────────── PC 음성 런타임 (STT / TTS · 브라우저 폴백) ─────────────

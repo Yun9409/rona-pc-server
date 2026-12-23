@@ -57,6 +57,7 @@
       "icon": "electron/assets/icon.ico"
     },
     "nsis": {
+      "artifactName": "RONA-Desktop-Setup-${version}.${ext}",
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,

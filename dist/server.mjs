@@ -1,8 +1,8 @@
 import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);
 
 // src/app.ts
-import { existsSync as existsSync7, mkdirSync as mkdirSync6 } from "node:fs";
-import path7 from "node:path";
+import { existsSync as existsSync8, mkdirSync as mkdirSync7 } from "node:fs";
+import path8 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/config.ts
@@ -22,6 +22,13 @@ var KV_CACHE_TYPES = [
   "q5_1",
   "iq4_nl",
   "f8_e4m3"
+];
+var SYNC_NAMESPACES = [
+  "characters",
+  "chats",
+  "ltm",
+  "presets",
+  "galleryMeta"
 ];
 var SD_STAGE_LABELS = {
   queued: "\uB300\uAE30 \uC911",
@@ -198,6 +205,26 @@ function sanitizeAudioConfig(input, base = defaultAudioConfig()) {
     ttsVoice: str(src.ttsVoice, base.ttsVoice).trim()
   };
 }
+function defaultSyncConfig() {
+  return {
+    enabled: true,
+    namespaces: [...SYNC_NAMESPACES],
+    syncGalleryBlobs: true
+  };
+}
+function sanitizeSyncConfig(input, base = defaultSyncConfig()) {
+  const src = input && typeof input === "object" ? input : {};
+  let namespaces = base.namespaces;
+  if (Array.isArray(src.namespaces)) {
+    const valid = src.namespaces.filter((v) => typeof v === "string" && SYNC_NAMESPACES.includes(v));
+    namespaces = [...new Set(valid)];
+  }
+  return {
+    enabled: bool(src.enabled, base.enabled),
+    namespaces,
+    syncGalleryBlobs: bool(src.syncGalleryBlobs, base.syncGalleryBlobs)
+  };
+}
 function defaultConfig() {
   const root = appRoot();
   return {
@@ -229,7 +256,8 @@ function defaultConfig() {
     desktop: defaultDesktopSettings(),
     mobileNode: defaultMobileNodeConfig(),
     auxiliary: defaultAuxiliaryConfig(),
-    audio: defaultAudioConfig()
+    audio: defaultAudioConfig(),
+    sync: defaultSyncConfig()
   };
 }
 function num(v, fallback, min, max) {
@@ -699,7 +727,8 @@ function sanitizeConfig(input, base) {
     desktop: sanitizeDesktopSettings(src.desktop, base.desktop ?? defaultDesktopSettings()),
     mobileNode: sanitizeMobileNodeConfig(src.mobileNode, base.mobileNode ?? defaultMobileNodeConfig()),
     auxiliary: sanitizeAuxiliaryConfig(src.auxiliary, base.auxiliary ?? defaultAuxiliaryConfig()),
-    audio: sanitizeAudioConfig(src.audio, base.audio ?? defaultAudioConfig())
+    audio: sanitizeAudioConfig(src.audio, base.audio ?? defaultAudioConfig()),
+    sync: sanitizeSyncConfig(src.sync, base.sync ?? defaultSyncConfig())
   };
 }
 function atomicWriteJson(file, data) {
@@ -2250,12 +2279,428 @@ function scanVideoModelBundles(catalog) {
   return out;
 }
 
+// src/syncStore.ts
+import { createHash as createHash3 } from "node:crypto";
+import { existsSync as existsSync4, mkdirSync as mkdirSync3, readdirSync as readdirSync3, readFileSync as readFileSync3, renameSync as renameSync2, statSync as statSync4, writeFileSync as writeFileSync3 } from "node:fs";
+import path4 from "node:path";
+var SHA256_RE = /^[a-f0-9]{64}$/;
+function isPlainObj(v) {
+  return Boolean(v) && typeof v === "object" && !Array.isArray(v);
+}
+function emptyRecordsMap() {
+  return {
+    characters: {},
+    chats: {},
+    ltm: {},
+    presets: {},
+    galleryMeta: {}
+  };
+}
+function messageTimestamp(m, fallbackIndex) {
+  for (const k of ["timestamp", "createdAt", "updatedAt"]) {
+    const v = m[k];
+    if (typeof v === "number" && Number.isFinite(v)) return v;
+    if (typeof v === "string" && v.trim()) {
+      const parsed = Date.parse(v);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+  }
+  return fallbackIndex;
+}
+function messageUpdatedAt(m) {
+  for (const k of ["updatedAt", "deletedAt", "timestamp", "createdAt"]) {
+    const v = m[k];
+    if (typeof v === "number" && Number.isFinite(v)) return v;
+    if (typeof v === "string" && v.trim()) {
+      const parsed = Date.parse(v);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+  }
+  return 0;
+}
+function mergeChatPayload(existingPayload, incomingPayload, existingUpdatedAt, incomingUpdatedAt) {
+  if (!isPlainObj(existingPayload) || !isPlainObj(incomingPayload)) {
+    return incomingUpdatedAt >= existingUpdatedAt ? incomingPayload : existingPayload;
+  }
+  const exMsgs = Array.isArray(existingPayload.messages) ? existingPayload.messages : null;
+  const inMsgs = Array.isArray(incomingPayload.messages) ? incomingPayload.messages : null;
+  const baseMeta = incomingUpdatedAt >= existingUpdatedAt ? { ...existingPayload, ...incomingPayload } : { ...incomingPayload, ...existingPayload };
+  if (!exMsgs && !inMsgs) {
+    return baseMeta;
+  }
+  const byId = /* @__PURE__ */ new Map();
+  let orderCounter = 0;
+  const ingest = (list) => {
+    if (!list) return;
+    for (const raw of list) {
+      if (!isPlainObj(raw)) continue;
+      const id = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : `anon-${orderCounter}`;
+      const prev = byId.get(id);
+      if (!prev) {
+        byId.set(id, { msg: { ...raw, id }, order: orderCounter++ });
+        continue;
+      }
+      const prevTs = messageUpdatedAt(prev.msg);
+      const nextTs = messageUpdatedAt(raw);
+      const prevDeleted = typeof prev.msg.deletedAt === "number" && prev.msg.deletedAt > 0 ? prev.msg.deletedAt : 0;
+      const nextDeleted = typeof raw.deletedAt === "number" && raw.deletedAt > 0 ? raw.deletedAt : 0;
+      if (nextDeleted > prevDeleted && nextDeleted >= prevTs) {
+        byId.set(id, { msg: { ...prev.msg, ...raw, id }, order: prev.order });
+      } else if (nextTs >= prevTs && !(prevDeleted > nextTs)) {
+        byId.set(id, { msg: { ...prev.msg, ...raw, id }, order: prev.order });
+      }
+    }
+  };
+  ingest(exMsgs);
+  ingest(inMsgs);
+  const mergedMessages = Array.from(byId.values()).sort((a, b) => {
+    const ta = messageTimestamp(a.msg, a.order);
+    const tb = messageTimestamp(b.msg, b.order);
+    if (ta !== tb) return ta - tb;
+    return a.order - b.order;
+  }).map((entry) => entry.msg);
+  return {
+    ...baseMeta,
+    messages: mergedMessages
+  };
+}
+function isValidSyncNamespace(v) {
+  return typeof v === "string" && SYNC_NAMESPACES.includes(v);
+}
+function isValidBlobHash(sha256) {
+  return SHA256_RE.test((sha256 || "").trim().toLowerCase());
+}
+var SyncStore = class {
+  syncDir;
+  stateFile;
+  blobsDir;
+  state;
+  listeners = /* @__PURE__ */ new Set();
+  constructor(syncDir) {
+    this.syncDir = path4.resolve(syncDir);
+    this.stateFile = path4.join(this.syncDir, "state.json");
+    this.blobsDir = path4.join(this.syncDir, "blobs");
+    mkdirSync3(this.syncDir, { recursive: true });
+    mkdirSync3(this.blobsDir, { recursive: true });
+    this.state = this.loadState();
+  }
+  loadState() {
+    if (!existsSync4(this.stateFile)) {
+      return {
+        schemaVersion: 1,
+        cursor: 0,
+        lastUpdatedAt: 0,
+        records: emptyRecordsMap()
+      };
+    }
+    try {
+      const parsed = JSON.parse(readFileSync3(this.stateFile, "utf8"));
+      const records = emptyRecordsMap();
+      if (parsed.records && typeof parsed.records === "object") {
+        for (const ns of SYNC_NAMESPACES) {
+          const bucket = parsed.records[ns];
+          if (isPlainObj(bucket)) {
+            for (const [id, rec] of Object.entries(bucket)) {
+              if (!isPlainObj(rec)) continue;
+              records[ns][id] = {
+                id,
+                namespace: ns,
+                updatedAt: typeof rec.updatedAt === "number" ? rec.updatedAt : 0,
+                ...typeof rec.deletedAt === "number" && rec.deletedAt > 0 ? { deletedAt: rec.deletedAt } : {},
+                deviceId: typeof rec.deviceId === "string" ? rec.deviceId : "unknown",
+                cursor: typeof rec.cursor === "number" ? rec.cursor : 0,
+                payload: rec.payload
+              };
+            }
+          }
+        }
+      }
+      return {
+        schemaVersion: 1,
+        cursor: typeof parsed.cursor === "number" && Number.isFinite(parsed.cursor) ? parsed.cursor : 0,
+        lastUpdatedAt: typeof parsed.lastUpdatedAt === "number" && Number.isFinite(parsed.lastUpdatedAt) ? parsed.lastUpdatedAt : 0,
+        records
+      };
+    } catch {
+      return {
+        schemaVersion: 1,
+        cursor: 0,
+        lastUpdatedAt: 0,
+        records: emptyRecordsMap()
+      };
+    }
+  }
+  persist() {
+    mkdirSync3(this.syncDir, { recursive: true });
+    const tmp = `${this.stateFile}.tmp`;
+    writeFileSync3(tmp, JSON.stringify(this.state, null, 2), "utf8");
+    renameSync2(tmp, this.stateFile);
+  }
+  subscribe(listener) {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+  emit(event) {
+    for (const fn of this.listeners) {
+      try {
+        fn(event);
+      } catch {
+      }
+    }
+  }
+  getStatus() {
+    const counts = {
+      characters: 0,
+      chats: 0,
+      ltm: 0,
+      presets: 0,
+      galleryMeta: 0,
+      blobs: 0
+    };
+    for (const ns of SYNC_NAMESPACES) {
+      for (const rec of Object.values(this.state.records[ns])) {
+        if (!rec.deletedAt) counts[ns] += 1;
+      }
+    }
+    try {
+      counts.blobs = readdirSync3(this.blobsDir).filter((n) => SHA256_RE.test(n)).length;
+    } catch {
+      counts.blobs = 0;
+    }
+    return {
+      ok: true,
+      cursor: this.state.cursor,
+      lastUpdatedAt: this.state.lastUpdatedAt,
+      counts
+    };
+  }
+  pull(opts = {}) {
+    const sinceCursor = typeof opts.sinceCursor === "number" && Number.isFinite(opts.sinceCursor) && opts.sinceCursor >= 0 ? Math.trunc(opts.sinceCursor) : 0;
+    const nsList = Array.isArray(opts.namespaces) && opts.namespaces.length > 0 ? opts.namespaces.filter(isValidSyncNamespace) : [...SYNC_NAMESPACES];
+    const records = [];
+    for (const ns of nsList) {
+      for (const rec of Object.values(this.state.records[ns])) {
+        if (rec.cursor > sinceCursor) {
+          records.push(rec);
+        }
+      }
+    }
+    records.sort((a, b) => a.cursor - b.cursor);
+    return {
+      ok: true,
+      cursor: this.state.cursor,
+      sinceCursor,
+      records
+    };
+  }
+  push(deviceId, changes) {
+    const cleanDevice = (deviceId || "").trim() || "unknown";
+    if (!Array.isArray(changes) || changes.length === 0) {
+      return {
+        ok: true,
+        cursor: this.state.cursor,
+        applied: 0,
+        merged: 0,
+        skipped: 0,
+        records: []
+      };
+    }
+    let applied = 0;
+    let merged = 0;
+    let skipped = 0;
+    const touchedNamespaces = /* @__PURE__ */ new Set();
+    const outRecords = [];
+    const now = Date.now();
+    for (const raw of changes) {
+      if (!raw || typeof raw !== "object") {
+        skipped += 1;
+        continue;
+      }
+      if (!isValidSyncNamespace(raw.namespace)) {
+        skipped += 1;
+        continue;
+      }
+      const id = typeof raw.id === "string" ? raw.id.trim() : "";
+      if (!id || id.length > 256) {
+        skipped += 1;
+        continue;
+      }
+      const incomingUpdatedAt = typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt) && raw.updatedAt > 0 ? Math.round(raw.updatedAt) : now;
+      const incomingDeletedAt = typeof raw.deletedAt === "number" && Number.isFinite(raw.deletedAt) && raw.deletedAt > 0 ? Math.round(raw.deletedAt) : void 0;
+      const bucket = this.state.records[raw.namespace];
+      const existing = bucket[id];
+      if (!existing) {
+        this.state.cursor += 1;
+        const created = {
+          id,
+          namespace: raw.namespace,
+          updatedAt: incomingDeletedAt ? Math.max(incomingUpdatedAt, incomingDeletedAt) : incomingUpdatedAt,
+          ...incomingDeletedAt ? { deletedAt: incomingDeletedAt } : {},
+          deviceId: cleanDevice,
+          cursor: this.state.cursor,
+          payload: incomingDeletedAt ? null : raw.payload
+        };
+        bucket[id] = created;
+        touchedNamespaces.add(raw.namespace);
+        outRecords.push(created);
+        applied += 1;
+        continue;
+      }
+      if (incomingDeletedAt) {
+        const existingEffTs = Math.max(existing.updatedAt, existing.deletedAt || 0);
+        if (incomingDeletedAt >= existingEffTs) {
+          this.state.cursor += 1;
+          const tomb = {
+            id,
+            namespace: raw.namespace,
+            updatedAt: incomingDeletedAt,
+            deletedAt: incomingDeletedAt,
+            deviceId: cleanDevice,
+            cursor: this.state.cursor,
+            payload: null
+          };
+          bucket[id] = tomb;
+          touchedNamespaces.add(raw.namespace);
+          outRecords.push(tomb);
+          applied += 1;
+        } else {
+          skipped += 1;
+        }
+        continue;
+      }
+      if (existing.deletedAt && incomingUpdatedAt <= existing.deletedAt) {
+        skipped += 1;
+        continue;
+      }
+      if (raw.namespace === "chats" && !existing.deletedAt) {
+        const mergedPayload = mergeChatPayload(existing.payload, raw.payload, existing.updatedAt, incomingUpdatedAt);
+        const changed = JSON.stringify(mergedPayload) !== JSON.stringify(existing.payload);
+        if (!changed && incomingUpdatedAt <= existing.updatedAt) {
+          skipped += 1;
+          continue;
+        }
+        this.state.cursor += 1;
+        const nextRec = {
+          id,
+          namespace: "chats",
+          updatedAt: Math.max(existing.updatedAt, incomingUpdatedAt),
+          deviceId: cleanDevice,
+          cursor: this.state.cursor,
+          payload: mergedPayload
+        };
+        bucket[id] = nextRec;
+        touchedNamespaces.add("chats");
+        outRecords.push(nextRec);
+        merged += 1;
+        continue;
+      }
+      if (incomingUpdatedAt >= existing.updatedAt) {
+        if (!existing.deletedAt && incomingUpdatedAt === existing.updatedAt && JSON.stringify(existing.payload) === JSON.stringify(raw.payload)) {
+          skipped += 1;
+          continue;
+        }
+        this.state.cursor += 1;
+        const nextRec = {
+          id,
+          namespace: raw.namespace,
+          updatedAt: incomingUpdatedAt,
+          deviceId: cleanDevice,
+          cursor: this.state.cursor,
+          payload: raw.payload
+        };
+        bucket[id] = nextRec;
+        touchedNamespaces.add(raw.namespace);
+        outRecords.push(nextRec);
+        applied += 1;
+      } else {
+        skipped += 1;
+      }
+    }
+    if (touchedNamespaces.size > 0) {
+      this.state.lastUpdatedAt = now;
+      this.persist();
+      this.emit({
+        cursor: this.state.cursor,
+        namespaces: Array.from(touchedNamespaces),
+        deviceId: cleanDevice,
+        updatedAt: now
+      });
+    }
+    return {
+      ok: true,
+      cursor: this.state.cursor,
+      applied,
+      merged,
+      skipped,
+      records: outRecords
+    };
+  }
+  blobPath(sha256) {
+    const clean = sha256.trim().toLowerCase();
+    if (!isValidBlobHash(clean)) {
+      throw new Error("\uC62C\uBC14\uB974\uC9C0 \uC54A\uC740 SHA-256 \uD574\uC2DC \uD615\uC2DD\uC785\uB2C8\uB2E4.");
+    }
+    return path4.join(this.blobsDir, clean);
+  }
+  hasBlob(sha256) {
+    const clean = sha256.trim().toLowerCase();
+    if (!isValidBlobHash(clean)) return { exists: false, sizeBytes: 0 };
+    const file = path4.join(this.blobsDir, clean);
+    if (!existsSync4(file)) return { exists: false, sizeBytes: 0 };
+    try {
+      const st = statSync4(file);
+      return { exists: st.isFile(), sizeBytes: st.size };
+    } catch {
+      return { exists: false, sizeBytes: 0 };
+    }
+  }
+  readBlob(sha256) {
+    const clean = sha256.trim().toLowerCase();
+    if (!isValidBlobHash(clean)) return null;
+    const file = path4.join(this.blobsDir, clean);
+    if (!existsSync4(file)) return null;
+    const buffer = readFileSync3(file);
+    let mimeType = "application/octet-stream";
+    const metaFile = `${file}.meta.json`;
+    if (existsSync4(metaFile)) {
+      try {
+        const meta = JSON.parse(readFileSync3(metaFile, "utf8"));
+        if (meta.mimeType) mimeType = meta.mimeType;
+      } catch {
+      }
+    }
+    return { buffer, mimeType };
+  }
+  writeBlob(expectedSha256, data, mimeType = "application/octet-stream") {
+    const clean = expectedSha256.trim().toLowerCase();
+    if (!isValidBlobHash(clean)) {
+      throw new Error("\uC62C\uBC14\uB974\uC9C0 \uC54A\uC740 SHA-256 \uD574\uC2DC \uD615\uC2DD\uC785\uB2C8\uB2E4.");
+    }
+    const actual = createHash3("sha256").update(data).digest("hex");
+    if (actual !== clean) {
+      throw new Error(`\uBC14\uC774\uB108\uB9AC SHA-256 \uBD88\uC77C\uCE58: \uAE30\uB300=${clean.slice(0, 12)}, \uC2E4\uC81C=${actual.slice(0, 12)}`);
+    }
+    mkdirSync3(this.blobsDir, { recursive: true });
+    const file = path4.join(this.blobsDir, clean);
+    if (existsSync4(file)) {
+      return { ok: true, sha256: clean, deduplicated: true, sizeBytes: statSync4(file).size };
+    }
+    const tmp = `${file}.tmp`;
+    writeFileSync3(tmp, data);
+    renameSync2(tmp, file);
+    writeFileSync3(`${file}.meta.json`, JSON.stringify({ sha256: clean, mimeType, sizeBytes: data.length }), "utf8");
+    return { ok: true, sha256: clean, deduplicated: false, sizeBytes: data.length };
+  }
+};
+
 // src/updater.ts
 import { spawn } from "node:child_process";
-import { createHash as createHash3 } from "node:crypto";
-import { createWriteStream as createWriteStream2, existsSync as existsSync4, mkdirSync as mkdirSync3, readFileSync as readFileSync3, renameSync as renameSync2, rmSync as rmSync2 } from "node:fs";
+import { createHash as createHash4 } from "node:crypto";
+import { createWriteStream as createWriteStream2, existsSync as existsSync5, mkdirSync as mkdirSync4, readFileSync as readFileSync4, renameSync as renameSync3, rmSync as rmSync2 } from "node:fs";
 import os2 from "node:os";
-import path4 from "node:path";
+import path5 from "node:path";
 var UPDATE_PRESERVED_PATHS = [
   "config.json",
   "presets.json",
@@ -2347,7 +2792,7 @@ function pickInstallerAndChecksum(assets) {
   return { installer, digestSha256, checksumAsset };
 }
 function sanitizeFileName(name) {
-  const base = path4.basename(name).replace(/[^A-Za-z0-9._-]/g, "_");
+  const base = path5.basename(name).replace(/[^A-Za-z0-9._-]/g, "_");
   return base || "RONA-PC-Server-Setup.exe";
 }
 var ServerUpdater = class {
@@ -2365,7 +2810,7 @@ var ServerUpdater = class {
     this.repo = (opts.repo || process.env.RONA_UPDATE_REPO || DEFAULT_REPO).trim();
     this.apiBaseUrl = (opts.apiBaseUrl || process.env.RONA_UPDATE_API_BASE || "https://api.github.com").replace(/\/+$/, "");
     this.allowLoopback = opts.allowLoopback ?? Boolean(process.env.RONA_UPDATE_API_BASE);
-    this.tempDir = opts.tempDir || path4.join(os2.tmpdir(), "rona-pc-server-update");
+    this.tempDir = opts.tempDir || path5.join(os2.tmpdir(), "rona-pc-server-update");
     this.appDir = opts.appDir || appRoot();
     this.platform = opts.platform || process.platform;
     this.logger = opts.logger ?? (() => void 0);
@@ -2396,7 +2841,7 @@ var ServerUpdater = class {
     };
   }
   getStatus() {
-    const ready = Boolean(this.downloadedFilePath && existsSync4(this.downloadedFilePath));
+    const ready = Boolean(this.downloadedFilePath && existsSync5(this.downloadedFilePath));
     return {
       ...this.state,
       downloadedReady: ready && (this.state.status === "ready" || this.state.status === "applying"),
@@ -2601,9 +3046,9 @@ var ServerUpdater = class {
         totalBytes: this.state.assetSize || 0,
         message: `${assetName} \uB0B4\uB824\uBC1B\uB294 \uC911...`
       };
-      mkdirSync3(this.tempDir, { recursive: true });
+      mkdirSync4(this.tempDir, { recursive: true });
       const safeName = sanitizeFileName(assetName);
-      const finalFile = path4.join(this.tempDir, safeName);
+      const finalFile = path5.join(this.tempDir, safeName);
       partFile = `${finalFile}.part`;
       rmSync2(partFile, { force: true });
       const res = await this.fetchWithRedirect(downloadUrl, 10 * 60 * 1e3);
@@ -2612,7 +3057,7 @@ var ServerUpdater = class {
       }
       const headerTotal = Number(res.headers.get("content-length") || 0);
       const totalBytes = headerTotal > 0 ? headerTotal : this.state.assetSize || 0;
-      const hasher = createHash3("sha256");
+      const hasher = createHash4("sha256");
       const ws = createWriteStream2(partFile);
       let downloaded = 0;
       try {
@@ -2661,7 +3106,7 @@ var ServerUpdater = class {
         throw new Error("\uB2E4\uC6B4\uB85C\uB4DC\uD55C \uC124\uCE58 \uD30C\uC77C\uC758 SHA256 \uAC80\uC99D\uC5D0 \uC2E4\uD328\uD574 \uC5C5\uB370\uC774\uD2B8\uB97C \uC911\uB2E8\uD588\uC2B5\uB2C8\uB2E4.");
       }
       rmSync2(finalFile, { force: true });
-      renameSync2(partFile, finalFile);
+      renameSync3(partFile, finalFile);
       partFile = "";
       this.downloadedFilePath = finalFile;
       this.state = {
@@ -2696,13 +3141,13 @@ var ServerUpdater = class {
       throw new Error("\uC778\uC571 \uC790\uB3D9 \uC5C5\uB370\uC774\uD2B8 \uC124\uCE58\uB294 Windows \uD658\uACBD\uC5D0\uC11C\uB9CC \uC9C0\uC6D0\uD569\uB2C8\uB2E4.");
     }
     const filePath = this.downloadedFilePath;
-    if (this.state.status !== "ready" || !filePath || !existsSync4(filePath)) {
+    if (this.state.status !== "ready" || !filePath || !existsSync5(filePath)) {
       throw new Error("\uBA3C\uC800 \uC5C5\uB370\uC774\uD2B8 \uC124\uCE58 \uD30C\uC77C\uC744 \uB0B4\uB824\uBC1B\uACE0 \uAC80\uC99D\uC744 \uC644\uB8CC\uD574 \uC8FC\uC138\uC694.");
     }
     if (!this.state.expectedSha256) {
       throw new Error("\uAC80\uC99D \uAE30\uC900 SHA256 \uAC12\uC774 \uC5C6\uC5B4 \uC124\uCE58\uB97C \uC2DC\uC791\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
     }
-    const recheck = createHash3("sha256").update(readFileSync3(filePath)).digest("hex").toLowerCase();
+    const recheck = createHash4("sha256").update(readFileSync4(filePath)).digest("hex").toLowerCase();
     if (recheck !== this.state.expectedSha256.toLowerCase()) {
       rmSync2(filePath, { force: true });
       this.downloadedFilePath = null;
@@ -2733,7 +3178,7 @@ var ServerUpdater = class {
           this.logger(`\uC5C5\uB370\uC774\uD2B8 \uC804 \uC5D4\uC9C4 \uC885\uB8CC \uC911 \uACBD\uACE0: ${e instanceof Error ? e.message : String(e)}`);
         }
         try {
-          this.logger(`\uAC80\uC99D\uB41C \uC124\uCE58 \uD504\uB85C\uADF8\uB7A8\uC744 \uC2E4\uD589\uD569\uB2C8\uB2E4: ${path4.basename(filePath)}`);
+          this.logger(`\uAC80\uC99D\uB41C \uC124\uCE58 \uD504\uB85C\uADF8\uB7A8\uC744 \uC2E4\uD589\uD569\uB2C8\uB2E4: ${path5.basename(filePath)}`);
           if (this.launchInstaller) {
             this.launchInstaller(filePath, installerArgs);
           } else {
@@ -2761,16 +3206,16 @@ var ServerUpdater = class {
 
 // src/vramManager.ts
 import { execFile as execFile4, spawn as spawn2 } from "node:child_process";
-import { createHash as createHash4, randomBytes as randomBytes2 } from "node:crypto";
+import { createHash as createHash5, randomBytes as randomBytes2 } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { copyFileSync, existsSync as existsSync6, linkSync, mkdirSync as mkdirSync5, rmSync as rmSync4, writeFileSync as writeFileSync4 } from "node:fs";
+import { copyFileSync, existsSync as existsSync7, linkSync, mkdirSync as mkdirSync6, rmSync as rmSync4, writeFileSync as writeFileSync5 } from "node:fs";
 import http from "node:http";
 import net from "node:net";
-import path6 from "node:path";
+import path7 from "node:path";
 
 // src/flagGuard.ts
 import { execFile as execFile3 } from "node:child_process";
-import { statSync as statSync4 } from "node:fs";
+import { statSync as statSync5 } from "node:fs";
 var V_CACHE_FA_FREE = /* @__PURE__ */ new Set(["f16", "f32", "bf16"]);
 function applyLlmSafetyGuards(input) {
   const preset = { ...input };
@@ -2800,7 +3245,7 @@ function parseHelpFlags(text) {
 async function probeSupportedFlags(binary, prefixArgs, env) {
   let mtime = 0;
   try {
-    mtime = statSync4(binary).mtimeMs;
+    mtime = statSync5(binary).mtimeMs;
   } catch {
   }
   const key = `${binary}|${prefixArgs.join(" ")}|${mtime}`;
@@ -3256,8 +3701,8 @@ function buildSdArgs(input) {
 }
 
 // src/sdTokenizer.ts
-import { closeSync, existsSync as existsSync5, fstatSync, mkdirSync as mkdirSync4, openSync, readFileSync as readFileSync4, readSync, renameSync as renameSync3, rmSync as rmSync3, statSync as statSync5, writeFileSync as writeFileSync3 } from "node:fs";
-import path5 from "node:path";
+import { closeSync, existsSync as existsSync6, fstatSync, mkdirSync as mkdirSync5, openSync, readFileSync as readFileSync5, readSync, renameSync as renameSync4, rmSync as rmSync3, statSync as statSync6, writeFileSync as writeFileSync4 } from "node:fs";
+import path6 from "node:path";
 var QWEN35_PRE_REGEX = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 var QWEN35_HF_URL = "https://huggingface.co/Qwen/Qwen3.5-9B/resolve/main/tokenizer.json";
 var GGUF_SCALAR_SIZE = { 0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8 };
@@ -3368,10 +3813,10 @@ var GgufReader = class {
   }
 };
 function isQwen35Gguf(filePath) {
-  if (!filePath.toLowerCase().endsWith(".gguf") || !existsSync5(filePath)) return false;
+  if (!filePath.toLowerCase().endsWith(".gguf") || !existsSync6(filePath)) return false;
   let r = null;
   try {
-    if (statSync5(filePath).size < 64) return false;
+    if (statSync6(filePath).size < 64) return false;
     r = new GgufReader(filePath);
     if (r.readBytes(4).toString("utf8") !== "GGUF") return false;
     const ver = r.readU32();
@@ -3396,10 +3841,10 @@ function isQwen35Gguf(filePath) {
   }
 }
 function extractQwen35TokenizerFromGguf(ggufPath, outPath) {
-  if (!ggufPath.toLowerCase().endsWith(".gguf") || !existsSync5(ggufPath)) return false;
+  if (!ggufPath.toLowerCase().endsWith(".gguf") || !existsSync6(ggufPath)) return false;
   let r = null;
   try {
-    if (statSync5(ggufPath).size < 1024) return false;
+    if (statSync6(ggufPath).size < 1024) return false;
     r = new GgufReader(ggufPath);
     if (r.readBytes(4).toString("utf8") !== "GGUF") return false;
     const ver = r.readU32();
@@ -3500,10 +3945,10 @@ function extractQwen35TokenizerFromGguf(ggufPath, outPath) {
         })
       }
     };
-    mkdirSync4(path5.dirname(outPath), { recursive: true });
+    mkdirSync5(path6.dirname(outPath), { recursive: true });
     const tmp = `${outPath}.tmp.${process.pid}.${Date.now()}`;
-    writeFileSync3(tmp, JSON.stringify(doc), "utf8");
-    renameSync3(tmp, outPath);
+    writeFileSync4(tmp, JSON.stringify(doc), "utf8");
+    renameSync4(tmp, outPath);
     return true;
   } catch {
     return false;
@@ -3513,8 +3958,8 @@ function extractQwen35TokenizerFromGguf(ggufPath, outPath) {
 }
 function isValidQwen35TokenizerFile(filePath) {
   try {
-    if (!existsSync5(filePath) || statSync5(filePath).size < 1024 * 1024) return false;
-    const j = JSON.parse(readFileSync4(filePath, "utf8"));
+    if (!existsSync6(filePath) || statSync6(filePath).size < 1024 * 1024) return false;
+    const j = JSON.parse(readFileSync5(filePath, "utf8"));
     return j?.model?.type === "BPE" && Boolean(j.model.vocab) && Object.keys(j.model.vocab).length >= 2e5;
   } catch {
     return false;
@@ -3538,9 +3983,9 @@ async function downloadQwen35Tokenizer(outPath, signal) {
     if (parsed?.model?.type !== "BPE" || !parsed.model.vocab || Object.keys(parsed.model.vocab).length < 2e5) {
       return false;
     }
-    mkdirSync4(path5.dirname(outPath), { recursive: true });
-    writeFileSync3(tmp, text, "utf8");
-    renameSync3(tmp, outPath);
+    mkdirSync5(path6.dirname(outPath), { recursive: true });
+    writeFileSync4(tmp, text, "utf8");
+    renameSync4(tmp, outPath);
     return true;
   } catch {
     rmSync3(tmp, { force: true });
@@ -3571,7 +4016,7 @@ async function resolveAutoSdTokenizer(opts) {
       return { path: cand.absolutePath };
     }
   }
-  const cached = path5.join(opts.runtimeDir, "tokenizers", "qwen35-tokenizer.json");
+  const cached = path6.join(opts.runtimeDir, "tokenizers", "qwen35-tokenizer.json");
   if (isValidQwen35TokenizerFile(cached)) {
     return { path: cached };
   }
@@ -3772,7 +4217,7 @@ var VramManager = class extends EventEmitter {
       env: opts.env,
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
-      cwd: path6.dirname(opts.binary)
+      cwd: path7.dirname(opts.binary)
     });
     let resolveExit;
     const exitPromise = new Promise((r) => {
@@ -3864,7 +4309,7 @@ ${this.tail(proc)}`);
     const cfg = this.deps.getConfig();
     const rt = this.deps.getRuntime();
     const binary = cfg.llama_binary_path || rt.llamaServerPath;
-    if (!binary || !existsSync6(binary)) {
+    if (!binary || !existsSync7(binary)) {
       throw new HttpError(503, "llama-server\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4. \uC124\uC815 \uD654\uBA74\uC5D0\uC11C [\uB7F0\uD0C0\uC784 \uC900\uBE44]\uB97C \uBA3C\uC800 \uC2E4\uD589\uD574 \uC8FC\uC138\uC694.");
     }
     return { binary, prefix: cfg.llama_binary_prefix_args, env: buildRuntimeEnv(process.env, rt, binary) };
@@ -3873,7 +4318,7 @@ ${this.tail(proc)}`);
     const cfg = this.deps.getConfig();
     const rt = this.deps.getRuntime();
     const binary = cfg.sd_binary_path || rt.sdServerPath;
-    if (!binary || !existsSync6(binary)) {
+    if (!binary || !existsSync7(binary)) {
       throw new HttpError(503, "sd-server\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4. \uC124\uC815 \uD654\uBA74\uC5D0\uC11C [\uB7F0\uD0C0\uC784 \uC900\uBE44]\uB97C \uBA3C\uC800 \uC2E4\uD589\uD574 \uC8FC\uC138\uC694.");
     }
     return { binary, prefix: cfg.sd_binary_prefix_args, env: buildRuntimeEnv(process.env, rt, binary) };
@@ -3991,7 +4436,7 @@ ${this.tail(proc)}`);
       preset,
       probe
     });
-    const key = createHash4("sha1").update(JSON.stringify(probeArgs.args)).digest("hex");
+    const key = createHash5("sha1").update(JSON.stringify(probeArgs.args)).digest("hex");
     this.lastLlmWarnings = probeArgs.warnings;
     if (this.llm && !this.llm.exited && this.llm.key === key) {
       return { port: this.llm.port, preset: probeArgs.preset };
@@ -4151,7 +4596,7 @@ ${this.tail(proc)}`);
         initialWarnings.push(msg);
         continue;
       }
-      if (!existsSync6(entry.absolutePath)) {
+      if (!existsSync7(entry.absolutePath)) {
         const msg = `\uD65C\uC131 LoRA \uD30C\uC77C\uC774 \uB514\uC2A4\uD06C\uC5D0 \uC5C6\uC5B4 \uC801\uC6A9\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4: ${entry.relativePath}`;
         this.log(`\uACBD\uACE0: ${msg}`);
         initialWarnings.push(msg);
@@ -4268,7 +4713,7 @@ ${this.tail(proc)}`);
     }
     const valid = [];
     for (const item of rec.loras) {
-      if (!existsSync6(item.entry.absolutePath)) {
+      if (!existsSync7(item.entry.absolutePath)) {
         const msg = `\uD65C\uC131 LoRA \uD30C\uC77C\uC774 \uB514\uC2A4\uD06C\uC5D0 \uC5C6\uC5B4 \uC801\uC6A9\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4: ${item.entry.relativePath}`;
         this.log(`\uACBD\uACE0: ${msg}`);
         warnings.push(msg);
@@ -4286,7 +4731,7 @@ ${this.tail(proc)}`);
     const uniqueRoots = [];
     const seenRoots = /* @__PURE__ */ new Set();
     for (const { entry } of valid) {
-      const root = normalizeFsPath(entry.rootPath || path6.dirname(entry.absolutePath));
+      const root = normalizeFsPath(entry.rootPath || path7.dirname(entry.absolutePath));
       const key = normKey(root);
       if (!seenRoots.has(key)) {
         seenRoots.add(key);
@@ -4296,21 +4741,21 @@ ${this.tail(proc)}`);
     if (uniqueRoots.length === 1) {
       const loraDir = uniqueRoots[0];
       const items2 = valid.map(({ entry, weight }) => {
-        const rel = normalizeSlashPath(path6.relative(loraDir, normalizeFsPath(entry.absolutePath)));
+        const rel = normalizeSlashPath(path7.relative(loraDir, normalizeFsPath(entry.absolutePath)));
         return { entry, weight, sdPath: rel, relativePath: rel };
       });
       return { loraDir, modelDirs: [], stagedDir: null, items: items2, warnings };
     }
     const canUseMultiModelDir = (!probe || !probe.ok || probe.flags.has("--model-dir")) && uniqueRoots.every((r) => {
-      const base = path6.basename(r).toLowerCase();
-      const parent = normalizeFsPath(path6.dirname(r));
+      const base = path7.basename(r).toLowerCase();
+      const parent = normalizeFsPath(path7.dirname(r));
       return (base === "loras" || base === "lora") && parent !== "" && normKey(parent) !== normKey(r);
     });
     if (canUseMultiModelDir) {
       const modelDirs = [];
       const seenParents = /* @__PURE__ */ new Set();
       for (const r of uniqueRoots) {
-        const parent = normalizeFsPath(path6.dirname(r));
+        const parent = normalizeFsPath(path7.dirname(r));
         const pk = normKey(parent);
         if (!seenParents.has(pk)) {
           seenParents.add(pk);
@@ -4319,21 +4764,21 @@ ${this.tail(proc)}`);
       }
       const primaryParentKey = normKey(modelDirs[0]);
       const items2 = valid.map(({ entry, weight }) => {
-        const root = normalizeFsPath(entry.rootPath || path6.dirname(entry.absolutePath));
-        const rel = normalizeSlashPath(path6.relative(root, normalizeFsPath(entry.absolutePath)));
-        const isPrimary = normKey(path6.dirname(root)) === primaryParentKey && path6.basename(root).toLowerCase() === "loras";
+        const root = normalizeFsPath(entry.rootPath || path7.dirname(entry.absolutePath));
+        const rel = normalizeSlashPath(path7.relative(root, normalizeFsPath(entry.absolutePath)));
+        const isPrimary = normKey(path7.dirname(root)) === primaryParentKey && path7.basename(root).toLowerCase() === "loras";
         const sdPath = isPrimary ? rel : `${computeSdServerRootId(root)}/${rel}`;
         return { entry, weight, sdPath, relativePath: rel };
       });
       return { loraDir: null, modelDirs, stagedDir: null, items: items2, warnings };
     }
-    const stagedDir = normalizeFsPath(path6.join(workDir, "lora-links", rec.job.id));
-    mkdirSync5(stagedDir, { recursive: true });
+    const stagedDir = normalizeFsPath(path7.join(workDir, "lora-links", rec.job.id));
+    mkdirSync6(stagedDir, { recursive: true });
     const items = [];
     const usedNames = /* @__PURE__ */ new Set();
     for (const { entry, weight } of valid) {
-      const ext = path6.extname(entry.filename);
-      const baseStem = path6.basename(entry.filename, ext);
+      const ext = path7.extname(entry.filename);
+      const baseStem = path7.basename(entry.filename, ext);
       let stem = baseStem;
       let n = 1;
       while (usedNames.has(`${stem}${ext}`.toLowerCase())) {
@@ -4342,7 +4787,7 @@ ${this.tail(proc)}`);
       }
       const fileName = `${stem}${ext}`;
       usedNames.add(fileName.toLowerCase());
-      const dest = path6.join(stagedDir, fileName);
+      const dest = path7.join(stagedDir, fileName);
       let ok = false;
       try {
         linkSync(entry.absolutePath, dest);
@@ -4506,7 +4951,7 @@ ${this.tail(proc)}`);
         probe
       };
       const keyArgs = buildSdArgs(argInput);
-      const key = createHash4("sha1").update(JSON.stringify(keyArgs.args)).digest("hex");
+      const key = createHash5("sha1").update(JSON.stringify(keyArgs.args)).digest("hex");
       this.lastSdWarnings = keyArgs.warnings;
       job.warnings.push(...keyArgs.warnings);
       if (this.sd && !this.sd.exited && this.sd.key === key) {
@@ -4632,12 +5077,12 @@ ${this.tail(proc)}`);
         const parsed = JSON.parse(res.text);
         const b64 = parsed.images?.[0];
         if (!b64) throw new Error("\uC774\uBBF8\uC9C0 \uC0DD\uC131 \uACB0\uACFC\uAC00 \uBE44\uC5B4 \uC788\uC2B5\uB2C8\uB2E4.");
-        mkdirSync5(cfg.outputs_dir, { recursive: true });
+        mkdirSync6(cfg.outputs_dir, { recursive: true });
         const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[-:T]/g, "").slice(0, 14);
         const file = `rona-${stamp}-${job.id.slice(-6)}.png`;
-        const full = path6.join(cfg.outputs_dir, file);
-        writeFileSync4(full, Buffer.from(b64, "base64"));
-        writeFileSync4(
+        const full = path7.join(cfg.outputs_dir, file);
+        writeFileSync5(full, Buffer.from(b64, "base64"));
+        writeFileSync5(
           `${full}.json`,
           JSON.stringify(
             {
@@ -4733,7 +5178,7 @@ ${this.tail(proc)}`);
     const cfg = this.deps.getConfig();
     const rt = this.deps.getRuntime();
     const binary = cfg.sd_binary_path || rt.sdServerPath;
-    const runtimeReady = Boolean(binary && existsSync6(binary));
+    const runtimeReady = Boolean(binary && existsSync7(binary));
     const candidates = scanVideoModelBundles(this.deps.getCatalog());
     const models = candidates.map((c) => c.info);
     const detectedModels = Array.from(
@@ -5149,15 +5594,15 @@ ${this.tail(proc)}`);
               ext = ".webp";
               mimeType = "image/webp";
             }
-            mkdirSync5(cfg.outputs_dir, { recursive: true });
+            mkdirSync6(cfg.outputs_dir, { recursive: true });
             const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[-:T]/g, "").slice(0, 14);
             const file = `rona-vid-${stamp}-${job.id.slice(-6)}${ext}`;
-            const full = path6.join(cfg.outputs_dir, file);
-            writeFileSync4(full, buf);
+            const full = path7.join(cfg.outputs_dir, file);
+            writeFileSync5(full, buf);
             if (polled.result?.fps && polled.result.fps > 0) job.fps = polled.result.fps;
             if (polled.result?.frame_count && polled.result.frame_count > 0) job.frameCount = polled.result.frame_count;
             job.durationSec = Number((job.frameCount / Math.max(1, job.fps)).toFixed(2));
-            writeFileSync4(
+            writeFileSync5(
               `${full}.json`,
               JSON.stringify(
                 {
@@ -5269,7 +5714,7 @@ ${this.tail(proc)}`);
         probe
       };
       const builtKey = buildSdArgs(argInput);
-      const key = createHash4("sha1").update(`upscale:${JSON.stringify(builtKey.args)}`).digest("hex");
+      const key = createHash5("sha1").update(`upscale:${JSON.stringify(builtKey.args)}`).digest("hex");
       if (!this.sd || this.sd.exited || this.sd.key !== key) {
         if (this.sd) {
           this.clearSdTimer();
@@ -5491,10 +5936,10 @@ ${this.tail(proc)}`);
 // src/app.ts
 var SERVER_VERSION = "1.0.10";
 function resolvePublicDir() {
-  if (process.env.RONA_PC_SERVER_PUBLIC) return path7.resolve(process.env.RONA_PC_SERVER_PUBLIC);
-  const here = path7.dirname(fileURLToPath(import.meta.url));
-  const candidates = [path7.resolve(here, "..", "public"), path7.resolve(here, "public"), path7.join(appRoot(), "public")];
-  return candidates.find((c) => existsSync7(c)) || candidates[0];
+  if (process.env.RONA_PC_SERVER_PUBLIC) return path8.resolve(process.env.RONA_PC_SERVER_PUBLIC);
+  const here = path8.dirname(fileURLToPath(import.meta.url));
+  const candidates = [path8.resolve(here, "..", "public"), path8.resolve(here, "public"), path8.join(appRoot(), "public")];
+  return candidates.find((c) => existsSync8(c)) || candidates[0];
 }
 async function createContext(opts = {}) {
   const logger = opts.logger ?? ((m) => console.log(`[rona-pc-server] ${m}`));
@@ -5503,7 +5948,9 @@ async function createContext(opts = {}) {
   const presets = loadPresets();
   const gpu = await detectGpu();
   const cpu = detectCpu();
-  mkdirSync6(config.outputs_dir, { recursive: true });
+  mkdirSync7(config.outputs_dir, { recursive: true });
+  const syncDir = path8.join(path8.dirname(config.outputs_dir), "sync");
+  const syncStore = new SyncStore(syncDir);
   const ctx = {
     config,
     presets,
@@ -5512,6 +5959,7 @@ async function createContext(opts = {}) {
     cpu,
     runtime: probeRuntime(config.runtime_dir, gpu.backend, { llama: config.llama_binary_path, sd: config.sd_binary_path }),
     manager: void 0,
+    syncStore,
     updater: new ServerUpdater({
       currentVersion: SERVER_VERSION,
       logger,
@@ -5541,7 +5989,7 @@ async function createContext(opts = {}) {
       const merged = sanitizeConfig({ ...prev, ...next }, prev);
       ctx.config = merged;
       saveConfig(merged);
-      mkdirSync6(merged.outputs_dir, { recursive: true });
+      mkdirSync7(merged.outputs_dir, { recursive: true });
       ctx.rescan();
       ctx.refreshRuntime();
       ctx.manager.rescheduleIdle();
@@ -5569,20 +6017,20 @@ async function createContext(opts = {}) {
 
 // src/httpServer.ts
 import { timingSafeEqual } from "node:crypto";
-import { createReadStream as createReadStream2, existsSync as existsSync9, readdirSync as readdirSync3, readFileSync as readFileSync6, statSync as statSync6 } from "node:fs";
+import { createReadStream as createReadStream2, existsSync as existsSync10, readdirSync as readdirSync4, readFileSync as readFileSync7, statSync as statSync7 } from "node:fs";
 import http3 from "node:http";
-import path9 from "node:path";
+import path10 from "node:path";
 
 // src/audioRuntime.ts
 import { execFile as execFile5 } from "node:child_process";
-import { existsSync as existsSync8, mkdtempSync, readFileSync as readFileSync5, rmSync as rmSync5, writeFileSync as writeFileSync5 } from "node:fs";
+import { existsSync as existsSync9, mkdtempSync, readFileSync as readFileSync6, rmSync as rmSync5, writeFileSync as writeFileSync6 } from "node:fs";
 import os3 from "node:os";
-import path8 from "node:path";
+import path9 from "node:path";
 import { promisify } from "node:util";
 var execFileAsync = promisify(execFile5);
 function findFirstExisting(candidates) {
   for (const c of candidates) {
-    if (c && existsSync8(c)) return c;
+    if (c && existsSync9(c)) return c;
   }
   return "";
 }
@@ -5590,10 +6038,10 @@ function detectWhisperBinary(cfg, runtimeDir) {
   const exe = process.platform === "win32" ? ".exe" : "";
   const candidates = [
     cfg.whisperBinaryPath,
-    path8.join(runtimeDir, `whisper-cli${exe}`),
-    path8.join(runtimeDir, "whisper", `whisper-cli${exe}`),
-    path8.join(runtimeDir, `whisper-server${exe}`),
-    path8.join(runtimeDir, `main${exe}`)
+    path9.join(runtimeDir, `whisper-cli${exe}`),
+    path9.join(runtimeDir, "whisper", `whisper-cli${exe}`),
+    path9.join(runtimeDir, `whisper-server${exe}`),
+    path9.join(runtimeDir, `main${exe}`)
   ];
   return findFirstExisting(candidates);
 }
@@ -5601,10 +6049,10 @@ function detectTtsBinary(cfg, runtimeDir) {
   const exe = process.platform === "win32" ? ".exe" : "";
   const candidates = [
     cfg.ttsBinaryPath,
-    path8.join(runtimeDir, "piper", `piper${exe}`),
-    path8.join(runtimeDir, `piper${exe}`),
-    path8.join(runtimeDir, "sherpa-onnx", `sherpa-onnx-offline-tts${exe}`),
-    path8.join(runtimeDir, `sherpa-onnx-offline-tts${exe}`)
+    path9.join(runtimeDir, "piper", `piper${exe}`),
+    path9.join(runtimeDir, `piper${exe}`),
+    path9.join(runtimeDir, "sherpa-onnx", `sherpa-onnx-offline-tts${exe}`),
+    path9.join(runtimeDir, `sherpa-onnx-offline-tts${exe}`)
   ];
   return findFirstExisting(candidates);
 }
@@ -5618,7 +6066,7 @@ function getAudioStatus(serverCfg) {
     ttsVoice: ""
   };
   const whisperBin = detectWhisperBinary(audio, serverCfg.runtime_dir);
-  const whisperModel = audio.whisperModelPath && existsSync8(audio.whisperModelPath) ? audio.whisperModelPath : "";
+  const whisperModel = audio.whisperModelPath && existsSync9(audio.whisperModelPath) ? audio.whisperModelPath : "";
   const sttAvailable = Boolean(whisperBin && whisperModel);
   const ttsBin = detectTtsBinary(audio, serverCfg.runtime_dir);
   const windowsSapiAvailable = process.platform === "win32" && audio.ttsProvider === "local_tts";
@@ -5665,12 +6113,12 @@ async function runLocalStt(serverCfg, body) {
   }
   const commaIdx = rawAudio.indexOf(",");
   const b64 = commaIdx >= 0 ? rawAudio.slice(commaIdx + 1) : rawAudio;
-  const tmpDir = mkdtempSync(path8.join(os3.tmpdir(), "rona-stt-"));
+  const tmpDir = mkdtempSync(path9.join(os3.tmpdir(), "rona-stt-"));
   try {
     const ext = (body.mimeType || "").includes("wav") ? ".wav" : ".webm";
-    const inFile = path8.join(tmpDir, `input${ext}`);
-    const outPrefix = path8.join(tmpDir, "transcript");
-    writeFileSync5(inFile, Buffer.from(b64, "base64"));
+    const inFile = path9.join(tmpDir, `input${ext}`);
+    const outPrefix = path9.join(tmpDir, "transcript");
+    writeFileSync6(inFile, Buffer.from(b64, "base64"));
     const args = ["-m", status.stt.modelPath, "-f", inFile, "-otxt", "-of", outPrefix, "--no-timestamps"];
     if (body.language && /^[a-z]{2,5}$/i.test(body.language.trim())) {
       args.push("-l", body.language.trim());
@@ -5681,7 +6129,7 @@ async function runLocalStt(serverCfg, body) {
       maxBuffer: 4 * 1024 * 1024
     });
     const txtFile = `${outPrefix}.txt`;
-    const text = existsSync8(txtFile) ? readFileSync5(txtFile, "utf8").trim() : stdout.trim();
+    const text = existsSync9(txtFile) ? readFileSync6(txtFile, "utf8").trim() : stdout.trim();
     return {
       ok: true,
       provider: "whisper_local",
@@ -5717,9 +6165,9 @@ async function runLocalTts(serverCfg, body) {
       message: status.tts.message
     };
   }
-  const tmpDir = mkdtempSync(path8.join(os3.tmpdir(), "rona-tts-"));
+  const tmpDir = mkdtempSync(path9.join(os3.tmpdir(), "rona-tts-"));
   try {
-    const outWav = path8.join(tmpDir, "speech.wav");
+    const outWav = path9.join(tmpDir, "speech.wav");
     if (status.tts.engine === "binary" && status.tts.binaryPath) {
       const args = ["--output_file", outWav];
       if (body.voice || status.tts.voice) {
@@ -5734,20 +6182,20 @@ async function runLocalTts(serverCfg, body) {
         );
         child.stdin?.end(text, "utf8");
       });
-      if (existsSync8(outWav)) {
+      if (existsSync9(outWav)) {
         return {
           ok: true,
           provider: "local_tts",
           engine: "binary",
-          audioBase64: readFileSync5(outWav).toString("base64"),
+          audioBase64: readFileSync6(outWav).toString("base64"),
           mimeType: "audio/wav"
         };
       }
     } else if (status.tts.engine === "windows_sapi" && process.platform === "win32") {
       const voice = (body.voice || status.tts.voice || "").trim();
       const rate = typeof body.rate === "number" && Number.isFinite(body.rate) ? Math.max(-10, Math.min(10, Math.round(body.rate))) : 0;
-      const textFile = path8.join(tmpDir, "input.txt");
-      writeFileSync5(textFile, text, "utf8");
+      const textFile = path9.join(tmpDir, "input.txt");
+      writeFileSync6(textFile, text, "utf8");
       const psScript = [
         "Add-Type -AssemblyName System.Speech;",
         "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer;",
@@ -5768,12 +6216,12 @@ async function runLocalTts(serverCfg, body) {
           ...voice ? { RONA_TTS_VOICE: voice } : {}
         }
       });
-      if (existsSync8(outWav)) {
+      if (existsSync9(outWav)) {
         return {
           ok: true,
           provider: "local_tts",
           engine: "windows_sapi",
-          audioBase64: readFileSync5(outWav).toString("base64"),
+          audioBase64: readFileSync6(outWav).toString("base64"),
           mimeType: "audio/wav"
         };
       }
@@ -6100,7 +6548,7 @@ var MIME = {
 };
 function setCors(res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
+  res.setHeader("Access-Control-Allow-Methods", "GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type");
   res.setHeader("Access-Control-Allow-Private-Network", "true");
   res.setHeader("Access-Control-Max-Age", "600");
@@ -6428,14 +6876,14 @@ function safeJoin(root, rel) {
     return null;
   }
   if (decoded.includes("\0")) return null;
-  const target = path9.resolve(root, `.${decoded.startsWith("/") ? decoded : `/${decoded}`}`);
-  const base = path9.resolve(root);
-  if (target !== base && !target.startsWith(base + path9.sep)) return null;
+  const target = path10.resolve(root, `.${decoded.startsWith("/") ? decoded : `/${decoded}`}`);
+  const base = path10.resolve(root);
+  if (target !== base && !target.startsWith(base + path10.sep)) return null;
   return target;
 }
 function serveFile(res, file, extraHeaders = {}, req) {
-  const ext = path9.extname(file).toLowerCase();
-  const st = statSync6(file);
+  const ext = path10.extname(file).toLowerCase();
+  const st = statSync7(file);
   const contentType = MIME[ext] || "application/octet-stream";
   const rangeHeader = req?.headers.range;
   if (typeof rangeHeader === "string" && rangeHeader.startsWith("bytes=")) {
@@ -6469,7 +6917,7 @@ function serveFile(res, file, extraHeaders = {}, req) {
 }
 var BRIDGE_TAG = '<script src="/bridge/pc-rona-bridge.js"></script>';
 function serveLanaIndex(res, file) {
-  let html = readFileSync6(file, "utf8");
+  let html = readFileSync7(file, "utf8");
   if (!html.includes("pc-rona-bridge.js")) {
     html = /<head[^>]*>/i.test(html) ? html.replace(/<head[^>]*>/i, (m) => `${m}
     ${BRIDGE_TAG}`) : `${BRIDGE_TAG}
@@ -6482,35 +6930,35 @@ ${html}`;
 function serveStatic(ctx, url, res) {
   const pathname = url.pathname;
   if (pathname === "/settings" || pathname === "/settings/") {
-    const f2 = path9.join(ctx.publicDir, "settings", "index.html");
-    if (existsSync9(f2)) {
+    const f2 = path10.join(ctx.publicDir, "settings", "index.html");
+    if (existsSync10(f2)) {
       serveFile(res, f2);
       return true;
     }
     return false;
   }
   if (pathname === "/desktop" || pathname === "/desktop/" || pathname.startsWith("/desktop/")) {
-    const desktopRoot = path9.join(ctx.publicDir, "desktop");
+    const desktopRoot = path10.join(ctx.publicDir, "desktop");
     const rel = pathname === "/desktop" || pathname === "/desktop/" ? "/index.html" : pathname.slice("/desktop".length);
     const f2 = safeJoin(desktopRoot, rel);
-    if (f2 && existsSync9(f2) && statSync6(f2).isFile()) {
+    if (f2 && existsSync10(f2) && statSync7(f2).isFile()) {
       serveFile(res, f2);
       return true;
     }
     return false;
   }
   if (pathname.startsWith("/bridge/")) {
-    const f2 = safeJoin(path9.join(ctx.publicDir, "bridge"), pathname.slice("/bridge".length));
-    if (f2 && existsSync9(f2) && statSync6(f2).isFile()) {
+    const f2 = safeJoin(path10.join(ctx.publicDir, "bridge"), pathname.slice("/bridge".length));
+    if (f2 && existsSync10(f2) && statSync7(f2).isFile()) {
       serveFile(res, f2, { "Cache-Control": "no-store" });
       return true;
     }
     return false;
   }
-  const lanaRoot = path9.join(ctx.publicDir, "lana");
+  const lanaRoot = path10.join(ctx.publicDir, "lana");
   if (pathname === "/" || pathname === "/index.html") {
-    const f2 = path9.join(lanaRoot, "index.html");
-    if (existsSync9(f2)) {
+    const f2 = path10.join(lanaRoot, "index.html");
+    if (existsSync10(f2)) {
       serveLanaIndex(res, f2);
       return true;
     }
@@ -6523,7 +6971,7 @@ function serveStatic(ctx, url, res) {
     return true;
   }
   const f = safeJoin(lanaRoot, pathname);
-  if (f && existsSync9(f) && statSync6(f).isFile()) {
+  if (f && existsSync10(f) && statSync7(f).isFile()) {
     serveFile(res, f);
     return true;
   }
@@ -6532,15 +6980,15 @@ function serveStatic(ctx, url, res) {
 var OUTPUT_NAME = /^[A-Za-z0-9._ \-()\uAC00-\uD7A3]+\.(png|jpg|jpeg|webp|webm|mp4|avi)$/i;
 function listOutputs(ctx, limit, offset) {
   const dir = ctx.config.outputs_dir;
-  if (!existsSync9(dir)) return { total: 0, items: [] };
-  const files = readdirSync3(dir).filter((n) => OUTPUT_NAME.test(n)).map((n) => {
-    const st = statSync6(path9.join(dir, n));
+  if (!existsSync10(dir)) return { total: 0, items: [] };
+  const files = readdirSync4(dir).filter((n) => OUTPUT_NAME.test(n)).map((n) => {
+    const st = statSync7(path10.join(dir, n));
     return { name: n, mtime: st.mtimeMs, size: st.size };
   }).sort((a, b) => b.mtime - a.mtime);
   const items = files.slice(offset, offset + limit).map((f) => {
     let meta = {};
     try {
-      meta = JSON.parse(readFileSync6(path9.join(dir, `${f.name}.json`), "utf8"));
+      meta = JSON.parse(readFileSync7(path10.join(dir, `${f.name}.json`), "utf8"));
     } catch {
     }
     return { file: f.name, url: `/outputs/${encodeURIComponent(f.name)}`, sizeBytes: f.size, createdAt: new Date(f.mtime).toISOString(), ...meta };
@@ -7174,6 +7622,99 @@ async function route(ctx, req, res) {
     });
     return;
   }
+  if (method === "GET" && p === "/api/sync/status") {
+    const syncCfg = sanitizeSyncConfig(ctx.config.sync, defaultSyncConfig());
+    sendJson(res, 200, {
+      ...ctx.syncStore.getStatus(),
+      config: syncCfg
+    });
+    return;
+  }
+  if (method === "POST" && p === "/api/sync/pull") {
+    const body = await readJson(req);
+    const sinceCursor = pickNumber(body, "sinceCursor", "since_cursor") ?? 0;
+    const namespaces = Array.isArray(body.namespaces) ? body.namespaces.filter(isValidSyncNamespace) : void 0;
+    sendJson(res, 200, ctx.syncStore.pull({ sinceCursor, namespaces }));
+    return;
+  }
+  if (method === "POST" && p === "/api/sync/push") {
+    const body = await readJson(req);
+    const deviceId = pickString(body, "deviceId", "device_id") || "unknown";
+    const changes = Array.isArray(body.changes) ? body.changes : [];
+    const result = ctx.syncStore.push(deviceId, changes);
+    sendJson(res, 200, result);
+    return;
+  }
+  if (method === "GET" && p === "/api/sync/events") {
+    writeSseHeaders(res);
+    const st = ctx.syncStore.getStatus();
+    res.write(`event: ready
+data: ${JSON.stringify({ cursor: st.cursor, lastUpdatedAt: st.lastUpdatedAt })}
+
+`);
+    const unsub = ctx.syncStore.subscribe((ev) => {
+      if (!res.writableEnded) {
+        res.write(`event: sync
+data: ${JSON.stringify(ev)}
+
+`);
+      }
+    });
+    const heartbeat = setInterval(() => {
+      if (!res.writableEnded) res.write(": ping\n\n");
+    }, 25e3);
+    const cleanup = () => {
+      clearInterval(heartbeat);
+      unsub();
+    };
+    req.on("close", cleanup);
+    res.on("close", cleanup);
+    return;
+  }
+  const blobMatch = p.match(/^\/api\/sync\/blobs\/([a-fA-F0-9]{64})$/);
+  if (blobMatch) {
+    const sha256 = blobMatch[1].toLowerCase();
+    if (!isValidBlobHash(sha256)) {
+      sendError(res, 400, "\uC62C\uBC14\uB974\uC9C0 \uC54A\uC740 SHA-256 \uD574\uC2DC\uC785\uB2C8\uB2E4.");
+      return;
+    }
+    if (method === "HEAD") {
+      const info = ctx.syncStore.hasBlob(sha256);
+      if (!info.exists) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "Content-Length": info.sizeBytes, "Cache-Control": "public, max-age=31536000, immutable" });
+      res.end();
+      return;
+    }
+    if (method === "GET") {
+      const blob = ctx.syncStore.readBlob(sha256);
+      if (!blob) {
+        sendError(res, 404, "\uC694\uCCAD\uD55C \uBC14\uC774\uB108\uB9AC \uC560\uC14B\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+        return;
+      }
+      res.writeHead(200, {
+        "Content-Type": blob.mimeType,
+        "Content-Length": blob.buffer.length,
+        "Cache-Control": "public, max-age=31536000, immutable"
+      });
+      res.end(blob.buffer);
+      return;
+    }
+    if (method === "PUT") {
+      const rawBuf = await readBody(req);
+      const mimeType = String(req.headers["content-type"] || "application/octet-stream");
+      try {
+        const saved = ctx.syncStore.writeBlob(sha256, rawBuf, mimeType);
+        sendJson(res, 200, saved);
+      } catch (err) {
+        sendError(res, 400, err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
+  }
   if (method === "GET" && p === "/api/audio/status") {
     sendJson(res, 200, getAudioStatus(ctx.config));
     return;
@@ -7211,7 +7752,7 @@ async function route(ctx, req, res) {
       return;
     }
     if (action === "image" && method === "GET") {
-      if (rec.job.status !== "done" || !rec.imagePath || !existsSync9(rec.imagePath)) {
+      if (rec.job.status !== "done" || !rec.imagePath || !existsSync10(rec.imagePath)) {
         sendError(res, 404, "\uC544\uC9C1 \uC0DD\uC131\uB41C \uC774\uBBF8\uC9C0\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4.");
         return;
       }
@@ -7252,7 +7793,7 @@ async function route(ctx, req, res) {
       return;
     }
     if (action === "file" && method === "GET") {
-      if (rec.job.status !== "done" || !rec.filePath || !existsSync9(rec.filePath)) {
+      if (rec.job.status !== "done" || !rec.filePath || !existsSync10(rec.filePath)) {
         sendError(res, 404, "\uC544\uC9C1 \uC0DD\uC131\uB41C \uC601\uC0C1 \uD30C\uC77C\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.");
         return;
       }
@@ -7279,8 +7820,8 @@ async function route(ctx, req, res) {
     } catch {
       name = "";
     }
-    const full = path9.join(ctx.config.outputs_dir, name);
-    if (!OUTPUT_NAME.test(name) || !existsSync9(full)) {
+    const full = path10.join(ctx.config.outputs_dir, name);
+    if (!OUTPUT_NAME.test(name) || !existsSync10(full)) {
       sendError(res, 404, "\uD30C\uC77C\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
       return;
     }

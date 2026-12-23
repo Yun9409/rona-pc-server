@@ -5,6 +5,7 @@ import { appRoot, loadConfig, loadPresets, saveConfig, savePresets, sanitizeConf
 import { probeRuntime, type RuntimeInfo } from './cudaRuntime';
 import { detectCpu, detectGpu, recommendedLlmPreset, recommendedSdPreset, refreshVram } from './gpu';
 import { scanModels } from './modelScanner';
+import { SyncStore } from './syncStore';
 import type { CpuInfo, GpuInfo, ModelCatalog, PresetStore, ServerConfig } from './types';
 import { ServerUpdater, type UpdaterOptions } from './updater';
 import { VramManager } from './vramManager';
@@ -19,6 +20,7 @@ export interface AppContext {
   cpu: CpuInfo;
   runtime: RuntimeInfo;
   manager: VramManager;
+  syncStore: SyncStore;
   updater: ServerUpdater;
   requestShutdown?: () => Promise<void>;
   startedAt: number;
@@ -55,6 +57,9 @@ export async function createContext(
   const cpu = detectCpu();
   mkdirSync(config.outputs_dir, { recursive: true });
 
+  const syncDir = path.join(path.dirname(config.outputs_dir), 'sync');
+  const syncStore = new SyncStore(syncDir);
+
   const ctx: AppContext = {
     config,
     presets,
@@ -63,6 +68,7 @@ export async function createContext(
     cpu,
     runtime: probeRuntime(config.runtime_dir, gpu.backend, { llama: config.llama_binary_path, sd: config.sd_binary_path }),
     manager: undefined as unknown as VramManager,
+    syncStore,
     updater: new ServerUpdater({
       currentVersion: SERVER_VERSION,
       logger,

@@ -10,8 +10,14 @@ export type {
   SdUpscaleRequest,
   SdUpscaleResult,
   ServerConfig,
+  SyncConfig,
+  SyncEventPayload,
+  SyncNamespace,
+  SyncPushChange,
+  SyncRecord,
 } from './types';
 export { createHttpServer } from './httpServer';
+export { SyncStore, mergeChatPayload, isValidBlobHash, isValidSyncNamespace } from './syncStore';
 export { getAudioStatus, runLocalStt, runLocalTts } from './audioRuntime';
 export {
   cancelMobileNode,
@@ -46,6 +52,7 @@ export {
   defaultLlmPreset,
   defaultMobileNodeConfig,
   defaultSdPreset,
+  defaultSyncConfig,
   isValidSdFlashAttnExpr,
   loadConfig,
   loadDesktopSettings,
@@ -59,6 +66,7 @@ export {
   sanitizeLlmPreset,
   sanitizeMobileNodeConfig,
   sanitizeSdPreset,
+  sanitizeSyncConfig,
   saveConfig,
   saveDesktopSettings,
   validateLlmPresetPatch,

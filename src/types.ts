@@ -222,6 +222,47 @@ export interface SdUpscaleResult {
   warnings: string[];
 }
 
+export type SyncNamespace = 'characters' | 'chats' | 'ltm' | 'presets' | 'galleryMeta';
+
+export const SYNC_NAMESPACES: readonly SyncNamespace[] = [
+  'characters',
+  'chats',
+  'ltm',
+  'presets',
+  'galleryMeta',
+];
+
+export interface SyncConfig {
+  enabled: boolean;
+  namespaces: SyncNamespace[];
+  syncGalleryBlobs: boolean;
+}
+
+export interface SyncRecord {
+  id: string;
+  namespace: SyncNamespace;
+  updatedAt: number;
+  deletedAt?: number;
+  deviceId: string;
+  cursor: number;
+  payload: unknown;
+}
+
+export interface SyncPushChange {
+  id: string;
+  namespace: SyncNamespace;
+  updatedAt: number;
+  deletedAt?: number;
+  payload?: unknown;
+}
+
+export interface SyncEventPayload {
+  cursor: number;
+  namespaces: SyncNamespace[];
+  deviceId: string;
+  updatedAt: number;
+}
+
 export interface ServerConfig {
   host: string;
   port: number;
@@ -253,6 +294,7 @@ export interface ServerConfig {
   mobileNode?: MobileNodeConfig;
   auxiliary?: AuxiliaryConfig;
   audio?: AudioConfig;
+  sync?: SyncConfig;
 }
 
 export type GpuBackend = 'cuda' | 'rocm' | 'vulkan' | 'cpu';

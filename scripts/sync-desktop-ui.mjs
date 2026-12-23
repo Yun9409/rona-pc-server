@@ -1,5 +1,7 @@
 // RONA-AI dist 및 4대 미니앱 번들을 RONA Desktop 정적 리소스(public/desktop)로 동기화합니다.
-//   node scripts/sync-desktop-ui.mjs [--ronai-dist <경로>]
+// 로컬 모드: node scripts/sync-desktop-ui.mjs [--ronai-dist <경로>]
+// CI/원격 모드: node scripts/sync-desktop-ui.mjs --from-github [--web-bundle-url <url>] [--ota-catalog <url>]
+import { createHash } from 'node:crypto';
 import {
   cpSync,
   existsSync,
@@ -12,7 +14,7 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { deflateRawSync } from 'node:zlib';
+import { deflateRawSync, inflateRawSync } from 'node:zlib';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const workspace = path.resolve(root, '..');
@@ -20,16 +22,28 @@ const dest = path.join(root, 'public', 'desktop');
 const modulesDest = path.join(dest, 'desktop-modules');
 const assetsDest = path.join(root, 'electron', 'assets');
 
+const DEFAULT_WEB_BUNDLE_URL =
+  process.env.RONA_WEB_BUNDLE_URL ||
+  'https://github.com/Yun9409/RONA-AI/releases/download/kora-latest/kora-web-bundle.zip';
+const DEFAULT_OTA_CATALOG_URL =
+  process.env.RONA_OTA_CATALOG_URL ||
+  'https://raw.githubusercontent.com/Yun9409/RONA-SDK/main/ota-modules.json';
+
 function parseArg(flag) {
   const idx = process.argv.indexOf(flag);
-  if (idx >= 0 && process.argv[idx + 1]) return path.resolve(process.argv[idx + 1]);
+  if (idx >= 0 && process.argv[idx + 1]) return process.argv[idx + 1];
   return '';
 }
 
-const ronaAiRoot = path.join(workspace, 'RONA-AI');
-const ronaAiDist = parseArg('--ronai-dist') || path.join(ronaAiRoot, 'dist');
+const explicitDistArg = parseArg('--ronai-dist');
+const fromGithub = process.argv.includes('--from-github') || process.env.RONA_SYNC_FROM_GITHUB === '1';
+const webBundleUrl = parseArg('--web-bundle-url') || DEFAULT_WEB_BUNDLE_URL;
+const otaCatalogUrl = parseArg('--ota-catalog') || DEFAULT_OTA_CATALOG_URL;
 
-// ───────────── 순수 Node.js ZIP 작성기 (외부 의존성 없음) ─────────────
+const ronaAiRoot = path.join(workspace, 'RONA-AI');
+const localRonaAiDist = explicitDistArg ? path.resolve(explicitDistArg) : path.join(ronaAiRoot, 'dist');
+
+// ───────────── 순수 Node.js ZIP 작성기 & 해제기 (외부 의존성 없음) ─────────────
 
 const CRC_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -68,7 +82,7 @@ function buildZipBuffer(entries) {
     const local = Buffer.alloc(30);
     local.writeUInt32LE(0x04034b50, 0);
     local.writeUInt16LE(20, 4);
-    local.writeUInt16LE(0x0800, 6); // UTF-8 filename flag
+    local.writeUInt16LE(0x0800, 6);
     local.writeUInt16LE(method, 8);
     local.writeUInt16LE(0, 10);
     local.writeUInt16LE(0, 12);
@@ -116,6 +130,54 @@ function buildZipBuffer(entries) {
   return Buffer.concat([...localParts, centralBuf, eocd]);
 }
 
+function extractZipToDir(zipBuf, outDir) {
+  // Find End of Central Directory (EOCD)
+  let eocdPos = -1;
+  const minPos = Math.max(0, zipBuf.length - 65557);
+  for (let i = zipBuf.length - 22; i >= minPos; i--) {
+    if (zipBuf.readUInt32LE(i) === 0x06054b50) {
+      eocdPos = i;
+      break;
+    }
+  }
+  if (eocdPos < 0) throw new Error('유효한 ZIP 아카이브(EOCD)가 아닙니다.');
+
+  const totalEntries = zipBuf.readUInt16LE(eocdPos + 10);
+  let pos = zipBuf.readUInt32LE(eocdPos + 16);
+  const baseOut = path.resolve(outDir);
+
+  for (let idx = 0; idx < totalEntries; idx++) {
+    if (zipBuf.readUInt32LE(pos) !== 0x02014b50) {
+      throw new Error('ZIP 중앙 디렉터리 시그니처 오류');
+    }
+    const method = zipBuf.readUInt16LE(pos + 10);
+    const compSize = zipBuf.readUInt32LE(pos + 20);
+    const nameLen = zipBuf.readUInt16LE(pos + 28);
+    const extraLen = zipBuf.readUInt16LE(pos + 30);
+    const commentLen = zipBuf.readUInt16LE(pos + 32);
+    const localHeaderOffset = zipBuf.readUInt32LE(pos + 42);
+    const rawName = zipBuf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8').replace(/\\/g, '/');
+    pos += 46 + nameLen + extraLen + commentLen;
+
+    if (!rawName || rawName.endsWith('/')) continue;
+    const cleanRel = rawName.replace(/^\/+/, '');
+    if (cleanRel.includes('\0') || cleanRel.split('/').some((seg) => seg === '..')) continue;
+
+    const target = path.resolve(baseOut, cleanRel);
+    if (target !== baseOut && !target.startsWith(baseOut + path.sep)) continue;
+
+    const lNameLen = zipBuf.readUInt16LE(localHeaderOffset + 26);
+    const lExtraLen = zipBuf.readUInt16LE(localHeaderOffset + 28);
+    const dataStart = localHeaderOffset + 30 + lNameLen + lExtraLen;
+    const compSlice = zipBuf.subarray(dataStart, dataStart + compSize);
+    const data = method === 0 ? compSlice : method === 8 ? inflateRawSync(compSlice) : null;
+    if (!data) throw new Error(`지원하지 않는 ZIP 압축 방식(${method}): ${rawName}`);
+
+    mkdirSync(path.dirname(target), { recursive: true });
+    writeFileSync(target, data);
+  }
+}
+
 function collectFilesRecursively(baseDir, relPrefix = '') {
   const out = [];
   for (const ent of readdirSync(baseDir, { withFileTypes: true })) {
@@ -130,20 +192,19 @@ function collectFilesRecursively(baseDir, relPrefix = '') {
   return out;
 }
 
-/** PNG 버퍼를 PNG-in-ICO(Windows Vista+ 표준 ICO) 파일로 감쌉니다. */
 function wrapPngAsIco(pngBuf, width = 0, height = 0) {
   const header = Buffer.alloc(6 + 16);
-  header.writeUInt16LE(0, 0); // reserved
-  header.writeUInt16LE(1, 2); // ICO type
-  header.writeUInt16LE(1, 4); // 1 image
+  header.writeUInt16LE(0, 0);
+  header.writeUInt16LE(1, 2);
+  header.writeUInt16LE(1, 4);
   header.writeUInt8(width >= 256 ? 0 : width, 6);
   header.writeUInt8(height >= 256 ? 0 : height, 7);
-  header.writeUInt8(0, 8); // color palette
-  header.writeUInt8(0, 9); // reserved
-  header.writeUInt16LE(1, 10); // color planes
-  header.writeUInt16LE(32, 12); // bits per pixel
-  header.writeUInt32LE(pngBuf.length, 14); // image size
-  header.writeUInt32LE(22, 18); // offset to PNG data
+  header.writeUInt8(0, 8);
+  header.writeUInt8(0, 9);
+  header.writeUInt16LE(1, 10);
+  header.writeUInt16LE(32, 12);
+  header.writeUInt32LE(pngBuf.length, 14);
+  header.writeUInt32LE(22, 18);
   return Buffer.concat([header, pngBuf]);
 }
 
@@ -151,35 +212,63 @@ function syncAppIcons() {
   mkdirSync(assetsDest, { recursive: true });
   const pngCandidates = [
     path.join(ronaAiRoot, 'public', 'icon-512.png'),
-    path.join(ronaAiDist, 'icon-512.png'),
+    path.join(dest, 'icon-512.png'),
+    path.join(localRonaAiDist, 'icon-512.png'),
     path.join(ronaAiRoot, 'public', 'icon-192.png'),
-    path.join(ronaAiDist, 'icon-192.png'),
+    path.join(dest, 'icon-192.png'),
   ];
   const srcPng = pngCandidates.find((p) => existsSync(p));
   if (!srcPng) return;
   const pngBuf = readFileSync(srcPng);
   writeFileSync(path.join(assetsDest, 'icon.png'), pngBuf);
-  // PNG 헤더(IHDR)에서 실제 너비/높이 읽기
   const width = pngBuf.length >= 24 ? pngBuf.readUInt32BE(16) : 256;
   const height = pngBuf.length >= 24 ? pngBuf.readUInt32BE(20) : 256;
   writeFileSync(path.join(assetsDest, 'icon.ico'), wrapPngAsIco(pngBuf, width, height));
 }
 
-// ───────────── 1. RONA-AI dist 복사 ─────────────
-
-if (!existsSync(path.join(ronaAiDist, 'index.html'))) {
-  console.error(
-    `RONA-AI 빌드 산출물을 찾을 수 없습니다: ${ronaAiDist}\n먼저 ../RONA-AI 에서 npm run build 를 실행해 주세요.`
-  );
-  process.exit(1);
+async function fetchBuffer(url) {
+  const headers = { 'User-Agent': 'rona-pc-server-sync/1.0' };
+  const ghToken = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '';
+  if (ghToken && /^https:\/\/(api\.)?github\.com\//i.test(url)) {
+    headers.Authorization = `Bearer ${ghToken}`;
+  }
+  const res = await fetch(url, { headers, redirect: 'follow' });
+  if (!res.ok) {
+    throw new Error(`다운로드 실패 (${res.status} ${res.statusText}): ${url}`);
+  }
+  return Buffer.from(await res.arrayBuffer());
 }
+
+function sha256Hex(buf) {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+// ───────────── 1. RONA-AI 웹 번들 동기화 ─────────────
 
 rmSync(dest, { recursive: true, force: true });
 mkdirSync(dest, { recursive: true });
-cpSync(ronaAiDist, dest, { recursive: true });
+
+const useLocalDist = Boolean(explicitDistArg || (!fromGithub && existsSync(path.join(localRonaAiDist, 'index.html'))));
+if (useLocalDist) {
+  if (!existsSync(path.join(localRonaAiDist, 'index.html'))) {
+    console.error(`RONA-AI 빌드 산출물을 찾을 수 없습니다: ${localRonaAiDist}`);
+    process.exit(1);
+  }
+  cpSync(localRonaAiDist, dest, { recursive: true });
+  console.log(`[sync-desktop-ui] 로컬 RONA-AI dist 복사 완료: ${localRonaAiDist}`);
+} else {
+  console.log(`[sync-desktop-ui] GitHub 릴리스에서 RONA-AI 웹 번들 다운로드 중: ${webBundleUrl}`);
+  const bundleZip = await fetchBuffer(webBundleUrl);
+  extractZipToDir(bundleZip, dest);
+  if (!existsSync(path.join(dest, 'index.html'))) {
+    throw new Error('다운로드한 웹 번들에서 index.html을 찾지 못했습니다.');
+  }
+  console.log(`[sync-desktop-ui] GitHub RONA-AI 웹 번들 해제 완료 (${bundleZip.length} bytes)`);
+}
+
 syncAppIcons();
 
-// ───────────── 2. 4대 미니앱 번들 패키징 ─────────────
+// ───────────── 2. 4대 미니앱 번들 동기화 ─────────────
 
 const MINI_APPS = [
   { repo: 'rona-mod-lana', id: 'rona-mod-lana', slot: 'lana' },
@@ -191,50 +280,91 @@ const MINI_APPS = [
 mkdirSync(modulesDest, { recursive: true });
 const catalogModules = [];
 
-for (const mod of MINI_APPS) {
-  const modRoot = path.join(workspace, mod.repo);
-  const modDist = path.join(modRoot, 'dist');
-  const manifestPath = path.join(modRoot, 'manifest.json');
-  if (!existsSync(path.join(modDist, 'index.html'))) {
-    console.warn(`[sync-desktop-ui] 건너뜀 (dist 없음): ${mod.repo}`);
-    continue;
-  }
-  const entries = collectFilesRecursively(modDist);
-  let manifest = { id: mod.id, name: mod.id, version: '1.0.0', mode: 'slot-override', slot: mod.slot, entry: 'index.html' };
-  if (existsSync(manifestPath)) {
-    const rawManifest = readFileSync(manifestPath);
-    try {
-      manifest = JSON.parse(rawManifest.toString('utf8'));
-    } catch {
-      /* 기본 매니페스트 유지 */
+const hasLocalMiniApps =
+  !fromGithub && MINI_APPS.every((m) => existsSync(path.join(workspace, m.repo, 'dist', 'index.html')));
+
+if (hasLocalMiniApps) {
+  for (const mod of MINI_APPS) {
+    const modRoot = path.join(workspace, mod.repo);
+    const modDist = path.join(modRoot, 'dist');
+    const manifestPath = path.join(modRoot, 'manifest.json');
+    const entries = collectFilesRecursively(modDist);
+    let manifest = {
+      id: mod.id,
+      name: mod.id,
+      version: '1.0.0',
+      mode: 'slot-override',
+      slot: mod.slot,
+      entry: 'index.html',
+    };
+    if (existsSync(manifestPath)) {
+      const rawManifest = readFileSync(manifestPath);
+      try {
+        manifest = JSON.parse(rawManifest.toString('utf8'));
+      } catch {}
+      if (!entries.some((e) => e.name.toLowerCase() === 'manifest.json')) {
+        entries.unshift({ name: 'manifest.json', data: rawManifest });
+      }
     }
-    if (!entries.some((e) => e.name.toLowerCase() === 'manifest.json')) {
-      entries.unshift({ name: 'manifest.json', data: rawManifest });
-    }
+    const zipBuf = buildZipBuffer(entries);
+    const zipFileName = `${mod.id}.zip`;
+    writeFileSync(path.join(modulesDest, zipFileName), zipBuf);
+    catalogModules.push({
+      id: manifest.id || mod.id,
+      name: manifest.name || mod.id,
+      version: manifest.version || '1.0.0',
+      slot: manifest.slot || mod.slot,
+      mode: manifest.mode || 'slot-override',
+      zipPath: `/desktop-modules/${zipFileName}`,
+      sizeBytes: zipBuf.length,
+      sha256: sha256Hex(zipBuf),
+      manifest,
+    });
   }
-  const zipBuf = buildZipBuffer(entries);
-  const zipFileName = `${mod.id}.zip`;
-  writeFileSync(path.join(modulesDest, zipFileName), zipBuf);
-  catalogModules.push({
-    id: manifest.id || mod.id,
-    name: manifest.name || mod.id,
-    version: manifest.version || '1.0.0',
-    slot: manifest.slot || mod.slot,
-    mode: manifest.mode || 'slot-override',
-    zipPath: `/desktop-modules/${zipFileName}`,
-    sizeBytes: zipBuf.length,
-    manifest,
-  });
+} else {
+  console.log(`[sync-desktop-ui] RONA-SDK ota-modules.json 조회 중: ${otaCatalogUrl}`);
+  const rawCat = await fetchBuffer(otaCatalogUrl);
+  const otaCatalog = JSON.parse(rawCat.toString('utf8'));
+  const remoteMods = Array.isArray(otaCatalog.modules) ? otaCatalog.modules : [];
+  for (const target of MINI_APPS) {
+    const item = remoteMods.find((m) => m && m.id === target.id);
+    if (!item || !item.downloadUrl) {
+      throw new Error(`ota-modules.json에서 모듈을 찾지 못했습니다: ${target.id}`);
+    }
+    const zipBuf = await fetchBuffer(item.downloadUrl);
+    const actualSha = sha256Hex(zipBuf);
+    if (item.sha256 && actualSha.toLowerCase() !== String(item.sha256).trim().toLowerCase()) {
+      throw new Error(
+        `모듈 SHA-256 검증 실패 (${target.id}): 기대=${item.sha256}, 실제=${actualSha}`
+      );
+    }
+    const zipFileName = `${target.id}.zip`;
+    writeFileSync(path.join(modulesDest, zipFileName), zipBuf);
+    catalogModules.push({
+      id: item.id,
+      name: item.name || target.id,
+      version: item.latestVersion || '1.0.0',
+      slot: item.slot || target.slot,
+      mode: item.mode || 'slot-override',
+      zipPath: `/desktop-modules/${zipFileName}`,
+      sizeBytes: zipBuf.length,
+      sha256: actualSha,
+      manifest: item,
+    });
+    console.log(
+      `[sync-desktop-ui] OTA 모듈 검증 완료: ${item.name} v${item.latestVersion} (${actualSha.slice(0, 12)}...)`
+    );
+  }
 }
 
-const ronaDistStat = statSync(path.join(ronaAiDist, 'index.html'));
+const destIndexStat = statSync(path.join(dest, 'index.html'));
 writeFileSync(
   path.join(modulesDest, 'catalog.json'),
   JSON.stringify(
     {
       schemaVersion: 1,
       syncedAt: new Date().toISOString(),
-      sourceMtimeMs: Math.round(ronaDistStat.mtimeMs),
+      sourceMtimeMs: Math.round(destIndexStat.mtimeMs),
       modules: catalogModules,
     },
     null,

@@ -1,0 +1,276 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const repo = path.resolve(here, '..');
+const home = mkdtempSync(path.join(os.tmpdir(), 'rona-sync-test-'));
+const prevHome = process.env.RONA_PC_SERVER_HOME;
+process.env.RONA_PC_SERVER_HOME = home;
+
+const lib = await import(pathToFileURL(path.join(repo, 'dist', 'lib.mjs')).href);
+
+function req(port, method, reqPath, { body, rawBody, headers = {} } = {}) {
+  return new Promise((resolve, reject) => {
+    const data =
+      rawBody !== undefined
+        ? rawBody
+        : body !== undefined
+          ? Buffer.from(JSON.stringify(body), 'utf8')
+          : null;
+    const h = { ...headers };
+    if (data && !rawBody && !h['Content-Type']) h['Content-Type'] = 'application/json';
+    if (data) h['Content-Length'] = String(data.length);
+    const r = http.request({ host: '127.0.0.1', port, method, path: reqPath, headers: h }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        const text = buf.toString('utf8');
+        let json = null;
+        try {
+          json = JSON.parse(text);
+        } catch {}
+        resolve({ status: res.statusCode, headers: res.headers, buf, text, json });
+      });
+    });
+    r.on('error', reject);
+    if (data) r.write(data);
+    r.end();
+  });
+}
+
+let ctx;
+let server;
+let port;
+const TOKEN = 'sync-secret-bearer-token';
+
+before(async () => {
+  ctx = await lib.createContext({
+    logger: () => {},
+    configOverride: {
+      host: '127.0.0.1',
+      port: 0,
+      outputs_dir: path.join(home, 'outputs'),
+      runtime_dir: path.join(home, 'runtime'),
+      auth_enabled: true,
+      allow_localhost_without_auth: false,
+      auth_token: TOKEN,
+    },
+  });
+  server = lib.createHttpServer(ctx);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  port = server.address().port;
+});
+
+after(async () => {
+  await new Promise((r) => server.close(r));
+  if (prevHome === undefined) delete process.env.RONA_PC_SERVER_HOME;
+  else process.env.RONA_PC_SERVER_HOME = prevHome;
+  rmSync(home, { recursive: true, force: true });
+});
+
+const authHeaders = { Authorization: `Bearer ${TOKEN}` };
+
+describe('RONA Sync 실시간 양방향 동기화 허브', () => {
+  it('Bearer 토큰 없이 /api/sync/* 접근 시 401로 차단함', async () => {
+    const r1 = await req(port, 'GET', '/api/sync/status');
+    assert.equal(r1.status, 401);
+    const r2 = await req(port, 'POST', '/api/sync/pull', { body: { sinceCursor: 0 } });
+    assert.equal(r2.status, 401);
+    const r3 = await req(port, 'POST', '/api/sync/push', { body: { deviceId: 'dev1', changes: [] } });
+    assert.equal(r3.status, 401);
+  });
+
+  it('채팅 append-only 합집합 병합: PC와 폰에서 동시 편집해도 메시지 유실 0건', async () => {
+    const p1 = await req(port, 'POST', '/api/sync/push', {
+      headers: authHeaders,
+      body: {
+        deviceId: 'pc-desktop',
+        changes: [
+          {
+            id: 'chat-session-1',
+            namespace: 'chats',
+            updatedAt: 1000,
+            payload: {
+              id: 'chat-session-1',
+              title: '아리아 대화',
+              messages: [
+                { id: 'm1', role: 'user', content: '안녕', timestamp: 100 },
+                { id: 'm2', role: 'assistant', content: 'PC 응답', timestamp: 200 },
+              ],
+            },
+          },
+        ],
+      },
+    });
+    assert.equal(p1.status, 200);
+    assert.equal(p1.json.applied, 1);
+
+    // 모바일이 m2를 모르는 상태에서 m3를 추가해 push
+    const p2 = await req(port, 'POST', '/api/sync/push', {
+      headers: authHeaders,
+      body: {
+        deviceId: 'mobile-phone',
+        changes: [
+          {
+            id: 'chat-session-1',
+            namespace: 'chats',
+            updatedAt: 1100,
+            payload: {
+              id: 'chat-session-1',
+              title: '아리아 대화',
+              messages: [
+                { id: 'm1', role: 'user', content: '안녕 (수정됨)', timestamp: 100, updatedAt: 1100 },
+                { id: 'm3', role: 'user', content: '폰에서 보낸 메시지', timestamp: 300 },
+              ],
+            },
+          },
+        ],
+      },
+    });
+    assert.equal(p2.status, 200);
+    assert.equal(p2.json.merged, 1);
+
+    const pulled = await req(port, 'POST', '/api/sync/pull', {
+      headers: authHeaders,
+      body: { sinceCursor: 0, namespaces: ['chats'] },
+    });
+    assert.equal(pulled.status, 200);
+    const session = pulled.json.records.find((r) => r.id === 'chat-session-1');
+    assert.ok(session);
+    const ids = session.payload.messages.map((m) => m.id);
+    assert.deepEqual(ids, ['m1', 'm2', 'm3']);
+    assert.equal(session.payload.messages[0].content, '안녕 (수정됨)');
+  });
+
+  it('빈 기기 접속 시 기존 데이터를 덮어쓰거나 삭제하지 않으며, tombstone 삭제만 전파함', async () => {
+    await req(port, 'POST', '/api/sync/push', {
+      headers: authHeaders,
+      body: {
+        deviceId: 'pc-desktop',
+        changes: [
+          { id: 'char-aria', namespace: 'characters', updatedAt: 2000, payload: { id: 'char-aria', name: '아리아' } },
+          { id: 'ltm-1', namespace: 'ltm', updatedAt: 2000, payload: { id: 'ltm-1', summary: '첫 만남 기억' } },
+          { id: 'preset-1', namespace: 'presets', updatedAt: 2000, payload: { id: 'preset-1', name: '기본 프리셋' } },
+        ],
+      },
+    });
+
+    // 빈 기기가 changes: [] 로 접속
+    const emptyPush = await req(port, 'POST', '/api/sync/push', {
+      headers: authHeaders,
+      body: { deviceId: 'fresh-phone', changes: [] },
+    });
+    assert.equal(emptyPush.status, 200);
+
+    const status = await req(port, 'GET', '/api/sync/status', { headers: authHeaders });
+    assert.equal(status.status, 200);
+    assert.equal(status.json.counts.characters, 1);
+    assert.equal(status.json.counts.ltm, 1);
+    assert.equal(status.json.counts.presets, 1);
+
+    // 명시적 tombstone 삭제 전파
+    const cursorBeforeDelete = status.json.cursor;
+    const delRes = await req(port, 'POST', '/api/sync/push', {
+      headers: authHeaders,
+      body: {
+        deviceId: 'pc-desktop',
+        changes: [{ id: 'ltm-1', namespace: 'ltm', updatedAt: 3000, deletedAt: 3000 }],
+      },
+    });
+    assert.equal(delRes.status, 200);
+    assert.equal(delRes.json.applied, 1);
+
+    const delta = await req(port, 'POST', '/api/sync/pull', {
+      headers: authHeaders,
+      body: { sinceCursor: cursorBeforeDelete },
+    });
+    assert.equal(delta.status, 200);
+    const tomb = delta.json.records.find((r) => r.id === 'ltm-1');
+    assert.ok(tomb && tomb.deletedAt === 3000);
+
+    const afterStatus = await req(port, 'GET', '/api/sync/status', { headers: authHeaders });
+    assert.equal(afterStatus.json.counts.ltm, 0);
+  });
+
+  it('SHA-256 바이너리 애셋(blobs) 저장·중복 제거·조회·해시 불일치 차단', async () => {
+    const sample = Buffer.from('rona-avatar-png-binary-payload-v1', 'utf8');
+    const sha = createHash('sha256').update(sample).digest('hex');
+
+    const headMissing = await req(port, 'HEAD', `/api/sync/blobs/${sha}`, { headers: authHeaders });
+    assert.equal(headMissing.status, 404);
+
+    const badPut = await req(port, 'PUT', `/api/sync/blobs/${sha}`, {
+      headers: { ...authHeaders, 'Content-Type': 'image/png' },
+      rawBody: Buffer.from('corrupted-bytes', 'utf8'),
+    });
+    assert.equal(badPut.status, 400);
+
+    const put1 = await req(port, 'PUT', `/api/sync/blobs/${sha}`, {
+      headers: { ...authHeaders, 'Content-Type': 'image/png' },
+      rawBody: sample,
+    });
+    assert.equal(put1.status, 200);
+    assert.equal(put1.json.deduplicated, false);
+
+    const put2 = await req(port, 'PUT', `/api/sync/blobs/${sha}`, {
+      headers: { ...authHeaders, 'Content-Type': 'image/png' },
+      rawBody: sample,
+    });
+    assert.equal(put2.status, 200);
+    assert.equal(put2.json.deduplicated, true);
+
+    const headOk = await req(port, 'HEAD', `/api/sync/blobs/${sha}`, { headers: authHeaders });
+    assert.equal(headOk.status, 200);
+
+    const got = await req(port, 'GET', `/api/sync/blobs/${sha}`, { headers: authHeaders });
+    assert.equal(got.status, 200);
+    assert.equal(got.headers['content-type'], 'image/png');
+    assert.deepEqual(got.buf, sample);
+  });
+
+  it('GET /api/sync/events SSE 스트림이 push 직후 변경 알림을 브로드캐스트함', async () => {
+    const received = await new Promise((resolve, reject) => {
+      const sseReq = http.request(
+        { host: '127.0.0.1', port, method: 'GET', path: '/api/sync/events', headers: authHeaders },
+        (res) => {
+          let buf = '';
+          res.on('data', (chunk) => {
+            buf += chunk.toString('utf8');
+            if (buf.includes('event: ready') && !buf.includes('event: sync')) {
+              void req(port, 'POST', '/api/sync/push', {
+                headers: authHeaders,
+                body: {
+                  deviceId: 'sse-tester',
+                  changes: [
+                    { id: 'meta-1', namespace: 'galleryMeta', updatedAt: 5000, payload: { id: 'meta-1', prompt: 'sunset' } },
+                  ],
+                },
+              });
+            }
+            if (buf.includes('event: sync')) {
+              sseReq.destroy();
+              resolve(buf);
+            }
+          });
+          res.on('error', reject);
+        }
+      );
+      sseReq.on('error', (err) => {
+        if (err.code !== 'ECONNRESET') reject(err);
+      });
+      sseReq.end();
+      setTimeout(() => {
+        sseReq.destroy();
+        reject(new Error('SSE 이벤트 수신 타임아웃'));
+      }, 5000);
+    });
+    assert.ok(String(received).includes('galleryMeta'));
+  });
+});
