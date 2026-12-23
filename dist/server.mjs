@@ -7047,7 +7047,7 @@ async function route(ctx, req, res) {
       sendJson(res, 200, ctx.config);
       return;
     }
-    if (method === "PUT" || method === "PATCH") {
+    if (method === "PUT" || method === "PATCH" || method === "POST") {
       const body = await readJson(req);
       const out = ctx.applyConfig(body);
       sendJson(res, 200, { config: out.config, restartRequired: out.restartRequired, models: publicCatalog(ctx.catalog).counts });
