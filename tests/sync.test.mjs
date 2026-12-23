@@ -365,4 +365,217 @@ describe('RONA Sync 실시간 양방향 동기화 허브', () => {
     assert.equal(merged.messages[0].content, '안녕하세요!');
     assert.equal(merged.messages[1].id, 'u1');
   });
+
+  it('미수정 기본 플레이스홀더(페르소나 "사용자"/프로필/샘플 캐릭터/기본 에이전트)는 기존 커스텀 레코드를 덮어쓸 수 없다', async () => {
+    // 1) 폰에서 실제 커스텀 페르소나·프로필·커스텀 에이전트 업로드
+    const customPush = await req(port, 'POST', '/api/sync/push', {
+      headers: authHeaders,
+      body: {
+        deviceId: 'phone-main',
+        changes: [
+          {
+            id: 'persona:persona-default',
+            namespace: 'characters',
+            updatedAt: 50_000,
+            payload: {
+              kind: 'persona',
+              data: { id: 'persona-default', name: '윤', memo: '내 실제 프로필', description: '개발자' },
+            },
+          },
+          {
+            id: 'user-profile:active',
+            namespace: 'characters',
+            updatedAt: 50_000,
+            payload: {
+              kind: 'userProfile',
+              activePersonaId: 'persona-default',
+              userName: '윤',
+            },
+          },
+          {
+            id: 'agent:agent-story-assistant',
+            namespace: 'presets',
+            updatedAt: 50_000,
+            payload: {
+              kind: 'customAgent',
+              data: {
+                id: 'agent-story-assistant',
+                name: '내 커스텀 스토리 에이전트',
+                description: '사용자 맞춤 수정본',
+              },
+            },
+          },
+        ],
+      },
+    });
+    assert.equal(customPush.status, 200);
+    assert.equal(customPush.json.applied, 3);
+
+    // 2) 새 PC가 더 큰 updatedAt으로 미수정 기본 플레이스홀더("사용자", 기본 프로필, 기본 에이전트)를 PUSH 시도 -> 전부 거부
+    const overwriteAttempt = await req(port, 'POST', '/api/sync/push', {
+      headers: authHeaders,
+      body: {
+        deviceId: 'new-pc',
+        changes: [
+          {
+            id: 'persona:persona-default',
+            namespace: 'characters',
+            updatedAt: 99_999,
+            payload: {
+              kind: 'persona',
+              data: { id: 'persona-default', name: '사용자', memo: '기본 프로필', description: '' },
+            },
+          },
+          {
+            id: 'user-profile:active',
+            namespace: 'characters',
+            updatedAt: 99_999,
+            payload: {
+              kind: 'userProfile',
+              activePersonaId: 'persona-default',
+              userName: '사용자',
+            },
+          },
+          {
+            id: 'agent:agent-story-assistant',
+            namespace: 'presets',
+            updatedAt: 99_999,
+            payload: {
+              kind: 'customAgent',
+              data: {
+                id: 'agent-story-assistant',
+                name: '로어북·기억 보조 에이전트',
+                description: '로어북과 장기기억 도구를 연결해 캐릭터 설정과 문맥을 정밀하게 유지하는 기본 에이전트',
+              },
+            },
+          },
+        ],
+      },
+    });
+    assert.equal(overwriteAttempt.status, 200);
+    assert.equal(overwriteAttempt.json.applied, 0);
+    assert.equal(overwriteAttempt.json.skipped, 3);
+
+    const pulled = await req(port, 'POST', '/api/sync/pull', {
+      headers: authHeaders,
+      body: { sinceCursor: 0, namespaces: ['characters', 'presets'] },
+    });
+    const personaRec = pulled.json.records.find((r) => r.id === 'persona:persona-default');
+    const profileRec = pulled.json.records.find((r) => r.id === 'user-profile:active');
+    const agentRec = pulled.json.records.find((r) => r.id === 'agent:agent-story-assistant');
+    assert.equal(personaRec.payload.data.name, '윤');
+    assert.equal(profileRec.payload.userName, '윤');
+    assert.equal(agentRec.payload.data.name, '내 커스텀 스토리 에이전트');
+  });
+
+  it('updatedAt 엄격 LWW 및 삭제 툼스톤 SSE 전파와 deletedAt 이하 재업로드 영구 거부를 검증함', async () => {
+    // 1) LWW: 최신 수정본(200_000)이 먼저 저장된 뒤 구버전(150_000)은 거부되고, 더 최신(250_000)만 승리
+    await req(port, 'POST', '/api/sync/push', {
+      headers: authHeaders,
+      body: {
+        deviceId: 'phone-a',
+        changes: [
+          {
+            id: 'char:char-lww-1',
+            namespace: 'characters',
+            updatedAt: 200_000,
+            payload: { kind: 'character', data: { id: 'char-lww-1', name: '루나 v2' } },
+          },
+        ],
+      },
+    });
+    const stalePush = await req(port, 'POST', '/api/sync/push', {
+      headers: authHeaders,
+      body: {
+        deviceId: 'pc-b',
+        changes: [
+          {
+            id: 'char:char-lww-1',
+            namespace: 'characters',
+            updatedAt: 150_000,
+            payload: { kind: 'character', data: { id: 'char-lww-1', name: '루나 v1 (오래됨)' } },
+          },
+        ],
+      },
+    });
+    assert.equal(stalePush.json.skipped, 1);
+
+    const newerPush = await req(port, 'POST', '/api/sync/push', {
+      headers: authHeaders,
+      body: {
+        deviceId: 'pc-b',
+        changes: [
+          {
+            id: 'char:char-lww-1',
+            namespace: 'characters',
+            updatedAt: 250_000,
+            payload: { kind: 'character', data: { id: 'char-lww-1', name: '루나 v3 (최신)' } },
+          },
+        ],
+      },
+    });
+    assert.equal(newerPush.json.applied, 1);
+
+    // 2) SSE 구독 중 한쪽 기기에서 삭제 시 삭제 이벤트가 즉시 내려오고 deletedAt 이하 재업로드 영구 거부
+    const sseDeleteFrame = await new Promise((resolve, reject) => {
+      const sseReq = http.request(
+        { host: '127.0.0.1', port, method: 'GET', path: '/api/sync/events', headers: authHeaders },
+        (res) => {
+          let buf = '';
+          res.on('data', (chunk) => {
+            buf += chunk.toString('utf8');
+            if (buf.includes('event: ready') && !buf.includes('char:char-lww-1')) {
+              void req(port, 'POST', '/api/sync/push', {
+                headers: authHeaders,
+                body: {
+                  deviceId: 'phone-a',
+                  changes: [
+                    {
+                      id: 'char:char-lww-1',
+                      namespace: 'characters',
+                      updatedAt: 300_000,
+                      deleted: true,
+                      deletedAt: 300_000,
+                    },
+                  ],
+                },
+              });
+            }
+            if (buf.includes('event: sync') && buf.includes('char:char-lww-1')) {
+              sseReq.destroy();
+              resolve(buf);
+            }
+          });
+          res.on('error', reject);
+        }
+      );
+      sseReq.on('error', (err) => {
+        if (err.code !== 'ECONNRESET') reject(err);
+      });
+      sseReq.end();
+      setTimeout(() => {
+        sseReq.destroy();
+        reject(new Error('삭제 SSE 이벤트 타임아웃'));
+      }, 5000);
+    });
+    assert.ok(String(sseDeleteFrame).includes('"deletions"'));
+    assert.ok(String(sseDeleteFrame).includes('char:char-lww-1'));
+
+    // 상대 기기가 deletedAt과 같거나 이전 시각으로 재업로드 시도 -> 영구 거부
+    const zombieEqual = await req(port, 'POST', '/api/sync/push', {
+      headers: authHeaders,
+      body: {
+        deviceId: 'pc-b',
+        changes: [
+          {
+            id: 'char:char-lww-1',
+            namespace: 'characters',
+            updatedAt: 300_000,
+            payload: { kind: 'character', data: { id: 'char-lww-1', name: '루나 v3 (좀비)' } },
+          },
+        ],
+      },
+    });
+    assert.equal(zombieEqual.json.skipped, 1);
+  });
 });

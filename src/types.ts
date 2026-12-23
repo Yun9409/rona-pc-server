@@ -258,11 +258,18 @@ export interface SyncPushChange {
   payload?: unknown;
 }
 
+export interface SyncDeletionEvent {
+  namespace: SyncNamespace;
+  id: string;
+  deletedAt: number;
+}
+
 export interface SyncEventPayload {
   cursor: number;
   namespaces: SyncNamespace[];
   deviceId: string;
   updatedAt: number;
+  deletions?: SyncDeletionEvent[];
 }
 
 export interface ServerConfig {

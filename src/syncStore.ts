@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync,
 import path from 'node:path';
 import {
   SYNC_NAMESPACES,
+  type SyncDeletionEvent,
   type SyncEventPayload,
   type SyncNamespace,
   type SyncPushChange,
@@ -191,6 +192,111 @@ export function mergeChatPayload(
   };
 }
 
+function strField(obj: Record<string, unknown>, key: string): string {
+  const v = obj[key];
+  return typeof v === 'string' ? v.trim() : '';
+}
+
+function isDefaultPersonaData(data: Record<string, unknown>): boolean {
+  const name = strField(data, 'name');
+  const memo = strField(data, 'memo');
+  const desc = strField(data, 'description');
+  const isDefaultName = name === '' || name === '사용자' || name === 'User';
+  const isDefaultMemo = memo === '' || memo === '기본 프로필' || memo === 'Default Profile';
+  return isDefaultName && isDefaultMemo && !desc;
+}
+
+function isDefaultCharacterData(id: string, data: Record<string, unknown>): boolean {
+  const charId = strField(data, 'id') || (id.startsWith('char:') ? id.slice(5) : id);
+  const name = strField(data, 'name');
+  if (charId === 'char-aria-01' || name === '아리아 (샘플 캐릭터)') {
+    const desc = strField(data, 'description');
+    const creator = strField(data, 'creator');
+    const subtitle = strField(data, 'subtitle');
+    const looksDefaultName = name === '' || name === '아리아 (샘플 캐릭터)';
+    const looksDefaultDesc =
+      !desc || desc.startsWith('심야 도서관 열람실에서 이야기를 나누는 차분하고 재치 있는 대화 파트너');
+    const looksDefaultMeta =
+      (!creator || creator === 'RONA') &&
+      (!subtitle || subtitle.includes('RisuAI 채팅 테스트용 기본 카드'));
+    return looksDefaultName && looksDefaultDesc && looksDefaultMeta;
+  }
+  if (name === '새 캐릭터') {
+    const desc = strField(data, 'description');
+    const personality = strField(data, 'personality');
+    const scenario = strField(data, 'scenario');
+    const firstMessage = strField(data, 'firstMessage');
+    return !desc && !personality && !scenario && !firstMessage;
+  }
+  return false;
+}
+
+function isDefaultAgentData(id: string, data: Record<string, unknown>): boolean {
+  const agentId = strField(data, 'id') || (id.startsWith('agent:') ? id.slice(6) : id);
+  if (agentId !== 'agent-story-assistant') return false;
+  const name = strField(data, 'name');
+  const desc = strField(data, 'description');
+  return (
+    name === '로어북·기억 보조 에이전트' &&
+    (!desc || desc.includes('캐릭터 설정과 문맥을 정밀하게 유지하는 기본 에이전트'))
+  );
+}
+
+function isDefaultSkillData(id: string, data: Record<string, unknown>): boolean {
+  const skillId = strField(data, 'id') || (id.startsWith('skill:') ? id.slice(6) : id);
+  const name = strField(data, 'name');
+  if (skillId === 'skill-lore-keeper') {
+    return name === '로어북 정합성 검수';
+  }
+  if (skillId === 'skill-scene-director') {
+    return name === '시네마틱 장면 묘사';
+  }
+  return false;
+}
+
+/**
+ * 미수정 기본 플레이스홀더 레코드(새 기기의 기본 페르소나/프로필/샘플 캐릭터/기본 에이전트·스킬)를 판별합니다.
+ */
+export function isUnmodifiedDefaultPlaceholderRecord(
+  namespace: SyncNamespace,
+  id: string,
+  payload: unknown
+): boolean {
+  if (!isPlainObj(payload)) return false;
+  const kind = strField(payload, 'kind');
+  const data = isPlainObj(payload.data) ? payload.data : payload;
+
+  if (namespace === 'characters') {
+    if (kind === 'persona' || id.startsWith('persona:')) {
+      return isDefaultPersonaData(data);
+    }
+    if (kind === 'userProfile' || id === 'user-profile:active') {
+      const activeId = strField(payload, 'activePersonaId');
+      const userName = strField(payload, 'userName');
+      const isDefaultActive = !activeId || activeId === 'persona-default' || activeId === 'default';
+      const isDefaultUserName = userName === '' || userName === '사용자' || userName === 'User';
+      return isDefaultActive && isDefaultUserName;
+    }
+    if (kind === 'character' || id.startsWith('char:')) {
+      return isDefaultCharacterData(id, data);
+    }
+  }
+
+  if (namespace === 'presets') {
+    if (kind === 'customAgent' || id.startsWith('agent:')) {
+      return isDefaultAgentData(id, data);
+    }
+    if (kind === 'customSkill' || id.startsWith('skill:')) {
+      return isDefaultSkillData(id, data);
+    }
+    if (kind === 'agentBindings' || id === 'agent-bindings:active') {
+      return !strField(payload, 'activeChatAgentId') && !strField(payload, 'activeWorkshopAgentId');
+    }
+  }
+
+  return false;
+}
+
 export function isValidSyncNamespace(v: unknown): v is SyncNamespace {
   return typeof v === 'string' && (SYNC_NAMESPACES as readonly string[]).includes(v);
 }
@@ -363,8 +469,17 @@ export class SyncStore {
     let merged = 0;
     let skipped = 0;
     const touchedNamespaces = new Set<SyncNamespace>();
+    const deletionEvents: SyncDeletionEvent[] = [];
     const outRecords: SyncRecord[] = [];
     const now = Date.now();
+
+    const hasCustomPersonaInHub = (): boolean =>
+      Object.values(this.state.records.characters).some(
+        (rec) =>
+          !rec.deletedAt &&
+          (rec.id.startsWith('persona:') || rec.id === 'user-profile:active') &&
+          !isUnmodifiedDefaultPlaceholderRecord('characters', rec.id, rec.payload)
+      );
 
     for (const raw of changes) {
       if (!raw || typeof raw !== 'object') {
@@ -394,28 +509,10 @@ export class SyncStore {
       const bucket = this.state.records[raw.namespace];
       const existing = bucket[id];
 
-      if (!existing) {
-        this.state.cursor += 1;
-        const created: SyncRecord = {
-          id,
-          namespace: raw.namespace,
-          updatedAt: incomingDeletedAt ? Math.max(incomingUpdatedAt, incomingDeletedAt) : incomingUpdatedAt,
-          ...(incomingDeletedAt ? { deleted: true, deletedAt: incomingDeletedAt } : {}),
-          deviceId: cleanDevice,
-          cursor: this.state.cursor,
-          payload: incomingDeletedAt ? null : raw.payload,
-        };
-        bucket[id] = created;
-        touchedNamespaces.add(raw.namespace);
-        outRecords.push(created);
-        applied += 1;
-        continue;
-      }
-
-      // 명시적 삭제 tombstone 처리
+      // 명시적 삭제 tombstone 최우선 처리 (신규/기존 모두 영구 기록 + SSE 삭제 전파)
       if (incomingDeletedAt) {
-        const existingEffTs = Math.max(existing.updatedAt, existing.deletedAt || 0);
-        if (incomingDeletedAt >= existingEffTs || !existing.deletedAt) {
+        const existingEffTs = existing ? Math.max(existing.updatedAt, existing.deletedAt || 0) : 0;
+        if (!existing || !existing.deletedAt || incomingDeletedAt >= existing.deletedAt) {
           this.state.cursor += 1;
           const tombTs = Math.max(incomingDeletedAt, existingEffTs);
           const tomb: SyncRecord = {
@@ -430,6 +527,7 @@ export class SyncStore {
           };
           bucket[id] = tomb;
           touchedNamespaces.add(raw.namespace);
+          deletionEvents.push({ namespace: raw.namespace, id, deletedAt: tombTs });
           outRecords.push(tomb);
           applied += 1;
         } else {
@@ -438,9 +536,54 @@ export class SyncStore {
         continue;
       }
 
-      // 기존 tombstone보다 오래된 업데이트는 무시 (삭제 툼스톤 영구 우선)
-      if (existing.deletedAt && incomingUpdatedAt <= existing.deletedAt) {
-        skipped += 1;
+      const incomingIsPlaceholder = isUnmodifiedDefaultPlaceholderRecord(
+        raw.namespace,
+        id,
+        raw.payload
+      );
+
+      // 기존 tombstone 이후 이전 시각(updatedAt <= deletedAt) 재업로드는 영구 거부
+      if (existing?.deletedAt) {
+        if (incomingUpdatedAt <= existing.deletedAt || incomingIsPlaceholder) {
+          skipped += 1;
+          continue;
+        }
+      }
+
+      // 미수정 기본 플레이스홀더가 이미 존재하는 커스텀 레코드를 덮어쓰려 하면 거부
+      if (incomingIsPlaceholder) {
+        if (
+          existing &&
+          !existing.deletedAt &&
+          !isUnmodifiedDefaultPlaceholderRecord(raw.namespace, id, existing.payload)
+        ) {
+          skipped += 1;
+          continue;
+        }
+        if (
+          raw.namespace === 'characters' &&
+          (id.startsWith('persona:') || id === 'user-profile:active') &&
+          hasCustomPersonaInHub()
+        ) {
+          skipped += 1;
+          continue;
+        }
+      }
+
+      if (!existing) {
+        this.state.cursor += 1;
+        const created: SyncRecord = {
+          id,
+          namespace: raw.namespace,
+          updatedAt: incomingUpdatedAt,
+          deviceId: cleanDevice,
+          cursor: this.state.cursor,
+          payload: raw.payload,
+        };
+        bucket[id] = created;
+        touchedNamespaces.add(raw.namespace);
+        outRecords.push(created);
+        applied += 1;
         continue;
       }
 
@@ -468,21 +611,27 @@ export class SyncStore {
         continue;
       }
 
-      // characters / ltm / presets / galleryMeta: 엔티티 ID 단위 updatedAt LWW
-      if (incomingUpdatedAt >= existing.updatedAt) {
-        if (
-          !existing.deletedAt &&
-          incomingUpdatedAt === existing.updatedAt &&
-          JSON.stringify(existing.payload) === JSON.stringify(raw.payload)
-        ) {
-          skipped += 1;
-          continue;
-        }
+      // characters / ltm / presets / galleryMeta: 엄격한 updatedAt 최신 우선(LWW)
+      // 단, 기존 레코드가 미수정 기본 플레이스홀더이고 수신 레코드가 실제 커스텀 레코드면 커스텀 우선
+      const existingIsPlaceholder =
+        !existing.deletedAt &&
+        isUnmodifiedDefaultPlaceholderRecord(raw.namespace, id, existing.payload);
+      const shouldWinLww =
+        (existingIsPlaceholder && !incomingIsPlaceholder) ||
+        incomingUpdatedAt > existing.updatedAt ||
+        (incomingUpdatedAt === existing.updatedAt &&
+          (Boolean(existing.deletedAt) ||
+            JSON.stringify(existing.payload) !== JSON.stringify(raw.payload)));
+
+      if (shouldWinLww) {
         this.state.cursor += 1;
         const nextRec: SyncRecord = {
           id,
           namespace: raw.namespace,
-          updatedAt: incomingUpdatedAt,
+          updatedAt:
+            existingIsPlaceholder && !incomingIsPlaceholder
+              ? Math.max(incomingUpdatedAt, existing.updatedAt)
+              : incomingUpdatedAt,
           deviceId: cleanDevice,
           cursor: this.state.cursor,
           payload: raw.payload,
@@ -504,6 +653,7 @@ export class SyncStore {
         namespaces: Array.from(touchedNamespaces),
         deviceId: cleanDevice,
         updatedAt: now,
+        ...(deletionEvents.length > 0 ? { deletions: deletionEvents } : {}),
       });
     }
 

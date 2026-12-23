@@ -2395,6 +2395,89 @@ function mergeChatPayload(existingPayload, incomingPayload, existingUpdatedAt, i
     messages: mergedMessages
   };
 }
+function strField(obj, key) {
+  const v = obj[key];
+  return typeof v === "string" ? v.trim() : "";
+}
+function isDefaultPersonaData(data) {
+  const name = strField(data, "name");
+  const memo = strField(data, "memo");
+  const desc = strField(data, "description");
+  const isDefaultName = name === "" || name === "\uC0AC\uC6A9\uC790" || name === "User";
+  const isDefaultMemo = memo === "" || memo === "\uAE30\uBCF8 \uD504\uB85C\uD544" || memo === "Default Profile";
+  return isDefaultName && isDefaultMemo && !desc;
+}
+function isDefaultCharacterData(id, data) {
+  const charId = strField(data, "id") || (id.startsWith("char:") ? id.slice(5) : id);
+  const name = strField(data, "name");
+  if (charId === "char-aria-01" || name === "\uC544\uB9AC\uC544 (\uC0D8\uD50C \uCE90\uB9AD\uD130)") {
+    const desc = strField(data, "description");
+    const creator = strField(data, "creator");
+    const subtitle = strField(data, "subtitle");
+    const looksDefaultName = name === "" || name === "\uC544\uB9AC\uC544 (\uC0D8\uD50C \uCE90\uB9AD\uD130)";
+    const looksDefaultDesc = !desc || desc.startsWith("\uC2EC\uC57C \uB3C4\uC11C\uAD00 \uC5F4\uB78C\uC2E4\uC5D0\uC11C \uC774\uC57C\uAE30\uB97C \uB098\uB204\uB294 \uCC28\uBD84\uD558\uACE0 \uC7AC\uCE58 \uC788\uB294 \uB300\uD654 \uD30C\uD2B8\uB108");
+    const looksDefaultMeta = (!creator || creator === "RONA") && (!subtitle || subtitle.includes("RisuAI \uCC44\uD305 \uD14C\uC2A4\uD2B8\uC6A9 \uAE30\uBCF8 \uCE74\uB4DC"));
+    return looksDefaultName && looksDefaultDesc && looksDefaultMeta;
+  }
+  if (name === "\uC0C8 \uCE90\uB9AD\uD130") {
+    const desc = strField(data, "description");
+    const personality = strField(data, "personality");
+    const scenario = strField(data, "scenario");
+    const firstMessage = strField(data, "firstMessage");
+    return !desc && !personality && !scenario && !firstMessage;
+  }
+  return false;
+}
+function isDefaultAgentData(id, data) {
+  const agentId = strField(data, "id") || (id.startsWith("agent:") ? id.slice(6) : id);
+  if (agentId !== "agent-story-assistant") return false;
+  const name = strField(data, "name");
+  const desc = strField(data, "description");
+  return name === "\uB85C\uC5B4\uBD81\xB7\uAE30\uC5B5 \uBCF4\uC870 \uC5D0\uC774\uC804\uD2B8" && (!desc || desc.includes("\uCE90\uB9AD\uD130 \uC124\uC815\uACFC \uBB38\uB9E5\uC744 \uC815\uBC00\uD558\uAC8C \uC720\uC9C0\uD558\uB294 \uAE30\uBCF8 \uC5D0\uC774\uC804\uD2B8"));
+}
+function isDefaultSkillData(id, data) {
+  const skillId = strField(data, "id") || (id.startsWith("skill:") ? id.slice(6) : id);
+  const name = strField(data, "name");
+  if (skillId === "skill-lore-keeper") {
+    return name === "\uB85C\uC5B4\uBD81 \uC815\uD569\uC131 \uAC80\uC218";
+  }
+  if (skillId === "skill-scene-director") {
+    return name === "\uC2DC\uB124\uB9C8\uD2F1 \uC7A5\uBA74 \uBB18\uC0AC";
+  }
+  return false;
+}
+function isUnmodifiedDefaultPlaceholderRecord(namespace, id, payload) {
+  if (!isPlainObj(payload)) return false;
+  const kind = strField(payload, "kind");
+  const data = isPlainObj(payload.data) ? payload.data : payload;
+  if (namespace === "characters") {
+    if (kind === "persona" || id.startsWith("persona:")) {
+      return isDefaultPersonaData(data);
+    }
+    if (kind === "userProfile" || id === "user-profile:active") {
+      const activeId = strField(payload, "activePersonaId");
+      const userName = strField(payload, "userName");
+      const isDefaultActive = !activeId || activeId === "persona-default" || activeId === "default";
+      const isDefaultUserName = userName === "" || userName === "\uC0AC\uC6A9\uC790" || userName === "User";
+      return isDefaultActive && isDefaultUserName;
+    }
+    if (kind === "character" || id.startsWith("char:")) {
+      return isDefaultCharacterData(id, data);
+    }
+  }
+  if (namespace === "presets") {
+    if (kind === "customAgent" || id.startsWith("agent:")) {
+      return isDefaultAgentData(id, data);
+    }
+    if (kind === "customSkill" || id.startsWith("skill:")) {
+      return isDefaultSkillData(id, data);
+    }
+    if (kind === "agentBindings" || id === "agent-bindings:active") {
+      return !strField(payload, "activeChatAgentId") && !strField(payload, "activeWorkshopAgentId");
+    }
+  }
+  return false;
+}
 function isValidSyncNamespace(v) {
   return typeof v === "string" && SYNC_NAMESPACES.includes(v);
 }
@@ -2543,8 +2626,12 @@ var SyncStore = class {
     let merged = 0;
     let skipped = 0;
     const touchedNamespaces = /* @__PURE__ */ new Set();
+    const deletionEvents = [];
     const outRecords = [];
     const now = Date.now();
+    const hasCustomPersonaInHub = () => Object.values(this.state.records.characters).some(
+      (rec) => !rec.deletedAt && (rec.id.startsWith("persona:") || rec.id === "user-profile:active") && !isUnmodifiedDefaultPlaceholderRecord("characters", rec.id, rec.payload)
+    );
     for (const raw of changes) {
       if (!raw || typeof raw !== "object") {
         skipped += 1;
@@ -2563,26 +2650,9 @@ var SyncStore = class {
       const incomingDeletedAt = typeof raw.deletedAt === "number" && Number.isFinite(raw.deletedAt) && raw.deletedAt > 0 ? Math.round(raw.deletedAt) : raw.deleted === true ? Math.max(incomingUpdatedAt, now) : void 0;
       const bucket = this.state.records[raw.namespace];
       const existing = bucket[id];
-      if (!existing) {
-        this.state.cursor += 1;
-        const created = {
-          id,
-          namespace: raw.namespace,
-          updatedAt: incomingDeletedAt ? Math.max(incomingUpdatedAt, incomingDeletedAt) : incomingUpdatedAt,
-          ...incomingDeletedAt ? { deleted: true, deletedAt: incomingDeletedAt } : {},
-          deviceId: cleanDevice,
-          cursor: this.state.cursor,
-          payload: incomingDeletedAt ? null : raw.payload
-        };
-        bucket[id] = created;
-        touchedNamespaces.add(raw.namespace);
-        outRecords.push(created);
-        applied += 1;
-        continue;
-      }
       if (incomingDeletedAt) {
-        const existingEffTs = Math.max(existing.updatedAt, existing.deletedAt || 0);
-        if (incomingDeletedAt >= existingEffTs || !existing.deletedAt) {
+        const existingEffTs = existing ? Math.max(existing.updatedAt, existing.deletedAt || 0) : 0;
+        if (!existing || !existing.deletedAt || incomingDeletedAt >= existing.deletedAt) {
           this.state.cursor += 1;
           const tombTs = Math.max(incomingDeletedAt, existingEffTs);
           const tomb = {
@@ -2597,6 +2667,7 @@ var SyncStore = class {
           };
           bucket[id] = tomb;
           touchedNamespaces.add(raw.namespace);
+          deletionEvents.push({ namespace: raw.namespace, id, deletedAt: tombTs });
           outRecords.push(tomb);
           applied += 1;
         } else {
@@ -2604,8 +2675,41 @@ var SyncStore = class {
         }
         continue;
       }
-      if (existing.deletedAt && incomingUpdatedAt <= existing.deletedAt) {
-        skipped += 1;
+      const incomingIsPlaceholder = isUnmodifiedDefaultPlaceholderRecord(
+        raw.namespace,
+        id,
+        raw.payload
+      );
+      if (existing?.deletedAt) {
+        if (incomingUpdatedAt <= existing.deletedAt || incomingIsPlaceholder) {
+          skipped += 1;
+          continue;
+        }
+      }
+      if (incomingIsPlaceholder) {
+        if (existing && !existing.deletedAt && !isUnmodifiedDefaultPlaceholderRecord(raw.namespace, id, existing.payload)) {
+          skipped += 1;
+          continue;
+        }
+        if (raw.namespace === "characters" && (id.startsWith("persona:") || id === "user-profile:active") && hasCustomPersonaInHub()) {
+          skipped += 1;
+          continue;
+        }
+      }
+      if (!existing) {
+        this.state.cursor += 1;
+        const created = {
+          id,
+          namespace: raw.namespace,
+          updatedAt: incomingUpdatedAt,
+          deviceId: cleanDevice,
+          cursor: this.state.cursor,
+          payload: raw.payload
+        };
+        bucket[id] = created;
+        touchedNamespaces.add(raw.namespace);
+        outRecords.push(created);
+        applied += 1;
         continue;
       }
       if (raw.namespace === "chats" && !existing.deletedAt) {
@@ -2630,16 +2734,14 @@ var SyncStore = class {
         merged += 1;
         continue;
       }
-      if (incomingUpdatedAt >= existing.updatedAt) {
-        if (!existing.deletedAt && incomingUpdatedAt === existing.updatedAt && JSON.stringify(existing.payload) === JSON.stringify(raw.payload)) {
-          skipped += 1;
-          continue;
-        }
+      const existingIsPlaceholder = !existing.deletedAt && isUnmodifiedDefaultPlaceholderRecord(raw.namespace, id, existing.payload);
+      const shouldWinLww = existingIsPlaceholder && !incomingIsPlaceholder || incomingUpdatedAt > existing.updatedAt || incomingUpdatedAt === existing.updatedAt && (Boolean(existing.deletedAt) || JSON.stringify(existing.payload) !== JSON.stringify(raw.payload));
+      if (shouldWinLww) {
         this.state.cursor += 1;
         const nextRec = {
           id,
           namespace: raw.namespace,
-          updatedAt: incomingUpdatedAt,
+          updatedAt: existingIsPlaceholder && !incomingIsPlaceholder ? Math.max(incomingUpdatedAt, existing.updatedAt) : incomingUpdatedAt,
           deviceId: cleanDevice,
           cursor: this.state.cursor,
           payload: raw.payload
@@ -2659,7 +2761,8 @@ var SyncStore = class {
         cursor: this.state.cursor,
         namespaces: Array.from(touchedNamespaces),
         deviceId: cleanDevice,
-        updatedAt: now
+        updatedAt: now,
+        ...deletionEvents.length > 0 ? { deletions: deletionEvents } : {}
       });
     }
     return {

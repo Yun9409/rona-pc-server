@@ -11,13 +11,20 @@ export type {
   SdUpscaleResult,
   ServerConfig,
   SyncConfig,
+  SyncDeletionEvent,
   SyncEventPayload,
   SyncNamespace,
   SyncPushChange,
   SyncRecord,
 } from './types';
 export { createHttpServer } from './httpServer';
-export { SyncStore, mergeChatPayload, isValidBlobHash, isValidSyncNamespace } from './syncStore';
+export {
+  SyncStore,
+  mergeChatPayload,
+  isValidBlobHash,
+  isValidSyncNamespace,
+  isUnmodifiedDefaultPlaceholderRecord,
+} from './syncStore';
 export { getAudioStatus, runLocalStt, runLocalTts } from './audioRuntime';
 export {
   cancelMobileNode,
