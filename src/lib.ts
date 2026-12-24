@@ -1,11 +1,15 @@
 export { createContext, resolvePublicDir, SERVER_VERSION } from './app';
 export type { AppContext } from './app';
 export type {
+  ActiveLlmEngineKind,
   AudioConfig,
   AuxiliaryConfig,
   AuxiliaryMode,
   DesktopSettings,
   DesktopWindowBounds,
+  GgufMoeInfo,
+  LlmEngineKind,
+  LlmEngineMode,
   MobileNodeConfig,
   SdUpscaleRequest,
   SdUpscaleResult,
@@ -17,6 +21,8 @@ export type {
   SyncPushChange,
   SyncRecord,
 } from './types';
+export { inspectGgufMoeMetadata, isMoeModelName, resolveLlmEngineForModel } from './ggufMeta';
+export type { LlmEngineRoutingDecision } from './ggufMeta';
 export { createHttpServer } from './httpServer';
 export {
   SyncStore,
@@ -95,8 +101,13 @@ export {
   inferVariantTagFromName,
 } from './ontology/matcher';
 export {
+  BMOE_CUDA_PACK_MARKER_LINUX,
+  BMOE_CUDA_PACK_MARKER_WIN,
   BMOE_RELEASE_REPOS,
   BMOE_TARGET_VERSION,
+  bmoeDataDirFor,
+  clearBmoePlanCache,
+  hasBmoeCudaPack,
   probeCuda,
   probeRuntime,
   buildRuntimeEnv,

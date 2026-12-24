@@ -5,8 +5,9 @@ import { copyFileSync, existsSync, linkSync, mkdirSync, rmSync, statSync, writeF
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
-import { buildRuntimeEnv, type RuntimeInfo } from './cudaRuntime';
+import { bmoeDataDirFor, buildRuntimeEnv, clearBmoePlanCache, type RuntimeInfo } from './cudaRuntime';
 import { probeSupportedFlags, type HelpProbe } from './flagGuard';
+import { resolveLlmEngineForModel } from './ggufMeta';
 import { buildBmoeArgs, buildLlamaArgs } from './llmArgs';
 import { resolveModelRef, scanVideoModelBundles } from './modelScanner';
 import { evaluateSdGenerationOntology } from './ontology/matcher';
@@ -15,9 +16,11 @@ import { resolveAutoSdTokenizer } from './sdTokenizer';
 import {
   SD_STAGE_LABELS,
   VIDEO_STAGE_LABELS,
+  type ActiveLlmEngineKind,
   type EngineState,
   type GpuInfo,
   type LlmEngineKind,
+  type LlmEngineMode,
   type LlmPreset,
   type ModelCatalog,
   type ModelEntry,
@@ -114,7 +117,7 @@ export interface ManagerDeps {
 
 interface ManagedProc {
   kind: 'llm' | 'sd' | 'video';
-  engineKind?: LlmEngineKind;
+  engineKind?: ActiveLlmEngineKind;
   child: ChildProcess;
   pid: number;
   port: number;
@@ -328,6 +331,10 @@ export class VramManager extends EventEmitter {
   private activeRequests = 0;
   private lastLlmWarnings: string[] = [];
   private lastSdWarnings: string[] = [];
+  private lastLlmLogs: string[] = [];
+  private lastLlmEngineKind: ActiveLlmEngineKind = 'llama';
+  private lastLlmActiveBackend = '';
+  private lastLlmRoutingReason = '';
   private lastRandomSeed: number | null = null;
   readonly jobs = new Map<string, JobRecord>();
   readonly videoJobs = new Map<string, VideoJobRecord>();
@@ -340,6 +347,13 @@ export class VramManager extends EventEmitter {
 
   private log(msg: string) {
     this.deps.log?.(msg);
+  }
+
+  private pushLlmLog(line: string) {
+    const t = line.trim();
+    if (!t) return;
+    this.lastLlmLogs.push(t);
+    if (this.lastLlmLogs.length > 400) this.lastLlmLogs.shift();
   }
 
   private setState(next: EngineState) {
@@ -361,7 +375,7 @@ export class VramManager extends EventEmitter {
 
   private spawnManaged(opts: {
     kind: 'llm' | 'sd' | 'video';
-    engineKind?: LlmEngineKind;
+    engineKind?: ActiveLlmEngineKind;
     binary: string;
     prefixArgs: string[];
     args: string[];
@@ -402,14 +416,17 @@ export class VramManager extends EventEmitter {
         const t = line.trim();
         if (!t) continue;
         proc.logs.push(t);
-        if (proc.logs.length > 300) proc.logs.shift();
+        if (proc.logs.length > 400) proc.logs.shift();
+        if (opts.kind === 'llm') this.pushLlmLog(t);
         for (const l of proc.lineListeners) l(t);
       }
     };
     child.stdout?.on('data', onData);
     child.stderr?.on('data', onData);
     child.once('error', (err) => {
-      proc.logs.push(`프로세스 오류: ${err.message}`);
+      const errLine = `프로세스 오류: ${err.message}`;
+      proc.logs.push(errLine);
+      if (opts.kind === 'llm') this.pushLlmLog(errLine);
       if (!proc.exited) {
         proc.exited = true;
         resolveExit();
@@ -652,87 +669,108 @@ export class VramManager extends EventEmitter {
   private async ensureLlm(model: ModelEntry, preset: LlmPreset, signal: AbortSignal): Promise<{ port: number; preset: LlmPreset }> {
     const cfg = this.deps.getConfig();
     const catalog = this.deps.getCatalog();
-    const requestedEngine: LlmEngineKind = preset.llm_engine || cfg.llm_engine || 'llama';
+    const rt = this.deps.getRuntime();
+    const store = this.deps.getPresets();
+    const hasModelOverride = Boolean(store.llm[model.id]?.llm_engine);
+    const requestedMode: LlmEngineMode = hasModelOverride
+      ? (preset.llm_engine ?? 'auto')
+      : (preset.llm_engine ?? cfg.llm_engine ?? 'auto');
+    const bmoe = this.bmoeBinary();
+    const decision = resolveLlmEngineForModel({
+      mode: requestedMode,
+      model,
+      bmoeAvailable: Boolean(bmoe),
+    });
     const extraResolutionWarnings: string[] = [];
+    if (decision.warning) extraResolutionWarnings.push(decision.warning);
+    this.log(`LLM 라우팅 결정: ${decision.activeEngine} (${decision.reason}) — 모델: ${model.displayName}`);
 
-    if (requestedEngine === 'bmoe') {
-      const bmoe = this.bmoeBinary();
-      if (bmoe) {
-        const probe = await probeSupportedFlags(bmoe.binary, bmoe.prefix, bmoe.env);
-        const dataDir = path.join(cfg.runtime_dir, 'bmoe-data');
-        mkdirSync(dataDir, { recursive: true });
-        const modelsDir = path.dirname(model.absolutePath);
-        const probeArgs = buildBmoeArgs({
-          modelPath: model.absolutePath,
-          host: '127.0.0.1',
-          port: 0,
-          dataDir,
-          modelsDir,
-          preset,
-          probe,
-        });
-        const key = createHash('sha1').update(`bmoe:${JSON.stringify(probeArgs.args)}`).digest('hex');
-        if (this.llm && !this.llm.exited && this.llm.key === key && this.llm.engineKind === 'bmoe') {
-          return { port: this.llm.port, preset: probeArgs.preset };
-        }
-        this.lastLlmWarnings = [...probeArgs.warnings];
-        if (this.llm) {
-          this.setState('UNLOADING');
-          const old = this.llm;
-          this.llm = null;
-          await this.stopProc(old);
-        }
-        if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
-        this.setState('LLM_LOADING');
-        const port = await findFreePort();
-        const built = buildBmoeArgs({
-          modelPath: model.absolutePath,
-          host: '127.0.0.1',
-          port,
-          dataDir,
-          modelsDir,
-          preset,
-          probe,
-        });
-        this.log(`bmoe-server 실행 인자: ${built.args.join(' ')}`);
-        const proc = this.spawnManaged({
-          kind: 'llm',
-          engineKind: 'bmoe',
-          binary: bmoe.binary,
-          prefixArgs: bmoe.prefix,
-          args: built.args,
-          env: bmoe.env,
-          port,
-          key,
-          modelId: model.id,
-          modelName: model.displayName,
-        });
-        this.llm = proc;
-        try {
-          await this.waitReady(
-            proc,
-            async () => {
-              try {
-                const r = await httpRequest({ port, method: 'GET', path: '/health', timeoutMs: 3000 });
-                return r.status === 200;
-              } catch {
-                return false;
-              }
-            },
-            cfg.llm_load_timeout_sec * 1000,
-            signal,
-            'BigMoeOnEdge'
-          );
-          return { port, preset: built.preset };
-        } catch (err) {
-          await this.stopProc(proc);
-          if (this.llm === proc) this.llm = null;
-          throw err;
-        }
+    if (decision.activeEngine === 'bmoe' && bmoe) {
+      const probe = await probeSupportedFlags(bmoe.binary, bmoe.prefix, bmoe.env);
+      const dataDir = bmoeDataDirFor(cfg.runtime_dir);
+      mkdirSync(dataDir, { recursive: true });
+      const modelsDir = path.dirname(model.absolutePath);
+      const probeArgs = buildBmoeArgs({
+        modelPath: model.absolutePath,
+        host: '127.0.0.1',
+        port: 0,
+        dataDir,
+        modelsDir,
+        preset,
+        probe,
+      });
+      const key = createHash('sha1').update(`bmoe:${JSON.stringify(probeArgs.args)}`).digest('hex');
+      const activeBackend = rt.bmoeCudaPackReady && rt.backend === 'cuda' ? 'BigMoeOnEdge CUDA' : 'BigMoeOnEdge';
+      this.lastLlmEngineKind = 'bmoe';
+      this.lastLlmActiveBackend = activeBackend;
+      this.lastLlmRoutingReason = decision.reason;
+
+      if (this.llm && !this.llm.exited && this.llm.key === key && this.llm.engineKind === 'bmoe') {
+        return { port: this.llm.port, preset: probeArgs.preset };
       }
-      extraResolutionWarnings.push(
-        'bmoe-server 바이너리가 설치되지 않아 llama-server로 자동 폴백했습니다. [BigMoeOnEdge 런타임 설치]를 실행해 주세요.'
-      );
+      const bmoeWarnings = [...extraResolutionWarnings, ...probeArgs.warnings];
+      if (rt.backend === 'cuda' && !rt.bmoeCudaPackReady) {
+        bmoeWarnings.push(
+          'BigMoeOnEdge CUDA 팩(ggml-cuda.dll)이 감지되지 않았습니다. [BigMoeOnEdge CUDA 설치]를 실행하면 CUDA 가속을 사용할 수 있습니다.'
+        );
+      }
+      this.lastLlmWarnings = bmoeWarnings;
+      if (this.llm) {
+        this.setState('UNLOADING');
+        const old = this.llm;
+        this.llm = null;
+        await this.stopProc(old);
+      }
+      if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+      this.setState('LLM_LOADING');
+      const port = await findFreePort();
+      const built = buildBmoeArgs({
+        modelPath: model.absolutePath,
+        host: '127.0.0.1',
+        port,
+        dataDir,
+        modelsDir,
+        preset,
+        probe,
+      });
+      const startMsg = `[rona] ${activeBackend} 시작 (port=${port}, model=${model.displayName}, ${decision.reason})`;
+      this.log(`bmoe-server 실행 인자: ${built.args.join(' ')}`);
+      this.pushLlmLog(startMsg);
+      const proc = this.spawnManaged({
+        kind: 'llm',
+        engineKind: 'bmoe',
+        binary: bmoe.binary,
+        prefixArgs: bmoe.prefix,
+        args: built.args,
+        env: bmoe.env,
+        port,
+        key,
+        modelId: model.id,
+        modelName: model.displayName,
+      });
+      proc.logs.push(startMsg);
+      this.llm = proc;
+      try {
+        await this.waitReady(
+          proc,
+          async () => {
+            try {
+              const r = await httpRequest({ port, method: 'GET', path: '/health', timeoutMs: 3000 });
+              return r.status === 200;
+            } catch {
+              return false;
+            }
+          },
+          cfg.llm_load_timeout_sec * 1000,
+          signal,
+          'BigMoeOnEdge'
+        );
+        return { port, preset: built.preset };
+      } catch (err) {
+        await this.stopProc(proc);
+        if (this.llm === proc) this.llm = null;
+        throw err;
+      }
     }
 
     const { binary, prefix, env } = this.llmBinary();
@@ -772,8 +810,13 @@ export class VramManager extends EventEmitter {
       preset,
       probe,
     });
-    const key = createHash('sha1').update(JSON.stringify(probeArgs.args)).digest('hex');
-    if (this.llm && !this.llm.exited && this.llm.key === key) {
+    const key = createHash('sha1').update(`llama:${JSON.stringify(probeArgs.args)}`).digest('hex');
+    const activeBackend = rt.backend === 'cuda' ? 'llama.cpp CUDA' : 'llama.cpp';
+    this.lastLlmEngineKind = 'llama';
+    this.lastLlmActiveBackend = activeBackend;
+    this.lastLlmRoutingReason = decision.reason;
+
+    if (this.llm && !this.llm.exited && this.llm.key === key && this.llm.engineKind === 'llama') {
       return { port: this.llm.port, preset: probeArgs.preset };
     }
     this.lastLlmWarnings = [...extraResolutionWarnings, ...probeArgs.warnings];
@@ -797,7 +840,9 @@ export class VramManager extends EventEmitter {
       preset,
       probe,
     });
+    const startMsg = `[rona] ${activeBackend} 시작 (port=${port}, model=${model.displayName}, ${decision.reason})`;
     this.log(`llama-server 실행 인자: ${built.args.join(' ')}`);
+    this.pushLlmLog(startMsg);
     const proc = this.spawnManaged({
       kind: 'llm',
       engineKind: 'llama',
@@ -810,6 +855,7 @@ export class VramManager extends EventEmitter {
       modelId: model.id,
       modelName: model.displayName,
     });
+    proc.logs.push(startMsg);
     this.llm = proc;
     try {
       await this.waitReady(
@@ -2728,6 +2774,78 @@ export class VramManager extends EventEmitter {
 
   // ───────────── 수동 제어 / 상태 ─────────────
 
+  /** BigMoeOnEdge 플랜 캐시를 초기화합니다(실행 중인 bmoe-server가 유휴 상태면 안전 종료 후 초기화). */
+  async resetBmoePlan(): Promise<{
+    ok: boolean;
+    clearedPaths: string[];
+    stoppedRunningBmoe: boolean;
+    dataDir: string;
+  }> {
+    const work = this.getActiveWorkStatus();
+    if (work.llmBusy) {
+      throw new HttpError(
+        409,
+        '현재 AI 대화 응답을 처리 중입니다. 응답이 끝난 뒤 플랜 재측정을 실행해 주세요.',
+        'ENGINE_BUSY'
+      );
+    }
+    const release = await this.acquire();
+    try {
+      let stoppedRunningBmoe = false;
+      if (this.llm && !this.llm.exited && this.llm.engineKind === 'bmoe') {
+        this.clearIdleTimer();
+        this.setState('UNLOADING');
+        const old = this.llm;
+        this.llm = null;
+        await this.stopProc(old);
+        this.setState('IDLE');
+        stoppedRunningBmoe = true;
+      }
+      const cfg = this.deps.getConfig();
+      const cleared = clearBmoePlanCache(cfg.runtime_dir);
+      const msg = `[rona] BigMoeOnEdge 플랜 캐시 초기화 (${cleared.clearedPaths.length}개 항목 정리)`;
+      this.log(msg);
+      this.pushLlmLog(msg);
+      return {
+        ok: true,
+        clearedPaths: cleared.clearedPaths,
+        stoppedRunningBmoe,
+        dataDir: cleared.dataDir,
+      };
+    } finally {
+      release();
+    }
+  }
+
+  /** 실시간 LLM 엔진(stdout/stderr 링버퍼) 로그를 반환합니다. */
+  getLlmLogs(limit = 120): {
+    running: boolean;
+    engineKind: ActiveLlmEngineKind;
+    engineMode: LlmEngineMode;
+    activeBackend: string;
+    routingReason: string;
+    modelName: string;
+    pid: number;
+    lines: string[];
+  } {
+    const safeLimit = Math.min(400, Math.max(10, Math.round(limit || 120)));
+    const llm = this.llm && !this.llm.exited ? this.llm : null;
+    const cfg = this.deps.getConfig();
+    const presets = this.deps.getPresets();
+    const engineMode: LlmEngineMode = presets.llm_default.llm_engine ?? cfg.llm_engine ?? 'auto';
+    const lines = (llm ? llm.logs : this.lastLlmLogs).slice(-safeLimit);
+    return {
+      running: Boolean(llm),
+      engineKind: llm?.engineKind ?? this.lastLlmEngineKind,
+      engineMode,
+      activeBackend: llm ? this.lastLlmActiveBackend : '',
+      routingReason: llm ? this.lastLlmRoutingReason : '',
+      modelName: llm?.modelName ?? '',
+      pid: llm?.pid ?? 0,
+      lines,
+    };
+  }
+
   /** 진행 중인 작업을 중단하고 LLM·SD·영상 프로세스를 모두 종료합니다. */
   async unloadAll(): Promise<void> {
     this.current?.abort();
@@ -2826,19 +2944,34 @@ export class VramManager extends EventEmitter {
     const running = [...this.jobs.values()].filter((r) => r.job.status === 'running').length;
     const videoQueued = [...this.videoJobs.values()].filter((r) => r.job.status === 'queued').length;
     const videoRunning = [...this.videoJobs.values()].filter((r) => r.job.status === 'running').length;
+    const cfg = this.deps.getConfig();
+    const rt = this.deps.getRuntime();
     const presets = this.deps.getPresets();
+    const engineMode: LlmEngineMode = presets.llm_default.llm_engine ?? cfg.llm_engine ?? 'auto';
     const activeLlmPreset = llm ? (presets.llm[llm.modelId] ?? presets.llm_default) : null;
     const activeLlmMtp = Boolean(activeLlmPreset?.speculative_mode === 'draft-mtp' || activeLlmPreset?.specMtpEnabled);
     const llmWarnings = llm
       ? this.lastLlmWarnings.filter((w) => activeLlmMtp || !w.includes('MTP 투기적 디코딩'))
       : [];
     const sdWarnings = sd ? this.lastSdWarnings : [];
+    const activeBackend = llm
+      ? llm.engineKind === 'bmoe'
+        ? rt.bmoeCudaPackReady && rt.backend === 'cuda'
+          ? 'BigMoeOnEdge CUDA'
+          : 'BigMoeOnEdge'
+        : rt.backend === 'cuda'
+          ? 'llama.cpp CUDA'
+          : 'llama.cpp'
+      : '';
     return {
       state: this.state,
       stateLabel: STATE_LABELS[this.state],
       llm: {
         running: Boolean(llm),
-        engineKind: llm?.engineKind ?? 'llama',
+        engineKind: llm?.engineKind ?? this.lastLlmEngineKind,
+        engineMode,
+        activeBackend,
+        routingReason: llm ? this.lastLlmRoutingReason : '',
         modelId: llm?.modelId ?? '',
         modelName: llm?.modelName ?? '',
         pid: llm?.pid ?? 0,
@@ -2847,7 +2980,7 @@ export class VramManager extends EventEmitter {
         idleRemainingSec:
           llm && this.idleDeadline > 0 ? Math.max(0, Math.ceil((this.idleDeadline - now) / 1000)) : null,
         warnings: llmWarnings,
-        ...(withLogs && llm ? { logs: llm.logs.slice(-60) } : {}),
+        ...(withLogs ? { logs: (llm ? llm.logs : this.lastLlmLogs).slice(-120) } : {}),
       },
       sd: {
         running: Boolean(sd),

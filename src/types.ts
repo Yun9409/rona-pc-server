@@ -32,6 +32,14 @@ export const MODEL_CATEGORIES: ModelCategory[] = [
   'upscalers',
 ];
 
+export interface GgufMoeInfo {
+  isMoe: boolean;
+  architecture: string;
+  expertCount: number;
+  expertUsedCount: number;
+  detectionSource: 'gguf_metadata' | 'filename' | 'none';
+}
+
 export interface ModelEntry {
   id: string;
   filename: string;
@@ -40,6 +48,8 @@ export interface ModelEntry {
   relativePath: string;
   sizeBytes: number;
   modifiedAt: number;
+  /** GGUF 헤더 기반 MoE 메타데이터(LLM 전용 선택 필드) */
+  gguf?: GgufMoeInfo;
   /** 경량 온톨로지 매칭 결과(비파괴 선택 필드) */
   ontology?: ModelOntologyMatch;
   /** 서버 내부 전용. 공개 JSON에는 포함하지 않습니다. */
@@ -81,11 +91,13 @@ export const KV_CACHE_TYPES: KvCacheType[] = [
   'f8_e4m3',
 ];
 
-export type LlmEngineKind = 'llama' | 'bmoe';
+export type LlmEngineMode = 'auto' | 'llama' | 'bmoe';
+export type ActiveLlmEngineKind = 'llama' | 'bmoe';
+export type LlmEngineKind = LlmEngineMode;
 
 export interface LlmPreset {
-  /** LLM 추론 엔진: llama (표준 llama-server) | bmoe (BigMoeOnEdge 대용량 MoE 스트리밍) */
-  llm_engine?: LlmEngineKind;
+  /** LLM 추론 엔진 모드: auto (MoE 자동 BigMoeOnEdge, Dense llama.cpp) | llama | bmoe */
+  llm_engine?: LlmEngineMode;
   /** BigMoeOnEdge 전문가 LRU 캐시 크기(MiB, 0 = auto) */
   bmoe_cache_mb?: number;
   /** BigMoeOnEdge 프리필 가속 장치 (auto | cpu | gpu) */
@@ -173,6 +185,7 @@ export interface EngineSettingsServerFields {
   llm_idle_timeout_sec: number;
   sd_unload_grace_sec: number;
   ontologyAdviceEnabled: boolean;
+  llm_engine?: LlmEngineMode;
 }
 
 export interface DesktopWindowBounds {
@@ -307,8 +320,8 @@ export interface ServerConfig {
   upscaler_dirs?: string[];
   outputs_dir: string;
   runtime_dir: string;
-  /** 기본 LLM 엔진 ('llama' | 'bmoe') */
-  llm_engine?: LlmEngineKind;
+  /** 기본 LLM 엔진 모드 ('auto' | 'llama' | 'bmoe') */
+  llm_engine?: LlmEngineMode;
   llama_binary_path: string;
   bmoe_binary_path?: string;
   sd_binary_path: string;

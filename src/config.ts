@@ -28,7 +28,7 @@ export function appRoot(): string {
 
 export function defaultLlmPreset(): LlmPreset {
   return {
-    llm_engine: 'llama',
+    llm_engine: 'auto',
     bmoe_cache_mb: 0,
     bmoe_prefill_device: 'auto',
     bmoe_auto_plan: true,
@@ -257,7 +257,7 @@ export function defaultConfig(): ServerConfig {
     upscaler_dirs: [],
     outputs_dir: path.join(root, 'outputs'),
     runtime_dir: path.join(root, 'runtime'),
-    llm_engine: 'llama',
+    llm_engine: 'auto',
     llama_binary_path: '',
     bmoe_binary_path: '',
     sd_binary_path: '',
@@ -358,7 +358,7 @@ export function sanitizeLlmPreset(input: unknown, base: LlmPreset = defaultLlmPr
   if (ngl === 'auto' || ngl === '' || ngl === 'AUTO') n_gpu_layers = 'auto';
   else if (ngl !== undefined) n_gpu_layers = Math.round(num(ngl, typeof base.n_gpu_layers === 'number' ? base.n_gpu_layers : 0, 0, 999));
   return {
-    llm_engine: oneOf<LlmEngineKind>(src.llm_engine, ['llama', 'bmoe'] as const, base.llm_engine ?? 'llama'),
+    llm_engine: oneOf<LlmEngineKind>(src.llm_engine, ['auto', 'llama', 'bmoe'] as const, base.llm_engine ?? 'auto'),
     bmoe_cache_mb: Math.round(num(src.bmoe_cache_mb, base.bmoe_cache_mb ?? 0, 0, 524288)),
     bmoe_prefill_device: oneOf(src.bmoe_prefill_device, ['auto', 'cpu', 'gpu'] as const, base.bmoe_prefill_device ?? 'auto'),
     bmoe_auto_plan: bool(src.bmoe_auto_plan, base.bmoe_auto_plan ?? true),
@@ -679,7 +679,7 @@ export function validateLlmPresetPatch(input: unknown): ValidationResult<Partial
     out.override_tensor = v.map((s) => s.trim()).filter(Boolean);
   }
 
-  const llmEngine = checkEnum<LlmEngineKind>(input, 'llm_engine', 'LLM 엔진', ['llama', 'bmoe'] as const);
+  const llmEngine = checkEnum<LlmEngineKind>(input, 'llm_engine', 'LLM 엔진', ['auto', 'llama', 'bmoe'] as const);
   if (!llmEngine.ok) return llmEngine;
   if (llmEngine.value !== undefined) out.llm_engine = llmEngine.value;
 
@@ -802,6 +802,10 @@ export function validateServerEnginePatch(input: unknown): ValidationResult<Part
   if (!ontologyAdvice.ok) return ontologyAdvice;
   if (ontologyAdvice.value !== undefined) out.ontologyAdviceEnabled = ontologyAdvice.value;
 
+  const llmEngine = checkEnum<LlmEngineKind>(input, 'llm_engine', 'PC LLM 엔진', ['auto', 'llama', 'bmoe'] as const);
+  if (!llmEngine.ok) return llmEngine;
+  if (llmEngine.value !== undefined) out.llm_engine = llmEngine.value;
+
   return { ok: true, value: out };
 }
 
@@ -873,7 +877,7 @@ export function sanitizeConfig(input: unknown, base: ServerConfig): ServerConfig
     upscaler_dirs: pathArray(src.upscaler_dirs, base.upscaler_dirs ?? []),
     outputs_dir: normPathStr(src.outputs_dir, base.outputs_dir) || base.outputs_dir,
     runtime_dir: normPathStr(src.runtime_dir, base.runtime_dir) || base.runtime_dir,
-    llm_engine: oneOf<LlmEngineKind>(src.llm_engine, ['llama', 'bmoe'] as const, base.llm_engine ?? 'llama'),
+    llm_engine: oneOf<LlmEngineKind>(src.llm_engine, ['auto', 'llama', 'bmoe'] as const, base.llm_engine ?? 'auto'),
     llama_binary_path: normPathStr(src.llama_binary_path, base.llama_binary_path),
     bmoe_binary_path: normPathStr(src.bmoe_binary_path, base.bmoe_binary_path ?? ''),
     sd_binary_path: normPathStr(src.sd_binary_path, base.sd_binary_path),

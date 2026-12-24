@@ -1,8 +1,8 @@
 import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);
 
 // src/app.ts
-import { existsSync as existsSync9, mkdirSync as mkdirSync8 } from "node:fs";
-import path9 from "node:path";
+import { existsSync as existsSync10, mkdirSync as mkdirSync8 } from "node:fs";
+import path10 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/config.ts
@@ -62,7 +62,7 @@ function appRoot() {
 }
 function defaultLlmPreset() {
   return {
-    llm_engine: "llama",
+    llm_engine: "auto",
     bmoe_cache_mb: 0,
     bmoe_prefill_device: "auto",
     bmoe_auto_plan: true,
@@ -263,7 +263,7 @@ function defaultConfig() {
     upscaler_dirs: [],
     outputs_dir: path.join(root, "outputs"),
     runtime_dir: path.join(root, "runtime"),
-    llm_engine: "llama",
+    llm_engine: "auto",
     llama_binary_path: "",
     bmoe_binary_path: "",
     sd_binary_path: "",
@@ -351,7 +351,7 @@ function sanitizeLlmPreset(input, base = defaultLlmPreset()) {
   if (ngl === "auto" || ngl === "" || ngl === "AUTO") n_gpu_layers = "auto";
   else if (ngl !== void 0) n_gpu_layers = Math.round(num(ngl, typeof base.n_gpu_layers === "number" ? base.n_gpu_layers : 0, 0, 999));
   return {
-    llm_engine: oneOf(src.llm_engine, ["llama", "bmoe"], base.llm_engine ?? "llama"),
+    llm_engine: oneOf(src.llm_engine, ["auto", "llama", "bmoe"], base.llm_engine ?? "auto"),
     bmoe_cache_mb: Math.round(num(src.bmoe_cache_mb, base.bmoe_cache_mb ?? 0, 0, 524288)),
     bmoe_prefill_device: oneOf(src.bmoe_prefill_device, ["auto", "cpu", "gpu"], base.bmoe_prefill_device ?? "auto"),
     bmoe_auto_plan: bool(src.bmoe_auto_plan, base.bmoe_auto_plan ?? true),
@@ -611,7 +611,7 @@ function validateLlmPresetPatch(input) {
     }
     out.override_tensor = v.map((s) => s.trim()).filter(Boolean);
   }
-  const llmEngine = checkEnum(input, "llm_engine", "LLM \uC5D4\uC9C4", ["llama", "bmoe"]);
+  const llmEngine = checkEnum(input, "llm_engine", "LLM \uC5D4\uC9C4", ["auto", "llama", "bmoe"]);
   if (!llmEngine.ok) return llmEngine;
   if (llmEngine.value !== void 0) out.llm_engine = llmEngine.value;
   const bmoePrefill = checkEnum(input, "bmoe_prefill_device", "BigMoeOnEdge \uD504\uB9AC\uD544 \uC7A5\uCE58", ["auto", "cpu", "gpu"]);
@@ -711,6 +711,9 @@ function validateServerEnginePatch(input) {
   const ontologyAdvice = checkBool(input, "ontologyAdviceEnabled", "\uAD8C\uC7A5 \uC124\uC815 \uC54C\uB9BC");
   if (!ontologyAdvice.ok) return ontologyAdvice;
   if (ontologyAdvice.value !== void 0) out.ontologyAdviceEnabled = ontologyAdvice.value;
+  const llmEngine = checkEnum(input, "llm_engine", "PC LLM \uC5D4\uC9C4", ["auto", "llama", "bmoe"]);
+  if (!llmEngine.ok) return llmEngine;
+  if (llmEngine.value !== void 0) out.llm_engine = llmEngine.value;
   return { ok: true, value: out };
 }
 function sanitizeSdFlashAttn(v, fallback) {
@@ -776,7 +779,7 @@ function sanitizeConfig(input, base) {
     upscaler_dirs: pathArray(src.upscaler_dirs, base.upscaler_dirs ?? []),
     outputs_dir: normPathStr(src.outputs_dir, base.outputs_dir) || base.outputs_dir,
     runtime_dir: normPathStr(src.runtime_dir, base.runtime_dir) || base.runtime_dir,
-    llm_engine: oneOf(src.llm_engine, ["llama", "bmoe"], base.llm_engine ?? "llama"),
+    llm_engine: oneOf(src.llm_engine, ["auto", "llama", "bmoe"], base.llm_engine ?? "auto"),
     llama_binary_path: normPathStr(src.llama_binary_path, base.llama_binary_path),
     bmoe_binary_path: normPathStr(src.bmoe_binary_path, base.bmoe_binary_path ?? ""),
     sd_binary_path: normPathStr(src.sd_binary_path, base.sd_binary_path),
@@ -935,7 +938,9 @@ var CUDA_DLLS = [`cudart64_${CUDA_MAJOR}.dll`, `cublas64_${CUDA_MAJOR}.dll`, `cu
 var MIN_RECOMMENDED_LLAMA_BUILD = 13602;
 var TARGET_LLAMA_TAG = "b13604";
 var BMOE_TARGET_VERSION = "v0.59.0";
-var BMOE_RELEASE_REPOS = ["Yun9409/BigMoeOnEdge", "Helldez/BigMoeOnEdge"];
+var BMOE_RELEASE_REPOS = ["Helldez/BigMoeOnEdge", "Yun9409/BigMoeOnEdge"];
+var BMOE_CUDA_PACK_MARKER_WIN = "ggml-cuda.dll";
+var BMOE_CUDA_PACK_MARKER_LINUX = "libggml-cuda.so";
 function parseLlamaBuildNumber(tag) {
   const m = String(tag || "").trim().match(/^b(\d+)$/i);
   return m ? Number.parseInt(m[1], 10) : 0;
@@ -1081,16 +1086,82 @@ function findSystemBmoeBinary(baseName, env) {
   }
   return "";
 }
+function bmoeDataDirFor(runtimeDir) {
+  return path2.join(runtimeDir, "bmoe-data");
+}
+function clearBmoePlanCache(runtimeDir) {
+  const dataDir = bmoeDataDirFor(runtimeDir);
+  const clearedPaths = [];
+  if (!existsSync2(dataDir)) {
+    mkdirSync2(dataDir, { recursive: true });
+    return { clearedPaths, dataDir };
+  }
+  const fixedTargets = [
+    "runs.json",
+    "calibration.json",
+    "plan.json",
+    "plans.json",
+    "bench.json",
+    "records",
+    "plans",
+    "model_records",
+    "measurements",
+    "cache"
+  ];
+  for (const rel of fixedTargets) {
+    const full = path2.join(dataDir, rel);
+    if (existsSync2(full)) {
+      rmSync(full, { recursive: true, force: true });
+      clearedPaths.push(rel);
+    }
+  }
+  try {
+    for (const ent of readdirSync(dataDir, { withFileTypes: true })) {
+      if (/(?:^plan|plan\.json$|\.plan\.json$|calibration.*\.json$|bench.*\.json$)/i.test(ent.name)) {
+        const full = path2.join(dataDir, ent.name);
+        if (existsSync2(full)) {
+          rmSync(full, { recursive: true, force: true });
+          if (!clearedPaths.includes(ent.name)) clearedPaths.push(ent.name);
+        }
+      }
+    }
+  } catch {
+  }
+  mkdirSync2(dataDir, { recursive: true });
+  return { clearedPaths, dataDir };
+}
+function hasBmoeCudaPack(bmoeServerPath, runtimeDir) {
+  const marker = IS_WIN ? BMOE_CUDA_PACK_MARKER_WIN : BMOE_CUDA_PACK_MARKER_LINUX;
+  const dirs = [];
+  if (bmoeServerPath) dirs.push(path2.dirname(bmoeServerPath));
+  dirs.push(
+    path2.join(runtimeDir, "bmoe"),
+    path2.join(bmoeDataDirFor(runtimeDir), "backends", "cuda")
+  );
+  for (const dir of dirs) {
+    if (dir && existsSync2(path2.join(dir, marker))) return true;
+  }
+  if (bmoeServerPath && findDirContaining(path2.dirname(bmoeServerPath), [marker], 2)) {
+    return true;
+  }
+  return false;
+}
 function probeRuntime(runtimeDir, backend, overrides = {}, env = process.env) {
   const cuda = backend === "cuda" ? probeCuda(runtimeDir, env) : { source: "none", path: "", version: "", dlls: [], notes: [] };
   const llamaServerPath = overrides.llama && existsSync2(overrides.llama) ? overrides.llama : findBinary(path2.join(runtimeDir, "llama"), "llama-server");
-  const bmoeServerPath = overrides.bmoe && existsSync2(overrides.bmoe) ? overrides.bmoe : findBinary(path2.join(runtimeDir, "bmoe"), "bmoe-server") || findSystemBmoeBinary("bmoe-server", env);
-  const bmoeCliPath = findBinary(path2.join(runtimeDir, "bmoe"), "bmoe-cli") || findSystemBmoeBinary("bmoe-cli", env);
+  const altEnginesBmoeDir = path2.join(path2.dirname(runtimeDir), "engines", "bmoe");
+  const bmoeServerPath = overrides.bmoe && existsSync2(overrides.bmoe) ? overrides.bmoe : findBinary(path2.join(runtimeDir, "bmoe"), "bmoe-server", 4) || findBinary(altEnginesBmoeDir, "bmoe-server", 4) || findSystemBmoeBinary("bmoe-server", env);
+  const bmoeCliPath = findBinary(path2.join(runtimeDir, "bmoe"), "bmoe-cli", 4) || findBinary(altEnginesBmoeDir, "bmoe-cli", 4) || findSystemBmoeBinary("bmoe-cli", env);
+  const bmoeCudaPackReady = Boolean(bmoeServerPath && hasBmoeCudaPack(bmoeServerPath, runtimeDir));
   const sdServerPath = overrides.sd && existsSync2(overrides.sd) ? overrides.sd : findBinary(path2.join(runtimeDir, "sd"), "sd-server");
   const manifest = readManifest(runtimeDir);
+  const bmoeVersion = manifest?.bmoe?.tag || "";
   const notes = [...cuda.notes];
   if (!llamaServerPath) notes.push("llama-server \uC2E4\uD589 \uD30C\uC77C\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.");
   if (!sdServerPath) notes.push("sd-server \uC2E4\uD589 \uD30C\uC77C\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.");
+  if (backend === "cuda" && bmoeServerPath && !bmoeCudaPackReady) {
+    notes.push("BigMoeOnEdge CUDA \uD329(ggml-cuda.dll)\uC774 \uAC10\uC9C0\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4. [BigMoeOnEdge CUDA \uC124\uCE58]\uB85C CUDA \uD329\uC744 \uD568\uAED8 \uC124\uCE58\uD574 \uC8FC\uC138\uC694.");
+  }
   const installedLlamaBuild = parseLlamaBuildNumber(manifest?.llama?.tag);
   if (installedLlamaBuild >= 1e3 && installedLlamaBuild < MIN_RECOMMENDED_LLAMA_BUILD) {
     notes.push(`\uC124\uCE58\uB41C llama-server(${manifest?.llama?.tag})\uAC00 \uC774\uC804 \uBE4C\uB4DC\uC785\uB2C8\uB2E4. \uB7F0\uD0C0\uC784 \uC900\uBE44\uB85C \uCD5C\uC2E0 \uBE4C\uB4DC(${TARGET_LLAMA_TAG} \uC774\uC0C1)\uB97C \uC801\uC6A9\uD574 \uC8FC\uC138\uC694.`);
@@ -1102,6 +1173,8 @@ function probeRuntime(runtimeDir, backend, overrides = {}, env = process.env) {
     llamaServerPath,
     bmoeServerPath,
     bmoeCliPath,
+    bmoeCudaPackReady,
+    bmoeVersion,
     sdServerPath,
     manifest,
     notes
@@ -1120,19 +1193,35 @@ function buildRuntimeEnv(base, info, binary) {
   }
   return env;
 }
-function pickBmoeAssets(releases, platform = process.platform, arch = process.arch) {
-  let re;
+function pickBmoeAssets(releases, platform = process.platform, arch = process.arch, backend = "cpu") {
+  let coreRe;
+  let cudaRe = null;
   if (platform === "win32") {
-    re = arch === "arm64" ? /^bmoe-cli-v[\d.]+-windows-arm64\.zip$/i : /^bmoe-cli-v[\d.]+-windows-x86_64\.zip$/i;
+    coreRe = arch === "arm64" ? /^bmoe-cli-v[\d.]+-windows-arm64\.zip$/i : /^bmoe-cli-v[\d.]+-windows-x86_64\.zip$/i;
+    if (backend === "cuda" && arch !== "arm64") {
+      cudaRe = /^bmoe-(?:pack-)?cuda-v[\d.]+-windows-x86_64\.zip$/i;
+    }
   } else if (platform === "darwin") {
-    re = /^bmoe-cli-v[\d.]+-macos-arm64\.tar\.gz$/i;
+    coreRe = /^bmoe-cli-v[\d.]+-macos-arm64\.tar\.gz$/i;
   } else {
-    re = arch === "arm64" ? /^bmoe-cli-v[\d.]+-linux-aarch64\.tar\.gz$/i : /^bmoe-cli-v[\d.]+-linux-x86_64\.tar\.gz$/i;
+    coreRe = arch === "arm64" ? /^bmoe-cli-v[\d.]+-linux-aarch64\.tar\.gz$/i : /^bmoe-cli-v[\d.]+-linux-x86_64\.tar\.gz$/i;
+    if (backend === "cuda" && arch !== "arm64") {
+      cudaRe = /^bmoe-(?:pack-)?cuda-v[\d.]+-linux-x86_64\.tar\.gz$/i;
+    }
   }
   for (const rel of releases) {
     if (rel.draft) continue;
-    const asset = (rel.assets || []).find((a) => re.test(a.name));
-    if (asset) return [{ repo: "bmoe", tag: rel.tag_name, asset }];
+    const assets = rel.assets || [];
+    const core = assets.find((a) => coreRe.test(a.name));
+    if (!core) continue;
+    const picks = [{ repo: "bmoe", tag: rel.tag_name, asset: core, role: "core" }];
+    if (cudaRe) {
+      const cudaPack = assets.find((a) => cudaRe.test(a.name));
+      if (cudaPack) {
+        picks.push({ repo: "bmoe", tag: rel.tag_name, asset: cudaPack, role: "cuda_pack" });
+      }
+    }
+    return picks;
   }
   return [];
 }
@@ -1276,47 +1365,89 @@ async function ensureBmoeRuntimeBinary(runtimeDir, backend, opts = {}) {
     mkdirSync2(runtimeDir, { recursive: true });
     const dl = path2.join(runtimeDir, "_downloads");
     mkdirSync2(dl, { recursive: true });
-    let picked = null;
+    let picks = [];
     let pickedRepo = "";
     for (const repo of BMOE_RELEASE_REPOS) {
       try {
         const rels = await ghJson(`https://api.github.com/repos/${repo}/releases?per_page=8`);
-        const found = pickBmoeAssets(rels);
+        const found = pickBmoeAssets(rels, process.platform, process.arch, backend);
         if (found.length > 0) {
-          picked = { ...found[0], sourceRepo: repo };
+          picks = found.map((p) => ({ ...p, sourceRepo: repo }));
           pickedRepo = repo;
           break;
         }
       } catch {
       }
     }
-    if (!picked) {
+    if (picks.length === 0) {
       throw new Error(`BigMoeOnEdge (${BMOE_TARGET_VERSION}) \uB9B4\uB9AC\uC2A4 \uC790\uC0B0\uC744 \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.`);
     }
-    if (!picked.asset.digest) {
+    const corePick = picks.find((p) => p.role !== "cuda_pack") ?? picks[0];
+    const cudaPackPick = picks.find((p) => p.role === "cuda_pack") ?? null;
+    if (picks.some((p) => !p.asset.digest)) {
       try {
-        const feedUrl = `https://github.com/${pickedRepo}/releases/download/${picked.tag}/feed.json`;
+        const feedUrl = `https://github.com/${pickedRepo}/releases/download/${corePick.tag}/feed.json`;
         const feedRes = await fetch(feedUrl, { headers: { "User-Agent": "rona-pc-server" }, redirect: "follow" });
         if (feedRes.ok) {
           const feed = await feedRes.json();
-          const hit = Object.values(feed.archives || {}).find(
-            (e) => e?.url && e.url.endsWith(`/${picked.asset.name}`) && e.sha256
-          );
-          if (hit?.sha256) picked.asset = { ...picked.asset, digest: `sha256:${hit.sha256}` };
+          const entries = [
+            ...Object.values(feed.archives || {}),
+            ...Array.isArray(feed.packs) ? feed.packs : Object.values(feed.packs || {})
+          ];
+          for (const pick of picks) {
+            if (pick.asset.digest) continue;
+            const hit = entries.find((e) => e?.url && e.url.endsWith(`/${pick.asset.name}`) && e.sha256);
+            if (hit?.sha256) pick.asset = { ...pick.asset, digest: `sha256:${hit.sha256}` };
+          }
         }
       } catch {
       }
     }
     const targetDir = path2.join(runtimeDir, "bmoe");
-    const file = path2.join(dl, picked.asset.name);
-    Object.assign(installState, { step: "download", message: `${picked.asset.name} \uB0B4\uB824\uBC1B\uB294 \uC911` });
-    const digest = await downloadVerified(picked.asset, file, (pct) => {
-      installState.percent = Math.round(pct * 0.9);
+    const totalBytes = picks.reduce((sum, p) => sum + Math.max(1, p.asset.size || 1), 0);
+    let completedBytes = 0;
+    const installedAssets = [];
+    const coreFile = path2.join(dl, corePick.asset.name);
+    Object.assign(installState, {
+      step: "download",
+      message: `${corePick.asset.name} \uB0B4\uB824\uBC1B\uB294 \uC911 (1/${picks.length})`
     });
-    Object.assign(installState, { step: "extract", message: `${picked.asset.name} \uC555\uCD95 \uD574\uC81C \uC911` });
+    const coreDigest = await downloadVerified(corePick.asset, coreFile, (pct) => {
+      const done = completedBytes + Math.max(1, corePick.asset.size || 1) * pct / 100;
+      installState.percent = Math.min(88, Math.round(done / totalBytes * 88));
+    });
+    completedBytes += Math.max(1, corePick.asset.size || 1);
+    Object.assign(installState, { step: "extract", message: `${corePick.asset.name} \uC555\uCD95 \uD574\uC81C \uC911` });
     if (opts.force) rmSync(targetDir, { recursive: true, force: true });
-    await extractArchive(file, targetDir);
-    rmSync(file, { force: true });
+    await extractArchive(coreFile, targetDir);
+    rmSync(coreFile, { force: true });
+    installedAssets.push({ name: corePick.asset.name, sha256: coreDigest, size: corePick.asset.size });
+    const installedServerPath = findBinary(targetDir, "bmoe-server", 4);
+    if (!installedServerPath) {
+      throw new Error(`\uC555\uCD95 \uD574\uC81C \uD6C4 bmoe-server \uC2E4\uD589 \uD30C\uC77C\uC744 \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4: ${targetDir}`);
+    }
+    const bmoeBinaryDir = path2.dirname(installedServerPath);
+    let cudaPackInstalled = hasBmoeCudaPack(installedServerPath, runtimeDir);
+    if (cudaPackPick) {
+      const cudaFile = path2.join(dl, cudaPackPick.asset.name);
+      Object.assign(installState, {
+        step: "download",
+        message: `${cudaPackPick.asset.name} (CUDA \uD329) \uB0B4\uB824\uBC1B\uB294 \uC911 (2/${picks.length})`
+      });
+      const cudaDigest = await downloadVerified(cudaPackPick.asset, cudaFile, (pct) => {
+        const done = completedBytes + Math.max(1, cudaPackPick.asset.size || 1) * pct / 100;
+        installState.percent = Math.min(92, Math.round(done / totalBytes * 88));
+      });
+      Object.assign(installState, { step: "extract", message: `${cudaPackPick.asset.name} \uC555\uCD95 \uD574\uC81C \uBC0F \uAC80\uC99D \uC911`, percent: 94 });
+      await extractArchive(cudaFile, bmoeBinaryDir);
+      rmSync(cudaFile, { force: true });
+      installedAssets.push({ name: cudaPackPick.asset.name, sha256: cudaDigest, size: cudaPackPick.asset.size });
+      cudaPackInstalled = hasBmoeCudaPack(installedServerPath, runtimeDir);
+      if (!cudaPackInstalled) {
+        const marker = IS_WIN ? BMOE_CUDA_PACK_MARKER_WIN : BMOE_CUDA_PACK_MARKER_LINUX;
+        throw new Error(`CUDA \uD329 \uC555\uCD95 \uD574\uC81C \uD6C4 ${marker} \uAC80\uC99D\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4: ${bmoeBinaryDir}`);
+      }
+    }
     rmSync(dl, { recursive: true, force: true });
     const prev = readManifest(runtimeDir);
     const manifest = {
@@ -1325,16 +1456,18 @@ async function ensureBmoeRuntimeBinary(runtimeDir, backend, opts = {}) {
       ...prev?.llama ? { llama: prev.llama } : {},
       ...prev?.sd ? { sd: prev.sd } : {},
       bmoe: {
-        tag: picked.tag,
+        tag: corePick.tag,
         repo: pickedRepo,
-        assets: [{ name: picked.asset.name, sha256: digest, size: picked.asset.size }]
+        cudaPackInstalled,
+        installDir: bmoeBinaryDir,
+        assets: installedAssets
       }
     };
     writeFileSync2(path2.join(runtimeDir, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
     Object.assign(installState, {
       step: "done",
       percent: 100,
-      message: `BigMoeOnEdge (${picked.tag}) \uC124\uCE58\uAC00 \uC644\uB8CC\uB418\uC5C8\uC2B5\uB2C8\uB2E4.`,
+      message: cudaPackInstalled ? `BigMoeOnEdge CUDA (${corePick.tag}) \uC124\uCE58\uAC00 \uB05D\uB0AC\uC2B5\uB2C8\uB2E4.` : `BigMoeOnEdge (${corePick.tag}) \uC124\uCE58\uAC00 \uB05D\uB0AC\uC2B5\uB2C8\uB2E4.`,
       finishedAt: Date.now()
     });
     return manifest;
@@ -1589,8 +1722,333 @@ function recommendedSdPreset8gb(cpu) {
 
 // src/modelScanner.ts
 import { createHash as createHash2 } from "node:crypto";
-import { existsSync as existsSync3, readdirSync as readdirSync2, realpathSync, statSync as statSync3 } from "node:fs";
+import { existsSync as existsSync4, readdirSync as readdirSync2, realpathSync, statSync as statSync4 } from "node:fs";
+import path4 from "node:path";
+
+// src/ggufMeta.ts
+import { closeSync, existsSync as existsSync3, fstatSync, openSync, readSync, statSync as statSync3 } from "node:fs";
 import path3 from "node:path";
+var GGUF_SCALAR_SIZE = {
+  0: 1,
+  // UINT8
+  1: 1,
+  // INT8
+  2: 2,
+  // UINT16
+  3: 2,
+  // INT16
+  4: 4,
+  // UINT32
+  5: 4,
+  // INT32
+  6: 4,
+  // FLOAT32
+  7: 1,
+  // BOOL
+  10: 8,
+  // UINT64
+  11: 8,
+  // INT64
+  12: 8
+  // FLOAT64
+};
+var GgufHeaderReader = class {
+  fd;
+  fileSize;
+  filePos = 0;
+  buf = Buffer.alloc(0);
+  off = 0;
+  chunkSize = 256 * 1024;
+  constructor(filePath) {
+    this.fd = openSync(filePath, "r");
+    this.fileSize = fstatSync(this.fd).size;
+  }
+  close() {
+    try {
+      closeSync(this.fd);
+    } catch {
+    }
+  }
+  ensure(n) {
+    if (n < 0 || n > 64 * 1024 * 1024) throw new Error("GGUF field too large");
+    if (this.buf.length - this.off >= n) return;
+    const rem = this.buf.subarray(this.off);
+    const need = Math.max(this.chunkSize, n - rem.length);
+    const toRead = Math.min(need, this.fileSize - this.filePos);
+    if (rem.length + toRead < n) throw new Error("GGUF EOF");
+    const chunk = Buffer.alloc(toRead);
+    const got = readSync(this.fd, chunk, 0, toRead, this.filePos);
+    this.filePos += got;
+    this.buf = Buffer.concat([rem, chunk.subarray(0, got)]);
+    this.off = 0;
+    if (this.buf.length < n) throw new Error("GGUF EOF");
+  }
+  readBytes(n) {
+    this.ensure(n);
+    const slice = this.buf.subarray(this.off, this.off + n);
+    this.off += n;
+    return slice;
+  }
+  readU8() {
+    this.ensure(1);
+    const v = this.buf.readUInt8(this.off);
+    this.off += 1;
+    return v;
+  }
+  readI8() {
+    this.ensure(1);
+    const v = this.buf.readInt8(this.off);
+    this.off += 1;
+    return v;
+  }
+  readU16() {
+    this.ensure(2);
+    const v = this.buf.readUInt16LE(this.off);
+    this.off += 2;
+    return v;
+  }
+  readI16() {
+    this.ensure(2);
+    const v = this.buf.readInt16LE(this.off);
+    this.off += 2;
+    return v;
+  }
+  readU32() {
+    this.ensure(4);
+    const v = this.buf.readUInt32LE(this.off);
+    this.off += 4;
+    return v;
+  }
+  readI32() {
+    this.ensure(4);
+    const v = this.buf.readInt32LE(this.off);
+    this.off += 4;
+    return v;
+  }
+  readU64() {
+    this.ensure(8);
+    const v = Number(this.buf.readBigUInt64LE(this.off));
+    this.off += 8;
+    return v;
+  }
+  readI64() {
+    this.ensure(8);
+    const v = Number(this.buf.readBigInt64LE(this.off));
+    this.off += 8;
+    return v;
+  }
+  readString() {
+    const len = this.readU64();
+    if (len > 8 * 1024 * 1024) throw new Error("GGUF string too long");
+    this.ensure(len);
+    const s = this.buf.toString("utf8", this.off, this.off + len);
+    this.off += len;
+    return s;
+  }
+  readIntValue(type) {
+    switch (type) {
+      case 0:
+        return this.readU8();
+      case 1:
+        return this.readI8();
+      case 2:
+        return this.readU16();
+      case 3:
+        return this.readI16();
+      case 4:
+        return this.readU32();
+      case 5:
+        return this.readI32();
+      case 10:
+        return this.readU64();
+      case 11:
+        return this.readI64();
+      default:
+        this.skipValue(type);
+        return null;
+    }
+  }
+  skip(n) {
+    if (n <= 0) return;
+    const avail = this.buf.length - this.off;
+    if (n <= avail) {
+      this.off += n;
+      return;
+    }
+    this.filePos += n - avail;
+    if (this.filePos > this.fileSize) throw new Error("GGUF EOF");
+    this.buf = Buffer.alloc(0);
+    this.off = 0;
+  }
+  skipValue(type) {
+    if (type === 8) {
+      this.skip(this.readU64());
+      return;
+    }
+    if (type === 9) {
+      const et = this.readU32();
+      const count = this.readU64();
+      const sz2 = GGUF_SCALAR_SIZE[et];
+      if (sz2) {
+        this.skip(count * sz2);
+      } else if (et === 8) {
+        for (let i = 0; i < count; i += 1) this.skip(this.readU64());
+      } else {
+        throw new Error(`Unsupported GGUF array element type: ${et}`);
+      }
+      return;
+    }
+    const sz = GGUF_SCALAR_SIZE[type];
+    if (!sz) throw new Error(`Unsupported GGUF value type: ${type}`);
+    this.skip(sz);
+  }
+};
+var MOE_NAME_PATTERNS = [
+  /\d+(?:\.\d+)?b[-_. ]?a\d+(?:\.\d+)?b/i,
+  /(?:^|[-_. /\s])a\d+(?:\.\d+)?b(?:[-_. /\s]|$)/i,
+  /(?:^|[-_. /\s])moe(?:[-_. /\s]|$)/i,
+  /qwen[23][._-]?moe/i,
+  /gemma[-_.]?4[-_.].*a\d+(?:\.\d+)?b/i,
+  /mixtral/i,
+  /(?:^|[-_. /\s])\d+x\d+(?:\.\d+)?b(?:[-_. /\s]|$)/i,
+  /gpt[-_. ]?oss[-_. ]?(?:20b|120b)/i,
+  /llama[-_. ]?4[-_. ]?(?:scout|maverick)/i
+];
+var DEEPSEEK_MOE_RE = /deepseek[-_. ]?(?:v2|v3|r1)(?:[-_. /\s]|$)/i;
+var DISTILL_RE = /distill/i;
+function isMoeModelName(name) {
+  const clean = (name || "").trim();
+  if (!clean) return false;
+  if (MOE_NAME_PATTERNS.some((re) => re.test(clean))) return true;
+  if (DEEPSEEK_MOE_RE.test(clean) && !DISTILL_RE.test(clean)) return true;
+  return false;
+}
+function inspectGgufMoeMetadata(filePath, fallbackName) {
+  const nameForFallback = fallbackName || path3.basename(filePath || "");
+  const fallbackResult = () => {
+    const byName = isMoeModelName(nameForFallback);
+    return {
+      isMoe: byName,
+      architecture: "",
+      expertCount: 0,
+      expertUsedCount: 0,
+      detectionSource: byName ? "filename" : "none"
+    };
+  };
+  if (!filePath || !filePath.toLowerCase().endsWith(".gguf") || !existsSync3(filePath)) {
+    return fallbackResult();
+  }
+  let reader = null;
+  try {
+    if (statSync3(filePath).size < 24) return fallbackResult();
+    reader = new GgufHeaderReader(filePath);
+    if (reader.readBytes(4).toString("utf8") !== "GGUF") return fallbackResult();
+    const version = reader.readU32();
+    if (version < 2 || version > 3) return fallbackResult();
+    reader.readU64();
+    const nKv = Math.min(reader.readU64(), 512);
+    let architecture = "";
+    let expertCount = 0;
+    let expertUsedCount = 0;
+    for (let i = 0; i < nKv; i += 1) {
+      const key = reader.readString();
+      const type = reader.readU32();
+      if (key === "general.architecture" && type === 8) {
+        architecture = reader.readString().trim();
+      } else if (key === "expert_count" || key.endsWith(".expert_count")) {
+        const v = reader.readIntValue(type);
+        if (typeof v === "number" && Number.isFinite(v) && v > 0) {
+          expertCount = Math.max(expertCount, Math.round(v));
+        }
+      } else if (key === "expert_used_count" || key.endsWith(".expert_used_count")) {
+        const v = reader.readIntValue(type);
+        if (typeof v === "number" && Number.isFinite(v) && v > 0) {
+          expertUsedCount = Math.max(expertUsedCount, Math.round(v));
+        }
+      } else {
+        if (architecture && (key === "tokenizer.ggml.tokens" || key === "tokenizer.ggml.merges")) {
+          break;
+        }
+        reader.skipValue(type);
+      }
+      if (architecture && expertCount > 0 && expertUsedCount > 0) {
+        break;
+      }
+    }
+    const archLower = architecture.toLowerCase();
+    const isMoe = expertCount > 0 || archLower.includes("moe");
+    return {
+      isMoe,
+      architecture,
+      expertCount,
+      expertUsedCount,
+      detectionSource: "gguf_metadata"
+    };
+  } catch {
+    return fallbackResult();
+  } finally {
+    reader?.close();
+  }
+}
+function resolveLlmEngineForModel(opts) {
+  const mode = opts.mode === "llama" || opts.mode === "bmoe" || opts.mode === "auto" ? opts.mode : "auto";
+  const gguf = opts.model.gguf ?? inspectGgufMoeMetadata(opts.model.absolutePath, opts.model.filename || opts.model.displayName);
+  if (mode === "llama") {
+    return {
+      mode,
+      activeEngine: "llama",
+      isMoe: gguf.isMoe,
+      gguf,
+      reason: "\uC218\uB3D9 \uC120\uD0DD: llama.cpp"
+    };
+  }
+  if (mode === "bmoe") {
+    if (opts.bmoeAvailable) {
+      return {
+        mode,
+        activeEngine: "bmoe",
+        isMoe: gguf.isMoe,
+        gguf,
+        reason: "\uC218\uB3D9 \uC120\uD0DD: BigMoeOnEdge"
+      };
+    }
+    return {
+      mode,
+      activeEngine: "llama",
+      isMoe: gguf.isMoe,
+      gguf,
+      reason: "BigMoeOnEdge \uBBF8\uC124\uCE58\uB85C llama.cpp \uD3F4\uBC31",
+      warning: "bmoe-server \uBC14\uC774\uB108\uB9AC\uAC00 \uC124\uCE58\uB418\uC9C0 \uC54A\uC544 llama-server\uB85C \uC790\uB3D9 \uD3F4\uBC31\uD588\uC2B5\uB2C8\uB2E4. [BigMoeOnEdge CUDA \uC124\uCE58]\uB97C \uC2E4\uD589\uD574 \uC8FC\uC138\uC694."
+    };
+  }
+  if (gguf.isMoe) {
+    if (opts.bmoeAvailable) {
+      const detail = gguf.expertCount > 0 ? `\uC790\uB3D9 \uAC10\uC9C0: MoE \uBAA8\uB378(expert_count=${gguf.expertCount}) \u2192 BigMoeOnEdge` : "\uC790\uB3D9 \uAC10\uC9C0: MoE \uBAA8\uB378 \u2192 BigMoeOnEdge";
+      return {
+        mode,
+        activeEngine: "bmoe",
+        isMoe: true,
+        gguf,
+        reason: detail
+      };
+    }
+    return {
+      mode,
+      activeEngine: "llama",
+      isMoe: true,
+      gguf,
+      reason: "\uC790\uB3D9 \uAC10\uC9C0: MoE \uBAA8\uB378(BigMoeOnEdge \uBBF8\uC124\uCE58\uB85C llama.cpp \uD3F4\uBC31)",
+      warning: "MoE \uBAA8\uB378\uC774 \uAC10\uC9C0\uB418\uC5C8\uC73C\uB098 bmoe-server\uAC00 \uC124\uCE58\uB418\uC9C0 \uC54A\uC544 llama-server\uB85C \uC2E4\uD589\uD569\uB2C8\uB2E4. [BigMoeOnEdge CUDA \uC124\uCE58]\uB97C \uC2E4\uD589\uD558\uBA74 MoE \uAC00\uC18D\uC744 \uC0AC\uC6A9\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4."
+    };
+  }
+  return {
+    mode,
+    activeEngine: "llama",
+    isMoe: false,
+    gguf,
+    reason: "\uC790\uB3D9 \uAC10\uC9C0: \uC77C\uBC18 Dense \uBAA8\uB378 \u2192 llama.cpp"
+  };
+}
 
 // src/ontology/catalog.json
 var catalog_default = {
@@ -2282,8 +2740,8 @@ function isSafeRelativePath(rel) {
   return !norm.split("/").some((seg) => seg === "..");
 }
 function isInside(root, target) {
-  const rel = path3.relative(root, target);
-  return rel !== "" && !rel.startsWith("..") && !path3.isAbsolute(rel);
+  const rel = path4.relative(root, target);
+  return rel !== "" && !rel.startsWith("..") && !path4.isAbsolute(rel);
 }
 function makeModelId(category, realPath) {
   const key = process.platform === "win32" ? realPath.toLowerCase() : realPath;
@@ -2299,10 +2757,10 @@ function collectRoots(config) {
   };
   const comfy = normalizeFsPath(config.comfyui_models_root);
   if (comfy) {
-    if (!existsSync3(comfy)) {
+    if (!existsSync4(comfy)) {
       warnings.push(`\uACF5\uC720 \uBAA8\uB378 \uB8E8\uD2B8 \uD3F4\uB354\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4: ${comfy}`);
     } else {
-      for (const { dir, category } of COMFY_SUBDIRS) add(path3.join(comfy, dir), category);
+      for (const { dir, category } of COMFY_SUBDIRS) add(path4.join(comfy, dir), category);
     }
   }
   config.llm_dirs.forEach((d) => add(d, "llm"));
@@ -2324,7 +2782,7 @@ function scanModels(config) {
   for (const { root, category } of roots) {
     let realRoot;
     try {
-      if (!existsSync3(root) || !statSync3(root).isDirectory()) continue;
+      if (!existsSync4(root) || !statSync4(root).isDirectory()) continue;
       realRoot = realpathSync(root);
     } catch {
       warnings.push(`\uD3F4\uB354\uB97C \uC77D\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4: ${root}`);
@@ -2350,12 +2808,12 @@ function scanModels(config) {
       }
       for (const ent of entries) {
         if (ent.name.startsWith(".") || ent.name === "node_modules") continue;
-        const full = path3.join(dir, ent.name);
+        const full = path4.join(dir, ent.name);
         if (ent.isDirectory() || ent.isSymbolicLink()) {
           let isDir = ent.isDirectory();
           if (ent.isSymbolicLink()) {
             try {
-              isDir = statSync3(full).isDirectory();
+              isDir = statSync4(full).isDirectory();
             } catch {
               continue;
             }
@@ -2365,7 +2823,7 @@ function scanModels(config) {
             continue;
           }
         }
-        const ext = path3.extname(ent.name).toLowerCase();
+        const ext = path4.extname(ent.name).toLowerCase();
         if (!isAllowedModelFile(category, ent.name, ext)) continue;
         let real;
         try {
@@ -2376,7 +2834,7 @@ function scanModels(config) {
         if (!isInside(realRoot, real)) continue;
         let st;
         try {
-          st = statSync3(real);
+          st = statSync4(real);
         } catch {
           continue;
         }
@@ -2385,11 +2843,11 @@ function scanModels(config) {
         if (seen.has(key)) continue;
         seen.add(key);
         fileCount += 1;
-        const relativePath = path3.relative(realRoot, path3.join(realDir, ent.name)).replace(/\\/g, "/");
+        const relativePath = path4.relative(realRoot, path4.join(realDir, ent.name)).replace(/\\/g, "/");
         const baseEntry = {
           id: makeModelId(category, real),
           filename: ent.name,
-          displayName: path3.basename(ent.name, ext),
+          displayName: path4.basename(ent.name, ext),
           category,
           relativePath,
           sizeBytes: st.size,
@@ -2397,8 +2855,10 @@ function scanModels(config) {
           absolutePath: real,
           rootPath: realRoot
         };
+        const gguf = category === "llm" && ext === ".gguf" ? inspectGgufMoeMetadata(real, ent.name) : void 0;
         models.push({
           ...baseEntry,
+          ...gguf ? { gguf } : {},
           ontology: matchModelOntology(baseEntry)
         });
       }
@@ -2547,16 +3007,16 @@ import { createHash as createHash3 } from "node:crypto";
 import {
   createReadStream as createReadStream2,
   createWriteStream as createWriteStream2,
-  existsSync as existsSync4,
+  existsSync as existsSync5,
   mkdirSync as mkdirSync3,
   readdirSync as readdirSync3,
   readFileSync as readFileSync3,
   renameSync as renameSync2,
-  statSync as statSync4,
+  statSync as statSync5,
   unlinkSync,
   writeFileSync as writeFileSync3
 } from "node:fs";
-import path4 from "node:path";
+import path5 from "node:path";
 var SHA256_RE = /^[a-f0-9]{64}$/;
 function isPlainObj(v) {
   return Boolean(v) && typeof v === "object" && !Array.isArray(v);
@@ -2763,15 +3223,15 @@ var SyncStore = class {
   state;
   listeners = /* @__PURE__ */ new Set();
   constructor(syncDir) {
-    this.syncDir = path4.resolve(syncDir);
-    this.stateFile = path4.join(this.syncDir, "state.json");
-    this.blobsDir = path4.join(this.syncDir, "blobs");
+    this.syncDir = path5.resolve(syncDir);
+    this.stateFile = path5.join(this.syncDir, "state.json");
+    this.blobsDir = path5.join(this.syncDir, "blobs");
     mkdirSync3(this.syncDir, { recursive: true });
     mkdirSync3(this.blobsDir, { recursive: true });
     this.state = this.loadState();
   }
   loadState() {
-    if (!existsSync4(this.stateFile)) {
+    if (!existsSync5(this.stateFile)) {
       return {
         schemaVersion: 1,
         cursor: 0,
@@ -3052,15 +3512,15 @@ var SyncStore = class {
     if (!isValidBlobHash(clean)) {
       throw new Error("\uC62C\uBC14\uB974\uC9C0 \uC54A\uC740 SHA-256 \uD574\uC2DC \uD615\uC2DD\uC785\uB2C8\uB2E4.");
     }
-    return path4.join(this.blobsDir, clean);
+    return path5.join(this.blobsDir, clean);
   }
   hasBlob(sha256) {
     const clean = sha256.trim().toLowerCase();
     if (!isValidBlobHash(clean)) return { exists: false, sizeBytes: 0 };
-    const file = path4.join(this.blobsDir, clean);
-    if (!existsSync4(file)) return { exists: false, sizeBytes: 0 };
+    const file = path5.join(this.blobsDir, clean);
+    if (!existsSync5(file)) return { exists: false, sizeBytes: 0 };
     try {
-      const st = statSync4(file);
+      const st = statSync5(file);
       return { exists: st.isFile(), sizeBytes: st.size };
     } catch {
       return { exists: false, sizeBytes: 0 };
@@ -3069,12 +3529,12 @@ var SyncStore = class {
   readBlob(sha256) {
     const clean = sha256.trim().toLowerCase();
     if (!isValidBlobHash(clean)) return null;
-    const file = path4.join(this.blobsDir, clean);
-    if (!existsSync4(file)) return null;
+    const file = path5.join(this.blobsDir, clean);
+    if (!existsSync5(file)) return null;
     const buffer = readFileSync3(file);
     let mimeType = "application/octet-stream";
     const metaFile = `${file}.meta.json`;
-    if (existsSync4(metaFile)) {
+    if (existsSync5(metaFile)) {
       try {
         const meta = JSON.parse(readFileSync3(metaFile, "utf8"));
         if (meta.mimeType) mimeType = meta.mimeType;
@@ -3086,13 +3546,13 @@ var SyncStore = class {
   openBlobReadStream(sha256) {
     const clean = sha256.trim().toLowerCase();
     if (!isValidBlobHash(clean)) return null;
-    const file = path4.join(this.blobsDir, clean);
-    if (!existsSync4(file)) return null;
-    const st = statSync4(file);
+    const file = path5.join(this.blobsDir, clean);
+    if (!existsSync5(file)) return null;
+    const st = statSync5(file);
     if (!st.isFile()) return null;
     let mimeType = "application/octet-stream";
     const metaFile = `${file}.meta.json`;
-    if (existsSync4(metaFile)) {
+    if (existsSync5(metaFile)) {
       try {
         const meta = JSON.parse(readFileSync3(metaFile, "utf8"));
         if (meta.mimeType) mimeType = meta.mimeType;
@@ -3111,9 +3571,9 @@ var SyncStore = class {
       throw new Error(`\uBC14\uC774\uB108\uB9AC SHA-256 \uBD88\uC77C\uCE58: \uAE30\uB300=${clean.slice(0, 12)}, \uC2E4\uC81C=${actual.slice(0, 12)}`);
     }
     mkdirSync3(this.blobsDir, { recursive: true });
-    const file = path4.join(this.blobsDir, clean);
-    if (existsSync4(file)) {
-      return { ok: true, sha256: clean, deduplicated: true, sizeBytes: statSync4(file).size };
+    const file = path5.join(this.blobsDir, clean);
+    if (existsSync5(file)) {
+      return { ok: true, sha256: clean, deduplicated: true, sizeBytes: statSync5(file).size };
     }
     const tmp = `${file}.tmp`;
     writeFileSync3(tmp, data);
@@ -3127,13 +3587,13 @@ var SyncStore = class {
       throw new Error("\uC62C\uBC14\uB974\uC9C0 \uC54A\uC740 SHA-256 \uD574\uC2DC \uD615\uC2DD\uC785\uB2C8\uB2E4.");
     }
     mkdirSync3(this.blobsDir, { recursive: true });
-    const file = path4.join(this.blobsDir, clean);
+    const file = path5.join(this.blobsDir, clean);
     const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
     const hasher = createHash3("sha256");
     let sizeBytes = 0;
     const cleanupTmp = () => {
       try {
-        if (existsSync4(tmp)) unlinkSync(tmp);
+        if (existsSync5(tmp)) unlinkSync(tmp);
       } catch {
       }
     };
@@ -3173,9 +3633,9 @@ var SyncStore = class {
         cleanupTmp();
         throw new Error(`\uBC14\uC774\uB108\uB9AC SHA-256 \uBD88\uC77C\uCE58: \uAE30\uB300=${clean.slice(0, 12)}, \uC2E4\uC81C=${actual.slice(0, 12)}`);
       }
-      if (existsSync4(file)) {
+      if (existsSync5(file)) {
         cleanupTmp();
-        return { ok: true, sha256: clean, deduplicated: true, sizeBytes: statSync4(file).size };
+        return { ok: true, sha256: clean, deduplicated: true, sizeBytes: statSync5(file).size };
       }
       renameSync2(tmp, file);
       const cleanMime = (mimeType || "application/octet-stream").split(";")[0]?.trim() || "application/octet-stream";
@@ -3191,16 +3651,16 @@ var SyncStore = class {
 // src/updater.ts
 import { spawn as spawn2 } from "node:child_process";
 import { createHash as createHash5 } from "node:crypto";
-import { createWriteStream as createWriteStream4, existsSync as existsSync6, mkdirSync as mkdirSync5, readFileSync as readFileSync4, renameSync as renameSync3, rmSync as rmSync3 } from "node:fs";
+import { createWriteStream as createWriteStream4, existsSync as existsSync7, mkdirSync as mkdirSync5, readFileSync as readFileSync4, renameSync as renameSync3, rmSync as rmSync3 } from "node:fs";
 import os3 from "node:os";
-import path6 from "node:path";
+import path7 from "node:path";
 
 // src/desktopUpdater.ts
 import { spawn } from "node:child_process";
 import { createHash as createHash4 } from "node:crypto";
-import { appendFileSync, createReadStream as createReadStream3, createWriteStream as createWriteStream3, existsSync as existsSync5, mkdirSync as mkdirSync4, rmSync as rmSync2, writeFileSync as writeFileSync4 } from "node:fs";
+import { appendFileSync, createReadStream as createReadStream3, createWriteStream as createWriteStream3, existsSync as existsSync6, mkdirSync as mkdirSync4, rmSync as rmSync2, writeFileSync as writeFileSync4 } from "node:fs";
 import os2 from "node:os";
-import path5 from "node:path";
+import path6 from "node:path";
 var DESKTOP_RELEASE_API_URL = "https://api.github.com/repos/Yun9409/rona-pc-server/releases/tags/desktop-latest";
 var DESKTOP_RELEASE_FALLBACK_URL = "https://github.com/Yun9409/rona-pc-server/releases/tag/desktop-latest";
 var DESKTOP_UPDATE_SKEW_MS = 2 * 60 * 1e3;
@@ -3222,7 +3682,7 @@ function parseDesktopSha256Sums(text) {
     const m = line.match(/^([a-fA-F0-9]{64})\s+\*?(.+)$/);
     if (!m) continue;
     const hash = m[1].toLowerCase();
-    const file = path5.basename(m[2].trim());
+    const file = path6.basename(m[2].trim());
     if (file) map.set(file, hash);
   }
   return map;
@@ -3393,14 +3853,14 @@ async function downloadAndVerifyDesktopInstaller(opts) {
   if (!/^[a-f0-9]{64}$/.test(expected)) {
     throw new Error("SHA256SUMS.txt \uD574\uC2DC \uC815\uBCF4\uAC00 \uC5C6\uC5B4 \uC124\uCE58\uB97C \uC911\uB2E8\uD588\uC2B5\uB2C8\uB2E4.");
   }
-  const baseName = path5.basename(opts.assetName || "RONA-Desktop-Setup.exe").replace(/[^A-Za-z0-9._-]/g, "_");
+  const baseName = path6.basename(opts.assetName || "RONA-Desktop-Setup.exe").replace(/[^A-Za-z0-9._-]/g, "_");
   const safeName = baseName.toLowerCase().endsWith(".exe") ? baseName : `${baseName}.exe`;
   const targetDir = opts.destDir || os2.tmpdir();
   mkdirSync4(targetDir, { recursive: true });
-  const destPath = path5.join(targetDir, `rona-update-${Date.now()}-${safeName}`);
+  const destPath = path6.join(targetDir, `rona-update-${Date.now()}-${safeName}`);
   const removeIfExists = () => {
     try {
-      if (existsSync5(destPath)) rmSync2(destPath, { force: true });
+      if (existsSync6(destPath)) rmSync2(destPath, { force: true });
     } catch {
     }
   };
@@ -3490,21 +3950,21 @@ function formatCmdRelaunchArgs(args) {
 function normalizeInstallDirForNsis(rawDir) {
   const trimmed = String(rawDir || "").trim();
   if (!trimmed) return "";
-  const resolved = path5.resolve(trimmed);
+  const resolved = path6.resolve(trimmed);
   if (/^[A-Za-z]:\\+$/.test(resolved)) {
     return `${resolved.slice(0, 2)}\\`;
   }
   return resolved.replace(/[\\/]+$/, "");
 }
 function defaultDesktopUpdateLogPath() {
-  const localAppData = process.env.LOCALAPPDATA || path5.join(os2.homedir(), "AppData", "Local");
-  return path5.join(localAppData, "rona-pc-server", "desktop-update.log");
+  const localAppData = process.env.LOCALAPPDATA || path6.join(os2.homedir(), "AppData", "Local");
+  return path6.join(localAppData, "rona-pc-server", "desktop-update.log");
 }
 function resolveSilentNsisParams(opts) {
-  const installerPath = path5.resolve(opts.installerPath);
-  const targetExePath = opts.relaunchExePath ? path5.resolve(opts.relaunchExePath) : "";
-  const installDir = opts.installDir ? normalizeInstallDirForNsis(opts.installDir) : targetExePath ? normalizeInstallDirForNsis(path5.dirname(targetExePath)) : "";
-  const targetImageName = targetExePath ? path5.basename(targetExePath) : "RONA Desktop.exe";
+  const installerPath = path6.resolve(opts.installerPath);
+  const targetExePath = opts.relaunchExePath ? path6.resolve(opts.relaunchExePath) : "";
+  const installDir = opts.installDir ? normalizeInstallDirForNsis(opts.installDir) : targetExePath ? normalizeInstallDirForNsis(path6.dirname(targetExePath)) : "";
+  const targetImageName = targetExePath ? path6.basename(targetExePath) : "RONA Desktop.exe";
   const relaunchArgsStr = formatCmdRelaunchArgs(opts.relaunchArgs);
   const waitPid = typeof opts.waitPid === "number" && Number.isFinite(opts.waitPid) && opts.waitPid > 0 ? Math.trunc(opts.waitPid) : 0;
   const extraPids = Array.from(
@@ -3513,7 +3973,7 @@ function resolveSilentNsisParams(opts) {
     )
   );
   const maxWaitSeconds = typeof opts.maxWaitSeconds === "number" && Number.isFinite(opts.maxWaitSeconds) && opts.maxWaitSeconds >= 1 ? Math.min(120, Math.trunc(opts.maxWaitSeconds)) : 20;
-  const logFilePath = opts.logFilePath ? path5.resolve(opts.logFilePath) : defaultDesktopUpdateLogPath();
+  const logFilePath = opts.logFilePath ? path6.resolve(opts.logFilePath) : defaultDesktopUpdateLogPath();
   return {
     installerPath,
     installDir,
@@ -3878,8 +4338,8 @@ function launchSilentNsisUpdateAndRelaunch(opts) {
   const params = resolveSilentNsisParams(effectiveOpts);
   const dir = opts.tempDir || os2.tmpdir();
   mkdirSync4(dir, { recursive: true });
-  mkdirSync4(path5.dirname(params.logFilePath), { recursive: true });
-  const scriptPath = path5.join(dir, `rona-desktop-silent-update-${Date.now()}.cmd`);
+  mkdirSync4(path6.dirname(params.logFilePath), { recursive: true });
+  const scriptPath = path6.join(dir, `rona-desktop-silent-update-${Date.now()}.cmd`);
   const scriptContent = buildSilentNsisUpdateScript(effectiveOpts);
   writeFileSync4(scriptPath, scriptContent, "utf8");
   try {
@@ -3891,8 +4351,8 @@ function launchSilentNsisUpdateAndRelaunch(opts) {
     );
   } catch {
   }
-  const comspec = process.platform === "win32" ? path5.join(process.env.SystemRoot || "C:\\Windows", "System32", "cmd.exe") : "cmd.exe";
-  const executable = existsSync5(comspec) ? comspec : process.env.ComSpec || "cmd.exe";
+  const comspec = process.platform === "win32" ? path6.join(process.env.SystemRoot || "C:\\Windows", "System32", "cmd.exe") : "cmd.exe";
+  const executable = existsSync6(comspec) ? comspec : process.env.ComSpec || "cmd.exe";
   const child = spawn(executable, ["/d", "/c", `""${scriptPath}""`], {
     detached: true,
     stdio: "ignore",
@@ -4007,7 +4467,7 @@ function pickInstallerAndChecksum(assets) {
   return { installer, digestSha256, checksumAsset };
 }
 function sanitizeFileName(name) {
-  const base = path6.basename(name).replace(/[^A-Za-z0-9._-]/g, "_");
+  const base = path7.basename(name).replace(/[^A-Za-z0-9._-]/g, "_");
   return base || "RONA-PC-Server-Setup.exe";
 }
 var ServerUpdater = class {
@@ -4029,7 +4489,7 @@ var ServerUpdater = class {
     this.repo = (opts.repo || process.env.RONA_UPDATE_REPO || DEFAULT_REPO).trim();
     this.apiBaseUrl = (opts.apiBaseUrl || process.env.RONA_UPDATE_API_BASE || "https://api.github.com").replace(/\/+$/, "");
     this.allowLoopback = opts.allowLoopback ?? Boolean(process.env.RONA_UPDATE_API_BASE);
-    this.tempDir = opts.tempDir || path6.join(os3.tmpdir(), "rona-pc-server-update");
+    this.tempDir = opts.tempDir || path7.join(os3.tmpdir(), "rona-pc-server-update");
     this.appDir = opts.appDir || appRoot();
     this.platform = opts.platform || process.platform;
     this.logger = opts.logger ?? (() => void 0);
@@ -4064,7 +4524,7 @@ var ServerUpdater = class {
     };
   }
   getStatus() {
-    const ready = Boolean(this.downloadedFilePath && existsSync6(this.downloadedFilePath));
+    const ready = Boolean(this.downloadedFilePath && existsSync7(this.downloadedFilePath));
     return {
       ...this.state,
       downloadedReady: ready && (this.state.status === "ready" || this.state.status === "applying"),
@@ -4388,7 +4848,7 @@ var ServerUpdater = class {
       };
       mkdirSync5(this.tempDir, { recursive: true });
       const safeName = sanitizeFileName(assetName);
-      const finalFile = path6.join(this.tempDir, safeName);
+      const finalFile = path7.join(this.tempDir, safeName);
       partFile = `${finalFile}.part`;
       rmSync3(partFile, { force: true });
       const res = await this.fetchWithRedirect(downloadUrl, 10 * 60 * 1e3);
@@ -4481,7 +4941,7 @@ var ServerUpdater = class {
       throw new Error("\uC778\uC571 \uC790\uB3D9 \uC5C5\uB370\uC774\uD2B8 \uC124\uCE58\uB294 Windows \uD658\uACBD\uC5D0\uC11C\uB9CC \uC9C0\uC6D0\uD569\uB2C8\uB2E4.");
     }
     const filePath = this.downloadedFilePath;
-    if (this.state.status !== "ready" || !filePath || !existsSync6(filePath)) {
+    if (this.state.status !== "ready" || !filePath || !existsSync7(filePath)) {
       throw new Error("\uBA3C\uC800 \uC5C5\uB370\uC774\uD2B8 \uC124\uCE58 \uD30C\uC77C\uC744 \uB0B4\uB824\uBC1B\uACE0 \uAC80\uC99D\uC744 \uC644\uB8CC\uD574 \uC8FC\uC138\uC694.");
     }
     if (!this.state.expectedSha256) {
@@ -4518,7 +4978,7 @@ var ServerUpdater = class {
           this.logger(`\uC5C5\uB370\uC774\uD2B8 \uC804 \uC5D4\uC9C4 \uC885\uB8CC \uC911 \uACBD\uACE0: ${e instanceof Error ? e.message : String(e)}`);
         }
         try {
-          this.logger(`\uAC80\uC99D\uB41C \uC124\uCE58 \uD504\uB85C\uADF8\uB7A8\uC744 \uC2E4\uD589\uD569\uB2C8\uB2E4: ${path6.basename(filePath)}`);
+          this.logger(`\uAC80\uC99D\uB41C \uC124\uCE58 \uD504\uB85C\uADF8\uB7A8\uC744 \uC2E4\uD589\uD569\uB2C8\uB2E4: ${path7.basename(filePath)}`);
           if (this.launchInstaller) {
             this.launchInstaller(filePath, installerArgs);
           } else if (this.desktopMode) {
@@ -4556,14 +5016,14 @@ var ServerUpdater = class {
 import { execFile as execFile4, spawn as spawn3 } from "node:child_process";
 import { createHash as createHash6, randomBytes as randomBytes2, randomInt } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { copyFileSync, existsSync as existsSync8, linkSync, mkdirSync as mkdirSync7, rmSync as rmSync5, statSync as statSync7, writeFileSync as writeFileSync6 } from "node:fs";
+import { copyFileSync, existsSync as existsSync9, linkSync, mkdirSync as mkdirSync7, rmSync as rmSync5, statSync as statSync8, writeFileSync as writeFileSync6 } from "node:fs";
 import http from "node:http";
 import net from "node:net";
-import path8 from "node:path";
+import path9 from "node:path";
 
 // src/flagGuard.ts
 import { execFile as execFile3 } from "node:child_process";
-import { statSync as statSync5 } from "node:fs";
+import { statSync as statSync6 } from "node:fs";
 var V_CACHE_FA_FREE = /* @__PURE__ */ new Set(["f16", "f32", "bf16"]);
 function applyLlmSafetyGuards(input) {
   const preset = { ...input };
@@ -4596,7 +5056,7 @@ function parseHelpFlags(text) {
 async function probeSupportedFlags(binary, prefixArgs, env) {
   let mtime = 0;
   try {
-    mtime = statSync5(binary).mtimeMs;
+    mtime = statSync6(binary).mtimeMs;
   } catch {
   }
   const key = `${binary}|${prefixArgs.join(" ")}|${mtime}`;
@@ -4739,18 +5199,18 @@ function buildBmoeArgs(input) {
     if (flag) g.push([flag, ...values.map(String)]);
     else unsupported.push(aliases[0]);
   };
-  g.push(["-m", input.modelPath]);
-  g.push(["--host", input.host]);
-  g.push(["--port", String(input.port)]);
-  add(["--no-api-key"]);
-  add(["--chat-only"]);
-  if (input.dataDir) add(["--data-dir"], input.dataDir);
-  if (input.modelsDir) add(["--models-dir"], input.modelsDir);
-  add(["-c", "--ctx-size"], p.ctx_size);
-  if (p.threads > 0) add(["-t", "--threads"], p.threads);
-  if (p.threads_batch > 0) add(["--threads-batch"], p.threads_batch);
   if (p.bmoe_auto_plan !== false) add(["--auto"]);
   else add(["--no-auto"]);
+  add(["--no-api-key"]);
+  g.push(["--host", input.host]);
+  g.push(["--port", String(input.port)]);
+  add(["--ctx-size", "-c"], p.ctx_size);
+  g.push(["-m", input.modelPath]);
+  if (input.dataDir) add(["--data-dir"], input.dataDir);
+  if (input.modelsDir) add(["--models-dir"], input.modelsDir);
+  if (probe?.ok && probe.flags.has("--chat-only")) add(["--chat-only"]);
+  if (p.threads > 0) add(["--threads", "-t"], p.threads);
+  if (p.threads_batch > 0) add(["--threads-batch"], p.threads_batch);
   if (typeof p.bmoe_cache_mb === "number" && p.bmoe_cache_mb > 0) {
     add(["--cache-mb"], Math.round(p.bmoe_cache_mb));
   }
@@ -5162,11 +5622,11 @@ function buildSdArgs(input) {
 }
 
 // src/sdTokenizer.ts
-import { closeSync, existsSync as existsSync7, fstatSync, mkdirSync as mkdirSync6, openSync, readFileSync as readFileSync5, readSync, renameSync as renameSync4, rmSync as rmSync4, statSync as statSync6, writeFileSync as writeFileSync5 } from "node:fs";
-import path7 from "node:path";
+import { closeSync as closeSync2, existsSync as existsSync8, fstatSync as fstatSync2, mkdirSync as mkdirSync6, openSync as openSync2, readFileSync as readFileSync5, readSync as readSync2, renameSync as renameSync4, rmSync as rmSync4, statSync as statSync7, writeFileSync as writeFileSync5 } from "node:fs";
+import path8 from "node:path";
 var QWEN35_PRE_REGEX = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 var QWEN35_HF_URL = "https://huggingface.co/Qwen/Qwen3.5-9B/resolve/main/tokenizer.json";
-var GGUF_SCALAR_SIZE = { 0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8 };
+var GGUF_SCALAR_SIZE2 = { 0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8 };
 var MOSS_MODEL_RE = /\bmoss\b|moss[-_ ]?image/i;
 var QWEN35_ENCODER_RE = /\bmoss\b|qwen[-_ .]?3[._-]?5/i;
 var GgufReader = class {
@@ -5177,12 +5637,12 @@ var GgufReader = class {
   off = 0;
   chunkSize = 4 * 1024 * 1024;
   constructor(filePath) {
-    this.fd = openSync(filePath, "r");
-    this.fileSize = fstatSync(this.fd).size;
+    this.fd = openSync2(filePath, "r");
+    this.fileSize = fstatSync2(this.fd).size;
   }
   close() {
     try {
-      closeSync(this.fd);
+      closeSync2(this.fd);
     } catch {
     }
   }
@@ -5194,7 +5654,7 @@ var GgufReader = class {
     const toRead = Math.min(need, this.fileSize - this.filePos);
     if (rem.length + toRead < n) throw new Error("GGUF EOF");
     const chunk = Buffer.alloc(toRead);
-    const got = readSync(this.fd, chunk, 0, toRead, this.filePos);
+    const got = readSync2(this.fd, chunk, 0, toRead, this.filePos);
     this.filePos += got;
     this.buf = Buffer.concat([rem, chunk.subarray(0, got)]);
     this.off = 0;
@@ -5258,7 +5718,7 @@ var GgufReader = class {
     if (type === 9) {
       const et = this.readU32();
       const count = this.readU64();
-      const sz2 = GGUF_SCALAR_SIZE[et];
+      const sz2 = GGUF_SCALAR_SIZE2[et];
       if (sz2) {
         this.skip(count * sz2);
       } else if (et === 8) {
@@ -5268,16 +5728,16 @@ var GgufReader = class {
       }
       return;
     }
-    const sz = GGUF_SCALAR_SIZE[type];
+    const sz = GGUF_SCALAR_SIZE2[type];
     if (!sz) throw new Error(`\uC9C0\uC6D0\uD558\uC9C0 \uC54A\uB294 GGUF \uD0C0\uC785: ${type}`);
     this.skip(sz);
   }
 };
 function isQwen35Gguf(filePath) {
-  if (!filePath.toLowerCase().endsWith(".gguf") || !existsSync7(filePath)) return false;
+  if (!filePath.toLowerCase().endsWith(".gguf") || !existsSync8(filePath)) return false;
   let r = null;
   try {
-    if (statSync6(filePath).size < 64) return false;
+    if (statSync7(filePath).size < 64) return false;
     r = new GgufReader(filePath);
     if (r.readBytes(4).toString("utf8") !== "GGUF") return false;
     const ver = r.readU32();
@@ -5302,10 +5762,10 @@ function isQwen35Gguf(filePath) {
   }
 }
 function extractQwen35TokenizerFromGguf(ggufPath, outPath) {
-  if (!ggufPath.toLowerCase().endsWith(".gguf") || !existsSync7(ggufPath)) return false;
+  if (!ggufPath.toLowerCase().endsWith(".gguf") || !existsSync8(ggufPath)) return false;
   let r = null;
   try {
-    if (statSync6(ggufPath).size < 1024) return false;
+    if (statSync7(ggufPath).size < 1024) return false;
     r = new GgufReader(ggufPath);
     if (r.readBytes(4).toString("utf8") !== "GGUF") return false;
     const ver = r.readU32();
@@ -5341,14 +5801,14 @@ function extractQwen35TokenizerFromGguf(ggufPath, outPath) {
         const et = r.readU32();
         const count = r.readU64();
         if (et !== 5) {
-          const sz = GGUF_SCALAR_SIZE[et];
+          const sz = GGUF_SCALAR_SIZE2[et];
           if (sz) r.skip(count * sz);
           else return false;
         } else {
           tokenTypes = new Int32Array(count);
           for (let j = 0; j < count; j += 1) tokenTypes[j] = r.readI32();
         }
-      } else if (key === "tokenizer.ggml.normalizer.nfc" && GGUF_SCALAR_SIZE[type] === 1) {
+      } else if (key === "tokenizer.ggml.normalizer.nfc" && GGUF_SCALAR_SIZE2[type] === 1) {
         nfc = r.readU8();
       } else {
         r.skipValue(type);
@@ -5406,7 +5866,7 @@ function extractQwen35TokenizerFromGguf(ggufPath, outPath) {
         })
       }
     };
-    mkdirSync6(path7.dirname(outPath), { recursive: true });
+    mkdirSync6(path8.dirname(outPath), { recursive: true });
     const tmp = `${outPath}.tmp.${process.pid}.${Date.now()}`;
     writeFileSync5(tmp, JSON.stringify(doc), "utf8");
     renameSync4(tmp, outPath);
@@ -5419,7 +5879,7 @@ function extractQwen35TokenizerFromGguf(ggufPath, outPath) {
 }
 function isValidQwen35TokenizerFile(filePath) {
   try {
-    if (!existsSync7(filePath) || statSync6(filePath).size < 1024 * 1024) return false;
+    if (!existsSync8(filePath) || statSync7(filePath).size < 1024 * 1024) return false;
     const j = JSON.parse(readFileSync5(filePath, "utf8"));
     return j?.model?.type === "BPE" && Boolean(j.model.vocab) && Object.keys(j.model.vocab).length >= 2e5;
   } catch {
@@ -5444,7 +5904,7 @@ async function downloadQwen35Tokenizer(outPath, signal) {
     if (parsed?.model?.type !== "BPE" || !parsed.model.vocab || Object.keys(parsed.model.vocab).length < 2e5) {
       return false;
     }
-    mkdirSync6(path7.dirname(outPath), { recursive: true });
+    mkdirSync6(path8.dirname(outPath), { recursive: true });
     writeFileSync5(tmp, text, "utf8");
     renameSync4(tmp, outPath);
     return true;
@@ -5477,7 +5937,7 @@ async function resolveAutoSdTokenizer(opts) {
       return { path: cand.absolutePath };
     }
   }
-  const cached = path7.join(opts.runtimeDir, "tokenizers", "qwen35-tokenizer.json");
+  const cached = path8.join(opts.runtimeDir, "tokenizers", "qwen35-tokenizer.json");
   if (isValidQwen35TokenizerFile(cached)) {
     return { path: cached };
   }
@@ -5681,12 +6141,22 @@ var VramManager = class extends EventEmitter {
   activeRequests = 0;
   lastLlmWarnings = [];
   lastSdWarnings = [];
+  lastLlmLogs = [];
+  lastLlmEngineKind = "llama";
+  lastLlmActiveBackend = "";
+  lastLlmRoutingReason = "";
   lastRandomSeed = null;
   jobs = /* @__PURE__ */ new Map();
   videoJobs = /* @__PURE__ */ new Map();
   // ───────────── 기본 유틸 ─────────────
   log(msg) {
     this.deps.log?.(msg);
+  }
+  pushLlmLog(line) {
+    const t = line.trim();
+    if (!t) return;
+    this.lastLlmLogs.push(t);
+    if (this.lastLlmLogs.length > 400) this.lastLlmLogs.shift();
   }
   setState(next) {
     if (this.state === next) return;
@@ -5708,7 +6178,7 @@ var VramManager = class extends EventEmitter {
       env: opts.env,
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
-      cwd: path8.dirname(opts.binary)
+      cwd: path9.dirname(opts.binary)
     });
     let resolveExit;
     const exitPromise = new Promise((r) => {
@@ -5735,14 +6205,17 @@ var VramManager = class extends EventEmitter {
         const t = line.trim();
         if (!t) continue;
         proc.logs.push(t);
-        if (proc.logs.length > 300) proc.logs.shift();
+        if (proc.logs.length > 400) proc.logs.shift();
+        if (opts.kind === "llm") this.pushLlmLog(t);
         for (const l of proc.lineListeners) l(t);
       }
     };
     child.stdout?.on("data", onData);
     child.stderr?.on("data", onData);
     child.once("error", (err) => {
-      proc.logs.push(`\uD504\uB85C\uC138\uC2A4 \uC624\uB958: ${err.message}`);
+      const errLine = `\uD504\uB85C\uC138\uC2A4 \uC624\uB958: ${err.message}`;
+      proc.logs.push(errLine);
+      if (opts.kind === "llm") this.pushLlmLog(errLine);
       if (!proc.exited) {
         proc.exited = true;
         resolveExit();
@@ -5801,7 +6274,7 @@ ${this.tail(proc)}`);
     const cfg = this.deps.getConfig();
     const rt = this.deps.getRuntime();
     const binary = cfg.llama_binary_path || rt.llamaServerPath;
-    if (!binary || !existsSync8(binary)) {
+    if (!binary || !existsSync9(binary)) {
       throw new HttpError(503, "llama-server\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4. \uC124\uC815 \uD654\uBA74\uC5D0\uC11C [\uB7F0\uD0C0\uC784 \uC900\uBE44]\uB97C \uBA3C\uC800 \uC2E4\uD589\uD574 \uC8FC\uC138\uC694.");
     }
     return { binary, prefix: cfg.llama_binary_prefix_args, env: buildRuntimeEnv(process.env, rt, binary) };
@@ -5810,14 +6283,14 @@ ${this.tail(proc)}`);
     const cfg = this.deps.getConfig();
     const rt = this.deps.getRuntime();
     const binary = cfg.bmoe_binary_path || rt.bmoeServerPath;
-    if (!binary || !existsSync8(binary)) return null;
+    if (!binary || !existsSync9(binary)) return null;
     return { binary, prefix: cfg.bmoe_binary_prefix_args ?? [], env: buildRuntimeEnv(process.env, rt, binary) };
   }
   sdBinary() {
     const cfg = this.deps.getConfig();
     const rt = this.deps.getRuntime();
     const binary = cfg.sd_binary_path || rt.sdServerPath;
-    if (!binary || !existsSync8(binary)) {
+    if (!binary || !existsSync9(binary)) {
       throw new HttpError(503, "sd-server\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4. \uC124\uC815 \uD654\uBA74\uC5D0\uC11C [\uB7F0\uD0C0\uC784 \uC900\uBE44]\uB97C \uBA3C\uC800 \uC2E4\uD589\uD574 \uC8FC\uC138\uC694.");
     }
     return { binary, prefix: cfg.sd_binary_prefix_args, env: buildRuntimeEnv(process.env, rt, binary) };
@@ -5932,13 +6405,13 @@ ${this.tail(proc)}`);
     }
     if (rawMtpRef && !rawMtpRef.includes("\0")) {
       const normalized = normalizeFsPath(rawMtpRef);
-      if (normalized && normalized.toLowerCase().endsWith(".gguf") && existsSync8(normalized)) {
+      if (normalized && normalized.toLowerCase().endsWith(".gguf") && existsSync9(normalized)) {
         try {
-          if (statSync7(normalized).isFile()) {
-            if (path8.resolve(normalized).toLowerCase() === path8.resolve(mainModelPath).toLowerCase()) {
+          if (statSync8(normalized).isFile()) {
+            if (path9.resolve(normalized).toLowerCase() === path9.resolve(mainModelPath).toLowerCase()) {
               return { warning: "\uC678\uBD80 MTP \uBAA8\uB378\uC774 \uBA54\uC778 \uBAA8\uB378\uACFC \uB3D9\uC77C\uD574 \uC81C\uC678\uD588\uC2B5\uB2C8\uB2E4." };
             }
-            return { resolvedPath: path8.resolve(normalized) };
+            return { resolvedPath: path9.resolve(normalized) };
           }
         } catch {
         }
@@ -5950,86 +6423,104 @@ ${this.tail(proc)}`);
   async ensureLlm(model, preset, signal) {
     const cfg = this.deps.getConfig();
     const catalog = this.deps.getCatalog();
-    const requestedEngine = preset.llm_engine || cfg.llm_engine || "llama";
+    const rt = this.deps.getRuntime();
+    const store = this.deps.getPresets();
+    const hasModelOverride = Boolean(store.llm[model.id]?.llm_engine);
+    const requestedMode = hasModelOverride ? preset.llm_engine ?? "auto" : preset.llm_engine ?? cfg.llm_engine ?? "auto";
+    const bmoe = this.bmoeBinary();
+    const decision = resolveLlmEngineForModel({
+      mode: requestedMode,
+      model,
+      bmoeAvailable: Boolean(bmoe)
+    });
     const extraResolutionWarnings = [];
-    if (requestedEngine === "bmoe") {
-      const bmoe = this.bmoeBinary();
-      if (bmoe) {
-        const probe2 = await probeSupportedFlags(bmoe.binary, bmoe.prefix, bmoe.env);
-        const dataDir = path8.join(cfg.runtime_dir, "bmoe-data");
-        mkdirSync7(dataDir, { recursive: true });
-        const modelsDir = path8.dirname(model.absolutePath);
-        const probeArgs2 = buildBmoeArgs({
-          modelPath: model.absolutePath,
-          host: "127.0.0.1",
-          port: 0,
-          dataDir,
-          modelsDir,
-          preset,
-          probe: probe2
-        });
-        const key2 = createHash6("sha1").update(`bmoe:${JSON.stringify(probeArgs2.args)}`).digest("hex");
-        if (this.llm && !this.llm.exited && this.llm.key === key2 && this.llm.engineKind === "bmoe") {
-          return { port: this.llm.port, preset: probeArgs2.preset };
-        }
-        this.lastLlmWarnings = [...probeArgs2.warnings];
-        if (this.llm) {
-          this.setState("UNLOADING");
-          const old = this.llm;
-          this.llm = null;
-          await this.stopProc(old);
-        }
-        if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-        this.setState("LLM_LOADING");
-        const port2 = await findFreePort();
-        const built2 = buildBmoeArgs({
-          modelPath: model.absolutePath,
-          host: "127.0.0.1",
-          port: port2,
-          dataDir,
-          modelsDir,
-          preset,
-          probe: probe2
-        });
-        this.log(`bmoe-server \uC2E4\uD589 \uC778\uC790: ${built2.args.join(" ")}`);
-        const proc2 = this.spawnManaged({
-          kind: "llm",
-          engineKind: "bmoe",
-          binary: bmoe.binary,
-          prefixArgs: bmoe.prefix,
-          args: built2.args,
-          env: bmoe.env,
-          port: port2,
-          key: key2,
-          modelId: model.id,
-          modelName: model.displayName
-        });
-        this.llm = proc2;
-        try {
-          await this.waitReady(
-            proc2,
-            async () => {
-              try {
-                const r = await httpRequest({ port: port2, method: "GET", path: "/health", timeoutMs: 3e3 });
-                return r.status === 200;
-              } catch {
-                return false;
-              }
-            },
-            cfg.llm_load_timeout_sec * 1e3,
-            signal,
-            "BigMoeOnEdge"
-          );
-          return { port: port2, preset: built2.preset };
-        } catch (err) {
-          await this.stopProc(proc2);
-          if (this.llm === proc2) this.llm = null;
-          throw err;
-        }
+    if (decision.warning) extraResolutionWarnings.push(decision.warning);
+    this.log(`LLM \uB77C\uC6B0\uD305 \uACB0\uC815: ${decision.activeEngine} (${decision.reason}) \u2014 \uBAA8\uB378: ${model.displayName}`);
+    if (decision.activeEngine === "bmoe" && bmoe) {
+      const probe2 = await probeSupportedFlags(bmoe.binary, bmoe.prefix, bmoe.env);
+      const dataDir = bmoeDataDirFor(cfg.runtime_dir);
+      mkdirSync7(dataDir, { recursive: true });
+      const modelsDir = path9.dirname(model.absolutePath);
+      const probeArgs2 = buildBmoeArgs({
+        modelPath: model.absolutePath,
+        host: "127.0.0.1",
+        port: 0,
+        dataDir,
+        modelsDir,
+        preset,
+        probe: probe2
+      });
+      const key2 = createHash6("sha1").update(`bmoe:${JSON.stringify(probeArgs2.args)}`).digest("hex");
+      const activeBackend2 = rt.bmoeCudaPackReady && rt.backend === "cuda" ? "BigMoeOnEdge CUDA" : "BigMoeOnEdge";
+      this.lastLlmEngineKind = "bmoe";
+      this.lastLlmActiveBackend = activeBackend2;
+      this.lastLlmRoutingReason = decision.reason;
+      if (this.llm && !this.llm.exited && this.llm.key === key2 && this.llm.engineKind === "bmoe") {
+        return { port: this.llm.port, preset: probeArgs2.preset };
       }
-      extraResolutionWarnings.push(
-        "bmoe-server \uBC14\uC774\uB108\uB9AC\uAC00 \uC124\uCE58\uB418\uC9C0 \uC54A\uC544 llama-server\uB85C \uC790\uB3D9 \uD3F4\uBC31\uD588\uC2B5\uB2C8\uB2E4. [BigMoeOnEdge \uB7F0\uD0C0\uC784 \uC124\uCE58]\uB97C \uC2E4\uD589\uD574 \uC8FC\uC138\uC694."
-      );
+      const bmoeWarnings = [...extraResolutionWarnings, ...probeArgs2.warnings];
+      if (rt.backend === "cuda" && !rt.bmoeCudaPackReady) {
+        bmoeWarnings.push(
+          "BigMoeOnEdge CUDA \uD329(ggml-cuda.dll)\uC774 \uAC10\uC9C0\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4. [BigMoeOnEdge CUDA \uC124\uCE58]\uB97C \uC2E4\uD589\uD558\uBA74 CUDA \uAC00\uC18D\uC744 \uC0AC\uC6A9\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4."
+        );
+      }
+      this.lastLlmWarnings = bmoeWarnings;
+      if (this.llm) {
+        this.setState("UNLOADING");
+        const old = this.llm;
+        this.llm = null;
+        await this.stopProc(old);
+      }
+      if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+      this.setState("LLM_LOADING");
+      const port2 = await findFreePort();
+      const built2 = buildBmoeArgs({
+        modelPath: model.absolutePath,
+        host: "127.0.0.1",
+        port: port2,
+        dataDir,
+        modelsDir,
+        preset,
+        probe: probe2
+      });
+      const startMsg2 = `[rona] ${activeBackend2} \uC2DC\uC791 (port=${port2}, model=${model.displayName}, ${decision.reason})`;
+      this.log(`bmoe-server \uC2E4\uD589 \uC778\uC790: ${built2.args.join(" ")}`);
+      this.pushLlmLog(startMsg2);
+      const proc2 = this.spawnManaged({
+        kind: "llm",
+        engineKind: "bmoe",
+        binary: bmoe.binary,
+        prefixArgs: bmoe.prefix,
+        args: built2.args,
+        env: bmoe.env,
+        port: port2,
+        key: key2,
+        modelId: model.id,
+        modelName: model.displayName
+      });
+      proc2.logs.push(startMsg2);
+      this.llm = proc2;
+      try {
+        await this.waitReady(
+          proc2,
+          async () => {
+            try {
+              const r = await httpRequest({ port: port2, method: "GET", path: "/health", timeoutMs: 3e3 });
+              return r.status === 200;
+            } catch {
+              return false;
+            }
+          },
+          cfg.llm_load_timeout_sec * 1e3,
+          signal,
+          "BigMoeOnEdge"
+        );
+        return { port: port2, preset: built2.preset };
+      } catch (err) {
+        await this.stopProc(proc2);
+        if (this.llm === proc2) this.llm = null;
+        throw err;
+      }
     }
     const { binary, prefix, env } = this.llmBinary();
     const probe = await probeSupportedFlags(binary, prefix, env);
@@ -6062,8 +6553,12 @@ ${this.tail(proc)}`);
       preset,
       probe
     });
-    const key = createHash6("sha1").update(JSON.stringify(probeArgs.args)).digest("hex");
-    if (this.llm && !this.llm.exited && this.llm.key === key) {
+    const key = createHash6("sha1").update(`llama:${JSON.stringify(probeArgs.args)}`).digest("hex");
+    const activeBackend = rt.backend === "cuda" ? "llama.cpp CUDA" : "llama.cpp";
+    this.lastLlmEngineKind = "llama";
+    this.lastLlmActiveBackend = activeBackend;
+    this.lastLlmRoutingReason = decision.reason;
+    if (this.llm && !this.llm.exited && this.llm.key === key && this.llm.engineKind === "llama") {
       return { port: this.llm.port, preset: probeArgs.preset };
     }
     this.lastLlmWarnings = [...extraResolutionWarnings, ...probeArgs.warnings];
@@ -6087,7 +6582,9 @@ ${this.tail(proc)}`);
       preset,
       probe
     });
+    const startMsg = `[rona] ${activeBackend} \uC2DC\uC791 (port=${port}, model=${model.displayName}, ${decision.reason})`;
     this.log(`llama-server \uC2E4\uD589 \uC778\uC790: ${built.args.join(" ")}`);
+    this.pushLlmLog(startMsg);
     const proc = this.spawnManaged({
       kind: "llm",
       engineKind: "llama",
@@ -6100,6 +6597,7 @@ ${this.tail(proc)}`);
       modelId: model.id,
       modelName: model.displayName
     });
+    proc.logs.push(startMsg);
     this.llm = proc;
     try {
       await this.waitReady(
@@ -6283,7 +6781,7 @@ ${this.tail(proc)}`);
         initialWarnings.push(msg);
         continue;
       }
-      if (!existsSync8(entry.absolutePath)) {
+      if (!existsSync9(entry.absolutePath)) {
         const msg = `\uD65C\uC131 LoRA \uD30C\uC77C\uC774 \uB514\uC2A4\uD06C\uC5D0 \uC5C6\uC5B4 \uC801\uC6A9\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4: ${entry.relativePath}`;
         this.log(`\uACBD\uACE0: ${msg}`);
         initialWarnings.push(msg);
@@ -6505,7 +7003,7 @@ ${this.tail(proc)}`);
     }
     const valid = [];
     for (const item of rec.loras) {
-      if (!existsSync8(item.entry.absolutePath)) {
+      if (!existsSync9(item.entry.absolutePath)) {
         const msg = `\uD65C\uC131 LoRA \uD30C\uC77C\uC774 \uB514\uC2A4\uD06C\uC5D0 \uC5C6\uC5B4 \uC801\uC6A9\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4: ${item.entry.relativePath}`;
         this.log(`\uACBD\uACE0: ${msg}`);
         warnings.push(msg);
@@ -6523,7 +7021,7 @@ ${this.tail(proc)}`);
     const uniqueRoots = [];
     const seenRoots = /* @__PURE__ */ new Set();
     for (const { entry } of valid) {
-      const root = normalizeFsPath(entry.rootPath || path8.dirname(entry.absolutePath));
+      const root = normalizeFsPath(entry.rootPath || path9.dirname(entry.absolutePath));
       const key = normKey(root);
       if (!seenRoots.has(key)) {
         seenRoots.add(key);
@@ -6533,21 +7031,21 @@ ${this.tail(proc)}`);
     if (uniqueRoots.length === 1) {
       const loraDir = uniqueRoots[0];
       const items2 = valid.map(({ entry, weight }) => {
-        const rel = normalizeSlashPath(path8.relative(loraDir, normalizeFsPath(entry.absolutePath)));
+        const rel = normalizeSlashPath(path9.relative(loraDir, normalizeFsPath(entry.absolutePath)));
         return { entry, weight, sdPath: rel, relativePath: rel };
       });
       return { loraDir, modelDirs: [], stagedDir: null, items: items2, warnings };
     }
     const canUseMultiModelDir = (!probe || !probe.ok || probe.flags.has("--model-dir")) && uniqueRoots.every((r) => {
-      const base = path8.basename(r).toLowerCase();
-      const parent = normalizeFsPath(path8.dirname(r));
+      const base = path9.basename(r).toLowerCase();
+      const parent = normalizeFsPath(path9.dirname(r));
       return (base === "loras" || base === "lora") && parent !== "" && normKey(parent) !== normKey(r);
     });
     if (canUseMultiModelDir) {
       const modelDirs = [];
       const seenParents = /* @__PURE__ */ new Set();
       for (const r of uniqueRoots) {
-        const parent = normalizeFsPath(path8.dirname(r));
+        const parent = normalizeFsPath(path9.dirname(r));
         const pk = normKey(parent);
         if (!seenParents.has(pk)) {
           seenParents.add(pk);
@@ -6556,21 +7054,21 @@ ${this.tail(proc)}`);
       }
       const primaryParentKey = normKey(modelDirs[0]);
       const items2 = valid.map(({ entry, weight }) => {
-        const root = normalizeFsPath(entry.rootPath || path8.dirname(entry.absolutePath));
-        const rel = normalizeSlashPath(path8.relative(root, normalizeFsPath(entry.absolutePath)));
-        const isPrimary = normKey(path8.dirname(root)) === primaryParentKey && path8.basename(root).toLowerCase() === "loras";
+        const root = normalizeFsPath(entry.rootPath || path9.dirname(entry.absolutePath));
+        const rel = normalizeSlashPath(path9.relative(root, normalizeFsPath(entry.absolutePath)));
+        const isPrimary = normKey(path9.dirname(root)) === primaryParentKey && path9.basename(root).toLowerCase() === "loras";
         const sdPath = isPrimary ? rel : `${computeSdServerRootId(root)}/${rel}`;
         return { entry, weight, sdPath, relativePath: rel };
       });
       return { loraDir: null, modelDirs, stagedDir: null, items: items2, warnings };
     }
-    const stagedDir = normalizeFsPath(path8.join(workDir, "lora-links", rec.job.id));
+    const stagedDir = normalizeFsPath(path9.join(workDir, "lora-links", rec.job.id));
     mkdirSync7(stagedDir, { recursive: true });
     const items = [];
     const usedNames = /* @__PURE__ */ new Set();
     for (const { entry, weight } of valid) {
-      const ext = path8.extname(entry.filename);
-      const baseStem = path8.basename(entry.filename, ext);
+      const ext = path9.extname(entry.filename);
+      const baseStem = path9.basename(entry.filename, ext);
       let stem = baseStem;
       let n = 1;
       while (usedNames.has(`${stem}${ext}`.toLowerCase())) {
@@ -6579,7 +7077,7 @@ ${this.tail(proc)}`);
       }
       const fileName = `${stem}${ext}`;
       usedNames.add(fileName.toLowerCase());
-      const dest = path8.join(stagedDir, fileName);
+      const dest = path9.join(stagedDir, fileName);
       let ok = false;
       try {
         linkSync(entry.absolutePath, dest);
@@ -7066,7 +7564,7 @@ ${this.tail(sdProc)}`);
         mkdirSync7(cfg.outputs_dir, { recursive: true });
         const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[-:T]/g, "").slice(0, 14);
         const file = `rona-${stamp}-${job.id.slice(-6)}.png`;
-        const full = path8.join(cfg.outputs_dir, file);
+        const full = path9.join(cfg.outputs_dir, file);
         writeFileSync6(full, Buffer.from(b64, "base64"));
         writeFileSync6(
           `${full}.json`,
@@ -7164,7 +7662,7 @@ ${this.tail(sdProc)}`);
     const cfg = this.deps.getConfig();
     const rt = this.deps.getRuntime();
     const binary = cfg.sd_binary_path || rt.sdServerPath;
-    const runtimeReady = Boolean(binary && existsSync8(binary));
+    const runtimeReady = Boolean(binary && existsSync9(binary));
     const candidates = scanVideoModelBundles(this.deps.getCatalog());
     const models = candidates.map((c) => c.info);
     const detectedModels = Array.from(
@@ -7587,7 +8085,7 @@ ${this.tail(proc)}`);
             mkdirSync7(cfg.outputs_dir, { recursive: true });
             const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[-:T]/g, "").slice(0, 14);
             const file = `rona-vid-${stamp}-${job.id.slice(-6)}${ext}`;
-            const full = path8.join(cfg.outputs_dir, file);
+            const full = path9.join(cfg.outputs_dir, file);
             writeFileSync6(full, buf);
             if (polled.result?.fps && polled.result.fps > 0) job.fps = polled.result.fps;
             if (polled.result?.frame_count && polled.result.frame_count > 0) job.frameCount = polled.result.frame_count;
@@ -7814,6 +8312,62 @@ ${this.tail(proc)}`);
     }
   }
   // ───────────── 수동 제어 / 상태 ─────────────
+  /** BigMoeOnEdge 플랜 캐시를 초기화합니다(실행 중인 bmoe-server가 유휴 상태면 안전 종료 후 초기화). */
+  async resetBmoePlan() {
+    const work = this.getActiveWorkStatus();
+    if (work.llmBusy) {
+      throw new HttpError(
+        409,
+        "\uD604\uC7AC AI \uB300\uD654 \uC751\uB2F5\uC744 \uCC98\uB9AC \uC911\uC785\uB2C8\uB2E4. \uC751\uB2F5\uC774 \uB05D\uB09C \uB4A4 \uD50C\uB79C \uC7AC\uCE21\uC815\uC744 \uC2E4\uD589\uD574 \uC8FC\uC138\uC694.",
+        "ENGINE_BUSY"
+      );
+    }
+    const release = await this.acquire();
+    try {
+      let stoppedRunningBmoe = false;
+      if (this.llm && !this.llm.exited && this.llm.engineKind === "bmoe") {
+        this.clearIdleTimer();
+        this.setState("UNLOADING");
+        const old = this.llm;
+        this.llm = null;
+        await this.stopProc(old);
+        this.setState("IDLE");
+        stoppedRunningBmoe = true;
+      }
+      const cfg = this.deps.getConfig();
+      const cleared = clearBmoePlanCache(cfg.runtime_dir);
+      const msg = `[rona] BigMoeOnEdge \uD50C\uB79C \uCE90\uC2DC \uCD08\uAE30\uD654 (${cleared.clearedPaths.length}\uAC1C \uD56D\uBAA9 \uC815\uB9AC)`;
+      this.log(msg);
+      this.pushLlmLog(msg);
+      return {
+        ok: true,
+        clearedPaths: cleared.clearedPaths,
+        stoppedRunningBmoe,
+        dataDir: cleared.dataDir
+      };
+    } finally {
+      release();
+    }
+  }
+  /** 실시간 LLM 엔진(stdout/stderr 링버퍼) 로그를 반환합니다. */
+  getLlmLogs(limit = 120) {
+    const safeLimit = Math.min(400, Math.max(10, Math.round(limit || 120)));
+    const llm = this.llm && !this.llm.exited ? this.llm : null;
+    const cfg = this.deps.getConfig();
+    const presets = this.deps.getPresets();
+    const engineMode = presets.llm_default.llm_engine ?? cfg.llm_engine ?? "auto";
+    const lines = (llm ? llm.logs : this.lastLlmLogs).slice(-safeLimit);
+    return {
+      running: Boolean(llm),
+      engineKind: llm?.engineKind ?? this.lastLlmEngineKind,
+      engineMode,
+      activeBackend: llm ? this.lastLlmActiveBackend : "",
+      routingReason: llm ? this.lastLlmRoutingReason : "",
+      modelName: llm?.modelName ?? "",
+      pid: llm?.pid ?? 0,
+      lines
+    };
+  }
   /** 진행 중인 작업을 중단하고 LLM·SD·영상 프로세스를 모두 종료합니다. */
   async unloadAll() {
     this.current?.abort();
@@ -7886,17 +8440,24 @@ ${this.tail(proc)}`);
     const running = [...this.jobs.values()].filter((r) => r.job.status === "running").length;
     const videoQueued = [...this.videoJobs.values()].filter((r) => r.job.status === "queued").length;
     const videoRunning = [...this.videoJobs.values()].filter((r) => r.job.status === "running").length;
+    const cfg = this.deps.getConfig();
+    const rt = this.deps.getRuntime();
     const presets = this.deps.getPresets();
+    const engineMode = presets.llm_default.llm_engine ?? cfg.llm_engine ?? "auto";
     const activeLlmPreset = llm ? presets.llm[llm.modelId] ?? presets.llm_default : null;
     const activeLlmMtp = Boolean(activeLlmPreset?.speculative_mode === "draft-mtp" || activeLlmPreset?.specMtpEnabled);
     const llmWarnings = llm ? this.lastLlmWarnings.filter((w) => activeLlmMtp || !w.includes("MTP \uD22C\uAE30\uC801 \uB514\uCF54\uB529")) : [];
     const sdWarnings = sd ? this.lastSdWarnings : [];
+    const activeBackend = llm ? llm.engineKind === "bmoe" ? rt.bmoeCudaPackReady && rt.backend === "cuda" ? "BigMoeOnEdge CUDA" : "BigMoeOnEdge" : rt.backend === "cuda" ? "llama.cpp CUDA" : "llama.cpp" : "";
     return {
       state: this.state,
       stateLabel: STATE_LABELS[this.state],
       llm: {
         running: Boolean(llm),
-        engineKind: llm?.engineKind ?? "llama",
+        engineKind: llm?.engineKind ?? this.lastLlmEngineKind,
+        engineMode,
+        activeBackend,
+        routingReason: llm ? this.lastLlmRoutingReason : "",
         modelId: llm?.modelId ?? "",
         modelName: llm?.modelName ?? "",
         pid: llm?.pid ?? 0,
@@ -7904,7 +8465,7 @@ ${this.tail(proc)}`);
         activeRequests: this.activeRequests,
         idleRemainingSec: llm && this.idleDeadline > 0 ? Math.max(0, Math.ceil((this.idleDeadline - now) / 1e3)) : null,
         warnings: llmWarnings,
-        ...withLogs && llm ? { logs: llm.logs.slice(-60) } : {}
+        ...withLogs ? { logs: (llm ? llm.logs : this.lastLlmLogs).slice(-120) } : {}
       },
       sd: {
         running: Boolean(sd),
@@ -7928,10 +8489,10 @@ ${this.tail(proc)}`);
 // src/app.ts
 var SERVER_VERSION = "1.0.10";
 function resolvePublicDir() {
-  if (process.env.RONA_PC_SERVER_PUBLIC) return path9.resolve(process.env.RONA_PC_SERVER_PUBLIC);
-  const here = path9.dirname(fileURLToPath(import.meta.url));
-  const candidates = [path9.resolve(here, "..", "public"), path9.resolve(here, "public"), path9.join(appRoot(), "public")];
-  return candidates.find((c) => existsSync9(c)) || candidates[0];
+  if (process.env.RONA_PC_SERVER_PUBLIC) return path10.resolve(process.env.RONA_PC_SERVER_PUBLIC);
+  const here = path10.dirname(fileURLToPath(import.meta.url));
+  const candidates = [path10.resolve(here, "..", "public"), path10.resolve(here, "public"), path10.join(appRoot(), "public")];
+  return candidates.find((c) => existsSync10(c)) || candidates[0];
 }
 async function createContext(opts = {}) {
   const logger = opts.logger ?? ((m) => console.log(`[rona-pc-server] ${m}`));
@@ -7942,7 +8503,7 @@ async function createContext(opts = {}) {
   const gpu = await detectGpu();
   const cpu = detectCpu();
   mkdirSync8(config.outputs_dir, { recursive: true });
-  const syncDir = path9.join(path9.dirname(config.outputs_dir), "sync");
+  const syncDir = path10.join(path10.dirname(config.outputs_dir), "sync");
   const syncStore = new SyncStore(syncDir);
   const ctx = {
     appVersion: effectiveVersion,
@@ -8027,20 +8588,20 @@ async function createContext(opts = {}) {
 
 // src/httpServer.ts
 import { timingSafeEqual } from "node:crypto";
-import { createReadStream as createReadStream4, existsSync as existsSync11, readdirSync as readdirSync4, readFileSync as readFileSync7, statSync as statSync8 } from "node:fs";
+import { createReadStream as createReadStream4, existsSync as existsSync12, readdirSync as readdirSync4, readFileSync as readFileSync7, statSync as statSync9 } from "node:fs";
 import http3 from "node:http";
-import path11 from "node:path";
+import path12 from "node:path";
 
 // src/audioRuntime.ts
 import { execFile as execFile5 } from "node:child_process";
-import { existsSync as existsSync10, mkdtempSync, readFileSync as readFileSync6, rmSync as rmSync6, writeFileSync as writeFileSync7 } from "node:fs";
+import { existsSync as existsSync11, mkdtempSync, readFileSync as readFileSync6, rmSync as rmSync6, writeFileSync as writeFileSync7 } from "node:fs";
 import os4 from "node:os";
-import path10 from "node:path";
+import path11 from "node:path";
 import { promisify } from "node:util";
 var execFileAsync = promisify(execFile5);
 function findFirstExisting(candidates) {
   for (const c of candidates) {
-    if (c && existsSync10(c)) return c;
+    if (c && existsSync11(c)) return c;
   }
   return "";
 }
@@ -8048,10 +8609,10 @@ function detectWhisperBinary(cfg, runtimeDir) {
   const exe = process.platform === "win32" ? ".exe" : "";
   const candidates = [
     cfg.whisperBinaryPath,
-    path10.join(runtimeDir, `whisper-cli${exe}`),
-    path10.join(runtimeDir, "whisper", `whisper-cli${exe}`),
-    path10.join(runtimeDir, `whisper-server${exe}`),
-    path10.join(runtimeDir, `main${exe}`)
+    path11.join(runtimeDir, `whisper-cli${exe}`),
+    path11.join(runtimeDir, "whisper", `whisper-cli${exe}`),
+    path11.join(runtimeDir, `whisper-server${exe}`),
+    path11.join(runtimeDir, `main${exe}`)
   ];
   return findFirstExisting(candidates);
 }
@@ -8059,10 +8620,10 @@ function detectTtsBinary(cfg, runtimeDir) {
   const exe = process.platform === "win32" ? ".exe" : "";
   const candidates = [
     cfg.ttsBinaryPath,
-    path10.join(runtimeDir, "piper", `piper${exe}`),
-    path10.join(runtimeDir, `piper${exe}`),
-    path10.join(runtimeDir, "sherpa-onnx", `sherpa-onnx-offline-tts${exe}`),
-    path10.join(runtimeDir, `sherpa-onnx-offline-tts${exe}`)
+    path11.join(runtimeDir, "piper", `piper${exe}`),
+    path11.join(runtimeDir, `piper${exe}`),
+    path11.join(runtimeDir, "sherpa-onnx", `sherpa-onnx-offline-tts${exe}`),
+    path11.join(runtimeDir, `sherpa-onnx-offline-tts${exe}`)
   ];
   return findFirstExisting(candidates);
 }
@@ -8076,7 +8637,7 @@ function getAudioStatus(serverCfg) {
     ttsVoice: ""
   };
   const whisperBin = detectWhisperBinary(audio, serverCfg.runtime_dir);
-  const whisperModel = audio.whisperModelPath && existsSync10(audio.whisperModelPath) ? audio.whisperModelPath : "";
+  const whisperModel = audio.whisperModelPath && existsSync11(audio.whisperModelPath) ? audio.whisperModelPath : "";
   const sttAvailable = Boolean(whisperBin && whisperModel);
   const ttsBin = detectTtsBinary(audio, serverCfg.runtime_dir);
   const windowsSapiAvailable = process.platform === "win32" && audio.ttsProvider === "local_tts";
@@ -8123,11 +8684,11 @@ async function runLocalStt(serverCfg, body) {
   }
   const commaIdx = rawAudio.indexOf(",");
   const b64 = commaIdx >= 0 ? rawAudio.slice(commaIdx + 1) : rawAudio;
-  const tmpDir = mkdtempSync(path10.join(os4.tmpdir(), "rona-stt-"));
+  const tmpDir = mkdtempSync(path11.join(os4.tmpdir(), "rona-stt-"));
   try {
     const ext = (body.mimeType || "").includes("wav") ? ".wav" : ".webm";
-    const inFile = path10.join(tmpDir, `input${ext}`);
-    const outPrefix = path10.join(tmpDir, "transcript");
+    const inFile = path11.join(tmpDir, `input${ext}`);
+    const outPrefix = path11.join(tmpDir, "transcript");
     writeFileSync7(inFile, Buffer.from(b64, "base64"));
     const args = ["-m", status.stt.modelPath, "-f", inFile, "-otxt", "-of", outPrefix, "--no-timestamps"];
     if (body.language && /^[a-z]{2,5}$/i.test(body.language.trim())) {
@@ -8139,7 +8700,7 @@ async function runLocalStt(serverCfg, body) {
       maxBuffer: 4 * 1024 * 1024
     });
     const txtFile = `${outPrefix}.txt`;
-    const text = existsSync10(txtFile) ? readFileSync6(txtFile, "utf8").trim() : stdout.trim();
+    const text = existsSync11(txtFile) ? readFileSync6(txtFile, "utf8").trim() : stdout.trim();
     return {
       ok: true,
       provider: "whisper_local",
@@ -8175,9 +8736,9 @@ async function runLocalTts(serverCfg, body) {
       message: status.tts.message
     };
   }
-  const tmpDir = mkdtempSync(path10.join(os4.tmpdir(), "rona-tts-"));
+  const tmpDir = mkdtempSync(path11.join(os4.tmpdir(), "rona-tts-"));
   try {
-    const outWav = path10.join(tmpDir, "speech.wav");
+    const outWav = path11.join(tmpDir, "speech.wav");
     if (status.tts.engine === "binary" && status.tts.binaryPath) {
       const args = ["--output_file", outWav];
       if (body.voice || status.tts.voice) {
@@ -8192,7 +8753,7 @@ async function runLocalTts(serverCfg, body) {
         );
         child.stdin?.end(text, "utf8");
       });
-      if (existsSync10(outWav)) {
+      if (existsSync11(outWav)) {
         return {
           ok: true,
           provider: "local_tts",
@@ -8204,7 +8765,7 @@ async function runLocalTts(serverCfg, body) {
     } else if (status.tts.engine === "windows_sapi" && process.platform === "win32") {
       const voice = (body.voice || status.tts.voice || "").trim();
       const rate = typeof body.rate === "number" && Number.isFinite(body.rate) ? Math.max(-10, Math.min(10, Math.round(body.rate))) : 0;
-      const textFile = path10.join(tmpDir, "input.txt");
+      const textFile = path11.join(tmpDir, "input.txt");
       writeFileSync7(textFile, text, "utf8");
       const psScript = [
         "Add-Type -AssemblyName System.Speech;",
@@ -8226,7 +8787,7 @@ async function runLocalTts(serverCfg, body) {
           ...voice ? { RONA_TTS_VOICE: voice } : {}
         }
       });
-      if (existsSync10(outWav)) {
+      if (existsSync11(outWav)) {
         return {
           ok: true,
           provider: "local_tts",
@@ -9037,6 +9598,8 @@ async function buildStatus(ctx, withLogs) {
       sdServer: rt.sdServerPath,
       llamaReady: Boolean(ctx.config.llama_binary_path || rt.llamaServerPath),
       bmoeReady: Boolean(ctx.config.bmoe_binary_path || rt.bmoeServerPath),
+      bmoeCudaPackReady: rt.bmoeCudaPackReady,
+      bmoeVersion: rt.bmoeVersion || rt.manifest?.bmoe?.tag || "",
       sdReady: Boolean(ctx.config.sd_binary_path || rt.sdServerPath),
       manifest: rt.manifest,
       sizeBytes: withLogs ? runtimeDirSize(rt.runtimeDir) : void 0,
@@ -9050,7 +9613,8 @@ async function buildStatus(ctx, withLogs) {
       llmIdleTimeoutSec: ctx.config.llm_idle_timeout_sec,
       sdUnloadGraceSec: ctx.config.sd_unload_grace_sec,
       authEnabled: ctx.config.auth_enabled,
-      ontologyAdviceEnabled: ctx.config.ontologyAdviceEnabled !== false
+      ontologyAdviceEnabled: ctx.config.ontologyAdviceEnabled !== false,
+      llmEngine: ctx.presets.llm_default.llm_engine || ctx.config.llm_engine || "auto"
     }
   };
 }
@@ -9183,14 +9747,14 @@ function safeJoin(root, rel) {
     return null;
   }
   if (decoded.includes("\0")) return null;
-  const target = path11.resolve(root, `.${decoded.startsWith("/") ? decoded : `/${decoded}`}`);
-  const base = path11.resolve(root);
-  if (target !== base && !target.startsWith(base + path11.sep)) return null;
+  const target = path12.resolve(root, `.${decoded.startsWith("/") ? decoded : `/${decoded}`}`);
+  const base = path12.resolve(root);
+  if (target !== base && !target.startsWith(base + path12.sep)) return null;
   return target;
 }
 function serveFile(res, file, extraHeaders = {}, req) {
-  const ext = path11.extname(file).toLowerCase();
-  const st = statSync8(file);
+  const ext = path12.extname(file).toLowerCase();
+  const st = statSync9(file);
   const contentType = MIME[ext] || "application/octet-stream";
   const rangeHeader = req?.headers.range;
   if (typeof rangeHeader === "string" && rangeHeader.startsWith("bytes=")) {
@@ -9237,51 +9801,51 @@ ${html}`;
 function serveStatic(ctx, url, res) {
   const pathname = url.pathname;
   if (pathname === "/settings" || pathname === "/settings/") {
-    const f2 = path11.join(ctx.publicDir, "settings", "index.html");
-    if (existsSync11(f2)) {
+    const f2 = path12.join(ctx.publicDir, "settings", "index.html");
+    if (existsSync12(f2)) {
       serveFile(res, f2);
       return true;
     }
     return false;
   }
   if (pathname === "/desktop" || pathname === "/desktop/" || pathname.startsWith("/desktop/")) {
-    const desktopRoot = path11.join(ctx.publicDir, "desktop");
+    const desktopRoot = path12.join(ctx.publicDir, "desktop");
     const rel = pathname === "/desktop" || pathname === "/desktop/" ? "/index.html" : pathname.slice("/desktop".length);
     let f2 = safeJoin(desktopRoot, rel);
-    if (f2 && existsSync11(f2) && statSync8(f2).isDirectory()) {
-      f2 = path11.join(f2, "index.html");
+    if (f2 && existsSync12(f2) && statSync9(f2).isDirectory()) {
+      f2 = path12.join(f2, "index.html");
     }
-    if (f2 && existsSync11(f2) && statSync8(f2).isFile()) {
+    if (f2 && existsSync12(f2) && statSync9(f2).isFile()) {
       serveFile(res, f2);
       return true;
     }
     return false;
   }
   if (pathname === "/risu" || pathname === "/risu/" || pathname.startsWith("/risu/")) {
-    const risuRoot = path11.join(ctx.publicDir, "desktop", "risu");
+    const risuRoot = path12.join(ctx.publicDir, "desktop", "risu");
     const rel = pathname === "/risu" || pathname === "/risu/" ? "/index.html" : pathname.slice("/risu".length);
     let f2 = safeJoin(risuRoot, rel);
-    if (f2 && existsSync11(f2) && statSync8(f2).isDirectory()) {
-      f2 = path11.join(f2, "index.html");
+    if (f2 && existsSync12(f2) && statSync9(f2).isDirectory()) {
+      f2 = path12.join(f2, "index.html");
     }
-    if (f2 && existsSync11(f2) && statSync8(f2).isFile()) {
+    if (f2 && existsSync12(f2) && statSync9(f2).isFile()) {
       serveFile(res, f2);
       return true;
     }
     return false;
   }
   if (pathname.startsWith("/bridge/")) {
-    const f2 = safeJoin(path11.join(ctx.publicDir, "bridge"), pathname.slice("/bridge".length));
-    if (f2 && existsSync11(f2) && statSync8(f2).isFile()) {
+    const f2 = safeJoin(path12.join(ctx.publicDir, "bridge"), pathname.slice("/bridge".length));
+    if (f2 && existsSync12(f2) && statSync9(f2).isFile()) {
       serveFile(res, f2, { "Cache-Control": "no-store" });
       return true;
     }
     return false;
   }
-  const lanaRoot = path11.join(ctx.publicDir, "lana");
+  const lanaRoot = path12.join(ctx.publicDir, "lana");
   if (pathname === "/" || pathname === "/index.html") {
-    const f2 = path11.join(lanaRoot, "index.html");
-    if (existsSync11(f2)) {
+    const f2 = path12.join(lanaRoot, "index.html");
+    if (existsSync12(f2)) {
       serveLanaIndex(res, f2);
       return true;
     }
@@ -9294,7 +9858,7 @@ function serveStatic(ctx, url, res) {
     return true;
   }
   const f = safeJoin(lanaRoot, pathname);
-  if (f && existsSync11(f) && statSync8(f).isFile()) {
+  if (f && existsSync12(f) && statSync9(f).isFile()) {
     serveFile(res, f);
     return true;
   }
@@ -9303,15 +9867,15 @@ function serveStatic(ctx, url, res) {
 var OUTPUT_NAME = /^[A-Za-z0-9._ \-()\uAC00-\uD7A3]+\.(png|jpg|jpeg|webp|webm|mp4|avi)$/i;
 function listOutputs(ctx, limit, offset) {
   const dir = ctx.config.outputs_dir;
-  if (!existsSync11(dir)) return { total: 0, items: [] };
+  if (!existsSync12(dir)) return { total: 0, items: [] };
   const files = readdirSync4(dir).filter((n) => OUTPUT_NAME.test(n)).map((n) => {
-    const st = statSync8(path11.join(dir, n));
+    const st = statSync9(path12.join(dir, n));
     return { name: n, mtime: st.mtimeMs, size: st.size };
   }).sort((a, b) => b.mtime - a.mtime);
   const items = files.slice(offset, offset + limit).map((f) => {
     let meta = {};
     try {
-      meta = JSON.parse(readFileSync7(path11.join(dir, `${f.name}.json`), "utf8"));
+      meta = JSON.parse(readFileSync7(path12.join(dir, `${f.name}.json`), "utf8"));
     } catch {
     }
     return { file: f.name, url: `/outputs/${encodeURIComponent(f.name)}`, sizeBytes: f.size, createdAt: new Date(f.mtime).toISOString(), ...meta };
@@ -9375,6 +9939,13 @@ async function route(ctx, req, res) {
     if (method === "PUT" || method === "PATCH" || method === "POST") {
       const body = await readJson(req);
       const out = ctx.applyConfig(body);
+      if ("llm_engine" in body && body.llm_engine !== void 0 && out.config.llm_engine) {
+        ctx.applyPresets({
+          ...ctx.presets,
+          llm_default: sanitizeLlmPreset({ ...ctx.presets.llm_default, llm_engine: out.config.llm_engine }, ctx.presets.llm_default)
+        });
+        ctx.manager.notifyEngineSettingsUpdated({ llmChanged: true });
+      }
       sendJson(res, 200, { config: out.config, restartRequired: out.restartRequired, models: publicCatalog(ctx.catalog).counts });
       return;
     }
@@ -9434,7 +10005,8 @@ async function route(ctx, req, res) {
         server: {
           llm_idle_timeout_sec: ctx.config.llm_idle_timeout_sec,
           sd_unload_grace_sec: ctx.config.sd_unload_grace_sec,
-          ontologyAdviceEnabled: ctx.config.ontologyAdviceEnabled !== false
+          ontologyAdviceEnabled: ctx.config.ontologyAdviceEnabled !== false,
+          llm_engine: ctx.presets.llm_default.llm_engine ?? ctx.config.llm_engine ?? "auto"
         },
         recommended: ctx.recommended(),
         cpu: ctx.cpu,
@@ -9442,6 +10014,10 @@ async function route(ctx, req, res) {
           state: snap.state,
           stateLabel: snap.stateLabel,
           llmRunning: snap.llm.running,
+          llmEngineKind: snap.llm.engineKind,
+          llmEngineMode: snap.llm.engineMode,
+          llmActiveBackend: snap.llm.activeBackend,
+          llmRoutingReason: snap.llm.routingReason,
           llmModelId: snap.llm.modelId,
           llmModelName: snap.llm.modelName,
           sdRunning: snap.sd.running,
@@ -9472,6 +10048,9 @@ async function route(ctx, req, res) {
       if ("ontologyAdviceEnabled" in body && body.ontologyAdviceEnabled !== void 0) {
         serverRaw.ontologyAdviceEnabled = body.ontologyAdviceEnabled;
       }
+      if ("llm_engine" in body && body.llm_engine !== void 0) {
+        serverRaw.llm_engine = body.llm_engine;
+      }
       let sdRaw;
       if ("sd" in body && body.sd !== void 0) {
         if (!body.sd || typeof body.sd !== "object" || Array.isArray(body.sd)) {
@@ -9498,6 +10077,13 @@ async function route(ctx, req, res) {
         if ("llm_idle_timeout_sec" in llmRaw && llmRaw.llm_idle_timeout_sec !== void 0) {
           serverRaw.llm_idle_timeout_sec = llmRaw.llm_idle_timeout_sec;
           delete llmRaw.llm_idle_timeout_sec;
+        }
+      }
+      if (!llmModelId) {
+        if (llmRaw && "llm_engine" in llmRaw && llmRaw.llm_engine !== void 0 && serverRaw.llm_engine === void 0) {
+          serverRaw.llm_engine = llmRaw.llm_engine;
+        } else if (serverRaw.llm_engine !== void 0) {
+          llmRaw = { ...llmRaw ?? {}, llm_engine: serverRaw.llm_engine };
         }
       }
       const sdCheck = sdRaw ? validateSdPresetPatch(sdRaw) : null;
@@ -9551,7 +10137,9 @@ async function route(ctx, req, res) {
       if (srvCheck && srvCheck.ok && Object.keys(srvCheck.value).length > 0) {
         ctx.applyConfig(srvCheck.value);
         if (srvCheck.value.sd_unload_grace_sec !== void 0) sdChanged = true;
-        if (srvCheck.value.llm_idle_timeout_sec !== void 0) llmChanged = true;
+        if (srvCheck.value.llm_idle_timeout_sec !== void 0 || srvCheck.value.llm_engine !== void 0) {
+          llmChanged = true;
+        }
       }
       if (sdChanged || llmChanged) {
         ctx.applyPresets(nextPresets);
@@ -9572,6 +10160,22 @@ async function route(ctx, req, res) {
   if (method === "POST" && p === "/api/engine/unload") {
     await ctx.manager.unloadAll();
     sendJson(res, 200, { ok: true, ...ctx.manager.snapshot() });
+    return;
+  }
+  if (method === "POST" && (p === "/api/engine/bmoe/reset-plan" || p === "/api/bmoe/reset-plan")) {
+    const result = await ctx.manager.resetBmoePlan();
+    sendJson(res, 200, result);
+    return;
+  }
+  if (method === "GET" && p === "/api/engine/logs") {
+    const limit = Number(url.searchParams.get("limit") || 120);
+    const logs = ctx.manager.getLlmLogs(Number.isFinite(limit) ? limit : 120);
+    sendJson(res, 200, {
+      ok: true,
+      state: ctx.manager.state,
+      stateLabel: STATE_LABELS[ctx.manager.state],
+      ...logs
+    });
     return;
   }
   if (p === "/api/runtime") {
@@ -9698,7 +10302,10 @@ async function route(ctx, req, res) {
         owned_by: "rona-pc-server",
         name: m.displayName,
         filename: m.filename,
-        size: m.sizeBytes
+        size: m.sizeBytes,
+        is_moe: Boolean(m.gguf?.isMoe),
+        expert_count: m.gguf?.expertCount ?? 0,
+        architecture: m.gguf?.architecture ?? ""
       }))
     });
     return;
@@ -10171,7 +10778,7 @@ data: ${JSON.stringify({
       return;
     }
     if (action === "image" && method === "GET") {
-      if (rec.job.status !== "done" || !rec.imagePath || !existsSync11(rec.imagePath)) {
+      if (rec.job.status !== "done" || !rec.imagePath || !existsSync12(rec.imagePath)) {
         sendError(res, 404, "\uC544\uC9C1 \uC0DD\uC131\uB41C \uC774\uBBF8\uC9C0\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4.");
         return;
       }
@@ -10212,7 +10819,7 @@ data: ${JSON.stringify({
       return;
     }
     if (action === "file" && method === "GET") {
-      if (rec.job.status !== "done" || !rec.filePath || !existsSync11(rec.filePath)) {
+      if (rec.job.status !== "done" || !rec.filePath || !existsSync12(rec.filePath)) {
         sendError(res, 404, "\uC544\uC9C1 \uC0DD\uC131\uB41C \uC601\uC0C1 \uD30C\uC77C\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.");
         return;
       }
@@ -10239,8 +10846,8 @@ data: ${JSON.stringify({
     } catch {
       name = "";
     }
-    const full = path11.join(ctx.config.outputs_dir, name);
-    if (!OUTPUT_NAME.test(name) || !existsSync11(full)) {
+    const full = path12.join(ctx.config.outputs_dir, name);
+    if (!OUTPUT_NAME.test(name) || !existsSync12(full)) {
       sendError(res, 404, "\uD30C\uC77C\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
       return;
     }
@@ -10269,6 +10876,8 @@ function createHttpServer(ctx) {
 }
 export {
   ALLOWED_EXTERNAL_PROXY_DOMAINS,
+  BMOE_CUDA_PACK_MARKER_LINUX,
+  BMOE_CUDA_PACK_MARKER_WIN,
   BMOE_RELEASE_REPOS,
   BMOE_TARGET_VERSION,
   DESKTOP_RELEASE_API_URL,
@@ -10284,6 +10893,7 @@ export {
   UPDATE_PRESERVED_PATHS,
   VramManager,
   applyLlmSafetyGuards,
+  bmoeDataDirFor,
   buildBmoeArgs,
   buildLlamaArgs,
   buildRuntimeEnv,
@@ -10292,6 +10902,7 @@ export {
   buildSilentNsisUpdateScript,
   cancelMobileNode,
   checkDesktopReleaseUpdate,
+  clearBmoePlanCache,
   compareVersions,
   configFilePath,
   createContext,
@@ -10325,10 +10936,13 @@ export {
   getModelScanCacheStats,
   getOntologyCatalog,
   groupExtraArgs,
+  hasBmoeCudaPack,
   inferVariantTagFromName,
+  inspectGgufMoeMetadata,
   installState,
   invalidateModelScanCache,
   isAllowedExternalProxyUrl,
+  isMoeModelName,
   isQwen35Gguf,
   isSafeRelativePath,
   isTrustedDesktopDownloadUrl,
@@ -10370,6 +10984,7 @@ export {
   resolveAutoSdTokenizer,
   resolveEffectiveLoraApplyMode,
   resolveLatestPublishedAt,
+  resolveLlmEngineForModel,
   resolveModelRef,
   resolvePublicDir,
   resolveUniqueSdSeed,

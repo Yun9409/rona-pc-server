@@ -56,19 +56,18 @@ export function buildBmoeArgs(input: BmoeArgsInput): LlamaArgsResult {
     else unsupported.push(aliases[0]);
   };
 
-  g.push(['-m', input.modelPath]);
-  g.push(['--host', input.host]);
-  g.push(['--port', String(input.port)]);
-  add(['--no-api-key']);
-  add(['--chat-only']);
-  if (input.dataDir) add(['--data-dir'], input.dataDir);
-  if (input.modelsDir) add(['--models-dir'], input.modelsDir);
-  add(['-c', '--ctx-size'], p.ctx_size);
-  if (p.threads > 0) add(['-t', '--threads'], p.threads);
-  if (p.threads_batch > 0) add(['--threads-batch'], p.threads_batch);
-
   if (p.bmoe_auto_plan !== false) add(['--auto']);
   else add(['--no-auto']);
+  add(['--no-api-key']);
+  g.push(['--host', input.host]);
+  g.push(['--port', String(input.port)]);
+  add(['--ctx-size', '-c'], p.ctx_size);
+  g.push(['-m', input.modelPath]);
+  if (input.dataDir) add(['--data-dir'], input.dataDir);
+  if (input.modelsDir) add(['--models-dir'], input.modelsDir);
+  if (probe?.ok && probe.flags.has('--chat-only')) add(['--chat-only']);
+  if (p.threads > 0) add(['--threads', '-t'], p.threads);
+  if (p.threads_batch > 0) add(['--threads-batch'], p.threads_batch);
 
   if (typeof p.bmoe_cache_mb === 'number' && p.bmoe_cache_mb > 0) {
     add(['--cache-mb'], Math.round(p.bmoe_cache_mb));

@@ -309,6 +309,8 @@ async function buildStatus(ctx: AppContext, withLogs: boolean) {
       sdServer: rt.sdServerPath,
       llamaReady: Boolean(ctx.config.llama_binary_path || rt.llamaServerPath),
       bmoeReady: Boolean(ctx.config.bmoe_binary_path || rt.bmoeServerPath),
+      bmoeCudaPackReady: rt.bmoeCudaPackReady,
+      bmoeVersion: rt.bmoeVersion || rt.manifest?.bmoe?.tag || '',
       sdReady: Boolean(ctx.config.sd_binary_path || rt.sdServerPath),
       manifest: rt.manifest,
       sizeBytes: withLogs ? runtimeDirSize(rt.runtimeDir) : undefined,
@@ -323,6 +325,7 @@ async function buildStatus(ctx: AppContext, withLogs: boolean) {
       sdUnloadGraceSec: ctx.config.sd_unload_grace_sec,
       authEnabled: ctx.config.auth_enabled,
       ontologyAdviceEnabled: ctx.config.ontologyAdviceEnabled !== false,
+      llmEngine: ctx.presets.llm_default.llm_engine || ctx.config.llm_engine || 'auto',
     },
   };
 }
@@ -672,6 +675,13 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
     if (method === 'PUT' || method === 'PATCH' || method === 'POST') {
       const body = await readJson(req);
       const out = ctx.applyConfig(body as never);
+      if ('llm_engine' in body && body.llm_engine !== undefined && out.config.llm_engine) {
+        ctx.applyPresets({
+          ...ctx.presets,
+          llm_default: sanitizeLlmPreset({ ...ctx.presets.llm_default, llm_engine: out.config.llm_engine }, ctx.presets.llm_default),
+        });
+        ctx.manager.notifyEngineSettingsUpdated({ llmChanged: true });
+      }
       sendJson(res, 200, { config: out.config, restartRequired: out.restartRequired, models: publicCatalog(ctx.catalog).counts });
       return;
     }
@@ -743,6 +753,7 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
           llm_idle_timeout_sec: ctx.config.llm_idle_timeout_sec,
           sd_unload_grace_sec: ctx.config.sd_unload_grace_sec,
           ontologyAdviceEnabled: ctx.config.ontologyAdviceEnabled !== false,
+          llm_engine: ctx.presets.llm_default.llm_engine ?? ctx.config.llm_engine ?? 'auto',
         },
         recommended: ctx.recommended(),
         cpu: ctx.cpu,
@@ -750,6 +761,10 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
           state: snap.state,
           stateLabel: snap.stateLabel,
           llmRunning: snap.llm.running,
+          llmEngineKind: snap.llm.engineKind,
+          llmEngineMode: snap.llm.engineMode,
+          llmActiveBackend: snap.llm.activeBackend,
+          llmRoutingReason: snap.llm.routingReason,
           llmModelId: snap.llm.modelId,
           llmModelName: snap.llm.modelName,
           sdRunning: snap.sd.running,
@@ -785,6 +800,9 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
       if ('ontologyAdviceEnabled' in body && body.ontologyAdviceEnabled !== undefined) {
         serverRaw.ontologyAdviceEnabled = body.ontologyAdviceEnabled;
       }
+      if ('llm_engine' in body && body.llm_engine !== undefined) {
+        serverRaw.llm_engine = body.llm_engine;
+      }
 
       let sdRaw: Record<string, unknown> | undefined;
       if ('sd' in body && body.sd !== undefined) {
@@ -813,6 +831,14 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
         if ('llm_idle_timeout_sec' in llmRaw && llmRaw.llm_idle_timeout_sec !== undefined) {
           serverRaw.llm_idle_timeout_sec = llmRaw.llm_idle_timeout_sec;
           delete llmRaw.llm_idle_timeout_sec;
+        }
+      }
+      // 전역 기본 설정일 때 server.llm_engine과 llm_default.llm_engine을 동기화
+      if (!llmModelId) {
+        if (llmRaw && 'llm_engine' in llmRaw && llmRaw.llm_engine !== undefined && serverRaw.llm_engine === undefined) {
+          serverRaw.llm_engine = llmRaw.llm_engine;
+        } else if (serverRaw.llm_engine !== undefined) {
+          llmRaw = { ...(llmRaw ?? {}), llm_engine: serverRaw.llm_engine };
         }
       }
 
@@ -871,7 +897,9 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
       if (srvCheck && srvCheck.ok && Object.keys(srvCheck.value).length > 0) {
         ctx.applyConfig(srvCheck.value);
         if (srvCheck.value.sd_unload_grace_sec !== undefined) sdChanged = true;
-        if (srvCheck.value.llm_idle_timeout_sec !== undefined) llmChanged = true;
+        if (srvCheck.value.llm_idle_timeout_sec !== undefined || srvCheck.value.llm_engine !== undefined) {
+          llmChanged = true;
+        }
       }
 
       if (sdChanged || llmChanged) {
@@ -899,6 +927,22 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
   if (method === 'POST' && p === '/api/engine/unload') {
     await ctx.manager.unloadAll();
     sendJson(res, 200, { ok: true, ...ctx.manager.snapshot() });
+    return;
+  }
+  if (method === 'POST' && (p === '/api/engine/bmoe/reset-plan' || p === '/api/bmoe/reset-plan')) {
+    const result = await ctx.manager.resetBmoePlan();
+    sendJson(res, 200, result);
+    return;
+  }
+  if (method === 'GET' && p === '/api/engine/logs') {
+    const limit = Number(url.searchParams.get('limit') || 120);
+    const logs = ctx.manager.getLlmLogs(Number.isFinite(limit) ? limit : 120);
+    sendJson(res, 200, {
+      ok: true,
+      state: ctx.manager.state,
+      stateLabel: STATE_LABELS[ctx.manager.state],
+      ...logs,
+    });
     return;
   }
   if (p === '/api/runtime') {
@@ -1036,6 +1080,9 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
         name: m.displayName,
         filename: m.filename,
         size: m.sizeBytes,
+        is_moe: Boolean(m.gguf?.isMoe),
+        expert_count: m.gguf?.expertCount ?? 0,
+        architecture: m.gguf?.architecture ?? '',
       })),
     });
     return;

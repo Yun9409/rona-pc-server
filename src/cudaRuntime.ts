@@ -13,7 +13,9 @@ export const MIN_RECOMMENDED_LLAMA_BUILD = 13602;
 export const TARGET_LLAMA_TAG = 'b13604';
 export const TARGET_SD_TAG = 'master-1282-96eeca1';
 export const BMOE_TARGET_VERSION = 'v0.59.0';
-export const BMOE_RELEASE_REPOS = ['Yun9409/BigMoeOnEdge', 'Helldez/BigMoeOnEdge'] as const;
+export const BMOE_RELEASE_REPOS = ['Helldez/BigMoeOnEdge', 'Yun9409/BigMoeOnEdge'] as const;
+export const BMOE_CUDA_PACK_MARKER_WIN = 'ggml-cuda.dll';
+export const BMOE_CUDA_PACK_MARKER_LINUX = 'libggml-cuda.so';
 
 export function parseLlamaBuildNumber(tag?: string | null): number {
   const m = String(tag || '').trim().match(/^b(\d+)$/i);
@@ -35,6 +37,8 @@ export interface RuntimeInfo {
   llamaServerPath: string;
   bmoeServerPath: string;
   bmoeCliPath: string;
+  bmoeCudaPackReady: boolean;
+  bmoeVersion: string;
   sdServerPath: string;
   manifest: RuntimeManifest | null;
   notes: string[];
@@ -44,7 +48,13 @@ export interface RuntimeManifest {
   createdAt: string;
   backend: GpuBackend;
   llama?: { tag: string; assets: Array<{ name: string; sha256: string; size: number }> };
-  bmoe?: { tag: string; repo?: string; assets: Array<{ name: string; sha256: string; size: number }> };
+  bmoe?: {
+    tag: string;
+    repo?: string;
+    cudaPackInstalled?: boolean;
+    installDir?: string;
+    assets: Array<{ name: string; sha256: string; size: number }>;
+  };
   sd?: { tag: string; assets: Array<{ name: string; sha256: string; size: number }> };
 }
 
@@ -205,6 +215,71 @@ function findSystemBmoeBinary(baseName: 'bmoe-server' | 'bmoe-cli', env: NodeJS.
   return '';
 }
 
+export function bmoeDataDirFor(runtimeDir: string): string {
+  return path.join(runtimeDir, 'bmoe-data');
+}
+
+/** BigMoeOnEdge 플랜/측정 캐시를 정리해 다음 실행 시 하드웨어 플랜을 재측정하도록 유도합니다. */
+export function clearBmoePlanCache(runtimeDir: string): { clearedPaths: string[]; dataDir: string } {
+  const dataDir = bmoeDataDirFor(runtimeDir);
+  const clearedPaths: string[] = [];
+  if (!existsSync(dataDir)) {
+    mkdirSync(dataDir, { recursive: true });
+    return { clearedPaths, dataDir };
+  }
+  const fixedTargets = [
+    'runs.json',
+    'calibration.json',
+    'plan.json',
+    'plans.json',
+    'bench.json',
+    'records',
+    'plans',
+    'model_records',
+    'measurements',
+    'cache',
+  ];
+  for (const rel of fixedTargets) {
+    const full = path.join(dataDir, rel);
+    if (existsSync(full)) {
+      rmSync(full, { recursive: true, force: true });
+      clearedPaths.push(rel);
+    }
+  }
+  try {
+    for (const ent of readdirSync(dataDir, { withFileTypes: true })) {
+      if (/(?:^plan|plan\.json$|\.plan\.json$|calibration.*\.json$|bench.*\.json$)/i.test(ent.name)) {
+        const full = path.join(dataDir, ent.name);
+        if (existsSync(full)) {
+          rmSync(full, { recursive: true, force: true });
+          if (!clearedPaths.includes(ent.name)) clearedPaths.push(ent.name);
+        }
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  mkdirSync(dataDir, { recursive: true });
+  return { clearedPaths, dataDir };
+}
+
+export function hasBmoeCudaPack(bmoeServerPath: string, runtimeDir: string): boolean {
+  const marker = IS_WIN ? BMOE_CUDA_PACK_MARKER_WIN : BMOE_CUDA_PACK_MARKER_LINUX;
+  const dirs: string[] = [];
+  if (bmoeServerPath) dirs.push(path.dirname(bmoeServerPath));
+  dirs.push(
+    path.join(runtimeDir, 'bmoe'),
+    path.join(bmoeDataDirFor(runtimeDir), 'backends', 'cuda')
+  );
+  for (const dir of dirs) {
+    if (dir && existsSync(path.join(dir, marker))) return true;
+  }
+  if (bmoeServerPath && findDirContaining(path.dirname(bmoeServerPath), [marker], 2)) {
+    return true;
+  }
+  return false;
+}
+
 export function probeRuntime(
   runtimeDir: string,
   backend: GpuBackend,
@@ -214,18 +289,28 @@ export function probeRuntime(
   const cuda = backend === 'cuda' ? probeCuda(runtimeDir, env) : { source: 'none' as const, path: '', version: '', dlls: [], notes: [] };
   const llamaServerPath =
     overrides.llama && existsSync(overrides.llama) ? overrides.llama : findBinary(path.join(runtimeDir, 'llama'), 'llama-server');
+  const altEnginesBmoeDir = path.join(path.dirname(runtimeDir), 'engines', 'bmoe');
   const bmoeServerPath =
     overrides.bmoe && existsSync(overrides.bmoe)
       ? overrides.bmoe
-      : findBinary(path.join(runtimeDir, 'bmoe'), 'bmoe-server') || findSystemBmoeBinary('bmoe-server', env);
+      : findBinary(path.join(runtimeDir, 'bmoe'), 'bmoe-server', 4) ||
+        findBinary(altEnginesBmoeDir, 'bmoe-server', 4) ||
+        findSystemBmoeBinary('bmoe-server', env);
   const bmoeCliPath =
-    findBinary(path.join(runtimeDir, 'bmoe'), 'bmoe-cli') || findSystemBmoeBinary('bmoe-cli', env);
+    findBinary(path.join(runtimeDir, 'bmoe'), 'bmoe-cli', 4) ||
+    findBinary(altEnginesBmoeDir, 'bmoe-cli', 4) ||
+    findSystemBmoeBinary('bmoe-cli', env);
+  const bmoeCudaPackReady = Boolean(bmoeServerPath && hasBmoeCudaPack(bmoeServerPath, runtimeDir));
   const sdServerPath =
     overrides.sd && existsSync(overrides.sd) ? overrides.sd : findBinary(path.join(runtimeDir, 'sd'), 'sd-server');
   const manifest = readManifest(runtimeDir);
+  const bmoeVersion = manifest?.bmoe?.tag || '';
   const notes = [...cuda.notes];
   if (!llamaServerPath) notes.push('llama-server 실행 파일이 없습니다.');
   if (!sdServerPath) notes.push('sd-server 실행 파일이 없습니다.');
+  if (backend === 'cuda' && bmoeServerPath && !bmoeCudaPackReady) {
+    notes.push('BigMoeOnEdge CUDA 팩(ggml-cuda.dll)이 감지되지 않았습니다. [BigMoeOnEdge CUDA 설치]로 CUDA 팩을 함께 설치해 주세요.');
+  }
   const installedLlamaBuild = parseLlamaBuildNumber(manifest?.llama?.tag);
   if (installedLlamaBuild >= 1000 && installedLlamaBuild < MIN_RECOMMENDED_LLAMA_BUILD) {
     notes.push(`설치된 llama-server(${manifest?.llama?.tag})가 이전 빌드입니다. 런타임 준비로 최신 빌드(${TARGET_LLAMA_TAG} 이상)를 적용해 주세요.`);
@@ -237,6 +322,8 @@ export function probeRuntime(
     llamaServerPath,
     bmoeServerPath,
     bmoeCliPath,
+    bmoeCudaPackReady,
+    bmoeVersion,
     sdServerPath,
     manifest,
     notes,
@@ -278,25 +365,43 @@ export interface AssetPick {
   tag: string;
   asset: GhAsset;
   sourceRepo?: string;
+  role?: 'core' | 'cuda_pack';
 }
 
 export function pickBmoeAssets(
   releases: GhRelease[],
   platform: NodeJS.Platform = process.platform,
-  arch: string = process.arch
+  arch: string = process.arch,
+  backend: GpuBackend = 'cpu'
 ): AssetPick[] {
-  let re: RegExp;
+  let coreRe: RegExp;
+  let cudaRe: RegExp | null = null;
   if (platform === 'win32') {
-    re = arch === 'arm64' ? /^bmoe-cli-v[\d.]+-windows-arm64\.zip$/i : /^bmoe-cli-v[\d.]+-windows-x86_64\.zip$/i;
+    coreRe = arch === 'arm64' ? /^bmoe-cli-v[\d.]+-windows-arm64\.zip$/i : /^bmoe-cli-v[\d.]+-windows-x86_64\.zip$/i;
+    if (backend === 'cuda' && arch !== 'arm64') {
+      cudaRe = /^bmoe-(?:pack-)?cuda-v[\d.]+-windows-x86_64\.zip$/i;
+    }
   } else if (platform === 'darwin') {
-    re = /^bmoe-cli-v[\d.]+-macos-arm64\.tar\.gz$/i;
+    coreRe = /^bmoe-cli-v[\d.]+-macos-arm64\.tar\.gz$/i;
   } else {
-    re = arch === 'arm64' ? /^bmoe-cli-v[\d.]+-linux-aarch64\.tar\.gz$/i : /^bmoe-cli-v[\d.]+-linux-x86_64\.tar\.gz$/i;
+    coreRe = arch === 'arm64' ? /^bmoe-cli-v[\d.]+-linux-aarch64\.tar\.gz$/i : /^bmoe-cli-v[\d.]+-linux-x86_64\.tar\.gz$/i;
+    if (backend === 'cuda' && arch !== 'arm64') {
+      cudaRe = /^bmoe-(?:pack-)?cuda-v[\d.]+-linux-x86_64\.tar\.gz$/i;
+    }
   }
   for (const rel of releases) {
     if (rel.draft) continue;
-    const asset = (rel.assets || []).find((a) => re.test(a.name));
-    if (asset) return [{ repo: 'bmoe', tag: rel.tag_name, asset }];
+    const assets = rel.assets || [];
+    const core = assets.find((a) => coreRe.test(a.name));
+    if (!core) continue;
+    const picks: AssetPick[] = [{ repo: 'bmoe', tag: rel.tag_name, asset: core, role: 'core' }];
+    if (cudaRe) {
+      const cudaPack = assets.find((a) => cudaRe!.test(a.name));
+      if (cudaPack) {
+        picks.push({ repo: 'bmoe', tag: rel.tag_name, asset: cudaPack, role: 'cuda_pack' });
+      }
+    }
+    return picks;
   }
   return [];
 }
@@ -466,7 +571,11 @@ export async function ensureRuntimeBinaries(
   }
 }
 
-/** BigMoeOnEdge (bmoe-server / bmoe-cli) Windows/Linux/macOS 런타임을 Yun9409 포크 또는 업스트림 v0.59.0에서 내려받아 SHA256 검증 후 runtime/bmoe/ 에 설치합니다. */
+/**
+ * BigMoeOnEdge (bmoe-server / bmoe-cli) 및 NVIDIA CUDA 팩(ggml-cuda.dll)을
+ * Helldez/BigMoeOnEdge 최신 릴리스에서 내려받아 SHA256 검증 후 runtime/bmoe/ 에 설치합니다.
+ * CUDA 팩은 bmoe-server.exe와 동일한 디렉토리에 압축 해제해 CUDA 백엔드가 자동 인식되도록 구성합니다.
+ */
 export async function ensureBmoeRuntimeBinary(
   runtimeDir: string,
   backend: GpuBackend,
@@ -479,36 +588,49 @@ export async function ensureBmoeRuntimeBinary(
     const dl = path.join(runtimeDir, '_downloads');
     mkdirSync(dl, { recursive: true });
 
-    let picked: AssetPick | null = null;
+    let picks: AssetPick[] = [];
     let pickedRepo = '';
     for (const repo of BMOE_RELEASE_REPOS) {
       try {
         const rels = await ghJson<GhRelease[]>(`https://api.github.com/repos/${repo}/releases?per_page=8`);
-        const found = pickBmoeAssets(rels);
+        const found = pickBmoeAssets(rels, process.platform, process.arch, backend);
         if (found.length > 0) {
-          picked = { ...found[0], sourceRepo: repo };
+          picks = found.map((p) => ({ ...p, sourceRepo: repo }));
           pickedRepo = repo;
           break;
         }
       } catch {
-        // 다음 저장소(업스트림)로 폴백
+        // 다음 저장소로 폴백
       }
     }
-    if (!picked) {
+    if (picks.length === 0) {
       throw new Error(`BigMoeOnEdge (${BMOE_TARGET_VERSION}) 릴리스 자산을 찾지 못했습니다.`);
     }
 
-    // GitHub 자산에 digest가 없으면 동일 릴리스의 feed.json에서 SHA256 보완
-    if (!picked.asset.digest) {
+    const corePick = picks.find((p) => p.role !== 'cuda_pack') ?? picks[0];
+    const cudaPackPick = picks.find((p) => p.role === 'cuda_pack') ?? null;
+
+    // GitHub 자산에 digest가 누락된 항목이 있으면 동일 릴리스의 feed.json(archives · packs)에서 SHA256 보완
+    if (picks.some((p) => !p.asset.digest)) {
       try {
-        const feedUrl = `https://github.com/${pickedRepo}/releases/download/${picked.tag}/feed.json`;
+        const feedUrl = `https://github.com/${pickedRepo}/releases/download/${corePick.tag}/feed.json`;
         const feedRes = await fetch(feedUrl, { headers: { 'User-Agent': 'rona-pc-server' }, redirect: 'follow' });
         if (feedRes.ok) {
-          const feed = (await feedRes.json()) as { archives?: Record<string, { url?: string; sha256?: string }> };
-          const hit = Object.values(feed.archives || {}).find(
-            (e) => e?.url && e.url.endsWith(`/${picked!.asset.name}`) && e.sha256
-          );
-          if (hit?.sha256) picked.asset = { ...picked.asset, digest: `sha256:${hit.sha256}` };
+          const feed = (await feedRes.json()) as {
+            archives?: Record<string, { url?: string; sha256?: string }>;
+            packs?:
+              | Array<{ url?: string; sha256?: string }>
+              | Record<string, { url?: string; sha256?: string }>;
+          };
+          const entries: Array<{ url?: string; sha256?: string }> = [
+            ...Object.values(feed.archives || {}),
+            ...(Array.isArray(feed.packs) ? feed.packs : Object.values(feed.packs || {})),
+          ];
+          for (const pick of picks) {
+            if (pick.asset.digest) continue;
+            const hit = entries.find((e) => e?.url && e.url.endsWith(`/${pick.asset.name}`) && e.sha256);
+            if (hit?.sha256) pick.asset = { ...pick.asset, digest: `sha256:${hit.sha256}` };
+          }
         }
       } catch {
         /* ignore */
@@ -516,15 +638,58 @@ export async function ensureBmoeRuntimeBinary(
     }
 
     const targetDir = path.join(runtimeDir, 'bmoe');
-    const file = path.join(dl, picked.asset.name);
-    Object.assign(installState, { step: 'download', message: `${picked.asset.name} 내려받는 중` });
-    const digest = await downloadVerified(picked.asset, file, (pct) => {
-      installState.percent = Math.round(pct * 0.9);
+    const totalBytes = picks.reduce((sum, p) => sum + Math.max(1, p.asset.size || 1), 0);
+    let completedBytes = 0;
+    const installedAssets: Array<{ name: string; sha256: string; size: number }> = [];
+
+    // 1) 코어 바이너리(bmoe-server.exe / bmoe-cli.exe) 내려받기·검증·압축 해제
+    const coreFile = path.join(dl, corePick.asset.name);
+    Object.assign(installState, {
+      step: 'download',
+      message: `${corePick.asset.name} 내려받는 중 (1/${picks.length})`,
     });
-    Object.assign(installState, { step: 'extract', message: `${picked.asset.name} 압축 해제 중` });
+    const coreDigest = await downloadVerified(corePick.asset, coreFile, (pct) => {
+      const done = completedBytes + (Math.max(1, corePick.asset.size || 1) * pct) / 100;
+      installState.percent = Math.min(88, Math.round((done / totalBytes) * 88));
+    });
+    completedBytes += Math.max(1, corePick.asset.size || 1);
+
+    Object.assign(installState, { step: 'extract', message: `${corePick.asset.name} 압축 해제 중` });
     if (opts.force) rmSync(targetDir, { recursive: true, force: true });
-    await extractArchive(file, targetDir);
-    rmSync(file, { force: true });
+    await extractArchive(coreFile, targetDir);
+    rmSync(coreFile, { force: true });
+    installedAssets.push({ name: corePick.asset.name, sha256: coreDigest, size: corePick.asset.size });
+
+    const installedServerPath = findBinary(targetDir, 'bmoe-server', 4);
+    if (!installedServerPath) {
+      throw new Error(`압축 해제 후 bmoe-server 실행 파일을 찾지 못했습니다: ${targetDir}`);
+    }
+    const bmoeBinaryDir = path.dirname(installedServerPath);
+
+    // 2) NVIDIA CUDA 팩(ggml-cuda.dll + CUDA 런타임 DLL)을 bmoe-server.exe와 같은 폴더에 설치·검증
+    let cudaPackInstalled = hasBmoeCudaPack(installedServerPath, runtimeDir);
+    if (cudaPackPick) {
+      const cudaFile = path.join(dl, cudaPackPick.asset.name);
+      Object.assign(installState, {
+        step: 'download',
+        message: `${cudaPackPick.asset.name} (CUDA 팩) 내려받는 중 (2/${picks.length})`,
+      });
+      const cudaDigest = await downloadVerified(cudaPackPick.asset, cudaFile, (pct) => {
+        const done = completedBytes + (Math.max(1, cudaPackPick.asset.size || 1) * pct) / 100;
+        installState.percent = Math.min(92, Math.round((done / totalBytes) * 88));
+      });
+      Object.assign(installState, { step: 'extract', message: `${cudaPackPick.asset.name} 압축 해제 및 검증 중`, percent: 94 });
+      await extractArchive(cudaFile, bmoeBinaryDir);
+      rmSync(cudaFile, { force: true });
+      installedAssets.push({ name: cudaPackPick.asset.name, sha256: cudaDigest, size: cudaPackPick.asset.size });
+
+      cudaPackInstalled = hasBmoeCudaPack(installedServerPath, runtimeDir);
+      if (!cudaPackInstalled) {
+        const marker = IS_WIN ? BMOE_CUDA_PACK_MARKER_WIN : BMOE_CUDA_PACK_MARKER_LINUX;
+        throw new Error(`CUDA 팩 압축 해제 후 ${marker} 검증에 실패했습니다: ${bmoeBinaryDir}`);
+      }
+    }
+
     rmSync(dl, { recursive: true, force: true });
 
     const prev = readManifest(runtimeDir);
@@ -534,16 +699,20 @@ export async function ensureBmoeRuntimeBinary(
       ...(prev?.llama ? { llama: prev.llama } : {}),
       ...(prev?.sd ? { sd: prev.sd } : {}),
       bmoe: {
-        tag: picked.tag,
+        tag: corePick.tag,
         repo: pickedRepo,
-        assets: [{ name: picked.asset.name, sha256: digest, size: picked.asset.size }],
+        cudaPackInstalled,
+        installDir: bmoeBinaryDir,
+        assets: installedAssets,
       },
     };
     writeFileSync(path.join(runtimeDir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
     Object.assign(installState, {
       step: 'done',
       percent: 100,
-      message: `BigMoeOnEdge (${picked.tag}) 설치가 완료되었습니다.`,
+      message: cudaPackInstalled
+        ? `BigMoeOnEdge CUDA (${corePick.tag}) 설치가 끝났습니다.`
+        : `BigMoeOnEdge (${corePick.tag}) 설치가 끝났습니다.`,
       finishedAt: Date.now(),
     });
     return manifest;

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { normalizeFsPath } from './config';
+import { inspectGgufMoeMetadata } from './ggufMeta';
 import { getOntologyCatalog, matchModelOntology } from './ontology/matcher';
 import type { ModelCatalog, ModelCategory, ModelEntry, PublicModelEntry, ServerConfig, VideoModelBundleInfo } from './types';
 
@@ -241,8 +242,10 @@ export function scanModels(config: ServerConfig): ModelCatalog {
           absolutePath: real,
           rootPath: realRoot,
         };
+        const gguf = category === 'llm' && ext === '.gguf' ? inspectGgufMoeMetadata(real, ent.name) : undefined;
         models.push({
           ...baseEntry,
+          ...(gguf ? { gguf } : {}),
           ontology: matchModelOntology(baseEntry),
         });
       }
