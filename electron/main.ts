@@ -345,9 +345,13 @@ function showAndFocusMainWindow(): void {
     createMainWindow(true);
     return;
   }
+  const wasHiddenOrMinimized = !mainWindow.isVisible() || mainWindow.isMinimized();
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
+  if (wasHiddenOrMinimized && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('desktop:window-restored');
+  }
 }
 
 function buildTrayTooltip(): string {
@@ -513,6 +517,11 @@ function createMainWindow(forceShow = false): BrowserWindow {
   win.on('move', scheduleSaveWindowBounds);
   win.on('maximize', scheduleSaveWindowBounds);
   win.on('unmaximize', scheduleSaveWindowBounds);
+  win.on('restore', () => {
+    if (!win.isDestroyed()) {
+      win.webContents.send('desktop:window-restored');
+    }
+  });
 
   win.on('close', (event) => {
     captureAndSaveWindowBounds();

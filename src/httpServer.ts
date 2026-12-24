@@ -101,17 +101,17 @@ function sendError(res: ServerResponse, status: number, message: string, field?:
   });
 }
 
-function readBody(req: IncomingMessage): Promise<Buffer> {
+function readBody(req: IncomingMessage, maxBytes = MAX_BODY): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
     req.on('data', (c: Buffer) => {
       size += c.length;
-      if (size > MAX_BODY) {
+      if (maxBytes > 0 && size > maxBytes) {
         reject(
           new HttpError(
             413,
-            `요청 크기가 허용 한도(${Math.round(MAX_BODY / (1024 * 1024))}MB)를 초과했습니다.`
+            `요청 크기가 허용 한도(${Math.round(maxBytes / (1024 * 1024))}MB)를 초과했습니다.`
           )
         );
         req.destroy();
@@ -1346,25 +1346,27 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
       return;
     }
     if (method === 'GET') {
-      const blob = ctx.syncStore.readBlob(sha256);
-      if (!blob) {
+      const opened = ctx.syncStore.openBlobReadStream(sha256);
+      if (!opened) {
         sendError(res, 404, '요청한 바이너리 애셋을 찾을 수 없습니다.');
         return;
       }
       res.writeHead(200, {
-        'Content-Type': blob.mimeType,
-        'Content-Length': blob.buffer.length,
+        'Content-Type': opened.mimeType,
+        'Content-Length': opened.sizeBytes,
         'Cache-Control': 'public, max-age=31536000, immutable',
       });
-      res.end(blob.buffer);
+      opened.stream.on('error', () => {
+        if (!res.writableEnded) res.end();
+      });
+      opened.stream.pipe(res);
       return;
     }
     if (method === 'PUT') {
-      const rawBuf = await readBody(req);
-      const rawContentType = String(req.headers['content-type'] || 'application/octet-stream');
-      let payloadBuf = rawBuf;
-      let mimeType = rawContentType;
+      const rawContentType = String(req.headers['content-type'] || 'application/octet-stream').trim();
       if (/^application\/json\b/i.test(rawContentType)) {
+        // Legacy base64 JSON blob upload path (backward compatible, no MAX_BODY cap)
+        const rawBuf = await readBody(req, 0);
         let parsed: Record<string, unknown>;
         try {
           parsed = JSON.parse(rawBuf.toString('utf8')) as Record<string, unknown>;
@@ -1377,14 +1379,23 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
           sendError(res, 400, 'base64 필드가 비어 있습니다.');
           return;
         }
-        payloadBuf = Buffer.from(b64, 'base64');
-        mimeType =
+        const payloadBuf = Buffer.from(b64, 'base64');
+        const mimeType =
           typeof parsed.mimeType === 'string' && parsed.mimeType.trim()
             ? parsed.mimeType.trim()
             : 'application/octet-stream';
+        try {
+          const saved = ctx.syncStore.writeBlob(sha256, payloadBuf, mimeType);
+          sendJson(res, 200, saved);
+        } catch (err) {
+          sendError(res, 400, err instanceof Error ? err.message : String(err));
+        }
+        return;
       }
+      // Unlimited raw binary streaming upload path (application/octet-stream, image/*, video/*, etc.)
+      const mimeType = rawContentType.split(';')[0]?.trim() || 'application/octet-stream';
       try {
-        const saved = ctx.syncStore.writeBlob(sha256, payloadBuf, mimeType);
+        const saved = await ctx.syncStore.writeBlobFromStream(sha256, req, mimeType);
         sendJson(res, 200, saved);
       } catch (err) {
         sendError(res, 400, err instanceof Error ? err.message : String(err));

@@ -1,6 +1,19 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import {
+  createReadStream,
+  createWriteStream,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+  type ReadStream,
+} from 'node:fs';
 import path from 'node:path';
+import type { Readable } from 'node:stream';
 import {
   SYNC_NAMESPACES,
   type SyncDeletionEvent,
@@ -707,6 +720,26 @@ export class SyncStore {
     return { buffer, mimeType };
   }
 
+  openBlobReadStream(sha256: string): { stream: ReadStream; mimeType: string; sizeBytes: number } | null {
+    const clean = sha256.trim().toLowerCase();
+    if (!isValidBlobHash(clean)) return null;
+    const file = path.join(this.blobsDir, clean);
+    if (!existsSync(file)) return null;
+    const st = statSync(file);
+    if (!st.isFile()) return null;
+    let mimeType = 'application/octet-stream';
+    const metaFile = `${file}.meta.json`;
+    if (existsSync(metaFile)) {
+      try {
+        const meta = JSON.parse(readFileSync(metaFile, 'utf8')) as { mimeType?: string };
+        if (meta.mimeType) mimeType = meta.mimeType;
+      } catch {
+        /* 기본 MIME 사용 */
+      }
+    }
+    return { stream: createReadStream(file), mimeType, sizeBytes: st.size };
+  }
+
   writeBlob(
     expectedSha256: string,
     data: Buffer,
@@ -730,5 +763,80 @@ export class SyncStore {
     renameSync(tmp, file);
     writeFileSync(`${file}.meta.json`, JSON.stringify({ sha256: clean, mimeType, sizeBytes: data.length }), 'utf8');
     return { ok: true, sha256: clean, deduplicated: false, sizeBytes: data.length };
+  }
+
+  async writeBlobFromStream(
+    expectedSha256: string,
+    source: Readable,
+    mimeType = 'application/octet-stream'
+  ): Promise<{ ok: true; sha256: string; deduplicated: boolean; sizeBytes: number }> {
+    const clean = expectedSha256.trim().toLowerCase();
+    if (!isValidBlobHash(clean)) {
+      throw new Error('올바르지 않은 SHA-256 해시 형식입니다.');
+    }
+    mkdirSync(this.blobsDir, { recursive: true });
+    const file = path.join(this.blobsDir, clean);
+    const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+    const hasher = createHash('sha256');
+    let sizeBytes = 0;
+
+    const cleanupTmp = () => {
+      try {
+        if (existsSync(tmp)) unlinkSync(tmp);
+      } catch {
+        /* 임시 파일 정리 실패 무시 */
+      }
+    };
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const ws = createWriteStream(tmp);
+        let settled = false;
+        const fail = (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          ws.destroy();
+          reject(err instanceof Error ? err : new Error(String(err)));
+        };
+
+        ws.on('error', fail);
+        source.on('error', fail);
+        source.on('aborted', () => fail(new Error('업로드 스트림이 중단되었습니다.')));
+        source.on('data', (chunk: Buffer | string) => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          sizeBytes += buf.length;
+          hasher.update(buf);
+          if (!ws.write(buf)) {
+            source.pause();
+            ws.once('drain', () => source.resume());
+          }
+        });
+        source.on('end', () => {
+          ws.end();
+        });
+        ws.on('finish', () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        });
+      });
+
+      const actual = hasher.digest('hex');
+      if (actual !== clean) {
+        cleanupTmp();
+        throw new Error(`바이너리 SHA-256 불일치: 기대=${clean.slice(0, 12)}, 실제=${actual.slice(0, 12)}`);
+      }
+      if (existsSync(file)) {
+        cleanupTmp();
+        return { ok: true, sha256: clean, deduplicated: true, sizeBytes: statSync(file).size };
+      }
+      renameSync(tmp, file);
+      const cleanMime = (mimeType || 'application/octet-stream').split(';')[0]?.trim() || 'application/octet-stream';
+      writeFileSync(`${file}.meta.json`, JSON.stringify({ sha256: clean, mimeType: cleanMime, sizeBytes }), 'utf8');
+      return { ok: true, sha256: clean, deduplicated: false, sizeBytes };
+    } catch (err) {
+      cleanupTmp();
+      throw err;
+    }
   }
 }

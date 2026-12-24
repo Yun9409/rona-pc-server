@@ -2382,7 +2382,18 @@ function scanVideoModelBundles(catalog) {
 
 // src/syncStore.ts
 import { createHash as createHash3 } from "node:crypto";
-import { existsSync as existsSync4, mkdirSync as mkdirSync3, readdirSync as readdirSync3, readFileSync as readFileSync3, renameSync as renameSync2, statSync as statSync4, writeFileSync as writeFileSync3 } from "node:fs";
+import {
+  createReadStream as createReadStream2,
+  createWriteStream as createWriteStream2,
+  existsSync as existsSync4,
+  mkdirSync as mkdirSync3,
+  readdirSync as readdirSync3,
+  readFileSync as readFileSync3,
+  renameSync as renameSync2,
+  statSync as statSync4,
+  unlinkSync,
+  writeFileSync as writeFileSync3
+} from "node:fs";
 import path4 from "node:path";
 var SHA256_RE = /^[a-f0-9]{64}$/;
 function isPlainObj(v) {
@@ -2908,6 +2919,24 @@ var SyncStore = class {
     }
     return { buffer, mimeType };
   }
+  openBlobReadStream(sha256) {
+    const clean = sha256.trim().toLowerCase();
+    if (!isValidBlobHash(clean)) return null;
+    const file = path4.join(this.blobsDir, clean);
+    if (!existsSync4(file)) return null;
+    const st = statSync4(file);
+    if (!st.isFile()) return null;
+    let mimeType = "application/octet-stream";
+    const metaFile = `${file}.meta.json`;
+    if (existsSync4(metaFile)) {
+      try {
+        const meta = JSON.parse(readFileSync3(metaFile, "utf8"));
+        if (meta.mimeType) mimeType = meta.mimeType;
+      } catch {
+      }
+    }
+    return { stream: createReadStream2(file), mimeType, sizeBytes: st.size };
+  }
   writeBlob(expectedSha256, data, mimeType = "application/octet-stream") {
     const clean = expectedSha256.trim().toLowerCase();
     if (!isValidBlobHash(clean)) {
@@ -2928,19 +2957,84 @@ var SyncStore = class {
     writeFileSync3(`${file}.meta.json`, JSON.stringify({ sha256: clean, mimeType, sizeBytes: data.length }), "utf8");
     return { ok: true, sha256: clean, deduplicated: false, sizeBytes: data.length };
   }
+  async writeBlobFromStream(expectedSha256, source, mimeType = "application/octet-stream") {
+    const clean = expectedSha256.trim().toLowerCase();
+    if (!isValidBlobHash(clean)) {
+      throw new Error("\uC62C\uBC14\uB974\uC9C0 \uC54A\uC740 SHA-256 \uD574\uC2DC \uD615\uC2DD\uC785\uB2C8\uB2E4.");
+    }
+    mkdirSync3(this.blobsDir, { recursive: true });
+    const file = path4.join(this.blobsDir, clean);
+    const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+    const hasher = createHash3("sha256");
+    let sizeBytes = 0;
+    const cleanupTmp = () => {
+      try {
+        if (existsSync4(tmp)) unlinkSync(tmp);
+      } catch {
+      }
+    };
+    try {
+      await new Promise((resolve, reject) => {
+        const ws = createWriteStream2(tmp);
+        let settled = false;
+        const fail2 = (err) => {
+          if (settled) return;
+          settled = true;
+          ws.destroy();
+          reject(err instanceof Error ? err : new Error(String(err)));
+        };
+        ws.on("error", fail2);
+        source.on("error", fail2);
+        source.on("aborted", () => fail2(new Error("\uC5C5\uB85C\uB4DC \uC2A4\uD2B8\uB9BC\uC774 \uC911\uB2E8\uB418\uC5C8\uC2B5\uB2C8\uB2E4.")));
+        source.on("data", (chunk) => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          sizeBytes += buf.length;
+          hasher.update(buf);
+          if (!ws.write(buf)) {
+            source.pause();
+            ws.once("drain", () => source.resume());
+          }
+        });
+        source.on("end", () => {
+          ws.end();
+        });
+        ws.on("finish", () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        });
+      });
+      const actual = hasher.digest("hex");
+      if (actual !== clean) {
+        cleanupTmp();
+        throw new Error(`\uBC14\uC774\uB108\uB9AC SHA-256 \uBD88\uC77C\uCE58: \uAE30\uB300=${clean.slice(0, 12)}, \uC2E4\uC81C=${actual.slice(0, 12)}`);
+      }
+      if (existsSync4(file)) {
+        cleanupTmp();
+        return { ok: true, sha256: clean, deduplicated: true, sizeBytes: statSync4(file).size };
+      }
+      renameSync2(tmp, file);
+      const cleanMime = (mimeType || "application/octet-stream").split(";")[0]?.trim() || "application/octet-stream";
+      writeFileSync3(`${file}.meta.json`, JSON.stringify({ sha256: clean, mimeType: cleanMime, sizeBytes }), "utf8");
+      return { ok: true, sha256: clean, deduplicated: false, sizeBytes };
+    } catch (err) {
+      cleanupTmp();
+      throw err;
+    }
+  }
 };
 
 // src/updater.ts
 import { spawn as spawn2 } from "node:child_process";
 import { createHash as createHash5 } from "node:crypto";
-import { createWriteStream as createWriteStream3, existsSync as existsSync6, mkdirSync as mkdirSync5, readFileSync as readFileSync4, renameSync as renameSync3, rmSync as rmSync3 } from "node:fs";
+import { createWriteStream as createWriteStream4, existsSync as existsSync6, mkdirSync as mkdirSync5, readFileSync as readFileSync4, renameSync as renameSync3, rmSync as rmSync3 } from "node:fs";
 import os3 from "node:os";
 import path6 from "node:path";
 
 // src/desktopUpdater.ts
 import { spawn } from "node:child_process";
 import { createHash as createHash4 } from "node:crypto";
-import { appendFileSync, createReadStream as createReadStream2, createWriteStream as createWriteStream2, existsSync as existsSync5, mkdirSync as mkdirSync4, rmSync as rmSync2, writeFileSync as writeFileSync4 } from "node:fs";
+import { appendFileSync, createReadStream as createReadStream3, createWriteStream as createWriteStream3, existsSync as existsSync5, mkdirSync as mkdirSync4, rmSync as rmSync2, writeFileSync as writeFileSync4 } from "node:fs";
 import os2 from "node:os";
 import path5 from "node:path";
 var DESKTOP_RELEASE_API_URL = "https://api.github.com/repos/Yun9409/rona-pc-server/releases/tags/desktop-latest";
@@ -3043,7 +3137,7 @@ async function verifyFileSha256(filePath, expectedSha256) {
   }
   const actualSha256 = await new Promise((resolve, reject) => {
     const hash = createHash4("sha256");
-    const stream = createReadStream2(filePath);
+    const stream = createReadStream3(filePath);
     stream.on("data", (chunk) => hash.update(chunk));
     stream.on("error", reject);
     stream.on("end", () => resolve(hash.digest("hex").toLowerCase()));
@@ -3157,7 +3251,7 @@ async function downloadAndVerifyDesktopInstaller(opts) {
     const totalBytes = Number(res.headers.get("content-length") || "0") || 0;
     let receivedBytes = 0;
     let lastEmitAt = 0;
-    const writer = createWriteStream2(destPath);
+    const writer = createWriteStream3(destPath);
     const reader = res.body.getReader();
     try {
       while (true) {
@@ -4140,7 +4234,7 @@ var ServerUpdater = class {
       const headerTotal = Number(res.headers.get("content-length") || 0);
       const totalBytes = headerTotal > 0 ? headerTotal : this.state.assetSize || 0;
       const hasher = createHash5("sha256");
-      const ws = createWriteStream3(partFile);
+      const ws = createWriteStream4(partFile);
       let downloaded = 0;
       try {
         const reader = res.body.getReader();
@@ -7627,7 +7721,7 @@ async function createContext(opts = {}) {
 
 // src/httpServer.ts
 import { timingSafeEqual } from "node:crypto";
-import { createReadStream as createReadStream3, existsSync as existsSync11, readdirSync as readdirSync4, readFileSync as readFileSync7, statSync as statSync8 } from "node:fs";
+import { createReadStream as createReadStream4, existsSync as existsSync11, readdirSync as readdirSync4, readFileSync as readFileSync7, statSync as statSync8 } from "node:fs";
 import http3 from "node:http";
 import path11 from "node:path";
 
@@ -8450,17 +8544,17 @@ function sendError(res, status, message, field, code) {
     }
   });
 }
-function readBody(req) {
+function readBody(req, maxBytes = MAX_BODY) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
     req.on("data", (c) => {
       size += c.length;
-      if (size > MAX_BODY) {
+      if (maxBytes > 0 && size > maxBytes) {
         reject(
           new HttpError(
             413,
-            `\uC694\uCCAD \uD06C\uAE30\uAC00 \uD5C8\uC6A9 \uD55C\uB3C4(${Math.round(MAX_BODY / (1024 * 1024))}MB)\uB97C \uCD08\uACFC\uD588\uC2B5\uB2C8\uB2E4.`
+            `\uC694\uCCAD \uD06C\uAE30\uAC00 \uD5C8\uC6A9 \uD55C\uB3C4(${Math.round(maxBytes / (1024 * 1024))}MB)\uB97C \uCD08\uACFC\uD588\uC2B5\uB2C8\uB2E4.`
           )
         );
         req.destroy();
@@ -8789,7 +8883,7 @@ function serveFile(res, file, extraHeaders = {}, req) {
           "Cache-Control": ext === ".html" ? "no-store" : "public, max-age=300",
           ...extraHeaders
         });
-        createReadStream3(file, { start, end }).pipe(res);
+        createReadStream4(file, { start, end }).pipe(res);
         return;
       }
     }
@@ -8801,7 +8895,7 @@ function serveFile(res, file, extraHeaders = {}, req) {
     "Cache-Control": ext === ".html" ? "no-store" : "public, max-age=300",
     ...extraHeaders
   });
-  createReadStream3(file).pipe(res);
+  createReadStream4(file).pipe(res);
 }
 var BRIDGE_TAG = '<script src="/bridge/pc-rona-bridge.js"></script>';
 function serveLanaIndex(res, file) {
@@ -9592,25 +9686,26 @@ data: ${JSON.stringify(ev)}
       return;
     }
     if (method === "GET") {
-      const blob = ctx.syncStore.readBlob(sha256);
-      if (!blob) {
+      const opened = ctx.syncStore.openBlobReadStream(sha256);
+      if (!opened) {
         sendError(res, 404, "\uC694\uCCAD\uD55C \uBC14\uC774\uB108\uB9AC \uC560\uC14B\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
         return;
       }
       res.writeHead(200, {
-        "Content-Type": blob.mimeType,
-        "Content-Length": blob.buffer.length,
+        "Content-Type": opened.mimeType,
+        "Content-Length": opened.sizeBytes,
         "Cache-Control": "public, max-age=31536000, immutable"
       });
-      res.end(blob.buffer);
+      opened.stream.on("error", () => {
+        if (!res.writableEnded) res.end();
+      });
+      opened.stream.pipe(res);
       return;
     }
     if (method === "PUT") {
-      const rawBuf = await readBody(req);
-      const rawContentType = String(req.headers["content-type"] || "application/octet-stream");
-      let payloadBuf = rawBuf;
-      let mimeType = rawContentType;
+      const rawContentType = String(req.headers["content-type"] || "application/octet-stream").trim();
       if (/^application\/json\b/i.test(rawContentType)) {
+        const rawBuf = await readBody(req, 0);
         let parsed;
         try {
           parsed = JSON.parse(rawBuf.toString("utf8"));
@@ -9623,11 +9718,19 @@ data: ${JSON.stringify(ev)}
           sendError(res, 400, "base64 \uD544\uB4DC\uAC00 \uBE44\uC5B4 \uC788\uC2B5\uB2C8\uB2E4.");
           return;
         }
-        payloadBuf = Buffer.from(b64, "base64");
-        mimeType = typeof parsed.mimeType === "string" && parsed.mimeType.trim() ? parsed.mimeType.trim() : "application/octet-stream";
+        const payloadBuf = Buffer.from(b64, "base64");
+        const mimeType2 = typeof parsed.mimeType === "string" && parsed.mimeType.trim() ? parsed.mimeType.trim() : "application/octet-stream";
+        try {
+          const saved = ctx.syncStore.writeBlob(sha256, payloadBuf, mimeType2);
+          sendJson(res, 200, saved);
+        } catch (err) {
+          sendError(res, 400, err instanceof Error ? err.message : String(err));
+        }
+        return;
       }
+      const mimeType = rawContentType.split(";")[0]?.trim() || "application/octet-stream";
       try {
-        const saved = ctx.syncStore.writeBlob(sha256, payloadBuf, mimeType);
+        const saved = await ctx.syncStore.writeBlobFromStream(sha256, req, mimeType);
         sendJson(res, 200, saved);
       } catch (err) {
         sendError(res, 400, err instanceof Error ? err.message : String(err));

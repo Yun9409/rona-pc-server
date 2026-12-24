@@ -578,4 +578,92 @@ describe('RONA Sync 실시간 양방향 동기화 허브', () => {
     });
     assert.equal(zombieEqual.json.skipped, 1);
   });
+
+  it('PUT /api/sync/blobs/:sha256 raw 바이너리 스트리밍 업로드·GET 스트리밍·SHA 불일치 거부 및 JSON 하위 호환 검증', async () => {
+    const rawPayload = Buffer.alloc(2 * 1024 * 1024);
+    for (let i = 0; i < rawPayload.length; i += 1024) {
+      rawPayload[i] = (i / 1024) & 0xff;
+    }
+    const sha = createHash('sha256').update(rawPayload).digest('hex');
+
+    // 1) Raw binary streaming PUT (image/png)
+    const putRaw = await new Promise((resolve, reject) => {
+      const r = http.request(
+        {
+          host: '127.0.0.1',
+          port,
+          method: 'PUT',
+          path: `/api/sync/blobs/${sha}`,
+          headers: {
+            ...authHeaders,
+            'Content-Type': 'image/png',
+            'Content-Length': String(rawPayload.length),
+          },
+        },
+        (res) => {
+          const chunks = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => {
+            const text = Buffer.concat(chunks).toString('utf8');
+            resolve({ status: res.statusCode, json: JSON.parse(text) });
+          });
+        }
+      );
+      r.on('error', reject);
+      r.end(rawPayload);
+    });
+    assert.equal(putRaw.status, 200);
+    assert.equal(putRaw.json.ok, true);
+    assert.equal(putRaw.json.sha256, sha);
+    assert.equal(putRaw.json.sizeBytes, rawPayload.length);
+
+    // 2) HEAD & streaming GET exact match
+    const getRaw = await new Promise((resolve, reject) => {
+      const r = http.request(
+        { host: '127.0.0.1', port, method: 'GET', path: `/api/sync/blobs/${sha}`, headers: authHeaders },
+        (res) => {
+          const chunks = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => resolve({ status: res.statusCode, contentType: res.headers['content-type'], buf: Buffer.concat(chunks) }));
+        }
+      );
+      r.on('error', reject);
+      r.end();
+    });
+    assert.equal(getRaw.status, 200);
+    assert.equal(getRaw.contentType, 'image/png');
+    assert.equal(Buffer.compare(getRaw.buf, rawPayload), 0);
+
+    // 3) SHA mismatch rejected with HTTP 400
+    const badSha = 'a'.repeat(64);
+    const badPut = await new Promise((resolve, reject) => {
+      const r = http.request(
+        {
+          host: '127.0.0.1',
+          port,
+          method: 'PUT',
+          path: `/api/sync/blobs/${badSha}`,
+          headers: { ...authHeaders, 'Content-Type': 'application/octet-stream' },
+        },
+        (res) => {
+          const chunks = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => resolve({ status: res.statusCode }));
+        }
+      );
+      r.on('error', reject);
+      r.end(Buffer.from('mismatch-bytes'));
+    });
+    assert.equal(badPut.status, 400);
+
+    // 4) Legacy JSON base64 upload still works (backward compatible)
+    const legacyBuf = Buffer.from('legacy-base64-blob-content');
+    const legacySha = createHash('sha256').update(legacyBuf).digest('hex');
+    const putLegacy = await req(port, 'PUT', `/api/sync/blobs/${legacySha}`, {
+      headers: authHeaders,
+      body: { base64: legacyBuf.toString('base64'), mimeType: 'image/webp' },
+    });
+    assert.equal(putLegacy.status, 200);
+    assert.equal(putLegacy.json.sha256, legacySha);
+  });
 });

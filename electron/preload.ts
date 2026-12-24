@@ -113,6 +113,7 @@ export interface RonaDesktopApi {
     expectedSha256?: string;
   }) => Promise<{ ok: boolean; installerPath?: string; error?: string }>;
   onDesktopUpdateProgress: (listener: (progress: DesktopUpdateProgress) => void) => () => void;
+  onWindowRestored: (listener: () => void) => () => void;
 }
 
 const desktopApi: RonaDesktopApi = {
@@ -158,6 +159,20 @@ const desktopApi: RonaDesktopApi = {
     ipcRenderer.on('desktop:update-progress', handler);
     return () => {
       ipcRenderer.removeListener('desktop:update-progress', handler);
+    };
+  },
+  onWindowRestored: (listener) => {
+    if (typeof listener !== 'function') return () => {};
+    const handler = () => {
+      try {
+        listener();
+      } catch {
+        /* ignore renderer callback error */
+      }
+    };
+    ipcRenderer.on('desktop:window-restored', handler);
+    return () => {
+      ipcRenderer.removeListener('desktop:window-restored', handler);
     };
   },
 };
