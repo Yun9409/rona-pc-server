@@ -64,6 +64,11 @@ const MIME: Record<string, string> = {
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
+  '.avif': 'image/avif',
+  '.gif': 'image/gif',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
   '.webm': 'video/webm',
   '.mp4': 'video/mp4',
   '.avi': 'video/x-msvideo',
@@ -71,14 +76,28 @@ const MIME: Record<string, string> = {
   '.ico': 'image/x-icon',
   '.woff': 'font/woff',
   '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+  '.wasm': 'application/wasm',
+  '.lua': 'text/plain; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
   '.map': 'application/json',
   '.txt': 'text/plain; charset=utf-8',
 };
 
-function setCors(res: ServerResponse) {
+const DEFAULT_CORS_ALLOW_HEADERS =
+  'Authorization, Content-Type, Accept, X-Requested-With, Cache-Control, Pragma, X-Title, HTTP-Referer, x-api-key, anthropic-version';
+
+function setCors(res: ServerResponse, req?: IncomingMessage) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+  const reqHeaders = typeof req?.headers?.['access-control-request-headers'] === 'string'
+    ? req.headers['access-control-request-headers'].trim()
+    : '';
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    reqHeaders ? `${DEFAULT_CORS_ALLOW_HEADERS}, ${reqHeaders}` : DEFAULT_CORS_ALLOW_HEADERS
+  );
   res.setHeader('Access-Control-Expose-Headers', 'Content-Type, Content-Length');
   res.setHeader('Access-Control-Allow-Private-Network', 'true');
   res.setHeader('Access-Control-Max-Age', '600');
@@ -510,7 +529,23 @@ function serveStatic(ctx: AppContext, url: URL, res: ServerResponse): boolean {
   if (pathname === '/desktop' || pathname === '/desktop/' || pathname.startsWith('/desktop/')) {
     const desktopRoot = path.join(ctx.publicDir, 'desktop');
     const rel = pathname === '/desktop' || pathname === '/desktop/' ? '/index.html' : pathname.slice('/desktop'.length);
-    const f = safeJoin(desktopRoot, rel);
+    let f = safeJoin(desktopRoot, rel);
+    if (f && existsSync(f) && statSync(f).isDirectory()) {
+      f = path.join(f, 'index.html');
+    }
+    if (f && existsSync(f) && statSync(f).isFile()) {
+      serveFile(res, f);
+      return true;
+    }
+    return false;
+  }
+  if (pathname === '/risu' || pathname === '/risu/' || pathname.startsWith('/risu/')) {
+    const risuRoot = path.join(ctx.publicDir, 'desktop', 'risu');
+    const rel = pathname === '/risu' || pathname === '/risu/' ? '/index.html' : pathname.slice('/risu'.length);
+    let f = safeJoin(risuRoot, rel);
+    if (f && existsSync(f) && statSync(f).isDirectory()) {
+      f = path.join(f, 'index.html');
+    }
     if (f && existsSync(f) && statSync(f).isFile()) {
       serveFile(res, f);
       return true;
@@ -580,7 +615,7 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
   const url = new URL(req.url || '/', 'http://localhost');
   const method = (req.method || 'GET').toUpperCase();
   const p = url.pathname;
-  setCors(res);
+  setCors(res, req);
 
   if (method === 'OPTIONS') {
     res.writeHead(204);

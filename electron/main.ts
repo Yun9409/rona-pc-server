@@ -61,12 +61,21 @@ const STATIC_MIME: Record<string, string> = {
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
+  '.avif': 'image/avif',
   '.gif': 'image/gif',
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
   '.woff': 'font/woff',
   '.woff2': 'font/woff2',
   '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.lua': 'text/plain; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
   '.zip': 'application/zip',
   '.csv': 'text/csv; charset=utf-8',
   '.txt': 'text/plain; charset=utf-8',
@@ -754,6 +763,12 @@ function registerDesktopProtocol(publicDir: string): void {
         return new Response('Forbidden', { status: 403 });
       }
       let finalFile = target;
+      if (existsSync(finalFile) && statSync(finalFile).isDirectory()) {
+        const dirIndex = path.join(finalFile, 'index.html');
+        if (existsSync(dirIndex) && statSync(dirIndex).isFile()) {
+          finalFile = dirIndex;
+        }
+      }
       if (!existsSync(finalFile) || !statSync(finalFile).isFile()) {
         const fallbackIndex = path.join(desktopRoot, 'index.html');
         if (!path.extname(decodedPath) && existsSync(fallbackIndex)) {
@@ -1300,6 +1315,130 @@ async function runSmokeVerificationIfRequested(): Promise<void> {
           civitaiModelsProxy: await probeProxy('https://civitai.com/api/v1/models?limit=2', ''),
           hfModelsProxy: await probeProxy('https://huggingface.co/api/models?limit=2', ''),
         };
+        const risuCheck = await (async () => {
+          const res = await fetch('/risu/index.html?smoke=1', { cache: 'no-store' });
+          const html = res.ok ? await res.text() : '';
+          const indexOk = res.ok && html.includes('kora-risu-bridge.js');
+          let iframeOrigin = '';
+          let bridgeInstalled = false;
+          let hasUserScriptFetch = false;
+          let sameOriginIdbOk = false;
+          let idbError = '';
+          let idbDatabases = [];
+          let opfsOk = false;
+          let opfsError = '';
+          if (indexOk) {
+            await new Promise((resolve) => {
+              const iframe = document.createElement('iframe');
+              iframe.src = '/risu/index.html?smoke=1';
+              iframe.style.cssText = 'position:fixed;left:-9999px;top:0;width:320px;height:240px;';
+              const timer = setTimeout(() => {
+                try { iframe.remove(); } catch {}
+                resolve();
+              }, 8000);
+              iframe.onload = async () => {
+                try {
+                  const cw = iframe.contentWindow;
+                  iframeOrigin = cw ? cw.location.origin : '';
+                  bridgeInstalled = Boolean(cw && cw.__KORA_RISU_BRIDGE_INSTALLED__);
+                  hasUserScriptFetch = Boolean(cw && typeof cw.userScriptFetch === 'function');
+                  // 1) Test same-origin IndexedDB ('risuai'/'keyvaluepairs') between iframe & parent
+                  try {
+                    if (cw && cw.indexedDB && window.indexedDB) {
+                      if (typeof window.indexedDB.databases === 'function') {
+                        idbDatabases = (await window.indexedDB.databases()).map((d) => ({ name: d.name, version: d.version }));
+                      }
+                      const testKey = '__smoke_risu_sync_probe__';
+                      const payload = new Uint8Array([1, 2, 3, 4]);
+                      const openStoreDb = (idb, dbName, storeName) =>
+                        new Promise((resDb, rejDb) => {
+                          const req = idb.open(dbName);
+                          req.onupgradeneeded = () => {
+                            if (!req.result.objectStoreNames.contains(storeName)) {
+                              req.result.createObjectStore(storeName);
+                            }
+                          };
+                          req.onsuccess = () => {
+                            const db = req.result;
+                            if (db.objectStoreNames.contains(storeName)) return resDb(db);
+                            const nextVer = db.version + 1;
+                            db.close();
+                            const up = idb.open(dbName, nextVer);
+                            up.onupgradeneeded = () => {
+                              if (!up.result.objectStoreNames.contains(storeName)) {
+                                up.result.createObjectStore(storeName);
+                              }
+                            };
+                            up.onsuccess = () => resDb(up.result);
+                            up.onerror = () => rejDb(up.error);
+                          };
+                          req.onerror = () => rejDb(req.error);
+                        });
+                      const wDb = await openStoreDb(cw.indexedDB, 'risuai', 'keyvaluepairs');
+                      await new Promise((resW, rejW) => {
+                        const tx = wDb.transaction('keyvaluepairs', 'readwrite');
+                        tx.objectStore('keyvaluepairs').put(payload, testKey);
+                        tx.oncomplete = () => { wDb.close(); resW(); };
+                        tx.onerror = () => { wDb.close(); rejW(tx.error); };
+                      });
+                      const rDb = await openStoreDb(window.indexedDB, 'risuai', 'keyvaluepairs');
+                      const readBack = await new Promise((resR, rejR) => {
+                        const tx = rDb.transaction('keyvaluepairs', 'readwrite');
+                        const getReq = tx.objectStore('keyvaluepairs').get(testKey);
+                        getReq.onsuccess = () => {
+                          const val = getReq.result;
+                          tx.objectStore('keyvaluepairs').delete(testKey);
+                          tx.oncomplete = () => { rDb.close(); resR(val); };
+                        };
+                        getReq.onerror = () => { rDb.close(); rejR(getReq.error); };
+                      });
+                      sameOriginIdbOk = Boolean(readBack && readBack.length === 4 && readBack[0] === 1 && readBack[3] === 4);
+                    }
+                  } catch (eIdb) {
+                    idbError = eIdb && eIdb.message ? eIdb.message : String(eIdb);
+                  }
+                  // 2) Test same-origin OPFS (navigator.storage.getDirectory) between parent & iframe
+                  try {
+                    if (navigator.storage && typeof navigator.storage.getDirectory === 'function') {
+                      const rootDir = await navigator.storage.getDirectory();
+                      const fh = await rootDir.getFileHandle('__smoke_opfs_probe__', { create: true });
+                      const w = await fh.createWritable();
+                      await w.write(new Uint8Array([9, 8, 7]));
+                      await w.close();
+                      const cwDir = await cw.navigator.storage.getDirectory();
+                      const fh2 = await cwDir.getFileHandle('__smoke_opfs_probe__', { create: false });
+                      const f2 = await fh2.getFile();
+                      const b2 = new Uint8Array(await f2.arrayBuffer());
+                      opfsOk = b2.length === 3 && b2[0] === 9 && b2[2] === 7;
+                      await rootDir.removeEntry('__smoke_opfs_probe__');
+                    } else {
+                      opfsError = 'navigator.storage.getDirectory unavailable';
+                    }
+                  } catch (eOpfs) {
+                    opfsError = eOpfs && eOpfs.message ? eOpfs.message : String(eOpfs);
+                  }
+                } finally {
+                  clearTimeout(timer);
+                  try { iframe.remove(); } catch {}
+                  resolve();
+                }
+              };
+              document.body.appendChild(iframe);
+            });
+          }
+          return {
+            indexOk,
+            iframeOrigin,
+            sameOrigin: iframeOrigin === location.origin,
+            bridgeInstalled,
+            hasUserScriptFetch,
+            sameOriginIdbOk,
+            idbError,
+            idbDatabases,
+            opfsOk,
+            opfsError,
+          };
+        })();
         return {
           hasBridge: true,
           closeToTrayDefault: settings.closeToTray,
@@ -1314,6 +1453,7 @@ async function runSmokeVerificationIfRequested(): Promise<void> {
           installedModuleIds,
           origin: location.origin,
           corsChecks,
+          risuCheck,
         };
       })()`
     );

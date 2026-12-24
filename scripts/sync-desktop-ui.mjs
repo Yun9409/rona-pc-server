@@ -1,6 +1,7 @@
 // RONA-AI dist 및 4대 미니앱 번들을 RONA Desktop 정적 리소스(public/desktop)로 동기화합니다.
 // 로컬 모드: node scripts/sync-desktop-ui.mjs [--ronai-dist <경로>]
 // CI/원격 모드: node scripts/sync-desktop-ui.mjs --from-github [--web-bundle-url <url>] [--ota-catalog <url>]
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   cpSync,
@@ -28,6 +29,18 @@ const DEFAULT_WEB_BUNDLE_URL =
 const DEFAULT_OTA_CATALOG_URL =
   process.env.RONA_OTA_CATALOG_URL ||
   'https://raw.githubusercontent.com/Yun9409/RONA-SDK/main/ota-modules.json';
+const DEFAULT_RISU_RELEASE_API =
+  process.env.RONA_RISU_RELEASE_API ||
+  'https://api.github.com/repos/Yun9409/rona-mod-risu-bridge/releases/tags/risu-latest';
+const DEFAULT_RISU_BUNDLE_URL =
+  process.env.RONA_RISU_BUNDLE_URL ||
+  'https://github.com/Yun9409/rona-mod-risu-bridge/releases/download/risu-latest/risu-bundle.zip';
+const DEFAULT_RISU_VERSION_URL =
+  process.env.RONA_RISU_VERSION_URL ||
+  'https://github.com/Yun9409/rona-mod-risu-bridge/releases/download/risu-latest/risu-version.json';
+const DEFAULT_RISU_BRIDGE_URL =
+  process.env.RONA_RISU_BRIDGE_URL ||
+  'https://github.com/Yun9409/rona-mod-risu-bridge/releases/download/risu-latest/kora-risu-bridge.js';
 
 function parseArg(flag) {
   const idx = process.argv.indexOf(flag);
@@ -39,6 +52,9 @@ const explicitDistArg = parseArg('--ronai-dist');
 const fromGithub = process.argv.includes('--from-github') || process.env.RONA_SYNC_FROM_GITHUB === '1';
 const webBundleUrl = parseArg('--web-bundle-url') || DEFAULT_WEB_BUNDLE_URL;
 const otaCatalogUrl = parseArg('--ota-catalog') || DEFAULT_OTA_CATALOG_URL;
+const risuBundleUrl = parseArg('--risu-bundle-url') || DEFAULT_RISU_BUNDLE_URL;
+const risuVersionUrl = parseArg('--risu-version-url') || DEFAULT_RISU_VERSION_URL;
+const risuBridgeUrl = parseArg('--risu-bridge-url') || DEFAULT_RISU_BRIDGE_URL;
 
 const ronaAiRoot = path.join(workspace, 'RONA-AI');
 const localRonaAiDist = explicitDistArg ? path.resolve(explicitDistArg) : path.join(ronaAiRoot, 'dist');
@@ -267,6 +283,107 @@ if (useLocalDist) {
 }
 
 syncAppIcons();
+
+// ───────────── 1.5. RisuAI /risu/ 동일 origin 번들 동기화 ─────────────
+
+async function fetchRisuReleaseDigests() {
+  const digests = new Map();
+  try {
+    const raw = await fetchBuffer(DEFAULT_RISU_RELEASE_API);
+    const parsed = JSON.parse(raw.toString('utf8'));
+    if (Array.isArray(parsed?.assets)) {
+      for (const a of parsed.assets) {
+        if (a && typeof a.name === 'string' && typeof a.digest === 'string') {
+          const m = a.digest.trim().match(/^sha256:([0-9a-f]{64})$/i);
+          if (m) digests.set(a.name, m[1].toLowerCase());
+        }
+      }
+    }
+  } catch (err) {
+    console.warn(
+      `[sync-desktop-ui] RisuAI 릴리스 API 다이제스트 조회 생략: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+  return digests;
+}
+
+function assertRisuBundleComplete(baseDir) {
+  const risuDir = path.join(baseDir, 'risu');
+  const risuIndexPath = path.join(risuDir, 'index.html');
+  const risuBridgePath = path.join(risuDir, 'kora-risu-bridge.js');
+  if (!existsSync(risuIndexPath)) {
+    throw new Error(`필수 RisuAI 번들이 누락되었습니다: ${risuIndexPath}`);
+  }
+  if (!existsSync(risuBridgePath)) {
+    throw new Error(`필수 RisuAI 브릿지 스크립트가 누락되었습니다: ${risuBridgePath}`);
+  }
+  const indexHtml = readFileSync(risuIndexPath, 'utf8');
+  if (!indexHtml.includes('kora-risu-bridge.js')) {
+    throw new Error(`RisuAI index.html에 kora-risu-bridge.js 주입이 확인되지 않습니다: ${risuIndexPath}`);
+  }
+  if (!indexHtml.includes('Loading Risuai') && !indexHtml.includes('/risu/assets/')) {
+    throw new Error(`RisuAI index.html 마커가 유효하지 않습니다: ${risuIndexPath}`);
+  }
+  const bridgeJs = readFileSync(risuBridgePath, 'utf8');
+  if (!bridgeJs.includes('__KORA_RISU_BRIDGE_INSTALLED__')) {
+    throw new Error(`RisuAI 브릿지 스크립트가 유효하지 않습니다: ${risuBridgePath}`);
+  }
+}
+
+const risuDest = path.join(dest, 'risu');
+const risuDestIndex = path.join(risuDest, 'index.html');
+
+if (!existsSync(risuDestIndex)) {
+  const localLockFetcher = path.join(ronaAiRoot, 'scripts', 'fetch-lockfile-artifacts.mjs');
+  const localRisuDist = path.join(localRonaAiDist, 'risu');
+  if (useLocalDist && !existsSync(path.join(localRisuDist, 'index.html')) && existsSync(localLockFetcher)) {
+    console.log('[sync-desktop-ui] 로컬 RONA-AI dist/risu/ 스테이징 실행 중 (fetch-lockfile-artifacts --stage-dist)...');
+    execFileSync(process.execPath, [localLockFetcher, '--stage-dist'], {
+      cwd: ronaAiRoot,
+      stdio: 'inherit',
+    });
+  }
+  if (useLocalDist && existsSync(path.join(localRisuDist, 'index.html'))) {
+    rmSync(risuDest, { recursive: true, force: true });
+    cpSync(localRisuDist, risuDest, { recursive: true });
+    const localRootBridge = path.join(localRonaAiDist, 'kora-risu-bridge.js');
+    if (existsSync(localRootBridge)) {
+      cpSync(localRootBridge, path.join(dest, 'kora-risu-bridge.js'));
+    }
+    console.log(`[sync-desktop-ui] 로컬 RONA-AI dist/risu/ 복사 완료: ${localRisuDist}`);
+  } else {
+    console.log(`[sync-desktop-ui] GitHub 릴리스에서 RisuAI /risu/ 번들 다운로드 중: ${risuBundleUrl}`);
+    const digests = await fetchRisuReleaseDigests();
+    const verifyDigest = (assetName, buf) => {
+      const expected = digests.get(assetName);
+      if (!expected) return;
+      const actual = sha256Hex(buf);
+      if (actual !== expected) {
+        throw new Error(`RisuAI 에셋 SHA-256 검증 실패 (${assetName}): 기대=${expected}, 실제=${actual}`);
+      }
+    };
+    const [risuZipBuf, risuVersionBuf, risuBridgeBuf] = await Promise.all([
+      fetchBuffer(risuBundleUrl),
+      fetchBuffer(risuVersionUrl),
+      fetchBuffer(risuBridgeUrl),
+    ]);
+    verifyDigest('risu-bundle.zip', risuZipBuf);
+    verifyDigest('risu-version.json', risuVersionBuf);
+    verifyDigest('kora-risu-bridge.js', risuBridgeBuf);
+
+    rmSync(risuDest, { recursive: true, force: true });
+    mkdirSync(risuDest, { recursive: true });
+    extractZipToDir(risuZipBuf, risuDest);
+    writeFileSync(path.join(risuDest, 'kora-risu-meta.json'), risuVersionBuf);
+    writeFileSync(path.join(risuDest, 'kora-risu-bridge.js'), risuBridgeBuf);
+    writeFileSync(path.join(dest, 'kora-risu-bridge.js'), risuBridgeBuf);
+    console.log(
+      `[sync-desktop-ui] GitHub RisuAI /risu/ 번들 해제 및 검증 완료 (${risuZipBuf.length} bytes, sha256=${sha256Hex(risuZipBuf).slice(0, 12)}...)`
+    );
+  }
+}
+
+assertRisuBundleComplete(dest);
 
 // ───────────── 2. 4대 미니앱 번들 동기화 ─────────────
 

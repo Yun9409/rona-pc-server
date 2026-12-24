@@ -14,6 +14,22 @@ async function afterPack(context) {
   const appOutDir = context && context.appOutDir;
   if (!appOutDir) return { removedFiles: 0, freedBytes: 0 };
 
+  const packagedDesktopIndex = path.join(appOutDir, 'resources', 'public', 'desktop', 'index.html');
+  if (fs.existsSync(packagedDesktopIndex)) {
+    const packagedRisuIndex = path.join(appOutDir, 'resources', 'public', 'desktop', 'risu', 'index.html');
+    const packagedRisuBridge = path.join(appOutDir, 'resources', 'public', 'desktop', 'risu', 'kora-risu-bridge.js');
+    if (!fs.existsSync(packagedRisuIndex) || !fs.existsSync(packagedRisuBridge)) {
+      throw new Error(
+        `[afterPack] Packaged Desktop app is missing /risu/ bundle: ${packagedRisuIndex}`
+      );
+    }
+    const risuHtml = fs.readFileSync(packagedRisuIndex, 'utf8');
+    if (!risuHtml.includes('kora-risu-bridge.js')) {
+      throw new Error(`[afterPack] Packaged /risu/index.html is missing kora-risu-bridge.js injection`);
+    }
+    console.log('[afterPack] Verified packaged resources/public/desktop/risu/index.html & kora-risu-bridge.js');
+  }
+
   const localesDir = path.join(appOutDir, 'locales');
   if (!fs.existsSync(localesDir)) {
     return { removedFiles: 0, freedBytes: 0 };

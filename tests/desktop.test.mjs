@@ -412,4 +412,42 @@ describe('RONA Desktop 원클릭 .exe 업데이트 판별 및 SHA-256 검증', (
     assert.equal(expired.models.length, 3);
     assert.equal(lib.getModelScanCacheStats().scanCount, beforeCount + 3);
   });
+
+  it('afterPack 훅은 패키징된 데스크톱 앱에 resources/public/desktop/risu/index.html이 누락되면 실패하고 존재 시 통과한다', async () => {
+    const { createRequire } = await import('node:module');
+    const req = createRequire(import.meta.url);
+    const afterPack = req(path.join(repo, 'scripts', 'afterPack.cjs'));
+    const { mkdirSync } = await import('node:fs');
+
+    const badOut = path.join(tmpHome, 'fake-electron-missing-risu');
+    mkdirSync(path.join(badOut, 'resources', 'public', 'desktop'), { recursive: true });
+    writeFileSync(path.join(badOut, 'resources', 'public', 'desktop', 'index.html'), '<html></html>');
+    await assert.rejects(() => afterPack({ appOutDir: badOut }), /missing \/risu\/ bundle/);
+
+    const goodOut = path.join(tmpHome, 'fake-electron-with-risu');
+    mkdirSync(path.join(goodOut, 'resources', 'public', 'desktop', 'risu'), { recursive: true });
+    writeFileSync(path.join(goodOut, 'resources', 'public', 'desktop', 'index.html'), '<html></html>');
+    writeFileSync(
+      path.join(goodOut, 'resources', 'public', 'desktop', 'risu', 'index.html'),
+      '<html><head><script src="/risu/kora-risu-bridge.js"></script></head></html>'
+    );
+    writeFileSync(
+      path.join(goodOut, 'resources', 'public', 'desktop', 'risu', 'kora-risu-bridge.js'),
+      'window.__KORA_RISU_BRIDGE_INSTALLED__ = true;'
+    );
+    await afterPack({ appOutDir: goodOut });
+  });
+
+  it('release-desktop.yml, sync-desktop-ui.mjs, build-electron.mjs에 /risu/ 번들 편입 및 누락 방지 assert가 포함된다', () => {
+    const workflow = readFileSync(path.join(repo, '.github', 'workflows', 'release-desktop.yml'), 'utf8');
+    const syncScript = readFileSync(path.join(repo, 'scripts', 'sync-desktop-ui.mjs'), 'utf8');
+    const buildElectron = readFileSync(path.join(repo, 'scripts', 'build-electron.mjs'), 'utf8');
+
+    assert.ok(workflow.includes('public\\desktop\\risu\\index.html'));
+    assert.ok(workflow.includes('kora-risu-bridge.js'));
+    assert.ok(workflow.includes('risuai-logo.png'));
+    assert.ok(syncScript.includes('assertRisuBundleComplete'));
+    assert.ok(syncScript.includes('risu-bundle.zip'));
+    assert.ok(buildElectron.includes("path.join(desktopDir, 'risu', 'index.html')"));
+  });
 });

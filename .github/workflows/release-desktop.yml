@@ -50,10 +50,31 @@ jobs:
             node node_modules/electron/install.js
           }
 
-      - name: Sync latest RONA-AI web bundle & 4 OTA mini-apps (SHA-256 verified)
+      - name: Sync latest RONA-AI web bundle, RisuAI /risu/ & 4 OTA mini-apps (SHA-256 verified)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/sync-desktop-ui.mjs --from-github
+
+      - name: Assert RisuAI /risu/ bundle & assets before packaging
+        shell: pwsh
+        run: |
+          $required = @(
+            "public\desktop\index.html",
+            "public\desktop\risu\index.html",
+            "public\desktop\risu\kora-risu-bridge.js",
+            "public\desktop\risu\kora-risu-meta.json",
+            "public\desktop\icons\risuai-logo.png"
+          )
+          foreach ($f in $required) {
+            if (-not (Test-Path -LiteralPath $f)) {
+              throw "Missing required desktop bundle file before packaging: $f"
+            }
+          }
+          $risuHtml = Get-Content -Raw -LiteralPath "public\desktop\risu\index.html"
+          if (-not $risuHtml.Contains("kora-risu-bridge.js")) {
+            throw "public\desktop\risu\index.html is missing kora-risu-bridge.js injection"
+          }
+          Write-Host "Verified RisuAI /risu/ bundle & icons ready for packaging."
 
       - name: Typecheck, build & test server
         run: |

@@ -9,19 +9,31 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const outDir = path.join(root, 'dist-electron');
 mkdirSync(outDir, { recursive: true });
 
-// ../RONA-AI/dist 가 존재하고 public/desktop 이 없거나 오래되었으면 자동 동기화합니다.
+// ../RONA-AI/dist 가 존재하고 public/desktop (또는 /risu/) 이 없거나 오래되었으면 자동 동기화합니다.
 const ronaAiIndex = path.join(root, '..', 'RONA-AI', 'dist', 'index.html');
 const desktopDir = path.join(root, 'public', 'desktop');
 const desktopIndex = path.join(desktopDir, 'index.html');
+const desktopRisuIndex = path.join(desktopDir, 'risu', 'index.html');
+const desktopRisuBridge = path.join(desktopDir, 'risu', 'kora-risu-bridge.js');
 const shouldSyncUi =
   existsSync(ronaAiIndex) &&
-  (!existsSync(desktopIndex) || statSync(ronaAiIndex).mtimeMs > statSync(desktopIndex).mtimeMs);
+  (!existsSync(desktopIndex) ||
+    !existsSync(desktopRisuIndex) ||
+    statSync(ronaAiIndex).mtimeMs > statSync(desktopIndex).mtimeMs);
 
 if (shouldSyncUi) {
   execFileSync(process.execPath, [path.join(root, 'scripts', 'sync-desktop-ui.mjs')], {
     cwd: root,
     stdio: 'inherit',
   });
+}
+
+if (existsSync(desktopIndex)) {
+  if (!existsSync(desktopRisuIndex) || !existsSync(desktopRisuBridge)) {
+    throw new Error(
+      `RONA Desktop 웹 번들에 RisuAI(/risu/)가 누락되었습니다: ${desktopRisuIndex} (npm run sync:desktop-ui 를 실행해 주세요)`
+    );
+  }
 }
 
 function hashDesktopBundle(baseDir) {
