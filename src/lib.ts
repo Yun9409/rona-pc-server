@@ -36,7 +36,7 @@ export {
   upscaleMobileNodeSd,
 } from './mobileNodeClient';
 export { applyLlmSafetyGuards, filterArgsByHelp, parseHelpFlags, probeLlamaMtpCapabilities, tokenizeArgs, groupExtraArgs } from './flagGuard';
-export { buildLlamaArgs, mergeSamplingBody, sanitizeChatCompletionBody } from './llmArgs';
+export { buildBmoeArgs, buildLlamaArgs, mergeSamplingBody, sanitizeChatCompletionBody } from './llmArgs';
 export { buildSdArgs, normalizeLoraApplyMode, resolveEffectiveLoraApplyMode } from './sdArgs';
 export { ServerUpdater, UPDATE_PRESERVED_PATHS, compareVersions, parseSha256Text, isTrustedUpdateUrl } from './updater';
 export {
@@ -94,7 +94,19 @@ export {
   evaluateSdGenerationOntology,
   inferVariantTagFromName,
 } from './ontology/matcher';
-export { probeCuda, probeRuntime, buildRuntimeEnv, pickLlamaAssets, pickSdAssets, ensureRuntimeBinaries, installState } from './cudaRuntime';
+export {
+  BMOE_RELEASE_REPOS,
+  BMOE_TARGET_VERSION,
+  probeCuda,
+  probeRuntime,
+  buildRuntimeEnv,
+  pickLlamaAssets,
+  pickBmoeAssets,
+  pickSdAssets,
+  ensureRuntimeBinaries,
+  ensureBmoeRuntimeBinary,
+  installState,
+} from './cudaRuntime';
 export { detectGpu, detectCpu, parseNvidiaSmiCsv, recommendedLlmPreset, recommendedSdPreset, recommendedLlmPreset8gb, recommendedSdPreset8gb } from './gpu';
 export { VramManager, HttpError, buildSdcppGuidance, resolveUniqueSdSeed, SD_SEED_MIN, SD_SEED_MAX } from './vramManager';
 export {

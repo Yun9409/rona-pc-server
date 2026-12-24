@@ -7,7 +7,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { buildRuntimeEnv, type RuntimeInfo } from './cudaRuntime';
 import { probeSupportedFlags, type HelpProbe } from './flagGuard';
-import { buildLlamaArgs } from './llmArgs';
+import { buildBmoeArgs, buildLlamaArgs } from './llmArgs';
 import { resolveModelRef, scanVideoModelBundles } from './modelScanner';
 import { evaluateSdGenerationOntology } from './ontology/matcher';
 import { buildSdArgs, resolveEffectiveLoraApplyMode } from './sdArgs';
@@ -17,6 +17,7 @@ import {
   VIDEO_STAGE_LABELS,
   type EngineState,
   type GpuInfo,
+  type LlmEngineKind,
   type LlmPreset,
   type ModelCatalog,
   type ModelEntry,
@@ -113,6 +114,7 @@ export interface ManagerDeps {
 
 interface ManagedProc {
   kind: 'llm' | 'sd' | 'video';
+  engineKind?: LlmEngineKind;
   child: ChildProcess;
   pid: number;
   port: number;
@@ -359,6 +361,7 @@ export class VramManager extends EventEmitter {
 
   private spawnManaged(opts: {
     kind: 'llm' | 'sd' | 'video';
+    engineKind?: LlmEngineKind;
     binary: string;
     prefixArgs: string[];
     args: string[];
@@ -380,6 +383,7 @@ export class VramManager extends EventEmitter {
     });
     const proc: ManagedProc = {
       kind: opts.kind,
+      engineKind: opts.engineKind,
       child,
       pid: child.pid || 0,
       port: opts.port,
@@ -480,6 +484,14 @@ export class VramManager extends EventEmitter {
       throw new HttpError(503, 'llama-server를 찾을 수 없습니다. 설정 화면에서 [런타임 준비]를 먼저 실행해 주세요.');
     }
     return { binary, prefix: cfg.llama_binary_prefix_args, env: buildRuntimeEnv(process.env, rt, binary) };
+  }
+
+  private bmoeBinary(): { binary: string; prefix: string[]; env: NodeJS.ProcessEnv } | null {
+    const cfg = this.deps.getConfig();
+    const rt = this.deps.getRuntime();
+    const binary = cfg.bmoe_binary_path || rt.bmoeServerPath;
+    if (!binary || !existsSync(binary)) return null;
+    return { binary, prefix: cfg.bmoe_binary_prefix_args ?? [], env: buildRuntimeEnv(process.env, rt, binary) };
   }
 
   private sdBinary(): { binary: string; prefix: string[]; env: NodeJS.ProcessEnv } {
@@ -640,10 +652,92 @@ export class VramManager extends EventEmitter {
   private async ensureLlm(model: ModelEntry, preset: LlmPreset, signal: AbortSignal): Promise<{ port: number; preset: LlmPreset }> {
     const cfg = this.deps.getConfig();
     const catalog = this.deps.getCatalog();
+    const requestedEngine: LlmEngineKind = preset.llm_engine || cfg.llm_engine || 'llama';
+    const extraResolutionWarnings: string[] = [];
+
+    if (requestedEngine === 'bmoe') {
+      const bmoe = this.bmoeBinary();
+      if (bmoe) {
+        const probe = await probeSupportedFlags(bmoe.binary, bmoe.prefix, bmoe.env);
+        const dataDir = path.join(cfg.runtime_dir, 'bmoe-data');
+        mkdirSync(dataDir, { recursive: true });
+        const modelsDir = path.dirname(model.absolutePath);
+        const probeArgs = buildBmoeArgs({
+          modelPath: model.absolutePath,
+          host: '127.0.0.1',
+          port: 0,
+          dataDir,
+          modelsDir,
+          preset,
+          probe,
+        });
+        const key = createHash('sha1').update(`bmoe:${JSON.stringify(probeArgs.args)}`).digest('hex');
+        if (this.llm && !this.llm.exited && this.llm.key === key && this.llm.engineKind === 'bmoe') {
+          return { port: this.llm.port, preset: probeArgs.preset };
+        }
+        this.lastLlmWarnings = [...probeArgs.warnings];
+        if (this.llm) {
+          this.setState('UNLOADING');
+          const old = this.llm;
+          this.llm = null;
+          await this.stopProc(old);
+        }
+        if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        this.setState('LLM_LOADING');
+        const port = await findFreePort();
+        const built = buildBmoeArgs({
+          modelPath: model.absolutePath,
+          host: '127.0.0.1',
+          port,
+          dataDir,
+          modelsDir,
+          preset,
+          probe,
+        });
+        this.log(`bmoe-server 실행 인자: ${built.args.join(' ')}`);
+        const proc = this.spawnManaged({
+          kind: 'llm',
+          engineKind: 'bmoe',
+          binary: bmoe.binary,
+          prefixArgs: bmoe.prefix,
+          args: built.args,
+          env: bmoe.env,
+          port,
+          key,
+          modelId: model.id,
+          modelName: model.displayName,
+        });
+        this.llm = proc;
+        try {
+          await this.waitReady(
+            proc,
+            async () => {
+              try {
+                const r = await httpRequest({ port, method: 'GET', path: '/health', timeoutMs: 3000 });
+                return r.status === 200;
+              } catch {
+                return false;
+              }
+            },
+            cfg.llm_load_timeout_sec * 1000,
+            signal,
+            'BigMoeOnEdge'
+          );
+          return { port, preset: built.preset };
+        } catch (err) {
+          await this.stopProc(proc);
+          if (this.llm === proc) this.llm = null;
+          throw err;
+        }
+      }
+      extraResolutionWarnings.push(
+        'bmoe-server 바이너리가 설치되지 않아 llama-server로 자동 폴백했습니다. [BigMoeOnEdge 런타임 설치]를 실행해 주세요.'
+      );
+    }
+
     const { binary, prefix, env } = this.llmBinary();
     const probe = await probeSupportedFlags(binary, prefix, env);
     const mtpRequested = preset.specMtpEnabled === true || preset.speculative_mode === 'draft-mtp';
-    const extraResolutionWarnings: string[] = [];
     let draftModelPath: string | undefined;
     let specMtpModelPath: string | undefined;
 
@@ -706,6 +800,7 @@ export class VramManager extends EventEmitter {
     this.log(`llama-server 실행 인자: ${built.args.join(' ')}`);
     const proc = this.spawnManaged({
       kind: 'llm',
+      engineKind: 'llama',
       binary,
       prefixArgs: prefix,
       args: built.args,
@@ -762,6 +857,7 @@ export class VramManager extends EventEmitter {
         this.log(`llama-server 단독 폴백 실행 인자: ${fallbackBuilt.args.join(' ')}`);
         const fallbackProc = this.spawnManaged({
           kind: 'llm',
+          engineKind: 'llama',
           binary,
           prefixArgs: prefix,
           args: fallbackBuilt.args,
@@ -2742,6 +2838,7 @@ export class VramManager extends EventEmitter {
       stateLabel: STATE_LABELS[this.state],
       llm: {
         running: Boolean(llm),
+        engineKind: llm?.engineKind ?? 'llama',
         modelId: llm?.modelId ?? '',
         modelName: llm?.modelName ?? '',
         pid: llm?.pid ?? 0,

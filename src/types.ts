@@ -81,7 +81,17 @@ export const KV_CACHE_TYPES: KvCacheType[] = [
   'f8_e4m3',
 ];
 
+export type LlmEngineKind = 'llama' | 'bmoe';
+
 export interface LlmPreset {
+  /** LLM 추론 엔진: llama (표준 llama-server) | bmoe (BigMoeOnEdge 대용량 MoE 스트리밍) */
+  llm_engine?: LlmEngineKind;
+  /** BigMoeOnEdge 전문가 LRU 캐시 크기(MiB, 0 = auto) */
+  bmoe_cache_mb?: number;
+  /** BigMoeOnEdge 프리필 가속 장치 (auto | cpu | gpu) */
+  bmoe_prefill_device?: 'auto' | 'cpu' | 'gpu';
+  /** BigMoeOnEdge 자동 하드웨어 플래닝 (--auto) */
+  bmoe_auto_plan?: boolean;
   // 오프로드 / 메모리 배치
   fit: 'on' | 'off';
   fit_ctx: number;
@@ -296,10 +306,14 @@ export interface ServerConfig {
   upscaler_dirs?: string[];
   outputs_dir: string;
   runtime_dir: string;
+  /** 기본 LLM 엔진 ('llama' | 'bmoe') */
+  llm_engine?: LlmEngineKind;
   llama_binary_path: string;
+  bmoe_binary_path?: string;
   sd_binary_path: string;
   /** 고급: 실행 파일 앞에 붙는 인자(래퍼 스크립트용) */
   llama_binary_prefix_args: string[];
+  bmoe_binary_prefix_args?: string[];
   sd_binary_prefix_args: string[];
   llm_load_timeout_sec: number;
   sd_load_timeout_sec: number;

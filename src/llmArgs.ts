@@ -33,6 +33,69 @@ function flashAttnValueStyle(probe: HelpProbe | null): boolean {
   return /--flash-attn[^\n]*\[?\s*on\s*\|\s*off\s*\|\s*auto/i.test(probe.text) || /--flash-attn\s+\[on/i.test(probe.text);
 }
 
+export interface BmoeArgsInput {
+  modelPath: string;
+  host: string;
+  port: number;
+  dataDir: string;
+  modelsDir: string;
+  preset: LlmPreset;
+  probe: HelpProbe | null;
+}
+
+/** BigMoeOnEdge (bmoe-server v0.59.0+) 실행 인자를 구성합니다. */
+export function buildBmoeArgs(input: BmoeArgsInput): LlamaArgsResult {
+  const p = input.preset;
+  const probe = input.probe;
+  const g: ArgGroup[] = [];
+  const warnings: string[] = [];
+  const unsupported: string[] = [];
+  const add = (aliases: string[], ...values: Array<string | number>) => {
+    const flag = pickFlag(probe, aliases);
+    if (flag) g.push([flag, ...values.map(String)]);
+    else unsupported.push(aliases[0]);
+  };
+
+  g.push(['-m', input.modelPath]);
+  g.push(['--host', input.host]);
+  g.push(['--port', String(input.port)]);
+  add(['--no-api-key']);
+  add(['--chat-only']);
+  if (input.dataDir) add(['--data-dir'], input.dataDir);
+  if (input.modelsDir) add(['--models-dir'], input.modelsDir);
+  add(['-c', '--ctx-size'], p.ctx_size);
+  if (p.threads > 0) add(['-t', '--threads'], p.threads);
+  if (p.threads_batch > 0) add(['--threads-batch'], p.threads_batch);
+
+  if (p.bmoe_auto_plan !== false) add(['--auto']);
+  else add(['--no-auto']);
+
+  if (typeof p.bmoe_cache_mb === 'number' && p.bmoe_cache_mb > 0) {
+    add(['--cache-mb'], Math.round(p.bmoe_cache_mb));
+  }
+  if (p.bmoe_prefill_device === 'cpu') {
+    add(['--prefill-device'], 'cpu');
+  }
+  if (p.n_gpu_layers === 0) {
+    add(['--devices'], 'cpu');
+  }
+
+  const extraGroups = groupExtraArgs(p.extra_args);
+  for (const group of extraGroups) {
+    const flag = (group[0] || '').toLowerCase();
+    if (flag === '--host' || flag === '--port' || flag === '-m' || flag === '--model') continue;
+    g.push(group);
+  }
+
+  const filtered = filterArgsByHelp(g, probe);
+  const droppedFlags = [...unsupported, ...filtered.droppedFlags];
+  const uniqueDropped = [...new Set(droppedFlags)];
+  if (uniqueDropped.length > 0) {
+    warnings.push(`현재 bmoe-server가 지원하지 않아 제외한 옵션: ${uniqueDropped.join(', ')}`);
+  }
+  return { args: filtered.args, warnings, droppedFlags, preset: p };
+}
+
 /** llama-server 실행 인자를 만듭니다. 현재 바이너리가 지원하는 플래그만 남깁니다. */
 export function buildLlamaArgs(input: LlamaArgsInput): LlamaArgsResult {
   const { preset: guarded, warnings } = applyLlmSafetyGuards(input.preset);

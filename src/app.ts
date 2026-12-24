@@ -72,7 +72,11 @@ export async function createContext(
     catalog: scanModels(config),
     gpu,
     cpu,
-    runtime: probeRuntime(config.runtime_dir, gpu.backend, { llama: config.llama_binary_path, sd: config.sd_binary_path }),
+    runtime: probeRuntime(config.runtime_dir, gpu.backend, {
+      llama: config.llama_binary_path,
+      bmoe: config.bmoe_binary_path,
+      sd: config.sd_binary_path,
+    }),
     manager: undefined as unknown as VramManager,
     syncStore,
     updater: new ServerUpdater({
@@ -102,6 +106,7 @@ export async function createContext(
     refreshRuntime() {
       ctx.runtime = probeRuntime(ctx.config.runtime_dir, ctx.gpu.backend, {
         llama: ctx.config.llama_binary_path,
+        bmoe: ctx.config.bmoe_binary_path,
         sd: ctx.config.sd_binary_path,
       });
       return ctx.runtime;

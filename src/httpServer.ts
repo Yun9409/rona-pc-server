@@ -20,7 +20,7 @@ import {
   validateSdPresetPatch,
   validateServerEnginePatch,
 } from './config';
-import { ensureRuntimeBinaries, installState, runtimeDirSize } from './cudaRuntime';
+import { ensureBmoeRuntimeBinary, ensureRuntimeBinaries, installState, runtimeDirSize } from './cudaRuntime';
 import { applyLlmSafetyGuards } from './flagGuard';
 import { mergeSamplingBody } from './llmArgs';
 import {
@@ -284,8 +284,11 @@ async function buildStatus(ctx: AppContext, withLogs: boolean) {
     runtime: {
       dir: rt.runtimeDir,
       llamaServer: rt.llamaServerPath,
+      bmoeServer: rt.bmoeServerPath,
+      bmoeCli: rt.bmoeCliPath,
       sdServer: rt.sdServerPath,
       llamaReady: Boolean(ctx.config.llama_binary_path || rt.llamaServerPath),
+      bmoeReady: Boolean(ctx.config.bmoe_binary_path || rt.bmoeServerPath),
       sdReady: Boolean(ctx.config.sd_binary_path || rt.sdServerPath),
       manifest: rt.manifest,
       sizeBytes: withLogs ? runtimeDirSize(rt.runtimeDir) : undefined,
@@ -869,13 +872,17 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
     });
     return;
   }
-  if (method === 'POST' && p === '/api/runtime/ensure') {
+  if (method === 'POST' && (p === '/api/runtime/ensure' || p === '/api/runtime/ensure-bmoe')) {
     if (installState.running) {
       sendJson(res, 202, { ok: true, install: { ...installState } });
       return;
     }
     const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
-    void ensureRuntimeBinaries(ctx.config.runtime_dir, ctx.gpu.backend, { force: body.force === true })
+    const wantBmoe = p === '/api/runtime/ensure-bmoe' || body.target === 'bmoe';
+    const job = wantBmoe
+      ? ensureBmoeRuntimeBinary(ctx.config.runtime_dir, ctx.gpu.backend, { force: body.force === true })
+      : ensureRuntimeBinaries(ctx.config.runtime_dir, ctx.gpu.backend, { force: body.force === true });
+    void job
       .then(() => ctx.refreshRuntime())
       .catch((e) => ctx.logger(`런타임 준비 실패: ${e instanceof Error ? e.message : String(e)}`));
     sendJson(res, 202, { ok: true, install: { ...installState, running: true } });

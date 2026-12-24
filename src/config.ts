@@ -11,6 +11,7 @@ import {
   type DesktopWindowBounds,
   type EngineSettingsServerFields,
   type KvCacheType,
+  type LlmEngineKind,
   type LlmPreset,
   type MobileNodeConfig,
   type PresetStore,
@@ -27,6 +28,10 @@ export function appRoot(): string {
 
 export function defaultLlmPreset(): LlmPreset {
   return {
+    llm_engine: 'llama',
+    bmoe_cache_mb: 0,
+    bmoe_prefill_device: 'auto',
+    bmoe_auto_plan: true,
     fit: 'on',
     fit_ctx: 4096,
     n_gpu_layers: 'auto',
@@ -252,9 +257,12 @@ export function defaultConfig(): ServerConfig {
     upscaler_dirs: [],
     outputs_dir: path.join(root, 'outputs'),
     runtime_dir: path.join(root, 'runtime'),
+    llm_engine: 'llama',
     llama_binary_path: '',
+    bmoe_binary_path: '',
     sd_binary_path: '',
     llama_binary_prefix_args: [],
+    bmoe_binary_prefix_args: [],
     sd_binary_prefix_args: [],
     llm_load_timeout_sec: 600,
     sd_load_timeout_sec: 600,
@@ -350,6 +358,10 @@ export function sanitizeLlmPreset(input: unknown, base: LlmPreset = defaultLlmPr
   if (ngl === 'auto' || ngl === '' || ngl === 'AUTO') n_gpu_layers = 'auto';
   else if (ngl !== undefined) n_gpu_layers = Math.round(num(ngl, typeof base.n_gpu_layers === 'number' ? base.n_gpu_layers : 0, 0, 999));
   return {
+    llm_engine: oneOf<LlmEngineKind>(src.llm_engine, ['llama', 'bmoe'] as const, base.llm_engine ?? 'llama'),
+    bmoe_cache_mb: Math.round(num(src.bmoe_cache_mb, base.bmoe_cache_mb ?? 0, 0, 524288)),
+    bmoe_prefill_device: oneOf(src.bmoe_prefill_device, ['auto', 'cpu', 'gpu'] as const, base.bmoe_prefill_device ?? 'auto'),
+    bmoe_auto_plan: bool(src.bmoe_auto_plan, base.bmoe_auto_plan ?? true),
     fit: oneOf(src.fit, ['on', 'off'] as const, base.fit),
     fit_ctx: Math.round(num(src.fit_ctx, base.fit_ctx, 256, 1048576)),
     n_gpu_layers,
@@ -667,6 +679,22 @@ export function validateLlmPresetPatch(input: unknown): ValidationResult<Partial
     out.override_tensor = v.map((s) => s.trim()).filter(Boolean);
   }
 
+  const llmEngine = checkEnum<LlmEngineKind>(input, 'llm_engine', 'LLM 엔진', ['llama', 'bmoe'] as const);
+  if (!llmEngine.ok) return llmEngine;
+  if (llmEngine.value !== undefined) out.llm_engine = llmEngine.value;
+
+  const bmoePrefill = checkEnum(input, 'bmoe_prefill_device', 'BigMoeOnEdge 프리필 장치', ['auto', 'cpu', 'gpu'] as const);
+  if (!bmoePrefill.ok) return bmoePrefill;
+  if (bmoePrefill.value !== undefined) out.bmoe_prefill_device = bmoePrefill.value;
+
+  const bmoeAutoPlan = checkBool(input, 'bmoe_auto_plan', 'BigMoeOnEdge 자동 플래닝');
+  if (!bmoeAutoPlan.ok) return bmoeAutoPlan;
+  if (bmoeAutoPlan.value !== undefined) out.bmoe_auto_plan = bmoeAutoPlan.value;
+
+  const bmoeCacheMb = checkNumRange(input, 'bmoe_cache_mb', 'BigMoeOnEdge 전문가 캐시(MiB)', 0, 524288, true);
+  if (!bmoeCacheMb.ok) return bmoeCacheMb;
+  if (bmoeCacheMb.value !== undefined) out.bmoe_cache_mb = bmoeCacheMb.value;
+
   const fit = checkEnum(input, 'fit', '자동 메모리 맞춤', ['on', 'off'] as const);
   if (!fit.ok) return fit;
   if (fit.value !== undefined) out.fit = fit.value;
@@ -845,9 +873,12 @@ export function sanitizeConfig(input: unknown, base: ServerConfig): ServerConfig
     upscaler_dirs: pathArray(src.upscaler_dirs, base.upscaler_dirs ?? []),
     outputs_dir: normPathStr(src.outputs_dir, base.outputs_dir) || base.outputs_dir,
     runtime_dir: normPathStr(src.runtime_dir, base.runtime_dir) || base.runtime_dir,
+    llm_engine: oneOf<LlmEngineKind>(src.llm_engine, ['llama', 'bmoe'] as const, base.llm_engine ?? 'llama'),
     llama_binary_path: normPathStr(src.llama_binary_path, base.llama_binary_path),
+    bmoe_binary_path: normPathStr(src.bmoe_binary_path, base.bmoe_binary_path ?? ''),
     sd_binary_path: normPathStr(src.sd_binary_path, base.sd_binary_path),
     llama_binary_prefix_args: strArray(src.llama_binary_prefix_args, base.llama_binary_prefix_args),
+    bmoe_binary_prefix_args: strArray(src.bmoe_binary_prefix_args, base.bmoe_binary_prefix_args ?? []),
     sd_binary_prefix_args: strArray(src.sd_binary_prefix_args, base.sd_binary_prefix_args),
     llm_load_timeout_sec: Math.round(num(src.llm_load_timeout_sec, base.llm_load_timeout_sec, 10, 7200)),
     sd_load_timeout_sec: Math.round(num(src.sd_load_timeout_sec, base.sd_load_timeout_sec, 10, 7200)),

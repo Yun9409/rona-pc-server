@@ -12,6 +12,8 @@ export const CUDA_DLLS = [`cudart64_${CUDA_MAJOR}.dll`, `cublas64_${CUDA_MAJOR}.
 export const MIN_RECOMMENDED_LLAMA_BUILD = 13602;
 export const TARGET_LLAMA_TAG = 'b13604';
 export const TARGET_SD_TAG = 'master-1282-96eeca1';
+export const BMOE_TARGET_VERSION = 'v0.59.0';
+export const BMOE_RELEASE_REPOS = ['Yun9409/BigMoeOnEdge', 'Helldez/BigMoeOnEdge'] as const;
 
 export function parseLlamaBuildNumber(tag?: string | null): number {
   const m = String(tag || '').trim().match(/^b(\d+)$/i);
@@ -31,6 +33,8 @@ export interface RuntimeInfo {
   runtimeDir: string;
   cuda: CudaProbe;
   llamaServerPath: string;
+  bmoeServerPath: string;
+  bmoeCliPath: string;
   sdServerPath: string;
   manifest: RuntimeManifest | null;
   notes: string[];
@@ -40,6 +44,7 @@ export interface RuntimeManifest {
   createdAt: string;
   backend: GpuBackend;
   llama?: { tag: string; assets: Array<{ name: string; sha256: string; size: number }> };
+  bmoe?: { tag: string; repo?: string; assets: Array<{ name: string; sha256: string; size: number }> };
   sd?: { tag: string; assets: Array<{ name: string; sha256: string; size: number }> };
 }
 
@@ -168,15 +173,53 @@ export function readManifest(runtimeDir: string): RuntimeManifest | null {
   }
 }
 
+function findSystemBmoeBinary(baseName: 'bmoe-server' | 'bmoe-cli', env: NodeJS.ProcessEnv): string {
+  const exe = IS_WIN ? `${baseName}.exe` : baseName;
+  const dirs: string[] = [];
+  if (IS_WIN) {
+    const localAppData = env.LOCALAPPDATA || '';
+    const userProfile = env.USERPROFILE || '';
+    if (localAppData) {
+      dirs.push(
+        path.join(localAppData, 'BigMoeOnEdge'),
+        path.join(localAppData, 'Programs', 'BigMoeOnEdge'),
+        path.join(localAppData, 'bmoe', 'bin')
+      );
+    }
+    if (userProfile) {
+      dirs.push(path.join(userProfile, '.local', 'bin'));
+    }
+  } else {
+    const home = env.HOME || '';
+    if (home) dirs.push(path.join(home, '.local', 'bin'));
+    dirs.push('/usr/local/bin');
+  }
+  const pathVal = String(env.PATH || env.Path || '');
+  for (const entry of pathVal.split(path.delimiter)) {
+    if (entry) dirs.push(entry);
+  }
+  for (const dir of dirs) {
+    const candidate = path.join(dir, exe);
+    if (existsSync(candidate)) return candidate;
+  }
+  return '';
+}
+
 export function probeRuntime(
   runtimeDir: string,
   backend: GpuBackend,
-  overrides: { llama?: string; sd?: string } = {},
+  overrides: { llama?: string; bmoe?: string; sd?: string } = {},
   env: NodeJS.ProcessEnv = process.env
 ): RuntimeInfo {
   const cuda = backend === 'cuda' ? probeCuda(runtimeDir, env) : { source: 'none' as const, path: '', version: '', dlls: [], notes: [] };
   const llamaServerPath =
     overrides.llama && existsSync(overrides.llama) ? overrides.llama : findBinary(path.join(runtimeDir, 'llama'), 'llama-server');
+  const bmoeServerPath =
+    overrides.bmoe && existsSync(overrides.bmoe)
+      ? overrides.bmoe
+      : findBinary(path.join(runtimeDir, 'bmoe'), 'bmoe-server') || findSystemBmoeBinary('bmoe-server', env);
+  const bmoeCliPath =
+    findBinary(path.join(runtimeDir, 'bmoe'), 'bmoe-cli') || findSystemBmoeBinary('bmoe-cli', env);
   const sdServerPath =
     overrides.sd && existsSync(overrides.sd) ? overrides.sd : findBinary(path.join(runtimeDir, 'sd'), 'sd-server');
   const manifest = readManifest(runtimeDir);
@@ -192,6 +235,8 @@ export function probeRuntime(
     runtimeDir,
     cuda,
     llamaServerPath,
+    bmoeServerPath,
+    bmoeCliPath,
     sdServerPath,
     manifest,
     notes,
@@ -229,9 +274,31 @@ interface GhRelease {
 }
 
 export interface AssetPick {
-  repo: 'llama' | 'sd';
+  repo: 'llama' | 'sd' | 'bmoe';
   tag: string;
   asset: GhAsset;
+  sourceRepo?: string;
+}
+
+export function pickBmoeAssets(
+  releases: GhRelease[],
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch
+): AssetPick[] {
+  let re: RegExp;
+  if (platform === 'win32') {
+    re = arch === 'arm64' ? /^bmoe-cli-v[\d.]+-windows-arm64\.zip$/i : /^bmoe-cli-v[\d.]+-windows-x86_64\.zip$/i;
+  } else if (platform === 'darwin') {
+    re = /^bmoe-cli-v[\d.]+-macos-arm64\.tar\.gz$/i;
+  } else {
+    re = arch === 'arm64' ? /^bmoe-cli-v[\d.]+-linux-aarch64\.tar\.gz$/i : /^bmoe-cli-v[\d.]+-linux-x86_64\.tar\.gz$/i;
+  }
+  for (const rel of releases) {
+    if (rel.draft) continue;
+    const asset = (rel.assets || []).find((a) => re.test(a.name));
+    if (asset) return [{ repo: 'bmoe', tag: rel.tag_name, asset }];
+  }
+  return [];
 }
 
 export function pickLlamaAssets(releases: GhRelease[], backend: GpuBackend, platform = process.platform): AssetPick[] {
@@ -360,7 +427,12 @@ export async function ensureRuntimeBinaries(
     if (llamaPicks.length === 0) throw new Error('내려받을 수 있는 llama-server 빌드를 찾지 못했습니다.');
     if (sdPicks.length === 0) throw new Error('내려받을 수 있는 sd-server 빌드를 찾지 못했습니다.');
 
-    const manifest: RuntimeManifest = { createdAt: new Date().toISOString(), backend };
+    const existing = readManifest(runtimeDir);
+    const manifest: RuntimeManifest = {
+      createdAt: new Date().toISOString(),
+      backend,
+      ...(existing?.bmoe ? { bmoe: existing.bmoe } : {}),
+    };
     const jobs = [...llamaPicks, ...sdPicks];
     let idx = 0;
     for (const pick of jobs) {
@@ -384,6 +456,96 @@ export async function ensureRuntimeBinaries(
     writeFileSync(path.join(runtimeDir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
     rmSync(dl, { recursive: true, force: true });
     Object.assign(installState, { step: 'done', percent: 100, message: '런타임 준비가 끝났습니다.', finishedAt: Date.now() });
+    return manifest;
+  } catch (err) {
+    installState.error = err instanceof Error ? err.message : String(err);
+    installState.message = installState.error;
+    throw err;
+  } finally {
+    installState.running = false;
+  }
+}
+
+/** BigMoeOnEdge (bmoe-server / bmoe-cli) Windows/Linux/macOS 런타임을 Yun9409 포크 또는 업스트림 v0.59.0에서 내려받아 SHA256 검증 후 runtime/bmoe/ 에 설치합니다. */
+export async function ensureBmoeRuntimeBinary(
+  runtimeDir: string,
+  backend: GpuBackend,
+  opts: { force?: boolean } = {}
+): Promise<RuntimeManifest> {
+  if (installState.running) throw new Error('이미 런타임을 준비하는 중입니다.');
+  Object.assign(installState, { running: true, step: 'query', percent: 0, message: 'BigMoeOnEdge 릴리스 확인 중', error: null });
+  try {
+    mkdirSync(runtimeDir, { recursive: true });
+    const dl = path.join(runtimeDir, '_downloads');
+    mkdirSync(dl, { recursive: true });
+
+    let picked: AssetPick | null = null;
+    let pickedRepo = '';
+    for (const repo of BMOE_RELEASE_REPOS) {
+      try {
+        const rels = await ghJson<GhRelease[]>(`https://api.github.com/repos/${repo}/releases?per_page=8`);
+        const found = pickBmoeAssets(rels);
+        if (found.length > 0) {
+          picked = { ...found[0], sourceRepo: repo };
+          pickedRepo = repo;
+          break;
+        }
+      } catch {
+        // 다음 저장소(업스트림)로 폴백
+      }
+    }
+    if (!picked) {
+      throw new Error(`BigMoeOnEdge (${BMOE_TARGET_VERSION}) 릴리스 자산을 찾지 못했습니다.`);
+    }
+
+    // GitHub 자산에 digest가 없으면 동일 릴리스의 feed.json에서 SHA256 보완
+    if (!picked.asset.digest) {
+      try {
+        const feedUrl = `https://github.com/${pickedRepo}/releases/download/${picked.tag}/feed.json`;
+        const feedRes = await fetch(feedUrl, { headers: { 'User-Agent': 'rona-pc-server' }, redirect: 'follow' });
+        if (feedRes.ok) {
+          const feed = (await feedRes.json()) as { archives?: Record<string, { url?: string; sha256?: string }> };
+          const hit = Object.values(feed.archives || {}).find(
+            (e) => e?.url && e.url.endsWith(`/${picked!.asset.name}`) && e.sha256
+          );
+          if (hit?.sha256) picked.asset = { ...picked.asset, digest: `sha256:${hit.sha256}` };
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+
+    const targetDir = path.join(runtimeDir, 'bmoe');
+    const file = path.join(dl, picked.asset.name);
+    Object.assign(installState, { step: 'download', message: `${picked.asset.name} 내려받는 중` });
+    const digest = await downloadVerified(picked.asset, file, (pct) => {
+      installState.percent = Math.round(pct * 0.9);
+    });
+    Object.assign(installState, { step: 'extract', message: `${picked.asset.name} 압축 해제 중` });
+    if (opts.force) rmSync(targetDir, { recursive: true, force: true });
+    await extractArchive(file, targetDir);
+    rmSync(file, { force: true });
+    rmSync(dl, { recursive: true, force: true });
+
+    const prev = readManifest(runtimeDir);
+    const manifest: RuntimeManifest = {
+      createdAt: new Date().toISOString(),
+      backend: prev?.backend ?? backend,
+      ...(prev?.llama ? { llama: prev.llama } : {}),
+      ...(prev?.sd ? { sd: prev.sd } : {}),
+      bmoe: {
+        tag: picked.tag,
+        repo: pickedRepo,
+        assets: [{ name: picked.asset.name, sha256: digest, size: picked.asset.size }],
+      },
+    };
+    writeFileSync(path.join(runtimeDir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
+    Object.assign(installState, {
+      step: 'done',
+      percent: 100,
+      message: `BigMoeOnEdge (${picked.tag}) 설치가 완료되었습니다.`,
+      finishedAt: Date.now(),
+    });
     return manifest;
   } catch (err) {
     installState.error = err instanceof Error ? err.message : String(err);

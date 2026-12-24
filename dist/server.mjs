@@ -61,6 +61,10 @@ function appRoot() {
 }
 function defaultLlmPreset() {
   return {
+    llm_engine: "llama",
+    bmoe_cache_mb: 0,
+    bmoe_prefill_device: "auto",
+    bmoe_auto_plan: true,
     fit: "on",
     fit_ctx: 4096,
     n_gpu_layers: "auto",
@@ -258,9 +262,12 @@ function defaultConfig() {
     upscaler_dirs: [],
     outputs_dir: path.join(root, "outputs"),
     runtime_dir: path.join(root, "runtime"),
+    llm_engine: "llama",
     llama_binary_path: "",
+    bmoe_binary_path: "",
     sd_binary_path: "",
     llama_binary_prefix_args: [],
+    bmoe_binary_prefix_args: [],
     sd_binary_prefix_args: [],
     llm_load_timeout_sec: 600,
     sd_load_timeout_sec: 600,
@@ -343,6 +350,10 @@ function sanitizeLlmPreset(input, base = defaultLlmPreset()) {
   if (ngl === "auto" || ngl === "" || ngl === "AUTO") n_gpu_layers = "auto";
   else if (ngl !== void 0) n_gpu_layers = Math.round(num(ngl, typeof base.n_gpu_layers === "number" ? base.n_gpu_layers : 0, 0, 999));
   return {
+    llm_engine: oneOf(src.llm_engine, ["llama", "bmoe"], base.llm_engine ?? "llama"),
+    bmoe_cache_mb: Math.round(num(src.bmoe_cache_mb, base.bmoe_cache_mb ?? 0, 0, 524288)),
+    bmoe_prefill_device: oneOf(src.bmoe_prefill_device, ["auto", "cpu", "gpu"], base.bmoe_prefill_device ?? "auto"),
+    bmoe_auto_plan: bool(src.bmoe_auto_plan, base.bmoe_auto_plan ?? true),
     fit: oneOf(src.fit, ["on", "off"], base.fit),
     fit_ctx: Math.round(num(src.fit_ctx, base.fit_ctx, 256, 1048576)),
     n_gpu_layers,
@@ -599,6 +610,18 @@ function validateLlmPresetPatch(input) {
     }
     out.override_tensor = v.map((s) => s.trim()).filter(Boolean);
   }
+  const llmEngine = checkEnum(input, "llm_engine", "LLM \uC5D4\uC9C4", ["llama", "bmoe"]);
+  if (!llmEngine.ok) return llmEngine;
+  if (llmEngine.value !== void 0) out.llm_engine = llmEngine.value;
+  const bmoePrefill = checkEnum(input, "bmoe_prefill_device", "BigMoeOnEdge \uD504\uB9AC\uD544 \uC7A5\uCE58", ["auto", "cpu", "gpu"]);
+  if (!bmoePrefill.ok) return bmoePrefill;
+  if (bmoePrefill.value !== void 0) out.bmoe_prefill_device = bmoePrefill.value;
+  const bmoeAutoPlan = checkBool(input, "bmoe_auto_plan", "BigMoeOnEdge \uC790\uB3D9 \uD50C\uB798\uB2DD");
+  if (!bmoeAutoPlan.ok) return bmoeAutoPlan;
+  if (bmoeAutoPlan.value !== void 0) out.bmoe_auto_plan = bmoeAutoPlan.value;
+  const bmoeCacheMb = checkNumRange(input, "bmoe_cache_mb", "BigMoeOnEdge \uC804\uBB38\uAC00 \uCE90\uC2DC(MiB)", 0, 524288, true);
+  if (!bmoeCacheMb.ok) return bmoeCacheMb;
+  if (bmoeCacheMb.value !== void 0) out.bmoe_cache_mb = bmoeCacheMb.value;
   const fit = checkEnum(input, "fit", "\uC790\uB3D9 \uBA54\uBAA8\uB9AC \uB9DE\uCDA4", ["on", "off"]);
   if (!fit.ok) return fit;
   if (fit.value !== void 0) out.fit = fit.value;
@@ -752,9 +775,12 @@ function sanitizeConfig(input, base) {
     upscaler_dirs: pathArray(src.upscaler_dirs, base.upscaler_dirs ?? []),
     outputs_dir: normPathStr(src.outputs_dir, base.outputs_dir) || base.outputs_dir,
     runtime_dir: normPathStr(src.runtime_dir, base.runtime_dir) || base.runtime_dir,
+    llm_engine: oneOf(src.llm_engine, ["llama", "bmoe"], base.llm_engine ?? "llama"),
     llama_binary_path: normPathStr(src.llama_binary_path, base.llama_binary_path),
+    bmoe_binary_path: normPathStr(src.bmoe_binary_path, base.bmoe_binary_path ?? ""),
     sd_binary_path: normPathStr(src.sd_binary_path, base.sd_binary_path),
     llama_binary_prefix_args: strArray(src.llama_binary_prefix_args, base.llama_binary_prefix_args),
+    bmoe_binary_prefix_args: strArray(src.bmoe_binary_prefix_args, base.bmoe_binary_prefix_args ?? []),
     sd_binary_prefix_args: strArray(src.sd_binary_prefix_args, base.sd_binary_prefix_args),
     llm_load_timeout_sec: Math.round(num(src.llm_load_timeout_sec, base.llm_load_timeout_sec, 10, 7200)),
     sd_load_timeout_sec: Math.round(num(src.sd_load_timeout_sec, base.sd_load_timeout_sec, 10, 7200)),
@@ -896,6 +922,8 @@ var CUDA_MAJOR = 12;
 var CUDA_DLLS = [`cudart64_${CUDA_MAJOR}.dll`, `cublas64_${CUDA_MAJOR}.dll`, `cublasLt64_${CUDA_MAJOR}.dll`];
 var MIN_RECOMMENDED_LLAMA_BUILD = 13602;
 var TARGET_LLAMA_TAG = "b13604";
+var BMOE_TARGET_VERSION = "v0.59.0";
+var BMOE_RELEASE_REPOS = ["Yun9409/BigMoeOnEdge", "Helldez/BigMoeOnEdge"];
 function parseLlamaBuildNumber(tag) {
   const m = String(tag || "").trim().match(/^b(\d+)$/i);
   return m ? Number.parseInt(m[1], 10) : 0;
@@ -1010,9 +1038,42 @@ function readManifest(runtimeDir) {
     return null;
   }
 }
+function findSystemBmoeBinary(baseName, env) {
+  const exe = IS_WIN ? `${baseName}.exe` : baseName;
+  const dirs = [];
+  if (IS_WIN) {
+    const localAppData = env.LOCALAPPDATA || "";
+    const userProfile = env.USERPROFILE || "";
+    if (localAppData) {
+      dirs.push(
+        path2.join(localAppData, "BigMoeOnEdge"),
+        path2.join(localAppData, "Programs", "BigMoeOnEdge"),
+        path2.join(localAppData, "bmoe", "bin")
+      );
+    }
+    if (userProfile) {
+      dirs.push(path2.join(userProfile, ".local", "bin"));
+    }
+  } else {
+    const home = env.HOME || "";
+    if (home) dirs.push(path2.join(home, ".local", "bin"));
+    dirs.push("/usr/local/bin");
+  }
+  const pathVal = String(env.PATH || env.Path || "");
+  for (const entry of pathVal.split(path2.delimiter)) {
+    if (entry) dirs.push(entry);
+  }
+  for (const dir of dirs) {
+    const candidate = path2.join(dir, exe);
+    if (existsSync2(candidate)) return candidate;
+  }
+  return "";
+}
 function probeRuntime(runtimeDir, backend, overrides = {}, env = process.env) {
   const cuda = backend === "cuda" ? probeCuda(runtimeDir, env) : { source: "none", path: "", version: "", dlls: [], notes: [] };
   const llamaServerPath = overrides.llama && existsSync2(overrides.llama) ? overrides.llama : findBinary(path2.join(runtimeDir, "llama"), "llama-server");
+  const bmoeServerPath = overrides.bmoe && existsSync2(overrides.bmoe) ? overrides.bmoe : findBinary(path2.join(runtimeDir, "bmoe"), "bmoe-server") || findSystemBmoeBinary("bmoe-server", env);
+  const bmoeCliPath = findBinary(path2.join(runtimeDir, "bmoe"), "bmoe-cli") || findSystemBmoeBinary("bmoe-cli", env);
   const sdServerPath = overrides.sd && existsSync2(overrides.sd) ? overrides.sd : findBinary(path2.join(runtimeDir, "sd"), "sd-server");
   const manifest = readManifest(runtimeDir);
   const notes = [...cuda.notes];
@@ -1027,6 +1088,8 @@ function probeRuntime(runtimeDir, backend, overrides = {}, env = process.env) {
     runtimeDir,
     cuda,
     llamaServerPath,
+    bmoeServerPath,
+    bmoeCliPath,
     sdServerPath,
     manifest,
     notes
@@ -1044,6 +1107,22 @@ function buildRuntimeEnv(base, info, binary) {
     env.LD_LIBRARY_PATH = [info.cuda.path, path2.dirname(binary), env.LD_LIBRARY_PATH || ""].filter(Boolean).join(":");
   }
   return env;
+}
+function pickBmoeAssets(releases, platform = process.platform, arch = process.arch) {
+  let re;
+  if (platform === "win32") {
+    re = arch === "arm64" ? /^bmoe-cli-v[\d.]+-windows-arm64\.zip$/i : /^bmoe-cli-v[\d.]+-windows-x86_64\.zip$/i;
+  } else if (platform === "darwin") {
+    re = /^bmoe-cli-v[\d.]+-macos-arm64\.tar\.gz$/i;
+  } else {
+    re = arch === "arm64" ? /^bmoe-cli-v[\d.]+-linux-aarch64\.tar\.gz$/i : /^bmoe-cli-v[\d.]+-linux-x86_64\.tar\.gz$/i;
+  }
+  for (const rel of releases) {
+    if (rel.draft) continue;
+    const asset = (rel.assets || []).find((a) => re.test(a.name));
+    if (asset) return [{ repo: "bmoe", tag: rel.tag_name, asset }];
+  }
+  return [];
 }
 function pickLlamaAssets(releases, backend, platform = process.platform) {
   const patterns = [];
@@ -1140,7 +1219,12 @@ async function ensureRuntimeBinaries(runtimeDir, backend, opts = {}) {
     const sdPicks = pickSdAssets(sdRels, backend);
     if (llamaPicks.length === 0) throw new Error("\uB0B4\uB824\uBC1B\uC744 \uC218 \uC788\uB294 llama-server \uBE4C\uB4DC\uB97C \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.");
     if (sdPicks.length === 0) throw new Error("\uB0B4\uB824\uBC1B\uC744 \uC218 \uC788\uB294 sd-server \uBE4C\uB4DC\uB97C \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.");
-    const manifest = { createdAt: (/* @__PURE__ */ new Date()).toISOString(), backend };
+    const existing = readManifest(runtimeDir);
+    const manifest = {
+      createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+      backend,
+      ...existing?.bmoe ? { bmoe: existing.bmoe } : {}
+    };
     const jobs = [...llamaPicks, ...sdPicks];
     let idx = 0;
     for (const pick of jobs) {
@@ -1164,6 +1248,83 @@ async function ensureRuntimeBinaries(runtimeDir, backend, opts = {}) {
     writeFileSync2(path2.join(runtimeDir, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
     rmSync(dl, { recursive: true, force: true });
     Object.assign(installState, { step: "done", percent: 100, message: "\uB7F0\uD0C0\uC784 \uC900\uBE44\uAC00 \uB05D\uB0AC\uC2B5\uB2C8\uB2E4.", finishedAt: Date.now() });
+    return manifest;
+  } catch (err) {
+    installState.error = err instanceof Error ? err.message : String(err);
+    installState.message = installState.error;
+    throw err;
+  } finally {
+    installState.running = false;
+  }
+}
+async function ensureBmoeRuntimeBinary(runtimeDir, backend, opts = {}) {
+  if (installState.running) throw new Error("\uC774\uBBF8 \uB7F0\uD0C0\uC784\uC744 \uC900\uBE44\uD558\uB294 \uC911\uC785\uB2C8\uB2E4.");
+  Object.assign(installState, { running: true, step: "query", percent: 0, message: "BigMoeOnEdge \uB9B4\uB9AC\uC2A4 \uD655\uC778 \uC911", error: null });
+  try {
+    mkdirSync2(runtimeDir, { recursive: true });
+    const dl = path2.join(runtimeDir, "_downloads");
+    mkdirSync2(dl, { recursive: true });
+    let picked = null;
+    let pickedRepo = "";
+    for (const repo of BMOE_RELEASE_REPOS) {
+      try {
+        const rels = await ghJson(`https://api.github.com/repos/${repo}/releases?per_page=8`);
+        const found = pickBmoeAssets(rels);
+        if (found.length > 0) {
+          picked = { ...found[0], sourceRepo: repo };
+          pickedRepo = repo;
+          break;
+        }
+      } catch {
+      }
+    }
+    if (!picked) {
+      throw new Error(`BigMoeOnEdge (${BMOE_TARGET_VERSION}) \uB9B4\uB9AC\uC2A4 \uC790\uC0B0\uC744 \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.`);
+    }
+    if (!picked.asset.digest) {
+      try {
+        const feedUrl = `https://github.com/${pickedRepo}/releases/download/${picked.tag}/feed.json`;
+        const feedRes = await fetch(feedUrl, { headers: { "User-Agent": "rona-pc-server" }, redirect: "follow" });
+        if (feedRes.ok) {
+          const feed = await feedRes.json();
+          const hit = Object.values(feed.archives || {}).find(
+            (e) => e?.url && e.url.endsWith(`/${picked.asset.name}`) && e.sha256
+          );
+          if (hit?.sha256) picked.asset = { ...picked.asset, digest: `sha256:${hit.sha256}` };
+        }
+      } catch {
+      }
+    }
+    const targetDir = path2.join(runtimeDir, "bmoe");
+    const file = path2.join(dl, picked.asset.name);
+    Object.assign(installState, { step: "download", message: `${picked.asset.name} \uB0B4\uB824\uBC1B\uB294 \uC911` });
+    const digest = await downloadVerified(picked.asset, file, (pct) => {
+      installState.percent = Math.round(pct * 0.9);
+    });
+    Object.assign(installState, { step: "extract", message: `${picked.asset.name} \uC555\uCD95 \uD574\uC81C \uC911` });
+    if (opts.force) rmSync(targetDir, { recursive: true, force: true });
+    await extractArchive(file, targetDir);
+    rmSync(file, { force: true });
+    rmSync(dl, { recursive: true, force: true });
+    const prev = readManifest(runtimeDir);
+    const manifest = {
+      createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+      backend: prev?.backend ?? backend,
+      ...prev?.llama ? { llama: prev.llama } : {},
+      ...prev?.sd ? { sd: prev.sd } : {},
+      bmoe: {
+        tag: picked.tag,
+        repo: pickedRepo,
+        assets: [{ name: picked.asset.name, sha256: digest, size: picked.asset.size }]
+      }
+    };
+    writeFileSync2(path2.join(runtimeDir, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
+    Object.assign(installState, {
+      step: "done",
+      percent: 100,
+      message: `BigMoeOnEdge (${picked.tag}) \uC124\uCE58\uAC00 \uC644\uB8CC\uB418\uC5C8\uC2B5\uB2C8\uB2E4.`,
+      finishedAt: Date.now()
+    });
     return manifest;
   } catch (err) {
     installState.error = err instanceof Error ? err.message : String(err);
@@ -4540,6 +4701,52 @@ function flashAttnValueStyle(probe) {
   if (!probe || !probe.ok) return true;
   return /--flash-attn[^\n]*\[?\s*on\s*\|\s*off\s*\|\s*auto/i.test(probe.text) || /--flash-attn\s+\[on/i.test(probe.text);
 }
+function buildBmoeArgs(input) {
+  const p = input.preset;
+  const probe = input.probe;
+  const g = [];
+  const warnings = [];
+  const unsupported = [];
+  const add = (aliases, ...values) => {
+    const flag = pickFlag(probe, aliases);
+    if (flag) g.push([flag, ...values.map(String)]);
+    else unsupported.push(aliases[0]);
+  };
+  g.push(["-m", input.modelPath]);
+  g.push(["--host", input.host]);
+  g.push(["--port", String(input.port)]);
+  add(["--no-api-key"]);
+  add(["--chat-only"]);
+  if (input.dataDir) add(["--data-dir"], input.dataDir);
+  if (input.modelsDir) add(["--models-dir"], input.modelsDir);
+  add(["-c", "--ctx-size"], p.ctx_size);
+  if (p.threads > 0) add(["-t", "--threads"], p.threads);
+  if (p.threads_batch > 0) add(["--threads-batch"], p.threads_batch);
+  if (p.bmoe_auto_plan !== false) add(["--auto"]);
+  else add(["--no-auto"]);
+  if (typeof p.bmoe_cache_mb === "number" && p.bmoe_cache_mb > 0) {
+    add(["--cache-mb"], Math.round(p.bmoe_cache_mb));
+  }
+  if (p.bmoe_prefill_device === "cpu") {
+    add(["--prefill-device"], "cpu");
+  }
+  if (p.n_gpu_layers === 0) {
+    add(["--devices"], "cpu");
+  }
+  const extraGroups = groupExtraArgs(p.extra_args);
+  for (const group of extraGroups) {
+    const flag = (group[0] || "").toLowerCase();
+    if (flag === "--host" || flag === "--port" || flag === "-m" || flag === "--model") continue;
+    g.push(group);
+  }
+  const filtered = filterArgsByHelp(g, probe);
+  const droppedFlags = [...unsupported, ...filtered.droppedFlags];
+  const uniqueDropped = [...new Set(droppedFlags)];
+  if (uniqueDropped.length > 0) {
+    warnings.push(`\uD604\uC7AC bmoe-server\uAC00 \uC9C0\uC6D0\uD558\uC9C0 \uC54A\uC544 \uC81C\uC678\uD55C \uC635\uC158: ${uniqueDropped.join(", ")}`);
+  }
+  return { args: filtered.args, warnings, droppedFlags, preset: p };
+}
 function buildLlamaArgs(input) {
   const { preset: guarded, warnings } = applyLlmSafetyGuards(input.preset);
   const p = guarded;
@@ -5482,6 +5689,7 @@ var VramManager = class extends EventEmitter {
     });
     const proc = {
       kind: opts.kind,
+      engineKind: opts.engineKind,
       child,
       pid: child.pid || 0,
       port: opts.port,
@@ -5570,6 +5778,13 @@ ${this.tail(proc)}`);
       throw new HttpError(503, "llama-server\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4. \uC124\uC815 \uD654\uBA74\uC5D0\uC11C [\uB7F0\uD0C0\uC784 \uC900\uBE44]\uB97C \uBA3C\uC800 \uC2E4\uD589\uD574 \uC8FC\uC138\uC694.");
     }
     return { binary, prefix: cfg.llama_binary_prefix_args, env: buildRuntimeEnv(process.env, rt, binary) };
+  }
+  bmoeBinary() {
+    const cfg = this.deps.getConfig();
+    const rt = this.deps.getRuntime();
+    const binary = cfg.bmoe_binary_path || rt.bmoeServerPath;
+    if (!binary || !existsSync8(binary)) return null;
+    return { binary, prefix: cfg.bmoe_binary_prefix_args ?? [], env: buildRuntimeEnv(process.env, rt, binary) };
   }
   sdBinary() {
     const cfg = this.deps.getConfig();
@@ -5708,10 +5923,90 @@ ${this.tail(proc)}`);
   async ensureLlm(model, preset, signal) {
     const cfg = this.deps.getConfig();
     const catalog = this.deps.getCatalog();
+    const requestedEngine = preset.llm_engine || cfg.llm_engine || "llama";
+    const extraResolutionWarnings = [];
+    if (requestedEngine === "bmoe") {
+      const bmoe = this.bmoeBinary();
+      if (bmoe) {
+        const probe2 = await probeSupportedFlags(bmoe.binary, bmoe.prefix, bmoe.env);
+        const dataDir = path8.join(cfg.runtime_dir, "bmoe-data");
+        mkdirSync7(dataDir, { recursive: true });
+        const modelsDir = path8.dirname(model.absolutePath);
+        const probeArgs2 = buildBmoeArgs({
+          modelPath: model.absolutePath,
+          host: "127.0.0.1",
+          port: 0,
+          dataDir,
+          modelsDir,
+          preset,
+          probe: probe2
+        });
+        const key2 = createHash6("sha1").update(`bmoe:${JSON.stringify(probeArgs2.args)}`).digest("hex");
+        if (this.llm && !this.llm.exited && this.llm.key === key2 && this.llm.engineKind === "bmoe") {
+          return { port: this.llm.port, preset: probeArgs2.preset };
+        }
+        this.lastLlmWarnings = [...probeArgs2.warnings];
+        if (this.llm) {
+          this.setState("UNLOADING");
+          const old = this.llm;
+          this.llm = null;
+          await this.stopProc(old);
+        }
+        if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+        this.setState("LLM_LOADING");
+        const port2 = await findFreePort();
+        const built2 = buildBmoeArgs({
+          modelPath: model.absolutePath,
+          host: "127.0.0.1",
+          port: port2,
+          dataDir,
+          modelsDir,
+          preset,
+          probe: probe2
+        });
+        this.log(`bmoe-server \uC2E4\uD589 \uC778\uC790: ${built2.args.join(" ")}`);
+        const proc2 = this.spawnManaged({
+          kind: "llm",
+          engineKind: "bmoe",
+          binary: bmoe.binary,
+          prefixArgs: bmoe.prefix,
+          args: built2.args,
+          env: bmoe.env,
+          port: port2,
+          key: key2,
+          modelId: model.id,
+          modelName: model.displayName
+        });
+        this.llm = proc2;
+        try {
+          await this.waitReady(
+            proc2,
+            async () => {
+              try {
+                const r = await httpRequest({ port: port2, method: "GET", path: "/health", timeoutMs: 3e3 });
+                return r.status === 200;
+              } catch {
+                return false;
+              }
+            },
+            cfg.llm_load_timeout_sec * 1e3,
+            signal,
+            "BigMoeOnEdge"
+          );
+          return { port: port2, preset: built2.preset };
+        } catch (err) {
+          await this.stopProc(proc2);
+          if (this.llm === proc2) this.llm = null;
+          throw err;
+        }
+      }
+      extraResolutionWarnings.push(
+        "bmoe-server \uBC14\uC774\uB108\uB9AC\uAC00 \uC124\uCE58\uB418\uC9C0 \uC54A\uC544 llama-server\uB85C \uC790\uB3D9 \uD3F4\uBC31\uD588\uC2B5\uB2C8\uB2E4. [BigMoeOnEdge \uB7F0\uD0C0\uC784 \uC124\uCE58]\uB97C \uC2E4\uD589\uD574 \uC8FC\uC138\uC694."
+      );
+    }
     const { binary, prefix, env } = this.llmBinary();
     const probe = await probeSupportedFlags(binary, prefix, env);
     const mtpRequested = preset.specMtpEnabled === true || preset.speculative_mode === "draft-mtp";
-    const extraResolutionWarnings = [];
     let draftModelPath;
     let specMtpModelPath;
     if (mtpRequested) {
@@ -5768,6 +6063,7 @@ ${this.tail(proc)}`);
     this.log(`llama-server \uC2E4\uD589 \uC778\uC790: ${built.args.join(" ")}`);
     const proc = this.spawnManaged({
       kind: "llm",
+      engineKind: "llama",
       binary,
       prefixArgs: prefix,
       args: built.args,
@@ -5820,6 +6116,7 @@ ${this.tail(proc)}`);
         this.log(`llama-server \uB2E8\uB3C5 \uD3F4\uBC31 \uC2E4\uD589 \uC778\uC790: ${fallbackBuilt.args.join(" ")}`);
         const fallbackProc = this.spawnManaged({
           kind: "llm",
+          engineKind: "llama",
           binary,
           prefixArgs: prefix,
           args: fallbackBuilt.args,
@@ -7572,6 +7869,7 @@ ${this.tail(proc)}`);
       stateLabel: STATE_LABELS[this.state],
       llm: {
         running: Boolean(llm),
+        engineKind: llm?.engineKind ?? "llama",
         modelId: llm?.modelId ?? "",
         modelName: llm?.modelName ?? "",
         pid: llm?.pid ?? 0,
@@ -7626,7 +7924,11 @@ async function createContext(opts = {}) {
     catalog: scanModels(config),
     gpu,
     cpu,
-    runtime: probeRuntime(config.runtime_dir, gpu.backend, { llama: config.llama_binary_path, sd: config.sd_binary_path }),
+    runtime: probeRuntime(config.runtime_dir, gpu.backend, {
+      llama: config.llama_binary_path,
+      bmoe: config.bmoe_binary_path,
+      sd: config.sd_binary_path
+    }),
     manager: void 0,
     syncStore,
     updater: new ServerUpdater({
@@ -7656,6 +7958,7 @@ async function createContext(opts = {}) {
     refreshRuntime() {
       ctx.runtime = probeRuntime(ctx.config.runtime_dir, ctx.gpu.backend, {
         llama: ctx.config.llama_binary_path,
+        bmoe: ctx.config.bmoe_binary_path,
         sd: ctx.config.sd_binary_path
       });
       return ctx.runtime;
@@ -8686,8 +8989,11 @@ async function buildStatus(ctx, withLogs) {
     runtime: {
       dir: rt.runtimeDir,
       llamaServer: rt.llamaServerPath,
+      bmoeServer: rt.bmoeServerPath,
+      bmoeCli: rt.bmoeCliPath,
       sdServer: rt.sdServerPath,
       llamaReady: Boolean(ctx.config.llama_binary_path || rt.llamaServerPath),
+      bmoeReady: Boolean(ctx.config.bmoe_binary_path || rt.bmoeServerPath),
       sdReady: Boolean(ctx.config.sd_binary_path || rt.sdServerPath),
       manifest: rt.manifest,
       sizeBytes: withLogs ? runtimeDirSize(rt.runtimeDir) : void 0,
@@ -9216,13 +9522,15 @@ async function route(ctx, req, res) {
     });
     return;
   }
-  if (method === "POST" && p === "/api/runtime/ensure") {
+  if (method === "POST" && (p === "/api/runtime/ensure" || p === "/api/runtime/ensure-bmoe")) {
     if (installState.running) {
       sendJson(res, 202, { ok: true, install: { ...installState } });
       return;
     }
     const body = await readJson(req).catch(() => ({}));
-    void ensureRuntimeBinaries(ctx.config.runtime_dir, ctx.gpu.backend, { force: body.force === true }).then(() => ctx.refreshRuntime()).catch((e) => ctx.logger(`\uB7F0\uD0C0\uC784 \uC900\uBE44 \uC2E4\uD328: ${e instanceof Error ? e.message : String(e)}`));
+    const wantBmoe = p === "/api/runtime/ensure-bmoe" || body.target === "bmoe";
+    const job = wantBmoe ? ensureBmoeRuntimeBinary(ctx.config.runtime_dir, ctx.gpu.backend, { force: body.force === true }) : ensureRuntimeBinaries(ctx.config.runtime_dir, ctx.gpu.backend, { force: body.force === true });
+    void job.then(() => ctx.refreshRuntime()).catch((e) => ctx.logger(`\uB7F0\uD0C0\uC784 \uC900\uBE44 \uC2E4\uD328: ${e instanceof Error ? e.message : String(e)}`));
     sendJson(res, 202, { ok: true, install: { ...installState, running: true } });
     return;
   }
