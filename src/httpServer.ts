@@ -79,6 +79,7 @@ function setCors(res: ServerResponse) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Type, Content-Length');
   res.setHeader('Access-Control-Allow-Private-Network', 'true');
   res.setHeader('Access-Control-Max-Age', '600');
 }
@@ -1362,8 +1363,14 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
         'Content-Type': opened.mimeType,
         'Content-Length': opened.sizeBytes,
         'Cache-Control': 'public, max-age=31536000, immutable',
+        'Cross-Origin-Resource-Policy': 'cross-origin',
       });
+      const cleanupStream = () => {
+        if (!opened.stream.destroyed) opened.stream.destroy();
+      };
+      req.on('close', cleanupStream);
       opened.stream.on('error', () => {
+        cleanupStream();
         if (!res.writableEnded) res.end();
       });
       opened.stream.pipe(res);

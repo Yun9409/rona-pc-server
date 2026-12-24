@@ -666,4 +666,77 @@ describe('RONA Sync 실시간 양방향 동기화 허브', () => {
     assert.equal(putLegacy.status, 200);
     assert.equal(putLegacy.json.sha256, legacySha);
   });
+
+  it('Electron PC(rona-desktop://app)에서 GET /api/sync/blobs/:sha 스트리밍 응답 복원 및 galleryMeta 누락 보정 Pull을 검증함', async () => {
+    // 1x1 PNG binary payload pushed by Android phone
+    const pngBuf = Buffer.from(
+      '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360f8cf0000000400012734270a0000000049454e44ae426082',
+      'hex'
+    );
+    const sha = createHash('sha256').update(pngBuf).digest('hex');
+
+    const putRes = await req(port, 'PUT', `/api/sync/blobs/${sha}`, {
+      headers: { ...authHeaders, 'Content-Type': 'image/png' },
+      rawBody: pngBuf,
+    });
+    assert.equal(putRes.status, 200);
+
+    const pushMeta = await req(port, 'POST', '/api/sync/push', {
+      headers: authHeaders,
+      body: {
+        deviceId: 'android-phone-1',
+        changes: [
+          {
+            id: 'phone-img-reconcile-1',
+            namespace: 'galleryMeta',
+            updatedAt: 500_000,
+            payload: {
+              id: 'phone-img-reconcile-1',
+              prompt: 'from phone gallery',
+              createdAt: '2026-12-24T05:10:00.000Z',
+              blobSha256: sha,
+              blobMimeType: 'image/png',
+            },
+          },
+          {
+            id: 'phone-img-deleted-1',
+            namespace: 'galleryMeta',
+            updatedAt: 500_001,
+            deleted: true,
+            deletedAt: 500_001,
+          },
+        ],
+      },
+    });
+    assert.equal(pushMeta.status, 200);
+
+    // Electron Desktop renderer origin 요청 시뮬레이션: 스트리밍 GET + CORS 헤더 + Data URL 복원 검증
+    const getRes = await req(port, 'GET', `/api/sync/blobs/${sha}`, {
+      headers: { ...authHeaders, Origin: 'rona-desktop://app' },
+    });
+    assert.equal(getRes.status, 200);
+    assert.equal(getRes.headers['access-control-allow-origin'], '*');
+    assert.ok(
+      String(getRes.headers['access-control-expose-headers'] || '').toLowerCase().includes('content-type'),
+      'Access-Control-Expose-Headers에 Content-Type이 포함되어야 함'
+    );
+    assert.equal(getRes.headers['cross-origin-resource-policy'], 'cross-origin');
+    assert.equal(getRes.headers['content-type'], 'image/png');
+    assert.equal(Number(getRes.headers['content-length']), pngBuf.length);
+    assert.equal(Buffer.compare(getRes.buf, pngBuf), 0);
+    const restoredDataUrl = `data:${getRes.headers['content-type']};base64,${getRes.buf.toString('base64')}`;
+    assert.ok(restoredDataUrl.startsWith('data:image/png;base64,iVBORw0KGgo'));
+    assert.equal(restoredDataUrl, `data:image/png;base64,${pngBuf.toString('base64')}`);
+
+    // Reconcile pull(sinceCursor: 0, namespaces: ['galleryMeta'])가 활성 항목과 삭제 툼스톤을 모두 정확히 반환함
+    const reconcilePull = await req(port, 'POST', '/api/sync/pull', {
+      headers: authHeaders,
+      body: { sinceCursor: 0, namespaces: ['galleryMeta'] },
+    });
+    assert.equal(reconcilePull.status, 200);
+    const activeRec = reconcilePull.json.records.find((r) => r.id === 'phone-img-reconcile-1');
+    const deletedRec = reconcilePull.json.records.find((r) => r.id === 'phone-img-deleted-1');
+    assert.ok(activeRec && !activeRec.deleted && activeRec.payload.blobSha256 === sha);
+    assert.ok(deletedRec && deletedRec.deleted === true && deletedRec.deletedAt === 500_001);
+  });
 });
