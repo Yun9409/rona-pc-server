@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { appRoot, loadConfig, loadPresets, saveConfig, savePresets, sanitizeConfig } from './config';
 import { probeRuntime, type RuntimeInfo } from './cudaRuntime';
 import { detectCpu, detectGpu, recommendedLlmPreset, recommendedSdPreset, refreshVram } from './gpu';
-import { scanModels } from './modelScanner';
+import { getCachedModels, invalidateModelScanCache, MODEL_SCAN_CACHE_TTL_MS, scanModels } from './modelScanner';
 import { SyncStore } from './syncStore';
 import type { CpuInfo, GpuInfo, ModelCatalog, PresetStore, ServerConfig } from './types';
 import { ServerUpdater, type UpdaterOptions } from './updater';
@@ -28,6 +28,8 @@ export interface AppContext {
   publicDir: string;
   logger: (msg: string) => void;
   rescan(): ModelCatalog;
+  getModelsCatalog(forceRefresh?: boolean): ModelCatalog;
+  invalidateModelCache(): void;
   refreshRuntime(): RuntimeInfo;
   refreshGpu(): Promise<GpuInfo>;
   applyConfig(next: Partial<ServerConfig>): { config: ServerConfig; restartRequired: boolean };
@@ -83,8 +85,19 @@ export async function createContext(
     publicDir: resolvePublicDir(),
     logger,
     rescan() {
-      ctx.catalog = scanModels(ctx.config);
+      invalidateModelScanCache();
+      ctx.catalog = getCachedModels(ctx.config, { forceRefresh: true });
       return ctx.catalog;
+    },
+    getModelsCatalog(forceRefresh = false) {
+      ctx.catalog = getCachedModels(ctx.config, {
+        ttlMs: MODEL_SCAN_CACHE_TTL_MS,
+        forceRefresh,
+      });
+      return ctx.catalog;
+    },
+    invalidateModelCache() {
+      invalidateModelScanCache();
     },
     refreshRuntime() {
       ctx.runtime = probeRuntime(ctx.config.runtime_dir, ctx.gpu.backend, {

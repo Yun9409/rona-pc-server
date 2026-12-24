@@ -602,13 +602,15 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
   }
   if (method === 'GET' && p === '/api/models') {
     const cat = url.searchParams.get('category');
-    const pub = publicCatalog(ctx.catalog);
+    const forceRefresh = url.searchParams.get('refresh') === '1';
+    const catalog = ctx.getModelsCatalog(forceRefresh);
+    const pub = publicCatalog(catalog);
     sendJson(res, 200, cat ? { ...pub, models: pub.models.filter((m) => m.category === cat) } : pub);
     return;
   }
   if (method === 'POST' && p === '/api/models/rescan') {
-    ctx.rescan();
-    sendJson(res, 200, publicCatalog(ctx.catalog));
+    const fresh = ctx.rescan();
+    sendJson(res, 200, publicCatalog(fresh));
     return;
   }
   if (method === 'GET' && p === '/api/ontology/catalog') {
@@ -980,7 +982,7 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
   }
 
   if (method === 'GET' && p === '/v1/models') {
-    const llms = ctx.catalog.models.filter((m) => m.category === 'llm').map(toPublic);
+    const llms = ctx.getModelsCatalog(false).models.filter((m) => m.category === 'llm').map(toPublic);
     sendJson(res, 200, {
       object: 'list',
       data: llms.map((m) => ({

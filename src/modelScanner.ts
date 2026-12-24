@@ -9,6 +9,72 @@ const ALL_EXTS = new Set(['.gguf', '.safetensors', '.ckpt', '.pt', '.pth']);
 const GGUF_ONLY: ModelCategory[] = ['llm', 'draft_mtp'];
 const MAX_DEPTH = 6;
 const MAX_FILES = 20000;
+export const MODEL_SCAN_CACHE_TTL_MS = 30_000;
+
+interface ModelScanCacheEntry {
+  key: string;
+  cachedAt: number;
+  catalog: ModelCatalog;
+}
+
+let modelScanCache: ModelScanCacheEntry | null = null;
+let modelScanExecutionCount = 0;
+
+function buildModelScanCacheKey(config: ServerConfig): string {
+  const norm = (p: string) => normalizeFsPath(p).toLowerCase();
+  const normList = (arr?: string[]) => (arr ?? []).map(norm).filter(Boolean).join('|');
+  return [
+    norm(config.comfyui_models_root),
+    normList(config.llm_dirs),
+    normList(config.checkpoint_dirs),
+    normList(config.diffusion_dirs),
+    normList(config.lora_dirs),
+    normList(config.vae_dirs),
+    normList(config.text_encoder_dirs),
+    normList(config.draft_mtp_dirs),
+    normList(config.upscaler_dirs),
+  ].join('::');
+}
+
+export function invalidateModelScanCache(): void {
+  modelScanCache = null;
+}
+
+export function getModelScanCacheStats(): {
+  hasEntry: boolean;
+  cachedAt: number;
+  scanCount: number;
+} {
+  return {
+    hasEntry: modelScanCache !== null,
+    cachedAt: modelScanCache?.cachedAt ?? 0,
+    scanCount: modelScanExecutionCount,
+  };
+}
+
+/**
+ * 모델 폴더 스캔 결과를 메모리 캐시(기본 30초 TTL)로 재사용해
+ * 디스크 및 OneDrive 경로의 반복 I/O를 억제합니다.
+ */
+export function getCachedModels(
+  config: ServerConfig,
+  opts: { ttlMs?: number; forceRefresh?: boolean; now?: number } = {}
+): ModelCatalog {
+  const ttlMs = typeof opts.ttlMs === 'number' && opts.ttlMs >= 0 ? opts.ttlMs : MODEL_SCAN_CACHE_TTL_MS;
+  const now = typeof opts.now === 'number' ? opts.now : Date.now();
+  const key = buildModelScanCacheKey(config);
+  if (
+    !opts.forceRefresh &&
+    modelScanCache &&
+    modelScanCache.key === key &&
+    now - modelScanCache.cachedAt < ttlMs
+  ) {
+    return modelScanCache.catalog;
+  }
+  const fresh = scanModels(config);
+  modelScanCache = { key, cachedAt: now, catalog: fresh };
+  return fresh;
+}
 
 /** ComfyUI 표준 하위 폴더 → 서버 카테고리 */
 const COMFY_SUBDIRS: Array<{ dir: string; category: ModelCategory }> = [
@@ -90,6 +156,7 @@ function collectRoots(config: ServerConfig): { roots: ScanRoot[]; warnings: stri
 
 /** 파일을 복사하지 않고 폴더를 재귀 스캔합니다. */
 export function scanModels(config: ServerConfig): ModelCatalog {
+  modelScanExecutionCount += 1;
   const { roots, warnings } = collectRoots(config);
   const models: ModelEntry[] = [];
   const seen = new Set<string>();
@@ -182,7 +249,13 @@ export function scanModels(config: ServerConfig): ModelCatalog {
   }
 
   models.sort((a, b) => a.category.localeCompare(b.category) || a.displayName.localeCompare(b.displayName));
-  return { scannedAt: Date.now(), models, warnings };
+  const catalog: ModelCatalog = { scannedAt: Date.now(), models, warnings };
+  modelScanCache = {
+    key: buildModelScanCacheKey(config),
+    cachedAt: catalog.scannedAt,
+    catalog,
+  };
+  return catalog;
 }
 
 export function toPublic(entry: ModelEntry): PublicModelEntry {

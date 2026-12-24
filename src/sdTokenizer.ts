@@ -1,5 +1,6 @@
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { invalidateModelScanCache } from './modelScanner';
 import type { ModelCatalog, ModelEntry } from './types';
 
 const QWEN35_PRE_REGEX =
@@ -401,6 +402,7 @@ export async function resolveAutoSdTokenizer(opts: {
   // 4) safetensors 전용 환경: 공식 Qwen3.5 tokenizer.json 자동 내려받기 후 캐시
   opts.log?.('MOSS-Image용 Qwen3.5 tokenizer.json을 내려받아 캐시하는 중입니다.');
   if (await downloadQwen35Tokenizer(cached, opts.signal)) {
+    invalidateModelScanCache();
     opts.log?.(`Qwen3.5 토크나이저 준비 완료: ${cached}`);
     return { path: cached };
   }

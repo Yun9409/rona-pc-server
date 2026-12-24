@@ -93,6 +93,7 @@ export function defaultSdPreset(): SdPreset {
 export function defaultDesktopSettings(): DesktopSettings {
   return {
     closeToTray: true,
+    releaseWindowOnTrayMinimize: true,
     startMinimizedToTray: false,
     launchAtLogin: false,
     trayNoticeShown: false,
@@ -121,6 +122,10 @@ export function sanitizeDesktopSettings(
   }
   return {
     closeToTray: bool(src.closeToTray, base.closeToTray),
+    releaseWindowOnTrayMinimize: bool(
+      src.releaseWindowOnTrayMinimize,
+      base.releaseWindowOnTrayMinimize ?? true
+    ),
     startMinimizedToTray: bool(src.startMinimizedToTray, base.startMinimizedToTray),
     launchAtLogin: bool(src.launchAtLogin, base.launchAtLogin),
     trayNoticeShown: bool(src.trayNoticeShown, Boolean(base.trayNoticeShown)),

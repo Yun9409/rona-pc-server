@@ -21,9 +21,10 @@ after(() => {
 });
 
 describe('RONA Desktop 설정 영속화', () => {
-  it('기본값은 closeToTray=true, startMinimizedToTray=false, launchAtLogin=false', () => {
+  it('기본값은 closeToTray=true, releaseWindowOnTrayMinimize=true, startMinimizedToTray=false, launchAtLogin=false', () => {
     const def = lib.defaultDesktopSettings();
     assert.equal(def.closeToTray, true);
+    assert.equal(def.releaseWindowOnTrayMinimize, true);
     assert.equal(def.startMinimizedToTray, false);
     assert.equal(def.launchAtLogin, false);
   });
@@ -356,5 +357,59 @@ describe('RONA Desktop 원클릭 .exe 업데이트 판별 및 SHA-256 검증', (
     assert.equal(proxied.status, 200);
     assert.equal(capturedAuth, 'Bearer hf_test_token_123');
     assert.equal(proxied.json.data.name, 'rona-tester');
+  });
+
+  it('afterPack 훅이 ko.pak과 en-US.pak만 남기고 나머지 Chromium 로케일 팩을 제거함', async () => {
+    const pkg = JSON.parse(readFileSync(path.join(repo, 'package.json'), 'utf8'));
+    assert.equal(pkg.build?.afterPack, 'scripts/afterPack.cjs');
+
+    const { createRequire } = await import('node:module');
+    const req = createRequire(import.meta.url);
+    const afterPack = req(path.join(repo, 'scripts', 'afterPack.cjs'));
+    const { mkdirSync, readdirSync } = await import('node:fs');
+
+    const fakeAppOut = path.join(tmpHome, 'fake-electron-out');
+    const localesDir = path.join(fakeAppOut, 'locales');
+    mkdirSync(localesDir, { recursive: true });
+    for (const name of ['ko.pak', 'en-US.pak', 'ja.pak', 'zh-CN.pak', 'fr.pak', 'de.pak']) {
+      writeFileSync(path.join(localesDir, name), Buffer.alloc(1024, 1));
+    }
+    const res = await afterPack({ appOutDir: fakeAppOut });
+    assert.equal(res.removedFiles, 4);
+    assert.equal(res.freedBytes, 4096);
+    assert.deepEqual(readdirSync(localesDir).sort(), ['en-US.pak', 'ko.pak']);
+  });
+
+  it('모델 스캐너 30초 TTL 메모리 캐시 재사용 및 무효화 즉시 재스캔 검증', async () => {
+    const { mkdirSync } = await import('node:fs');
+    const scanDir = path.join(tmpHome, 'cached-models');
+    mkdirSync(scanDir, { recursive: true });
+    writeFileSync(path.join(scanDir, 'first.gguf'), Buffer.alloc(16, 1));
+
+    const cfg = { ...lib.defaultConfig(), llm_dirs: [scanDir] };
+    lib.invalidateModelScanCache();
+    const beforeCount = lib.getModelScanCacheStats().scanCount;
+
+    const first = lib.getCachedModels(cfg, { ttlMs: 30_000, now: 10_000 });
+    assert.equal(first.models.length, 1);
+    assert.equal(lib.getModelScanCacheStats().scanCount, beforeCount + 1);
+
+    // 30초 이내 재호출 시 디스크를 다시 스캔하지 않고 캐시를 재사용함
+    writeFileSync(path.join(scanDir, 'second.gguf'), Buffer.alloc(16, 2));
+    const cached = lib.getCachedModels(cfg, { ttlMs: 30_000, now: 25_000 });
+    assert.equal(cached.models.length, 1);
+    assert.equal(lib.getModelScanCacheStats().scanCount, beforeCount + 1);
+
+    // 캐시 무효화 시 즉시 최신 스캔 수행
+    lib.invalidateModelScanCache();
+    const invalidated = lib.getCachedModels(cfg, { ttlMs: 30_000, now: 26_000 });
+    assert.equal(invalidated.models.length, 2);
+    assert.equal(lib.getModelScanCacheStats().scanCount, beforeCount + 2);
+
+    // TTL(30초) 경과 시 자동 갱신
+    writeFileSync(path.join(scanDir, 'third.gguf'), Buffer.alloc(16, 3));
+    const expired = lib.getCachedModels(cfg, { ttlMs: 30_000, now: 60_000 });
+    assert.equal(expired.models.length, 3);
+    assert.equal(lib.getModelScanCacheStats().scanCount, beforeCount + 3);
   });
 });

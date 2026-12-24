@@ -125,6 +125,7 @@ function defaultSdPreset() {
 function defaultDesktopSettings() {
   return {
     closeToTray: true,
+    releaseWindowOnTrayMinimize: true,
     startMinimizedToTray: false,
     launchAtLogin: false,
     trayNoticeShown: false
@@ -149,6 +150,10 @@ function sanitizeDesktopSettings(input, base = defaultDesktopSettings()) {
   }
   return {
     closeToTray: bool(src.closeToTray, base.closeToTray),
+    releaseWindowOnTrayMinimize: bool(
+      src.releaseWindowOnTrayMinimize,
+      base.releaseWindowOnTrayMinimize ?? true
+    ),
     startMinimizedToTray: bool(src.startMinimizedToTray, base.startMinimizedToTray),
     launchAtLogin: bool(src.launchAtLogin, base.launchAtLogin),
     trayNoticeShown: bool(src.trayNoticeShown, Boolean(base.trayNoticeShown)),
@@ -1996,6 +2001,38 @@ var ALL_EXTS = /* @__PURE__ */ new Set([".gguf", ".safetensors", ".ckpt", ".pt",
 var GGUF_ONLY = ["llm", "draft_mtp"];
 var MAX_DEPTH = 6;
 var MAX_FILES = 2e4;
+var MODEL_SCAN_CACHE_TTL_MS = 3e4;
+var modelScanCache = null;
+var modelScanExecutionCount = 0;
+function buildModelScanCacheKey(config) {
+  const norm = (p) => normalizeFsPath(p).toLowerCase();
+  const normList = (arr) => (arr ?? []).map(norm).filter(Boolean).join("|");
+  return [
+    norm(config.comfyui_models_root),
+    normList(config.llm_dirs),
+    normList(config.checkpoint_dirs),
+    normList(config.diffusion_dirs),
+    normList(config.lora_dirs),
+    normList(config.vae_dirs),
+    normList(config.text_encoder_dirs),
+    normList(config.draft_mtp_dirs),
+    normList(config.upscaler_dirs)
+  ].join("::");
+}
+function invalidateModelScanCache() {
+  modelScanCache = null;
+}
+function getCachedModels(config, opts = {}) {
+  const ttlMs = typeof opts.ttlMs === "number" && opts.ttlMs >= 0 ? opts.ttlMs : MODEL_SCAN_CACHE_TTL_MS;
+  const now = typeof opts.now === "number" ? opts.now : Date.now();
+  const key = buildModelScanCacheKey(config);
+  if (!opts.forceRefresh && modelScanCache && modelScanCache.key === key && now - modelScanCache.cachedAt < ttlMs) {
+    return modelScanCache.catalog;
+  }
+  const fresh = scanModels(config);
+  modelScanCache = { key, cachedAt: now, catalog: fresh };
+  return fresh;
+}
 var COMFY_SUBDIRS = [
   { dir: "checkpoints", category: "checkpoints" },
   { dir: "diffusion_models", category: "diffusion_models" },
@@ -2063,6 +2100,7 @@ function collectRoots(config) {
   return { roots, warnings };
 }
 function scanModels(config) {
+  modelScanExecutionCount += 1;
   const { roots, warnings } = collectRoots(config);
   const models = [];
   const seen = /* @__PURE__ */ new Set();
@@ -2152,7 +2190,13 @@ function scanModels(config) {
     walk(root, 0);
   }
   models.sort((a, b) => a.category.localeCompare(b.category) || a.displayName.localeCompare(b.displayName));
-  return { scannedAt: Date.now(), models, warnings };
+  const catalog = { scannedAt: Date.now(), models, warnings };
+  modelScanCache = {
+    key: buildModelScanCacheKey(config),
+    cachedAt: catalog.scannedAt,
+    catalog
+  };
+  return catalog;
 }
 function toPublic(entry) {
   const { absolutePath: _abs, rootPath: _root, ...rest } = entry;
@@ -5029,6 +5073,7 @@ async function resolveAutoSdTokenizer(opts) {
   }
   opts.log?.("MOSS-Image\uC6A9 Qwen3.5 tokenizer.json\uC744 \uB0B4\uB824\uBC1B\uC544 \uCE90\uC2DC\uD558\uB294 \uC911\uC785\uB2C8\uB2E4.");
   if (await downloadQwen35Tokenizer(cached, opts.signal)) {
+    invalidateModelScanCache();
     opts.log?.(`Qwen3.5 \uD1A0\uD06C\uB098\uC774\uC800 \uC900\uBE44 \uC644\uB8CC: ${cached}`);
     return { path: cached };
   }
@@ -7277,8 +7322,19 @@ async function createContext(opts = {}) {
     publicDir: resolvePublicDir(),
     logger,
     rescan() {
-      ctx.catalog = scanModels(ctx.config);
+      invalidateModelScanCache();
+      ctx.catalog = getCachedModels(ctx.config, { forceRefresh: true });
       return ctx.catalog;
+    },
+    getModelsCatalog(forceRefresh = false) {
+      ctx.catalog = getCachedModels(ctx.config, {
+        ttlMs: MODEL_SCAN_CACHE_TTL_MS,
+        forceRefresh
+      });
+      return ctx.catalog;
+    },
+    invalidateModelCache() {
+      invalidateModelScanCache();
     },
     refreshRuntime() {
       ctx.runtime = probeRuntime(ctx.config.runtime_dir, ctx.gpu.backend, {
@@ -8606,13 +8662,15 @@ async function route(ctx, req, res) {
   }
   if (method === "GET" && p === "/api/models") {
     const cat = url.searchParams.get("category");
-    const pub = publicCatalog(ctx.catalog);
+    const forceRefresh = url.searchParams.get("refresh") === "1";
+    const catalog = ctx.getModelsCatalog(forceRefresh);
+    const pub = publicCatalog(catalog);
     sendJson(res, 200, cat ? { ...pub, models: pub.models.filter((m) => m.category === cat) } : pub);
     return;
   }
   if (method === "POST" && p === "/api/models/rescan") {
-    ctx.rescan();
-    sendJson(res, 200, publicCatalog(ctx.catalog));
+    const fresh = ctx.rescan();
+    sendJson(res, 200, publicCatalog(fresh));
     return;
   }
   if (method === "GET" && p === "/api/ontology/catalog") {
@@ -8946,7 +9004,7 @@ async function route(ctx, req, res) {
     return;
   }
   if (method === "GET" && p === "/v1/models") {
-    const llms = ctx.catalog.models.filter((m) => m.category === "llm").map(toPublic);
+    const llms = ctx.getModelsCatalog(false).models.filter((m) => m.category === "llm").map(toPublic);
     sendJson(res, 200, {
       object: "list",
       data: llms.map((m) => ({

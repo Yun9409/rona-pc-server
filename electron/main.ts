@@ -122,6 +122,7 @@ let serverLib: ServerLibModule | null = null;
 let activePort = 8787;
 let desktopSettings: DesktopSettings = {
   closeToTray: true,
+  releaseWindowOnTrayMinimize: true,
   startMinimizedToTray: false,
   launchAtLogin: false,
   trayNoticeShown: false,
@@ -320,6 +321,25 @@ function showTrayBalloonOrNotice(title: string, content: string): void {
   }
 }
 
+function minimizeMainWindowToTray(targetWin?: BrowserWindow | null): void {
+  const win = targetWin ?? mainWindow;
+  if (!win || win.isDestroyed()) return;
+  try {
+    captureAndSaveWindowBounds();
+  } catch {
+    /* 창 좌표 저장 실패 무시 */
+  }
+  if (desktopSettings.releaseWindowOnTrayMinimize !== false) {
+    if (mainWindow === win) {
+      mainWindow = null;
+    }
+    // Chromium 렌더러·GPU 프로세스 메모리를 즉시 반환하고 내장 서버·동기화·트레이는 유지합니다.
+    win.destroy();
+    return;
+  }
+  win.hide();
+}
+
 function showAndFocusMainWindow(): void {
   if (!mainWindow || mainWindow.isDestroyed()) {
     createMainWindow(true);
@@ -498,7 +518,6 @@ function createMainWindow(forceShow = false): BrowserWindow {
     captureAndSaveWindowBounds();
     if (!isQuitting && desktopSettings.closeToTray) {
       event.preventDefault();
-      win.hide();
       if (!desktopSettings.trayNoticeShown) {
         persistDesktopSettings({ trayNoticeShown: true });
         showTrayBalloonOrNotice(
@@ -506,6 +525,7 @@ function createMainWindow(forceShow = false): BrowserWindow {
           '내장 CUDA 서버와 모바일 연동이 유지됩니다. 종료하려면 트레이 아이콘 우클릭 메뉴에서 앱 종료를 선택하세요.'
         );
       }
+      minimizeMainWindowToTray(win);
     }
   });
 
@@ -848,6 +868,9 @@ function registerIpcHandlers(): void {
     const safePatch: Partial<DesktopSettings> = {};
     if (patch && typeof patch === 'object') {
       if (typeof patch.closeToTray === 'boolean') safePatch.closeToTray = patch.closeToTray;
+      if (typeof patch.releaseWindowOnTrayMinimize === 'boolean') {
+        safePatch.releaseWindowOnTrayMinimize = patch.releaseWindowOnTrayMinimize;
+      }
       if (typeof patch.startMinimizedToTray === 'boolean') safePatch.startMinimizedToTray = patch.startMinimizedToTray;
       if (typeof patch.launchAtLogin === 'boolean') safePatch.launchAtLogin = patch.launchAtLogin;
     }
@@ -855,9 +878,7 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('desktop:hide-to-tray', () => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.hide();
-    }
+    minimizeMainWindowToTray(mainWindow);
   });
 
   ipcMain.handle('desktop:show-window', () => {
@@ -1288,13 +1309,19 @@ async function runSmokeVerificationIfRequested(): Promise<void> {
       })()`
     );
 
-    // 3. closeToTray 창 닫기 가로채기 동작 확인 (close() -> 숨김 유지, 창 파괴 안 됨)
+    // 3. closeToTray 창 닫기 가로채기 동작 확인 (releaseWindowOnTrayMinimize=true면 창 파괴 후 트레이 유지·복원 가능)
     mainWindow!.show();
     const visibleBeforeClose = mainWindow!.isVisible();
+    const shouldRelease = desktopSettings.releaseWindowOnTrayMinimize !== false;
     mainWindow!.close();
     await new Promise((r) => setTimeout(r, 250));
     const aliveAfterClose = Boolean(mainWindow && !mainWindow.isDestroyed());
-    const hiddenAfterClose = aliveAfterClose ? !mainWindow!.isVisible() : false;
+    const hiddenAfterClose = shouldRelease ? !aliveAfterClose : aliveAfterClose ? !mainWindow!.isVisible() : false;
+    if (shouldRelease) {
+      showAndFocusMainWindow();
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    const restoredAfterTrayOpen = Boolean(mainWindow && !mainWindow.isDestroyed());
 
     const report = {
       ok:
@@ -1305,16 +1332,18 @@ async function runSmokeVerificationIfRequested(): Promise<void> {
         rendererCheck?.updatedStartMin === true &&
         rendererCheck?.serverOk === true &&
         visibleBeforeClose === true &&
-        aliveAfterClose === true &&
         hiddenAfterClose === true &&
+        restoredAfterTrayOpen === true &&
         Boolean(tray && !tray.isDestroyed()),
       pingStatus: pingRes.status,
       pingJson,
       rendererCheck,
       closeToTrayCheck: {
         visibleBeforeClose,
+        shouldRelease,
         aliveAfterClose,
         hiddenAfterClose,
+        restoredAfterTrayOpen,
       },
       trayCreated: Boolean(tray && !tray.isDestroyed()),
       activePort,
@@ -1370,7 +1399,14 @@ if (!gotSingleInstanceLock) {
       registerIpcHandlers();
       applyLoginItemSettings(desktopSettings);
       setupTray();
-      createMainWindow(false);
+      const startMinimized =
+        !IS_SMOKE_TEST &&
+        desktopSettings.closeToTray &&
+        desktopSettings.releaseWindowOnTrayMinimize !== false &&
+        (desktopSettings.startMinimizedToTray || process.argv.includes('--minimized'));
+      if (!startMinimized) {
+        createMainWindow(false);
+      }
       if (IS_SMOKE_TEST) {
         void runSmokeVerificationIfRequested();
       }

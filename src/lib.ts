@@ -78,7 +78,16 @@ export type {
   ImageProxyRequestBody,
 } from './externalHttpProxy';
 export { extractQwen35TokenizerFromGguf, isQwen35Gguf, needsQwen35Tokenizer, resolveAutoSdTokenizer } from './sdTokenizer';
-export { scanModels, resolveModelRef, isSafeRelativePath, publicCatalog } from './modelScanner';
+export {
+  MODEL_SCAN_CACHE_TTL_MS,
+  getCachedModels,
+  getModelScanCacheStats,
+  invalidateModelScanCache,
+  scanModels,
+  resolveModelRef,
+  isSafeRelativePath,
+  publicCatalog,
+} from './modelScanner';
 export {
   getOntologyCatalog,
   matchModelOntology,
