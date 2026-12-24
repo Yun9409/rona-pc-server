@@ -4266,7 +4266,7 @@ var ServerUpdater = class {
 
 // src/vramManager.ts
 import { execFile as execFile4, spawn as spawn3 } from "node:child_process";
-import { createHash as createHash6, randomBytes as randomBytes2 } from "node:crypto";
+import { createHash as createHash6, randomBytes as randomBytes2, randomInt } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { copyFileSync, existsSync as existsSync8, linkSync, mkdirSync as mkdirSync7, rmSync as rmSync5, writeFileSync as writeFileSync6 } from "node:fs";
 import http from "node:http";
@@ -5107,6 +5107,20 @@ async function resolveAutoSdTokenizer(opts) {
 }
 
 // src/vramManager.ts
+var SD_SEED_MIN = 1;
+var SD_SEED_MAX = 2147483647;
+function resolveUniqueSdSeed(rawSeed, previousSeed) {
+  const seedIn = Number(rawSeed);
+  if (Number.isFinite(seedIn) && seedIn >= 0) {
+    return Math.min(SD_SEED_MAX, Math.floor(seedIn));
+  }
+  const prev = typeof previousSeed === "number" && Number.isFinite(previousSeed) ? Math.floor(previousSeed) : null;
+  let candidate = randomInt(SD_SEED_MIN, SD_SEED_MAX + 1);
+  if (prev !== null && candidate === prev) {
+    candidate = candidate >= SD_SEED_MAX ? SD_SEED_MIN : candidate + 1;
+  }
+  return candidate;
+}
 function buildSdcppGuidance(opts) {
   const guidanceObj = {
     txt_cfg: opts.cfgScale
@@ -5266,6 +5280,7 @@ var VramManager = class extends EventEmitter {
   activeRequests = 0;
   lastLlmWarnings = [];
   lastSdWarnings = [];
+  lastRandomSeed = null;
   jobs = /* @__PURE__ */ new Map();
   videoJobs = /* @__PURE__ */ new Map();
   // ───────────── 기본 유틸 ─────────────
@@ -5704,8 +5719,10 @@ ${this.tail(proc)}`);
       const n = Number(v);
       return Number.isFinite(n) ? Math.min(hi, Math.max(lo, Math.round(n))) : d;
     };
-    const seedIn = Number(req.seed);
-    const seed = Number.isFinite(seedIn) && seedIn >= 0 ? Math.floor(seedIn) : Math.floor(Math.random() * 2 ** 31);
+    const seed = resolveUniqueSdSeed(req.seed, this.lastRandomSeed);
+    if (!(Number.isFinite(Number(req.seed)) && Number(req.seed) >= 0)) {
+      this.lastRandomSeed = seed;
+    }
     const id = `sd-${Date.now().toString(36)}-${randomBytes2(3).toString("hex")}`;
     const job = {
       id,
@@ -6689,8 +6706,10 @@ ${this.tail(sdProc)}`);
     const frameCount = Math.max(5, Math.floor((clampedFrames - 1) / 4) * 4 + 1);
     const stepsRaw = Number(req.steps);
     const totalSteps = Number.isFinite(stepsRaw) ? Math.min(80, Math.max(4, Math.round(stepsRaw))) : 20;
-    const seedIn = Number(req.seed);
-    const seed = Number.isFinite(seedIn) && seedIn >= 0 ? Math.floor(seedIn) : Math.floor(Math.random() * 2 ** 31);
+    const seed = resolveUniqueSdSeed(req.seed, this.lastRandomSeed);
+    if (!(Number.isFinite(Number(req.seed)) && Number(req.seed) >= 0)) {
+      this.lastRandomSeed = seed;
+    }
     const initialWarnings = [];
     if (isLowVramOrCpu && (width < reqWidth || height < reqHeight || frameCount < rawFrames)) {
       initialWarnings.push(
@@ -9599,6 +9618,8 @@ export {
   DESKTOP_UPDATE_SKEW_MS,
   HttpError,
   MODEL_SCAN_CACHE_TTL_MS,
+  SD_SEED_MAX,
+  SD_SEED_MIN,
   SERVER_VERSION,
   ServerUpdater,
   SyncStore,
@@ -9689,6 +9710,7 @@ export {
   resolveLatestPublishedAt,
   resolveModelRef,
   resolvePublicDir,
+  resolveUniqueSdSeed,
   runLocalStt,
   runLocalTts,
   sanitizeAudioConfig,

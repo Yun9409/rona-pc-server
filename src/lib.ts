@@ -96,7 +96,7 @@ export {
 } from './ontology/matcher';
 export { probeCuda, probeRuntime, buildRuntimeEnv, pickLlamaAssets, pickSdAssets, ensureRuntimeBinaries, installState } from './cudaRuntime';
 export { detectGpu, detectCpu, parseNvidiaSmiCsv, recommendedLlmPreset, recommendedSdPreset, recommendedLlmPreset8gb, recommendedSdPreset8gb } from './gpu';
-export { VramManager, HttpError, buildSdcppGuidance } from './vramManager';
+export { VramManager, HttpError, buildSdcppGuidance, resolveUniqueSdSeed, SD_SEED_MIN, SD_SEED_MAX } from './vramManager';
 export {
   configFilePath,
   defaultAudioConfig,
