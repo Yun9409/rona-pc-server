@@ -28,7 +28,8 @@ var SYNC_NAMESPACES = [
   "chats",
   "ltm",
   "presets",
-  "galleryMeta"
+  "galleryMeta",
+  "risuData"
 ];
 var SD_STAGE_LABELS = {
   queued: "\uB300\uAE30 \uC911",
@@ -2566,7 +2567,8 @@ function emptyRecordsMap() {
     chats: {},
     ltm: {},
     presets: {},
-    galleryMeta: {}
+    galleryMeta: {},
+    risuData: {}
   };
 }
 function messageTimestamp(m, fallbackIndex) {
@@ -2842,6 +2844,7 @@ var SyncStore = class {
       ltm: 0,
       presets: 0,
       galleryMeta: 0,
+      risuData: 0,
       blobs: 0
     };
     for (const ns of SYNC_NAMESPACES) {

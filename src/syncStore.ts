@@ -66,6 +66,7 @@ function emptyRecordsMap(): Record<SyncNamespace, Record<string, SyncRecord>> {
     ltm: {},
     presets: {},
     galleryMeta: {},
+    risuData: {},
   };
 }
 
@@ -418,6 +419,7 @@ export class SyncStore {
       ltm: 0,
       presets: 0,
       galleryMeta: 0,
+      risuData: 0,
       blobs: 0,
     };
     for (const ns of SYNC_NAMESPACES) {

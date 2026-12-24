@@ -739,4 +739,161 @@ describe('RONA Sync 실시간 양방향 동기화 허브', () => {
     assert.ok(activeRec && !activeRec.deleted && activeRec.payload.blobSha256 === sha);
     assert.ok(deletedRec && deletedRec.deleted === true && deletedRec.deletedAt === 500_001);
   });
+
+  it('RisuAI 데이터(risuData) Push/Pull·대용량 바이너리 스트리밍·최신 타임스탬프 LWW·삭제 툼스톤을 검증함', async () => {
+    const dbV1 = Buffer.from('RISUSAVE-MAIN-DB-V1-CHARACTERS-LOREBOOK-PRESETS', 'utf8');
+    const shaV1 = createHash('sha256').update(dbV1).digest('hex');
+    const dbV2 = Buffer.from('RISUSAVE-MAIN-DB-V2-NEWER-CHAT-HISTORY', 'utf8');
+    const shaV2 = createHash('sha256').update(dbV2).digest('hex');
+    const assetBuf = Buffer.from('risu-asset-webp-binary-data-123456', 'utf8');
+    const assetSha = createHash('sha256').update(assetBuf).digest('hex');
+
+    // raw binary blob 스트리밍 업로드
+    const upDb1 = await req(port, 'PUT', `/api/sync/blobs/${shaV1}`, {
+      headers: { ...authHeaders, 'Content-Type': 'application/octet-stream' },
+      rawBody: dbV1,
+    });
+    assert.equal(upDb1.status, 200);
+    const upDb2 = await req(port, 'PUT', `/api/sync/blobs/${shaV2}`, {
+      headers: { ...authHeaders, 'Content-Type': 'application/octet-stream' },
+      rawBody: dbV2,
+    });
+    assert.equal(upDb2.status, 200);
+    const upAsset = await req(port, 'PUT', `/api/sync/blobs/${assetSha}`, {
+      headers: { ...authHeaders, 'Content-Type': 'image/webp' },
+      rawBody: assetBuf,
+    });
+    assert.equal(upAsset.status, 200);
+
+    // 1) 초기 Push (database.bin + asset)
+    const p1 = await req(port, 'POST', '/api/sync/push', {
+      headers: authHeaders,
+      body: {
+        deviceId: 'phone-risu',
+        changes: [
+          {
+            id: 'risu:main:database/database.bin',
+            namespace: 'risuData',
+            updatedAt: 700_000,
+            payload: {
+              kind: 'risuEntry',
+              store: 'main',
+              storageKey: 'database/database.bin',
+              valueType: 'binary',
+              blobSha256: shaV1,
+              mimeType: 'application/octet-stream',
+              sizeBytes: dbV1.length,
+              updatedAt: 700_000,
+            },
+          },
+          {
+            id: 'risu:main:assets/aria.webp',
+            namespace: 'risuData',
+            updatedAt: 700_000,
+            payload: {
+              kind: 'risuEntry',
+              store: 'main',
+              storageKey: 'assets/aria.webp',
+              valueType: 'binary',
+              blobSha256: assetSha,
+              mimeType: 'image/webp',
+              sizeBytes: assetBuf.length,
+              updatedAt: 700_000,
+            },
+          },
+        ],
+      },
+    });
+    assert.equal(p1.status, 200);
+    assert.equal(p1.json.applied, 2);
+
+    const st1 = await req(port, 'GET', '/api/sync/status', { headers: authHeaders });
+    assert.equal(st1.status, 200);
+    assert.equal(st1.json.counts.risuData, 2);
+
+    // 2) 최신 타임스탬프 LWW: 더 새로운 t=800_000은 승리하고, 구버전 t=650_000은 무시됨
+    const pNew = await req(port, 'POST', '/api/sync/push', {
+      headers: authHeaders,
+      body: {
+        deviceId: 'pc-risu',
+        changes: [
+          {
+            id: 'risu:main:database/database.bin',
+            namespace: 'risuData',
+            updatedAt: 800_000,
+            payload: {
+              kind: 'risuEntry',
+              store: 'main',
+              storageKey: 'database/database.bin',
+              valueType: 'binary',
+              blobSha256: shaV2,
+              mimeType: 'application/octet-stream',
+              sizeBytes: dbV2.length,
+              updatedAt: 800_000,
+            },
+          },
+        ],
+      },
+    });
+    assert.equal(pNew.status, 200);
+    assert.equal(pNew.json.applied, 1);
+
+    const pStale = await req(port, 'POST', '/api/sync/push', {
+      headers: authHeaders,
+      body: {
+        deviceId: 'old-phone',
+        changes: [
+          {
+            id: 'risu:main:database/database.bin',
+            namespace: 'risuData',
+            updatedAt: 650_000,
+            payload: {
+              kind: 'risuEntry',
+              store: 'main',
+              storageKey: 'database/database.bin',
+              valueType: 'binary',
+              blobSha256: shaV1,
+              mimeType: 'application/octet-stream',
+              sizeBytes: dbV1.length,
+              updatedAt: 650_000,
+            },
+          },
+        ],
+      },
+    });
+    assert.equal(pStale.status, 200);
+    assert.equal(pStale.json.skipped, 1);
+
+    // 3) 삭제 툼스톤 전파 검증
+    const pDel = await req(port, 'POST', '/api/sync/push', {
+      headers: authHeaders,
+      body: {
+        deviceId: 'pc-risu',
+        changes: [
+          {
+            id: 'risu:main:assets/aria.webp',
+            namespace: 'risuData',
+            updatedAt: 810_000,
+            deleted: true,
+            deletedAt: 810_000,
+          },
+        ],
+      },
+    });
+    assert.equal(pDel.status, 200);
+    assert.equal(pDel.json.applied, 1);
+
+    const pullRisu = await req(port, 'POST', '/api/sync/pull', {
+      headers: authHeaders,
+      body: { sinceCursor: 0, namespaces: ['risuData'] },
+    });
+    assert.equal(pullRisu.status, 200);
+    const dbRec = pullRisu.json.records.find((r) => r.id === 'risu:main:database/database.bin');
+    const delAssetRec = pullRisu.json.records.find((r) => r.id === 'risu:main:assets/aria.webp');
+    assert.ok(dbRec && dbRec.payload.blobSha256 === shaV2 && dbRec.updatedAt === 800_000);
+    assert.ok(delAssetRec && delAssetRec.deleted === true && delAssetRec.deletedAt === 810_000);
+
+    const st2 = await req(port, 'GET', '/api/sync/status', { headers: authHeaders });
+    assert.equal(st2.json.counts.risuData, 1);
+  });
 });

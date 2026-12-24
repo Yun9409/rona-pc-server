@@ -236,7 +236,7 @@ export interface SdUpscaleResult {
   warnings: string[];
 }
 
-export type SyncNamespace = 'characters' | 'chats' | 'ltm' | 'presets' | 'galleryMeta';
+export type SyncNamespace = 'characters' | 'chats' | 'ltm' | 'presets' | 'galleryMeta' | 'risuData';
 
 export const SYNC_NAMESPACES: readonly SyncNamespace[] = [
   'characters',
@@ -244,6 +244,7 @@ export const SYNC_NAMESPACES: readonly SyncNamespace[] = [
   'ltm',
   'presets',
   'galleryMeta',
+  'risuData',
 ];
 
 export interface SyncConfig {
