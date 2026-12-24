@@ -268,13 +268,20 @@ export function matchModelOntology(entry: ScannedModelLike): ModelOntologyMatch 
   }
 
   if (entry.category === 'llm' || entry.category === 'draft_mtp') {
+    const looksLikeMtpAssistant = /(?:^|[-_.\s])(?:mtp|assistant)(?:[-_.\s.]|$)/i.test(entry.filename);
+    const llmRoleTags =
+      entry.category === 'draft_mtp'
+        ? ['draft-mtp']
+        : looksLikeMtpAssistant
+          ? ['llm', 'draft-mtp']
+          : ['llm'];
     return {
       domain: 'image-generation',
       tier: 'snippet',
       status: 'draft',
       entityClass: 'TextEncoder',
       matched: false,
-      roleTags: entry.category === 'draft_mtp' ? ['draft-mtp'] : ['llm'],
+      roleTags: llmRoleTags,
       ...(entry.sizeBytes >= CATALOG.vramRules.largeTextEncoderBytes ? { isLargeTextEncoder: true } : {}),
     };
   }

@@ -1,9 +1,20 @@
-import { applyLlmSafetyGuards, filterArgsByHelp, groupExtraArgs, pickFlag, type ArgGroup, type HelpProbe } from './flagGuard';
+import {
+  applyLlmSafetyGuards,
+  filterArgsByHelp,
+  groupExtraArgs,
+  pickFlag,
+  probeLlamaMtpCapabilities,
+  type ArgGroup,
+  type HelpProbe,
+} from './flagGuard';
 import type { LlmPreset } from './types';
 
 export interface LlamaArgsInput {
   modelPath: string;
   draftModelPath?: string;
+  specMtpEnabled?: boolean;
+  specMtpModelPath?: string;
+  specMtpDraftMax?: number;
   host: string;
   port: number;
   preset: LlmPreset;
@@ -84,14 +95,53 @@ export function buildLlamaArgs(input: LlamaArgsInput): LlamaArgsResult {
   if (p.threads_batch > 0) add(['--threads-batch', '-tb'], p.threads_batch);
   if (p.prio !== 0) add(['--prio'], p.prio);
 
+  const extraGroups = groupExtraArgs(p.extra_args);
+  const hasExtraFlag = (flags: string[]) =>
+    extraGroups.some((grp) => {
+      const f = (grp[0] || '').toLowerCase();
+      return flags.some((t) => f === t.toLowerCase() || f.startsWith(`${t.toLowerCase()}=`));
+    });
+
   // MTP / 투기적 디코딩
-  if (p.speculative_mode === 'draft-mtp') {
-    add(['--spec-type'], 'draft-mtp');
-  }
-  if (p.speculative_mode !== 'none') {
-    if (input.draftModelPath) add(['--model-draft', '-md'], input.draftModelPath);
-    add(['--spec-draft-n-max', '--draft-max', '--draft', '--draft-n'], p.spec_draft_n_max);
-    add(['--spec-draft-p-min', '--draft-p-min'], p.spec_draft_p_min);
+  const mtpEnabled =
+    input.specMtpEnabled !== undefined
+      ? Boolean(input.specMtpEnabled)
+      : p.specMtpEnabled === true || p.speculative_mode === 'draft-mtp';
+  const mtpCaps = probeLlamaMtpCapabilities(probe);
+  if (mtpEnabled) {
+    if (mtpCaps.mtpSupported && mtpCaps.bestMtpSpecType) {
+      if (!hasExtraFlag(['--spec-type'])) {
+        add(['--spec-type'], mtpCaps.bestMtpSpecType);
+      }
+      const externalMtpPath = (input.specMtpModelPath || input.draftModelPath || '').trim();
+      if (externalMtpPath && !hasExtraFlag(['--spec-draft-model', '--model-draft', '-md'])) {
+        add(['--spec-draft-model', '--model-draft', '-md'], externalMtpPath);
+      }
+      const rawDraftMax =
+        input.specMtpDraftMax !== undefined
+          ? Math.max(1, Math.min(4, Math.round(input.specMtpDraftMax)))
+          : p.specMtpEnabled && p.specMtpDraftMax !== undefined && p.spec_draft_n_max === 16
+            ? Math.max(1, Math.min(4, Math.round(p.specMtpDraftMax)))
+            : p.spec_draft_n_max;
+      if (!hasExtraFlag(['--spec-draft-n-max', '--draft-max', '--draft', '--draft-n'])) {
+        add(['--spec-draft-n-max', '--draft-max', '--draft', '--draft-n'], rawDraftMax);
+      }
+      if (!hasExtraFlag(['--spec-draft-p-min', '--draft-p-min'])) {
+        add(['--spec-draft-p-min', '--draft-p-min'], p.spec_draft_p_min);
+      }
+    } else {
+      warnings.push('현재 llama-server 바이너리가 MTP 추측 디코딩을 지원하지 않아 제외했습니다.');
+    }
+  } else if (p.speculative_mode !== 'none') {
+    if (input.draftModelPath && !hasExtraFlag(['--spec-draft-model', '--model-draft', '-md'])) {
+      add(['--spec-draft-model', '--model-draft', '-md'], input.draftModelPath);
+    }
+    if (!hasExtraFlag(['--spec-draft-n-max', '--draft-max', '--draft', '--draft-n'])) {
+      add(['--spec-draft-n-max', '--draft-max', '--draft', '--draft-n'], p.spec_draft_n_max);
+    }
+    if (!hasExtraFlag(['--spec-draft-p-min', '--draft-p-min'])) {
+      add(['--spec-draft-p-min', '--draft-p-min'], p.spec_draft_p_min);
+    }
   }
 
   // 템플릿
@@ -103,7 +153,7 @@ export function buildLlamaArgs(input: LlamaArgsInput): LlamaArgsResult {
 
   // 사용자 추가 인자 (PC CUDA 경로에서 Android Hexagon 전용 플래그 차단)
   const strippedHexagon: string[] = [];
-  for (const group of groupExtraArgs(p.extra_args)) {
+  for (const group of extraGroups) {
     const flag = (group[0] || '').toLowerCase();
     const joined = group.join(' ').toLowerCase();
     const isHexagonOnly =

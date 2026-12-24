@@ -35,7 +35,7 @@ export {
   pingMobileNode,
   upscaleMobileNodeSd,
 } from './mobileNodeClient';
-export { applyLlmSafetyGuards, filterArgsByHelp, parseHelpFlags, tokenizeArgs, groupExtraArgs } from './flagGuard';
+export { applyLlmSafetyGuards, filterArgsByHelp, parseHelpFlags, probeLlamaMtpCapabilities, tokenizeArgs, groupExtraArgs } from './flagGuard';
 export { buildLlamaArgs, mergeSamplingBody, sanitizeChatCompletionBody } from './llmArgs';
 export { buildSdArgs, normalizeLoraApplyMode, resolveEffectiveLoraApplyMode } from './sdArgs';
 export { ServerUpdater, UPDATE_PRESERVED_PATHS, compareVersions, parseSha256Text, isTrustedUpdateUrl } from './updater';

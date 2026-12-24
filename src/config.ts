@@ -52,6 +52,9 @@ export function defaultLlmPreset(): LlmPreset {
     draft_model_id: '',
     spec_draft_n_max: 16,
     spec_draft_p_min: 0.75,
+    specMtpEnabled: false,
+    specMtpModelPath: '',
+    specMtpDraftMax: 2,
     jinja: true,
     enable_thinking: 'auto',
     temperature: 0.7,
@@ -368,10 +371,27 @@ export function sanitizeLlmPreset(input: unknown, base: LlmPreset = defaultLlmPr
     threads: Math.round(num(src.threads, base.threads, 0, 512)),
     threads_batch: Math.round(num(src.threads_batch, base.threads_batch, 0, 512)),
     prio: Math.round(num(src.prio, base.prio, -1, 3)),
-    speculative_mode: oneOf(src.speculative_mode, ['none', 'draft-mtp', 'draft-model'] as const, base.speculative_mode),
+    speculative_mode: (() => {
+      const explicitMode =
+        src.speculative_mode === 'none' || src.speculative_mode === 'draft-mtp' || src.speculative_mode === 'draft-model'
+          ? src.speculative_mode
+          : undefined;
+      if (explicitMode !== undefined) return explicitMode;
+      if (src.specMtpEnabled === true) return 'draft-mtp';
+      if (src.specMtpEnabled === false && base.speculative_mode === 'draft-mtp') return 'none';
+      return base.speculative_mode;
+    })(),
     draft_model_id: str(src.draft_model_id, base.draft_model_id),
     spec_draft_n_max: Math.round(num(src.spec_draft_n_max, base.spec_draft_n_max, 1, 256)),
     spec_draft_p_min: num(src.spec_draft_p_min, base.spec_draft_p_min, 0, 1),
+    specMtpEnabled: (() => {
+      if (typeof src.specMtpEnabled === 'boolean') return src.specMtpEnabled;
+      if (src.speculative_mode === 'draft-mtp') return true;
+      if (src.speculative_mode === 'none' || src.speculative_mode === 'draft-model') return false;
+      return Boolean(base.specMtpEnabled ?? base.speculative_mode === 'draft-mtp');
+    })(),
+    specMtpModelPath: str(src.specMtpModelPath, base.specMtpModelPath ?? ''),
+    specMtpDraftMax: Math.round(num(src.specMtpDraftMax, base.specMtpDraftMax ?? 2, 1, 4)),
     jinja: bool(src.jinja, base.jinja),
     enable_thinking: oneOf(src.enable_thinking, ['auto', 'on', 'off'] as const, base.enable_thinking),
     temperature: num(src.temperature, base.temperature, 0, 5),
@@ -715,6 +735,18 @@ export function validateLlmPresetPatch(input: unknown): ValidationResult<Partial
     if (!r.ok) return r;
     if (r.value !== undefined) (out as Record<string, unknown>)[key] = r.value;
   }
+
+  const specMtpEnabled = checkBool(input, 'specMtpEnabled', 'MTP 추측 디코딩 사용');
+  if (!specMtpEnabled.ok) return specMtpEnabled;
+  if (specMtpEnabled.value !== undefined) out.specMtpEnabled = specMtpEnabled.value;
+
+  const specMtpDraftMax = checkNumRange(input, 'specMtpDraftMax', 'MTP 드래프트 토큰 수', 1, 4, true);
+  if (!specMtpDraftMax.ok) return specMtpDraftMax;
+  if (specMtpDraftMax.value !== undefined) out.specMtpDraftMax = specMtpDraftMax.value;
+
+  const specMtpModelPath = checkString(input, 'specMtpModelPath', '외부 MTP 모델 경로', 1024);
+  if (!specMtpModelPath.ok) return specMtpModelPath;
+  if (specMtpModelPath.value !== undefined) out.specMtpModelPath = specMtpModelPath.value;
 
   const draftId = checkString(input, 'draft_model_id', '드래프트 모델', 512);
   if (!draftId.ok) return draftId;

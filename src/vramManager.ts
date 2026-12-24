@@ -1,7 +1,7 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes, randomInt } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { copyFileSync, existsSync, linkSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, linkSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
@@ -602,31 +602,87 @@ export class VramManager extends EventEmitter {
     }
   }
 
+  private resolveExternalMtpPath(
+    catalog: ModelCatalog,
+    preset: LlmPreset,
+    mainModelPath: string
+  ): { resolvedPath?: string; warning?: string } {
+    const rawMtpRef = (preset.specMtpModelPath || '').trim();
+    const rawDraftRef = (preset.draft_model_id || '').trim();
+    const candidateRef = rawMtpRef || rawDraftRef;
+    if (!candidateRef) return {};
+    const fromCatalog = resolveModelRef(catalog, candidateRef, ['draft_mtp', 'llm']);
+    if (fromCatalog) {
+      if (fromCatalog.absolutePath.toLowerCase() === mainModelPath.toLowerCase()) {
+        return { warning: '외부 MTP/드래프트 모델이 메인 모델과 동일해 제외했습니다.' };
+      }
+      return { resolvedPath: fromCatalog.absolutePath };
+    }
+    if (rawMtpRef && !rawMtpRef.includes('\0')) {
+      const normalized = normalizeFsPath(rawMtpRef);
+      if (normalized && normalized.toLowerCase().endsWith('.gguf') && existsSync(normalized)) {
+        try {
+          if (statSync(normalized).isFile()) {
+            if (path.resolve(normalized).toLowerCase() === path.resolve(mainModelPath).toLowerCase()) {
+              return { warning: '외부 MTP 모델이 메인 모델과 동일해 제외했습니다.' };
+            }
+            return { resolvedPath: path.resolve(normalized) };
+          }
+        } catch {
+          /* fall through */
+        }
+      }
+      return { warning: `외부 MTP 모델 파일을 찾을 수 없어 내장 MTP/단독 모드로 전환합니다: ${rawMtpRef}` };
+    }
+    return {};
+  }
+
   private async ensureLlm(model: ModelEntry, preset: LlmPreset, signal: AbortSignal): Promise<{ port: number; preset: LlmPreset }> {
     const cfg = this.deps.getConfig();
     const catalog = this.deps.getCatalog();
     const { binary, prefix, env } = this.llmBinary();
     const probe = await probeSupportedFlags(binary, prefix, env);
-    const draft =
-      preset.speculative_mode !== 'none' && preset.draft_model_id
-        ? resolveModelRef(catalog, preset.draft_model_id, ['draft_mtp', 'llm'])
-        : null;
-    if (preset.speculative_mode !== 'none' && preset.draft_model_id && !draft) {
-      throw new HttpError(404, `드래프트/MTP 모델을 찾을 수 없습니다: ${preset.draft_model_id}`);
+    const mtpRequested = preset.specMtpEnabled === true || preset.speculative_mode === 'draft-mtp';
+    const extraResolutionWarnings: string[] = [];
+    let draftModelPath: string | undefined;
+    let specMtpModelPath: string | undefined;
+
+    if (mtpRequested) {
+      const mtpResolved = this.resolveExternalMtpPath(catalog, preset, model.absolutePath);
+      specMtpModelPath = mtpResolved.resolvedPath;
+      if (mtpResolved.warning) extraResolutionWarnings.push(mtpResolved.warning);
+      if (!specMtpModelPath && !preset.specMtpModelPath && preset.draft_model_id) {
+        throw new HttpError(404, `드래프트/MTP 모델을 찾을 수 없습니다: ${preset.draft_model_id}`);
+      }
+    } else if (preset.speculative_mode !== 'none' && preset.draft_model_id) {
+      const draft = resolveModelRef(catalog, preset.draft_model_id, ['draft_mtp', 'llm']);
+      if (!draft) {
+        throw new HttpError(404, `드래프트/MTP 모델을 찾을 수 없습니다: ${preset.draft_model_id}`);
+      }
+      draftModelPath = draft.absolutePath;
     }
+
+    const specMtpDraftMax =
+      mtpRequested && preset.specMtpEnabled && preset.specMtpDraftMax !== undefined && preset.spec_draft_n_max === 16
+        ? Math.max(1, Math.min(4, Math.round(preset.specMtpDraftMax)))
+        : undefined;
+
     const probeArgs = buildLlamaArgs({
       modelPath: model.absolutePath,
-      draftModelPath: draft?.absolutePath,
+      draftModelPath,
+      specMtpEnabled: mtpRequested,
+      specMtpModelPath,
+      specMtpDraftMax,
       host: '127.0.0.1',
       port: 0,
       preset,
       probe,
     });
     const key = createHash('sha1').update(JSON.stringify(probeArgs.args)).digest('hex');
-    this.lastLlmWarnings = probeArgs.warnings;
     if (this.llm && !this.llm.exited && this.llm.key === key) {
       return { port: this.llm.port, preset: probeArgs.preset };
     }
+    this.lastLlmWarnings = [...extraResolutionWarnings, ...probeArgs.warnings];
     if (this.llm) {
       this.setState('UNLOADING');
       const old = this.llm;
@@ -638,7 +694,10 @@ export class VramManager extends EventEmitter {
     const port = await findFreePort();
     const built = buildLlamaArgs({
       modelPath: model.absolutePath,
-      draftModelPath: draft?.absolutePath,
+      draftModelPath,
+      specMtpEnabled: mtpRequested,
+      specMtpModelPath,
+      specMtpDraftMax,
       host: '127.0.0.1',
       port,
       preset,
@@ -672,12 +731,72 @@ export class VramManager extends EventEmitter {
         signal,
         'LLM'
       );
+      return { port, preset: built.preset };
     } catch (err) {
       await this.stopProc(proc);
       if (this.llm === proc) this.llm = null;
+
+      // MTP 부팅 실패 시 MTP(및 외부 MTP 모델)를 해제하고 메인 모델 단독으로 1회 폴백 재시도
+      if (mtpRequested && !signal.aborted) {
+        const hadExternalMtp = Boolean(specMtpModelPath);
+        const fallbackNote = hadExternalMtp
+          ? '외부 MTP 어시스턴트 모델 불일치 또는 메모리 오류로 메인 모델 단독 실행으로 폴백했습니다.'
+          : 'MTP 추측 디코딩 부팅 실패로 메인 모델 단독 실행으로 폴백했습니다.';
+        this.log(`MTP 실행 실패 감지 → 메인 모델 단독 실행으로 1회 재시도: ${err instanceof Error ? err.message : String(err)}`);
+        const standalonePreset: LlmPreset = {
+          ...preset,
+          speculative_mode: 'none',
+          specMtpEnabled: false,
+          specMtpModelPath: '',
+          draft_model_id: '',
+        };
+        const fallbackPort = await findFreePort();
+        const fallbackBuilt = buildLlamaArgs({
+          modelPath: model.absolutePath,
+          specMtpEnabled: false,
+          host: '127.0.0.1',
+          port: fallbackPort,
+          preset: standalonePreset,
+          probe,
+        });
+        this.log(`llama-server 단독 폴백 실행 인자: ${fallbackBuilt.args.join(' ')}`);
+        const fallbackProc = this.spawnManaged({
+          kind: 'llm',
+          binary,
+          prefixArgs: prefix,
+          args: fallbackBuilt.args,
+          env,
+          port: fallbackPort,
+          key,
+          modelId: model.id,
+          modelName: model.displayName,
+        });
+        this.llm = fallbackProc;
+        try {
+          await this.waitReady(
+            fallbackProc,
+            async () => {
+              try {
+                const r = await httpRequest({ port: fallbackPort, method: 'GET', path: '/health', timeoutMs: 3000 });
+                return r.status === 200;
+              } catch {
+                return false;
+              }
+            },
+            cfg.llm_load_timeout_sec * 1000,
+            signal,
+            'LLM'
+          );
+          this.lastLlmWarnings = [...extraResolutionWarnings, ...fallbackBuilt.warnings, fallbackNote];
+          return { port: fallbackPort, preset: fallbackBuilt.preset };
+        } catch (fallbackErr) {
+          await this.stopProc(fallbackProc);
+          if (this.llm === fallbackProc) this.llm = null;
+          throw fallbackErr;
+        }
+      }
       throw err;
     }
-    return { port, preset: built.preset };
   }
 
   /** LLM 요청 실행: SD가 떠 있으면 먼저 종료하고, 모델이 바뀌면 재기동합니다. 영상 생성 중에는 409로 차단합니다. */
@@ -2613,8 +2732,9 @@ export class VramManager extends EventEmitter {
     const videoRunning = [...this.videoJobs.values()].filter((r) => r.job.status === 'running').length;
     const presets = this.deps.getPresets();
     const activeLlmPreset = llm ? (presets.llm[llm.modelId] ?? presets.llm_default) : null;
+    const activeLlmMtp = Boolean(activeLlmPreset?.speculative_mode === 'draft-mtp' || activeLlmPreset?.specMtpEnabled);
     const llmWarnings = llm
-      ? this.lastLlmWarnings.filter((w) => activeLlmPreset?.speculative_mode === 'draft-mtp' || !w.includes('MTP 투기적 디코딩'))
+      ? this.lastLlmWarnings.filter((w) => activeLlmMtp || !w.includes('MTP 투기적 디코딩'))
       : [];
     const sdWarnings = sd ? this.lastSdWarnings : [];
     return {

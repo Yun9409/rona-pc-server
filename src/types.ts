@@ -111,6 +111,9 @@ export interface LlmPreset {
   draft_model_id: string;
   spec_draft_n_max: number;
   spec_draft_p_min: number;
+  specMtpEnabled?: boolean;
+  specMtpModelPath?: string;
+  specMtpDraftMax?: number;
   // 템플릿 / 샘플링 / 고급
   jinja: boolean;
   enable_thinking: 'auto' | 'on' | 'off';

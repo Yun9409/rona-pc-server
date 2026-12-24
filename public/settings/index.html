@@ -181,8 +181,9 @@
       { k: 'prio', label: '프로세스 우선순위 (--prio)', type: 'select', opts: [['-1', '낮음'], ['0', '보통'], ['1', '중간'], ['2', '높음'], ['3', '실시간']], num: true }
     ] },
     { title: 'MTP · 투기적 디코딩', fields: [
-      { k: 'speculative_mode', label: '방식', type: 'select', opts: [['none', '사용 안 함'], ['draft-mtp', 'draft-mtp'], ['draft-model', '드래프트 모델']] },
-      { k: 'draft_model_id', label: '드래프트 · MTP 모델', type: 'model', cats: ['draft_mtp', 'llm'], hint: '모델 폴더의 드래프트 폴더와 LLM 폴더에서 고릅니다.' },
+      { k: 'speculative_mode', label: '방식', type: 'select', opts: [['none', '사용 안 함'], ['draft-mtp', 'MTP 추측 디코딩 (내장 / 외부 MTP)'], ['draft-model', '드래프트 모델']], hint: '추가 메모리(약 2~2.5 GB) 필요 · 부팅 실패 시 메인 모델 단독 실행으로 자동 폴백합니다.' },
+      { k: 'draft_model_id', label: '외부 MTP 어시스턴트 · 드래프트 모델', type: 'model', cats: ['draft_mtp', 'llm'], hint: '비우면 내장 MTP 사용(Qwen 등), Gemma 4 외부 MTP(.gguf) 선택 시 어시스턴트 모드로 실행합니다.' },
+      { k: 'specMtpModelPath', label: '외부 MTP 모델 직접 경로 (.gguf, 선택)', type: 'text', hint: '모델 폴더 외부의 Gemma 4 MTP 어시스턴트 GGUF 경로를 직접 입력할 수 있습니다.' },
       { k: 'spec_draft_n_max', label: '최대 초안 토큰 (--spec-draft-n-max)', type: 'number', min: 1, max: 256 },
       { k: 'spec_draft_p_min', label: '최소 확률 (--spec-draft-p-min)', type: 'number', min: 0, max: 1, step: 0.05 }
     ] },
@@ -287,9 +288,9 @@
     if (['f16', 'f32', 'bf16'].indexOf(p.cache_type_v) < 0 && p.flash_attn === 'off') {
       p.flash_attn = 'on'; notes.push('V 캐시 양자화는 Flash Attention이 필요해 Flash Attention을 자동으로 켰습니다.');
     }
-    if (p.speculative_mode === 'draft-mtp') {
+    if (p.speculative_mode === 'draft-mtp' || p.specMtpEnabled) {
       if (p.parallel !== 1) { p.parallel = 1; notes.push('MTP 투기적 디코딩 사용 시 병렬 슬롯을 1로 고정합니다.'); }
-      notes.push('MTP 투기적 디코딩을 켜면 추가 VRAM이 필요합니다.');
+      notes.push('MTP 투기적 디코딩을 켜면 추가 VRAM/메모리(약 2~2.5 GB)가 필요합니다.');
     }
     return notes;
   }

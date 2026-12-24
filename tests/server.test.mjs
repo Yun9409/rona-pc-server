@@ -1928,4 +1928,124 @@ describe('PC 서버 실제 영상 생성 백엔드 (VIDEO 상호배제 · 인증
       await ctx.manager.unloadAll();
     }
   });
+
+  it('MTP 추측 디코딩 프로브·인자 생성(내장 MTP + Gemma 4 외부 MTP) 및 부팅 실패 시 단독 폴백', async () => {
+    // 1) --help 프로브: draft-mtp / --spec-draft-model / --spec-draft-n-max 우선, 미지원 시 mtp / --model-draft / --draft-max 폴백
+    const modernHelp = `
+      -m, --model FILE
+      --host HOST
+      --port PORT
+      --spec-type TYPE (draft-mtp, ngram-mod)
+      --spec-draft-model FILE
+      --model-draft FILE
+      --spec-draft-n-max N
+      --draft-max N
+    `;
+    const modernProbe = { flags: lib.parseHelpFlags(modernHelp), text: modernHelp, ok: true };
+    const modernCaps = lib.probeLlamaMtpCapabilities(modernProbe);
+    assert.equal(modernCaps.mtpSupported, true);
+    assert.equal(modernCaps.bestMtpSpecType, 'draft-mtp');
+    assert.equal(modernCaps.bestDraftModelFlag, '--spec-draft-model');
+    assert.equal(modernCaps.bestDraftMaxFlag, '--spec-draft-n-max');
+
+    const legacyHelp = `
+      -m, --model FILE
+      --host HOST
+      --port PORT
+      --spec-type TYPE (mtp, ngram-simple)
+      -md, --model-draft FILE
+      --draft-max N
+    `;
+    const legacyProbe = { flags: lib.parseHelpFlags(legacyHelp), text: legacyHelp, ok: true };
+    const legacyCaps = lib.probeLlamaMtpCapabilities(legacyProbe);
+    assert.equal(legacyCaps.mtpSupported, true);
+    assert.equal(legacyCaps.bestMtpSpecType, 'mtp');
+    assert.equal(legacyCaps.bestDraftModelFlag, '--model-draft');
+    assert.equal(legacyCaps.bestDraftMaxFlag, '--draft-max');
+
+    // 2) 외부 Gemma 4 MTP 어시스턴트 경로 전달 및 extra_args 우선순위 확인
+    const extBuilt = lib.buildLlamaArgs({
+      modelPath: '/models/gemma-4-26b-a4b.gguf',
+      specMtpEnabled: true,
+      specMtpModelPath: '/models/gemma-4-26b-a4b-MTP.gguf',
+      specMtpDraftMax: 3,
+      host: '127.0.0.1',
+      port: 8080,
+      preset: lib.defaultLlmPreset(),
+      probe: modernProbe,
+    });
+    assert.ok(extBuilt.args.includes('--spec-type'));
+    assert.equal(extBuilt.args[extBuilt.args.indexOf('--spec-type') + 1], 'draft-mtp');
+    assert.equal(extBuilt.args[extBuilt.args.indexOf('--spec-draft-model') + 1], '/models/gemma-4-26b-a4b-MTP.gguf');
+    assert.equal(extBuilt.args[extBuilt.args.indexOf('--spec-draft-n-max') + 1], '3');
+
+    const legacyBuilt = lib.buildLlamaArgs({
+      modelPath: '/models/gemma-4-26b-a4b.gguf',
+      specMtpEnabled: true,
+      specMtpModelPath: '/models/gemma-4-26b-a4b-MTP.gguf',
+      specMtpDraftMax: 2,
+      host: '127.0.0.1',
+      port: 8080,
+      preset: lib.defaultLlmPreset(),
+      probe: legacyProbe,
+    });
+    assert.equal(legacyBuilt.args[legacyBuilt.args.indexOf('--spec-type') + 1], 'mtp');
+    assert.equal(legacyBuilt.args[legacyBuilt.args.indexOf('--model-draft') + 1], '/models/gemma-4-26b-a4b-MTP.gguf');
+    assert.equal(legacyBuilt.args[legacyBuilt.args.indexOf('--draft-max') + 1], '2');
+
+    // 사용자 extra_args에 --spec-type이 명시된 경우 중복 추가하지 않음
+    const overrideBuilt = lib.buildLlamaArgs({
+      modelPath: '/models/qwen3-next.gguf',
+      specMtpEnabled: true,
+      specMtpDraftMax: 2,
+      host: '127.0.0.1',
+      port: 8080,
+      preset: { ...lib.defaultLlmPreset(), extra_args: '--spec-type mtp' },
+      probe: modernProbe,
+    });
+    assert.equal(overrideBuilt.args.filter((a) => a === '--spec-type').length, 1);
+
+    // 3) 통합 검증: 잘못된 외부 MTP 어시스턴트로 부팅 실패 시 메인 모델 단독 실행으로 1회 폴백
+    const auth = { Authorization: 'Bearer test-token-1234' };
+    const badMtpPath = path.join(modelsRoot, 'llm', 'draft', 'gemma-4-fail-mtp-assistant.gguf');
+    writeFileSync(badMtpPath, Buffer.alloc(16, 9));
+    const model = ctx.catalog.models.find((m) => m.category === 'llm' && m.filename === 'test-model-q4.gguf');
+    try {
+      await ctx.manager.unloadAll();
+      const saveRes = await req(port, 'PATCH', '/api/engine/settings', {
+        headers: auth,
+        body: {
+          llmModelId: model.id,
+          llm: {
+            specMtpEnabled: true,
+            specMtpModelPath: badMtpPath,
+            specMtpDraftMax: 2,
+          },
+        },
+      });
+      assert.equal(saveRes.status, 200, saveRes.text);
+      const chatRes = await req(port, 'POST', '/v1/chat/completions', {
+        headers: auth,
+        body: { model: model.id, messages: [{ role: 'user', content: 'mtp fallback check' }] },
+      });
+      assert.equal(chatRes.status, 200, chatRes.text);
+      const launchedArgs = JSON.parse(readFileSync(path.join(logDir, 'llama-args.json'), 'utf8'));
+      assert.equal(launchedArgs.includes('--spec-type'), false);
+      assert.equal(launchedArgs.includes('--spec-draft-model'), false);
+      const st = (await req(port, 'GET', '/api/status', { headers: auth })).json;
+      assert.ok(
+        st.engine.llm.warnings.some((w) => w.includes('메인 모델 단독 실행으로 폴백')),
+        `폴백 경고가 포함되어야 함: ${JSON.stringify(st.engine.llm.warnings)}`
+      );
+    } finally {
+      await req(port, 'PATCH', '/api/engine/settings', {
+        headers: auth,
+        body: {
+          llmModelId: model.id,
+          llm: { speculative_mode: 'none', specMtpEnabled: false, specMtpModelPath: '' },
+        },
+      });
+      await ctx.manager.unloadAll();
+    }
+  });
 });

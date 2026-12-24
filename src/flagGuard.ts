@@ -19,12 +19,15 @@ export function applyLlmSafetyGuards(input: LlmPreset): GuardResult {
     warnings.push('V 캐시 양자화는 Flash Attention이 필요해 Flash Attention을 자동으로 켰습니다.');
   }
 
-  if (preset.speculative_mode === 'draft-mtp') {
+  const mtpOn = preset.speculative_mode === 'draft-mtp' || preset.specMtpEnabled === true;
+  if (mtpOn) {
+    preset.speculative_mode = 'draft-mtp';
+    preset.specMtpEnabled = true;
     if (preset.parallel !== 1) {
       preset.parallel = 1;
       warnings.push('MTP 투기적 디코딩 사용 시 병렬 슬롯을 1로 고정합니다.');
     }
-    warnings.push('MTP 투기적 디코딩을 켜면 추가 VRAM이 필요합니다.');
+    warnings.push('MTP 투기적 디코딩을 켜면 추가 VRAM/메모리(약 2~2.5 GB)가 필요합니다.');
   }
   return { preset, warnings };
 }
@@ -109,6 +112,51 @@ export function pickFlag(probe: HelpProbe | null, aliases: string[]): string | n
   if (!probe || !probe.ok) return aliases[0] ?? null;
   for (const a of aliases) if (probe.flags.has(a)) return a;
   return null;
+}
+
+export interface LlamaMtpCapabilities {
+  mtpSupported: boolean;
+  bestMtpSpecType: '' | 'draft-mtp' | 'mtp';
+  bestDraftModelFlag: string | null;
+  bestDraftMaxFlag: string | null;
+}
+
+/** llama-server --help 출력을 분석해 MTP 타입·드래프트 모델·초안 토큰 수 플래그 지원 여부를 반환합니다. */
+export function probeLlamaMtpCapabilities(probe: HelpProbe | null): LlamaMtpCapabilities {
+  const bestDraftModelFlag = pickFlag(probe, ['--spec-draft-model', '--model-draft', '-md']);
+  const bestDraftMaxFlag = pickFlag(probe, ['--spec-draft-n-max', '--draft-max', '--draft', '--draft-n']);
+  if (!probe || !probe.ok) {
+    return {
+      mtpSupported: true,
+      bestMtpSpecType: 'draft-mtp',
+      bestDraftModelFlag,
+      bestDraftMaxFlag,
+    };
+  }
+  const hasSpecType = probe.flags.has('--spec-type');
+  if (!hasSpecType) {
+    return {
+      mtpSupported: false,
+      bestMtpSpecType: '',
+      bestDraftModelFlag,
+      bestDraftMaxFlag,
+    };
+  }
+  let bestMtpSpecType: '' | 'draft-mtp' | 'mtp' = 'draft-mtp';
+  if (probe.text.includes('draft-mtp')) {
+    bestMtpSpecType = 'draft-mtp';
+  } else if (/(?<![A-Za-z0-9_-])mtp(?![A-Za-z0-9_-])/.test(probe.text)) {
+    bestMtpSpecType = 'mtp';
+  } else if (/ngram-(?:mod|simple|cache)/i.test(probe.text)) {
+    // --help explicitly lists spec types without draft-mtp or mtp
+    bestMtpSpecType = '';
+  }
+  return {
+    mtpSupported: bestMtpSpecType !== '',
+    bestMtpSpecType,
+    bestDraftModelFlag,
+    bestDraftMaxFlag,
+  };
 }
 
 /** 따옴표를 인식하는 안전한 인자 분리기 (셸을 거치지 않음) */

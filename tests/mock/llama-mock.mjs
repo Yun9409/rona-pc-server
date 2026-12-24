@@ -31,9 +31,11 @@ usage: llama-server [options]
   -t,    --threads N
   -tb,   --threads-batch N
   --prio N
-  --spec-type TYPE
+  --spec-type TYPE [draft-mtp|mtp|ngram-mod]
+  --spec-draft-model FILE
   -md,   --model-draft FILE
   --spec-draft-n-max N
+  --draft-max N
   --spec-draft-p-min P
   --jinja, --no-jinja
   --chat-template-kwargs JSON
@@ -48,6 +50,11 @@ const get = (flag) => {
   const i = argv.indexOf(flag);
   return i >= 0 ? argv[i + 1] : undefined;
 };
+const specDraftModel = get('--spec-draft-model') || get('--model-draft') || get('-md');
+if (specDraftModel && specDraftModel.toLowerCase().includes('fail-mtp')) {
+  console.error('error: incompatible external MTP assistant model');
+  process.exit(1);
+}
 const port = Number(get('--port'));
 const logDir = process.env.MOCK_LOG_DIR;
 if (logDir) {

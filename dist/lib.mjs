@@ -86,6 +86,9 @@ function defaultLlmPreset() {
     draft_model_id: "",
     spec_draft_n_max: 16,
     spec_draft_p_min: 0.75,
+    specMtpEnabled: false,
+    specMtpModelPath: "",
+    specMtpDraftMax: 2,
     jinja: true,
     enable_thinking: "auto",
     temperature: 0.7,
@@ -361,10 +364,24 @@ function sanitizeLlmPreset(input, base = defaultLlmPreset()) {
     threads: Math.round(num(src.threads, base.threads, 0, 512)),
     threads_batch: Math.round(num(src.threads_batch, base.threads_batch, 0, 512)),
     prio: Math.round(num(src.prio, base.prio, -1, 3)),
-    speculative_mode: oneOf(src.speculative_mode, ["none", "draft-mtp", "draft-model"], base.speculative_mode),
+    speculative_mode: (() => {
+      const explicitMode = src.speculative_mode === "none" || src.speculative_mode === "draft-mtp" || src.speculative_mode === "draft-model" ? src.speculative_mode : void 0;
+      if (explicitMode !== void 0) return explicitMode;
+      if (src.specMtpEnabled === true) return "draft-mtp";
+      if (src.specMtpEnabled === false && base.speculative_mode === "draft-mtp") return "none";
+      return base.speculative_mode;
+    })(),
     draft_model_id: str(src.draft_model_id, base.draft_model_id),
     spec_draft_n_max: Math.round(num(src.spec_draft_n_max, base.spec_draft_n_max, 1, 256)),
     spec_draft_p_min: num(src.spec_draft_p_min, base.spec_draft_p_min, 0, 1),
+    specMtpEnabled: (() => {
+      if (typeof src.specMtpEnabled === "boolean") return src.specMtpEnabled;
+      if (src.speculative_mode === "draft-mtp") return true;
+      if (src.speculative_mode === "none" || src.speculative_mode === "draft-model") return false;
+      return Boolean(base.specMtpEnabled ?? base.speculative_mode === "draft-mtp");
+    })(),
+    specMtpModelPath: str(src.specMtpModelPath, base.specMtpModelPath ?? ""),
+    specMtpDraftMax: Math.round(num(src.specMtpDraftMax, base.specMtpDraftMax ?? 2, 1, 4)),
     jinja: bool(src.jinja, base.jinja),
     enable_thinking: oneOf(src.enable_thinking, ["auto", "on", "off"], base.enable_thinking),
     temperature: num(src.temperature, base.temperature, 0, 5),
@@ -641,6 +658,15 @@ function validateLlmPresetPatch(input) {
     if (!r.ok) return r;
     if (r.value !== void 0) out[key] = r.value;
   }
+  const specMtpEnabled = checkBool(input, "specMtpEnabled", "MTP \uCD94\uCE21 \uB514\uCF54\uB529 \uC0AC\uC6A9");
+  if (!specMtpEnabled.ok) return specMtpEnabled;
+  if (specMtpEnabled.value !== void 0) out.specMtpEnabled = specMtpEnabled.value;
+  const specMtpDraftMax = checkNumRange(input, "specMtpDraftMax", "MTP \uB4DC\uB798\uD504\uD2B8 \uD1A0\uD070 \uC218", 1, 4, true);
+  if (!specMtpDraftMax.ok) return specMtpDraftMax;
+  if (specMtpDraftMax.value !== void 0) out.specMtpDraftMax = specMtpDraftMax.value;
+  const specMtpModelPath = checkString(input, "specMtpModelPath", "\uC678\uBD80 MTP \uBAA8\uB378 \uACBD\uB85C", 1024);
+  if (!specMtpModelPath.ok) return specMtpModelPath;
+  if (specMtpModelPath.value !== void 0) out.specMtpModelPath = specMtpModelPath.value;
   const draftId = checkString(input, "draft_model_id", "\uB4DC\uB798\uD504\uD2B8 \uBAA8\uB378", 512);
   if (!draftId.ok) return draftId;
   if (draftId.value !== void 0) out.draft_model_id = draftId.value;
@@ -1811,13 +1837,15 @@ function matchModelOntology(entry) {
     };
   }
   if (entry.category === "llm" || entry.category === "draft_mtp") {
+    const looksLikeMtpAssistant = /(?:^|[-_.\s])(?:mtp|assistant)(?:[-_.\s.]|$)/i.test(entry.filename);
+    const llmRoleTags = entry.category === "draft_mtp" ? ["draft-mtp"] : looksLikeMtpAssistant ? ["llm", "draft-mtp"] : ["llm"];
     return {
       domain: "image-generation",
       tier: "snippet",
       status: "draft",
       entityClass: "TextEncoder",
       matched: false,
-      roleTags: entry.category === "draft_mtp" ? ["draft-mtp"] : ["llm"],
+      roleTags: llmRoleTags,
       ...entry.sizeBytes >= CATALOG.vramRules.largeTextEncoderBytes ? { isLargeTextEncoder: true } : {}
     };
   }
@@ -2068,6 +2096,8 @@ var COMFY_SUBDIRS = [
   { dir: "tokenizers", category: "text_encoders" },
   { dir: "llm", category: "llm" },
   { dir: "LLM", category: "llm" },
+  { dir: "draft_mtp", category: "draft_mtp" },
+  { dir: "mtp", category: "draft_mtp" },
   { dir: "upscale_models", category: "upscalers" },
   { dir: "upscalers", category: "upscalers" },
   { dir: "esrgan", category: "upscalers" }
@@ -4268,7 +4298,7 @@ var ServerUpdater = class {
 import { execFile as execFile4, spawn as spawn3 } from "node:child_process";
 import { createHash as createHash6, randomBytes as randomBytes2, randomInt } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { copyFileSync, existsSync as existsSync8, linkSync, mkdirSync as mkdirSync7, rmSync as rmSync5, writeFileSync as writeFileSync6 } from "node:fs";
+import { copyFileSync, existsSync as existsSync8, linkSync, mkdirSync as mkdirSync7, rmSync as rmSync5, statSync as statSync7, writeFileSync as writeFileSync6 } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import path8 from "node:path";
@@ -4284,12 +4314,15 @@ function applyLlmSafetyGuards(input) {
     preset.flash_attn = "on";
     warnings.push("V \uCE90\uC2DC \uC591\uC790\uD654\uB294 Flash Attention\uC774 \uD544\uC694\uD574 Flash Attention\uC744 \uC790\uB3D9\uC73C\uB85C \uCF30\uC2B5\uB2C8\uB2E4.");
   }
-  if (preset.speculative_mode === "draft-mtp") {
+  const mtpOn = preset.speculative_mode === "draft-mtp" || preset.specMtpEnabled === true;
+  if (mtpOn) {
+    preset.speculative_mode = "draft-mtp";
+    preset.specMtpEnabled = true;
     if (preset.parallel !== 1) {
       preset.parallel = 1;
       warnings.push("MTP \uD22C\uAE30\uC801 \uB514\uCF54\uB529 \uC0AC\uC6A9 \uC2DC \uBCD1\uB82C \uC2AC\uB86F\uC744 1\uB85C \uACE0\uC815\uD569\uB2C8\uB2E4.");
     }
-    warnings.push("MTP \uD22C\uAE30\uC801 \uB514\uCF54\uB529\uC744 \uCF1C\uBA74 \uCD94\uAC00 VRAM\uC774 \uD544\uC694\uD569\uB2C8\uB2E4.");
+    warnings.push("MTP \uD22C\uAE30\uC801 \uB514\uCF54\uB529\uC744 \uCF1C\uBA74 \uCD94\uAC00 VRAM/\uBA54\uBAA8\uB9AC(\uC57D 2~2.5 GB)\uAC00 \uD544\uC694\uD569\uB2C8\uB2E4.");
   }
   return { preset, warnings };
 }
@@ -4349,6 +4382,41 @@ function pickFlag(probe, aliases) {
   if (!probe || !probe.ok) return aliases[0] ?? null;
   for (const a of aliases) if (probe.flags.has(a)) return a;
   return null;
+}
+function probeLlamaMtpCapabilities(probe) {
+  const bestDraftModelFlag = pickFlag(probe, ["--spec-draft-model", "--model-draft", "-md"]);
+  const bestDraftMaxFlag = pickFlag(probe, ["--spec-draft-n-max", "--draft-max", "--draft", "--draft-n"]);
+  if (!probe || !probe.ok) {
+    return {
+      mtpSupported: true,
+      bestMtpSpecType: "draft-mtp",
+      bestDraftModelFlag,
+      bestDraftMaxFlag
+    };
+  }
+  const hasSpecType = probe.flags.has("--spec-type");
+  if (!hasSpecType) {
+    return {
+      mtpSupported: false,
+      bestMtpSpecType: "",
+      bestDraftModelFlag,
+      bestDraftMaxFlag
+    };
+  }
+  let bestMtpSpecType = "draft-mtp";
+  if (probe.text.includes("draft-mtp")) {
+    bestMtpSpecType = "draft-mtp";
+  } else if (/(?<![A-Za-z0-9_-])mtp(?![A-Za-z0-9_-])/.test(probe.text)) {
+    bestMtpSpecType = "mtp";
+  } else if (/ngram-(?:mod|simple|cache)/i.test(probe.text)) {
+    bestMtpSpecType = "";
+  }
+  return {
+    mtpSupported: bestMtpSpecType !== "",
+    bestMtpSpecType,
+    bestDraftModelFlag,
+    bestDraftMaxFlag
+  };
 }
 function tokenizeArgs(input) {
   const out = [];
@@ -4454,13 +4522,42 @@ function buildLlamaArgs(input) {
   if (p.threads > 0) add(["--threads", "-t"], p.threads);
   if (p.threads_batch > 0) add(["--threads-batch", "-tb"], p.threads_batch);
   if (p.prio !== 0) add(["--prio"], p.prio);
-  if (p.speculative_mode === "draft-mtp") {
-    add(["--spec-type"], "draft-mtp");
-  }
-  if (p.speculative_mode !== "none") {
-    if (input.draftModelPath) add(["--model-draft", "-md"], input.draftModelPath);
-    add(["--spec-draft-n-max", "--draft-max", "--draft", "--draft-n"], p.spec_draft_n_max);
-    add(["--spec-draft-p-min", "--draft-p-min"], p.spec_draft_p_min);
+  const extraGroups = groupExtraArgs(p.extra_args);
+  const hasExtraFlag = (flags) => extraGroups.some((grp) => {
+    const f = (grp[0] || "").toLowerCase();
+    return flags.some((t) => f === t.toLowerCase() || f.startsWith(`${t.toLowerCase()}=`));
+  });
+  const mtpEnabled = input.specMtpEnabled !== void 0 ? Boolean(input.specMtpEnabled) : p.specMtpEnabled === true || p.speculative_mode === "draft-mtp";
+  const mtpCaps = probeLlamaMtpCapabilities(probe);
+  if (mtpEnabled) {
+    if (mtpCaps.mtpSupported && mtpCaps.bestMtpSpecType) {
+      if (!hasExtraFlag(["--spec-type"])) {
+        add(["--spec-type"], mtpCaps.bestMtpSpecType);
+      }
+      const externalMtpPath = (input.specMtpModelPath || input.draftModelPath || "").trim();
+      if (externalMtpPath && !hasExtraFlag(["--spec-draft-model", "--model-draft", "-md"])) {
+        add(["--spec-draft-model", "--model-draft", "-md"], externalMtpPath);
+      }
+      const rawDraftMax = input.specMtpDraftMax !== void 0 ? Math.max(1, Math.min(4, Math.round(input.specMtpDraftMax))) : p.specMtpEnabled && p.specMtpDraftMax !== void 0 && p.spec_draft_n_max === 16 ? Math.max(1, Math.min(4, Math.round(p.specMtpDraftMax))) : p.spec_draft_n_max;
+      if (!hasExtraFlag(["--spec-draft-n-max", "--draft-max", "--draft", "--draft-n"])) {
+        add(["--spec-draft-n-max", "--draft-max", "--draft", "--draft-n"], rawDraftMax);
+      }
+      if (!hasExtraFlag(["--spec-draft-p-min", "--draft-p-min"])) {
+        add(["--spec-draft-p-min", "--draft-p-min"], p.spec_draft_p_min);
+      }
+    } else {
+      warnings.push("\uD604\uC7AC llama-server \uBC14\uC774\uB108\uB9AC\uAC00 MTP \uCD94\uCE21 \uB514\uCF54\uB529\uC744 \uC9C0\uC6D0\uD558\uC9C0 \uC54A\uC544 \uC81C\uC678\uD588\uC2B5\uB2C8\uB2E4.");
+    }
+  } else if (p.speculative_mode !== "none") {
+    if (input.draftModelPath && !hasExtraFlag(["--spec-draft-model", "--model-draft", "-md"])) {
+      add(["--spec-draft-model", "--model-draft", "-md"], input.draftModelPath);
+    }
+    if (!hasExtraFlag(["--spec-draft-n-max", "--draft-max", "--draft", "--draft-n"])) {
+      add(["--spec-draft-n-max", "--draft-max", "--draft", "--draft-n"], p.spec_draft_n_max);
+    }
+    if (!hasExtraFlag(["--spec-draft-p-min", "--draft-p-min"])) {
+      add(["--spec-draft-p-min", "--draft-p-min"], p.spec_draft_p_min);
+    }
   }
   if (p.jinja) add(["--jinja"]);
   else add(["--no-jinja"]);
@@ -4468,7 +4565,7 @@ function buildLlamaArgs(input) {
     add(["--chat-template-kwargs"], JSON.stringify({ enable_thinking: p.enable_thinking === "on" }));
   }
   const strippedHexagon = [];
-  for (const group of groupExtraArgs(p.extra_args)) {
+  for (const group of extraGroups) {
     const flag = (group[0] || "").toLowerCase();
     const joined = group.join(" ").toLowerCase();
     const isHexagonOnly = flag.includes("hexagon") || flag.includes("htp") || (flag === "--device" || flag === "-dev" || flag === "--backend") && /hexagon|htp|cdsp/.test(joined);
@@ -5509,28 +5606,75 @@ ${this.tail(proc)}`);
       release();
     }
   }
+  resolveExternalMtpPath(catalog, preset, mainModelPath) {
+    const rawMtpRef = (preset.specMtpModelPath || "").trim();
+    const rawDraftRef = (preset.draft_model_id || "").trim();
+    const candidateRef = rawMtpRef || rawDraftRef;
+    if (!candidateRef) return {};
+    const fromCatalog = resolveModelRef(catalog, candidateRef, ["draft_mtp", "llm"]);
+    if (fromCatalog) {
+      if (fromCatalog.absolutePath.toLowerCase() === mainModelPath.toLowerCase()) {
+        return { warning: "\uC678\uBD80 MTP/\uB4DC\uB798\uD504\uD2B8 \uBAA8\uB378\uC774 \uBA54\uC778 \uBAA8\uB378\uACFC \uB3D9\uC77C\uD574 \uC81C\uC678\uD588\uC2B5\uB2C8\uB2E4." };
+      }
+      return { resolvedPath: fromCatalog.absolutePath };
+    }
+    if (rawMtpRef && !rawMtpRef.includes("\0")) {
+      const normalized = normalizeFsPath(rawMtpRef);
+      if (normalized && normalized.toLowerCase().endsWith(".gguf") && existsSync8(normalized)) {
+        try {
+          if (statSync7(normalized).isFile()) {
+            if (path8.resolve(normalized).toLowerCase() === path8.resolve(mainModelPath).toLowerCase()) {
+              return { warning: "\uC678\uBD80 MTP \uBAA8\uB378\uC774 \uBA54\uC778 \uBAA8\uB378\uACFC \uB3D9\uC77C\uD574 \uC81C\uC678\uD588\uC2B5\uB2C8\uB2E4." };
+            }
+            return { resolvedPath: path8.resolve(normalized) };
+          }
+        } catch {
+        }
+      }
+      return { warning: `\uC678\uBD80 MTP \uBAA8\uB378 \uD30C\uC77C\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC5B4 \uB0B4\uC7A5 MTP/\uB2E8\uB3C5 \uBAA8\uB4DC\uB85C \uC804\uD658\uD569\uB2C8\uB2E4: ${rawMtpRef}` };
+    }
+    return {};
+  }
   async ensureLlm(model, preset, signal) {
     const cfg = this.deps.getConfig();
     const catalog = this.deps.getCatalog();
     const { binary, prefix, env } = this.llmBinary();
     const probe = await probeSupportedFlags(binary, prefix, env);
-    const draft = preset.speculative_mode !== "none" && preset.draft_model_id ? resolveModelRef(catalog, preset.draft_model_id, ["draft_mtp", "llm"]) : null;
-    if (preset.speculative_mode !== "none" && preset.draft_model_id && !draft) {
-      throw new HttpError(404, `\uB4DC\uB798\uD504\uD2B8/MTP \uBAA8\uB378\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4: ${preset.draft_model_id}`);
+    const mtpRequested = preset.specMtpEnabled === true || preset.speculative_mode === "draft-mtp";
+    const extraResolutionWarnings = [];
+    let draftModelPath;
+    let specMtpModelPath;
+    if (mtpRequested) {
+      const mtpResolved = this.resolveExternalMtpPath(catalog, preset, model.absolutePath);
+      specMtpModelPath = mtpResolved.resolvedPath;
+      if (mtpResolved.warning) extraResolutionWarnings.push(mtpResolved.warning);
+      if (!specMtpModelPath && !preset.specMtpModelPath && preset.draft_model_id) {
+        throw new HttpError(404, `\uB4DC\uB798\uD504\uD2B8/MTP \uBAA8\uB378\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4: ${preset.draft_model_id}`);
+      }
+    } else if (preset.speculative_mode !== "none" && preset.draft_model_id) {
+      const draft = resolveModelRef(catalog, preset.draft_model_id, ["draft_mtp", "llm"]);
+      if (!draft) {
+        throw new HttpError(404, `\uB4DC\uB798\uD504\uD2B8/MTP \uBAA8\uB378\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4: ${preset.draft_model_id}`);
+      }
+      draftModelPath = draft.absolutePath;
     }
+    const specMtpDraftMax = mtpRequested && preset.specMtpEnabled && preset.specMtpDraftMax !== void 0 && preset.spec_draft_n_max === 16 ? Math.max(1, Math.min(4, Math.round(preset.specMtpDraftMax))) : void 0;
     const probeArgs = buildLlamaArgs({
       modelPath: model.absolutePath,
-      draftModelPath: draft?.absolutePath,
+      draftModelPath,
+      specMtpEnabled: mtpRequested,
+      specMtpModelPath,
+      specMtpDraftMax,
       host: "127.0.0.1",
       port: 0,
       preset,
       probe
     });
     const key = createHash6("sha1").update(JSON.stringify(probeArgs.args)).digest("hex");
-    this.lastLlmWarnings = probeArgs.warnings;
     if (this.llm && !this.llm.exited && this.llm.key === key) {
       return { port: this.llm.port, preset: probeArgs.preset };
     }
+    this.lastLlmWarnings = [...extraResolutionWarnings, ...probeArgs.warnings];
     if (this.llm) {
       this.setState("UNLOADING");
       const old = this.llm;
@@ -5542,7 +5686,10 @@ ${this.tail(proc)}`);
     const port = await findFreePort();
     const built = buildLlamaArgs({
       modelPath: model.absolutePath,
-      draftModelPath: draft?.absolutePath,
+      draftModelPath,
+      specMtpEnabled: mtpRequested,
+      specMtpModelPath,
+      specMtpDraftMax,
       host: "127.0.0.1",
       port,
       preset,
@@ -5576,12 +5723,68 @@ ${this.tail(proc)}`);
         signal,
         "LLM"
       );
+      return { port, preset: built.preset };
     } catch (err) {
       await this.stopProc(proc);
       if (this.llm === proc) this.llm = null;
+      if (mtpRequested && !signal.aborted) {
+        const hadExternalMtp = Boolean(specMtpModelPath);
+        const fallbackNote = hadExternalMtp ? "\uC678\uBD80 MTP \uC5B4\uC2DC\uC2A4\uD134\uD2B8 \uBAA8\uB378 \uBD88\uC77C\uCE58 \uB610\uB294 \uBA54\uBAA8\uB9AC \uC624\uB958\uB85C \uBA54\uC778 \uBAA8\uB378 \uB2E8\uB3C5 \uC2E4\uD589\uC73C\uB85C \uD3F4\uBC31\uD588\uC2B5\uB2C8\uB2E4." : "MTP \uCD94\uCE21 \uB514\uCF54\uB529 \uBD80\uD305 \uC2E4\uD328\uB85C \uBA54\uC778 \uBAA8\uB378 \uB2E8\uB3C5 \uC2E4\uD589\uC73C\uB85C \uD3F4\uBC31\uD588\uC2B5\uB2C8\uB2E4.";
+        this.log(`MTP \uC2E4\uD589 \uC2E4\uD328 \uAC10\uC9C0 \u2192 \uBA54\uC778 \uBAA8\uB378 \uB2E8\uB3C5 \uC2E4\uD589\uC73C\uB85C 1\uD68C \uC7AC\uC2DC\uB3C4: ${err instanceof Error ? err.message : String(err)}`);
+        const standalonePreset = {
+          ...preset,
+          speculative_mode: "none",
+          specMtpEnabled: false,
+          specMtpModelPath: "",
+          draft_model_id: ""
+        };
+        const fallbackPort = await findFreePort();
+        const fallbackBuilt = buildLlamaArgs({
+          modelPath: model.absolutePath,
+          specMtpEnabled: false,
+          host: "127.0.0.1",
+          port: fallbackPort,
+          preset: standalonePreset,
+          probe
+        });
+        this.log(`llama-server \uB2E8\uB3C5 \uD3F4\uBC31 \uC2E4\uD589 \uC778\uC790: ${fallbackBuilt.args.join(" ")}`);
+        const fallbackProc = this.spawnManaged({
+          kind: "llm",
+          binary,
+          prefixArgs: prefix,
+          args: fallbackBuilt.args,
+          env,
+          port: fallbackPort,
+          key,
+          modelId: model.id,
+          modelName: model.displayName
+        });
+        this.llm = fallbackProc;
+        try {
+          await this.waitReady(
+            fallbackProc,
+            async () => {
+              try {
+                const r = await httpRequest({ port: fallbackPort, method: "GET", path: "/health", timeoutMs: 3e3 });
+                return r.status === 200;
+              } catch {
+                return false;
+              }
+            },
+            cfg.llm_load_timeout_sec * 1e3,
+            signal,
+            "LLM"
+          );
+          this.lastLlmWarnings = [...extraResolutionWarnings, ...fallbackBuilt.warnings, fallbackNote];
+          return { port: fallbackPort, preset: fallbackBuilt.preset };
+        } catch (fallbackErr) {
+          await this.stopProc(fallbackProc);
+          if (this.llm === fallbackProc) this.llm = null;
+          throw fallbackErr;
+        }
+      }
       throw err;
     }
-    return { port, preset: built.preset };
   }
   /** LLM 요청 실행: SD가 떠 있으면 먼저 종료하고, 모델이 바뀌면 재기동합니다. 영상 생성 중에는 409로 차단합니다. */
   async withLlm(opts, fn) {
@@ -7291,7 +7494,8 @@ ${this.tail(proc)}`);
     const videoRunning = [...this.videoJobs.values()].filter((r) => r.job.status === "running").length;
     const presets = this.deps.getPresets();
     const activeLlmPreset = llm ? presets.llm[llm.modelId] ?? presets.llm_default : null;
-    const llmWarnings = llm ? this.lastLlmWarnings.filter((w) => activeLlmPreset?.speculative_mode === "draft-mtp" || !w.includes("MTP \uD22C\uAE30\uC801 \uB514\uCF54\uB529")) : [];
+    const activeLlmMtp = Boolean(activeLlmPreset?.speculative_mode === "draft-mtp" || activeLlmPreset?.specMtpEnabled);
+    const llmWarnings = llm ? this.lastLlmWarnings.filter((w) => activeLlmMtp || !w.includes("MTP \uD22C\uAE30\uC801 \uB514\uCF54\uB529")) : [];
     const sdWarnings = sd ? this.lastSdWarnings : [];
     return {
       state: this.state,
@@ -7423,7 +7627,7 @@ async function createContext(opts = {}) {
 
 // src/httpServer.ts
 import { timingSafeEqual } from "node:crypto";
-import { createReadStream as createReadStream3, existsSync as existsSync11, readdirSync as readdirSync4, readFileSync as readFileSync7, statSync as statSync7 } from "node:fs";
+import { createReadStream as createReadStream3, existsSync as existsSync11, readdirSync as readdirSync4, readFileSync as readFileSync7, statSync as statSync8 } from "node:fs";
 import http3 from "node:http";
 import path11 from "node:path";
 
@@ -8567,7 +8771,7 @@ function safeJoin(root, rel) {
 }
 function serveFile(res, file, extraHeaders = {}, req) {
   const ext = path11.extname(file).toLowerCase();
-  const st = statSync7(file);
+  const st = statSync8(file);
   const contentType = MIME[ext] || "application/octet-stream";
   const rangeHeader = req?.headers.range;
   if (typeof rangeHeader === "string" && rangeHeader.startsWith("bytes=")) {
@@ -8625,7 +8829,7 @@ function serveStatic(ctx, url, res) {
     const desktopRoot = path11.join(ctx.publicDir, "desktop");
     const rel = pathname === "/desktop" || pathname === "/desktop/" ? "/index.html" : pathname.slice("/desktop".length);
     const f2 = safeJoin(desktopRoot, rel);
-    if (f2 && existsSync11(f2) && statSync7(f2).isFile()) {
+    if (f2 && existsSync11(f2) && statSync8(f2).isFile()) {
       serveFile(res, f2);
       return true;
     }
@@ -8633,7 +8837,7 @@ function serveStatic(ctx, url, res) {
   }
   if (pathname.startsWith("/bridge/")) {
     const f2 = safeJoin(path11.join(ctx.publicDir, "bridge"), pathname.slice("/bridge".length));
-    if (f2 && existsSync11(f2) && statSync7(f2).isFile()) {
+    if (f2 && existsSync11(f2) && statSync8(f2).isFile()) {
       serveFile(res, f2, { "Cache-Control": "no-store" });
       return true;
     }
@@ -8655,7 +8859,7 @@ function serveStatic(ctx, url, res) {
     return true;
   }
   const f = safeJoin(lanaRoot, pathname);
-  if (f && existsSync11(f) && statSync7(f).isFile()) {
+  if (f && existsSync11(f) && statSync8(f).isFile()) {
     serveFile(res, f);
     return true;
   }
@@ -8666,7 +8870,7 @@ function listOutputs(ctx, limit, offset) {
   const dir = ctx.config.outputs_dir;
   if (!existsSync11(dir)) return { total: 0, items: [] };
   const files = readdirSync4(dir).filter((n) => OUTPUT_NAME.test(n)).map((n) => {
-    const st = statSync7(path11.join(dir, n));
+    const st = statSync8(path11.join(dir, n));
     return { name: n, mtime: st.mtimeMs, size: st.size };
   }).sort((a, b) => b.mtime - a.mtime);
   const items = files.slice(offset, offset + limit).map((f) => {
@@ -9699,6 +9903,7 @@ export {
   pingMobileNode,
   presetsFilePath,
   probeCuda,
+  probeLlamaMtpCapabilities,
   probeRuntime,
   publicCatalog,
   recommendedLlmPreset,

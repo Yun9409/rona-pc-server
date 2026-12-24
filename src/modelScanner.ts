@@ -88,6 +88,8 @@ const COMFY_SUBDIRS: Array<{ dir: string; category: ModelCategory }> = [
   { dir: 'tokenizers', category: 'text_encoders' },
   { dir: 'llm', category: 'llm' },
   { dir: 'LLM', category: 'llm' },
+  { dir: 'draft_mtp', category: 'draft_mtp' },
+  { dir: 'mtp', category: 'draft_mtp' },
   { dir: 'upscale_models', category: 'upscalers' },
   { dir: 'upscalers', category: 'upscalers' },
   { dir: 'esrgan', category: 'upscalers' },
