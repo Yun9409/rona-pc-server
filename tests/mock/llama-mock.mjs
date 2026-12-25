@@ -1,6 +1,7 @@
 // 테스트용 llama-server 대역: --help, /health, /v1/chat/completions(SSE 포함)만 흉내 냅니다.
 import http from 'node:http';
-import { appendFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 
 const argv = process.argv.slice(2);
 const HELP = `
@@ -39,6 +40,9 @@ usage: llama-server [options]
   --spec-draft-p-min P
   --jinja, --no-jinja
   --chat-template-kwargs JSON
+  --no-warmup
+  --ctx-checkpoints N
+  --slot-save-path DIR
 `;
 
 if (argv.includes('--help')) {
@@ -56,6 +60,7 @@ if (specDraftModel && specDraftModel.toLowerCase().includes('fail-mtp')) {
   process.exit(1);
 }
 const port = Number(get('--port'));
+const slotSavePath = get('--slot-save-path') || '';
 const logDir = process.env.MOCK_LOG_DIR;
 if (logDir) {
   writeFileSync(`${logDir}/llama-args.json`, JSON.stringify(argv));
@@ -78,6 +83,38 @@ const server = http.createServer((req, res) => {
   if (req.url === '/health') {
     res.writeHead(ready ? 200 : 503, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ status: ready ? 'ok' : 'loading model' }));
+    return;
+  }
+  if (req.method === 'POST' && req.url?.startsWith('/slots/0?action=save')) {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      if (slotSavePath && body.filename) {
+        mkdirSync(slotSavePath, { recursive: true });
+        writeFileSync(path.join(slotSavePath, path.basename(String(body.filename))), Buffer.from('KVSLOT'));
+      }
+      if (logDir) appendFileSync(`${logDir}/events.log`, `slot-save ${body.filename || ''}\n`);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id_slot: 0, filename: body.filename || '', n_saved: 128 }));
+    });
+    return;
+  }
+  if (req.method === 'POST' && req.url?.startsWith('/slots/0?action=restore')) {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      const target = slotSavePath && body.filename ? path.join(slotSavePath, path.basename(String(body.filename))) : '';
+      if (target && existsSync(target)) {
+        if (logDir) appendFileSync(`${logDir}/events.log`, `slot-restore ${body.filename}\n`);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id_slot: 0, filename: body.filename, n_restored: 128 }));
+      } else {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'slot file not found' }));
+      }
+    });
     return;
   }
   if (req.method === 'POST' && req.url === '/v1/chat/completions') {

@@ -126,6 +126,8 @@ interface ManagedProc {
   args: string[];
   modelId: string;
   modelName: string;
+  slotSaveDir?: string | null;
+  slotSnapshotEnabled?: boolean;
   stagedLoraDir?: string | null;
   hiresUpscalersDir?: string | null;
   stagedUpscalersDir?: string | null;
@@ -134,6 +136,50 @@ interface ManagedProc {
   exited: boolean;
   exitPromise: Promise<void>;
   lineListeners: Set<(line: string) => void>;
+}
+
+export interface LlmPreloadResult {
+  ok: boolean;
+  alreadyReady?: boolean;
+  skipped?: string;
+  state?: EngineState;
+  modelId?: string;
+  engineKind?: ActiveLlmEngineKind;
+}
+
+export function isSwaOrHybridLlamaModel(
+  model: Pick<ModelEntry, 'filename' | 'displayName' | 'gguf'>
+): boolean {
+  const combined = `${model.gguf?.architecture || ''} ${model.filename || ''} ${model.displayName || ''}`.toLowerCase();
+  return /gemma[-_.\s]?4|\bring\b|ring\d|\bswa\b/.test(combined);
+}
+
+export function pruneSlotCacheDir(slotSaveDir: string, maxFiles = 2): void {
+  if (!slotSaveDir || !existsSync(slotSaveDir)) return;
+  try {
+    const bins = readdirSync(slotSaveDir, { withFileTypes: true })
+      .filter((d) => d.isFile() && d.name.toLowerCase().endsWith('.bin'))
+      .map((d) => {
+        const full = path.join(slotSaveDir, d.name);
+        let mtimeMs = 0;
+        try {
+          mtimeMs = statSync(full).mtimeMs;
+        } catch {
+          mtimeMs = 0;
+        }
+        return { full, mtimeMs };
+      })
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (let i = Math.max(0, maxFiles); i < bins.length; i += 1) {
+      try {
+        rmSync(bins[i].full, { force: true });
+      } catch {
+        // ignore busy snapshot file
+      }
+    }
+  } catch {
+    // ignore read error
+  }
 }
 
 interface VideoJobRecord {
@@ -717,13 +763,21 @@ export class VramManager extends EventEmitter {
   state: EngineState = 'IDLE';
   private mutexTail: Promise<void> = Promise.resolve();
   private llm: ManagedProc | null = null;
+  private parkedBmoe: ManagedProc | null = null;
+  private parkedBmoeIdleTimer: NodeJS.Timeout | null = null;
+  private parkedBmoeIdleDeadline = 0;
+  private preloadInFlight: {
+    modelId: string;
+    ac: AbortController;
+    promise: Promise<LlmPreloadResult>;
+  } | null = null;
   private sd: ManagedProc | null = null;
   private video: ManagedProc | null = null;
   private sdTimer: NodeJS.Timeout | null = null;
   private sdResidentUntil = 0;
   private idleTimer: NodeJS.Timeout | null = null;
   private idleDeadline = 0;
-  private current: { kind: 'llm' | 'sd' | 'video'; abort: () => void } | null = null;
+  private current: { kind: 'llm' | 'sd' | 'video'; isPreload?: boolean; abort: () => void } | null = null;
   private activeRequests = 0;
   private lastLlmWarnings: string[] = [];
   private lastSdWarnings: string[] = [];
@@ -946,6 +1000,290 @@ export class VramManager extends EventEmitter {
     this.idleDeadline = 0;
   }
 
+  private clearParkedBmoeIdleTimer() {
+    if (this.parkedBmoeIdleTimer) clearTimeout(this.parkedBmoeIdleTimer);
+    this.parkedBmoeIdleTimer = null;
+    this.parkedBmoeIdleDeadline = 0;
+  }
+
+  private scheduleParkedBmoeIdle() {
+    this.clearParkedBmoeIdleTimer();
+    const sec = this.deps.getConfig().llm_idle_timeout_sec;
+    if (sec < 0 || !this.parkedBmoe || this.parkedBmoe.exited) return;
+    const ms = Math.max(200, Math.round(sec * 1000));
+    this.parkedBmoeIdleDeadline = Date.now() + ms;
+    this.parkedBmoeIdleTimer = setTimeout(() => void this.idleTerminateParkedBmoe(), ms);
+  }
+
+  private async idleTerminateParkedBmoe(): Promise<void> {
+    const release = await this.acquire();
+    try {
+      if (!this.parkedBmoe) return;
+      if (this.current || this.hasQueuedOrRunningSdWork() || this.hasActiveVideoWork()) return;
+      const remain = this.parkedBmoeIdleDeadline - Date.now();
+      if (remain > 50) {
+        if (this.parkedBmoeIdleTimer) clearTimeout(this.parkedBmoeIdleTimer);
+        this.parkedBmoeIdleTimer = setTimeout(() => void this.idleTerminateParkedBmoe(), remain);
+        return;
+      }
+      this.clearParkedBmoeIdleTimer();
+      const parked = this.parkedBmoe;
+      this.parkedBmoe = null;
+      await this.stopProc(parked);
+      this.log('[bmoe] 유휴 시간 경과 — 대기 중인 bmoe-server 프로세스 종료');
+    } finally {
+      release();
+    }
+  }
+
+  private abortPreloadIfActive(): void {
+    if (this.preloadInFlight && !this.preloadInFlight.ac.signal.aborted) {
+      this.preloadInFlight.ac.abort();
+    }
+  }
+
+  private hasQueuedOrRunningSdWork(): boolean {
+    if (this.state === 'SD_LOADING' || this.state === 'SD_GENERATING') return true;
+    for (const r of this.jobs.values()) {
+      if (r.job.status === 'queued' || r.job.status === 'running') return true;
+    }
+    return false;
+  }
+
+  private async tryParkBmoeDaemon(proc: ManagedProc): Promise<boolean> {
+    if (proc.exited) return false;
+    try {
+      const unloadRes = await httpRequest({
+        port: proc.port,
+        method: 'POST',
+        path: '/api/session/unload',
+        body: {},
+        timeoutMs: 10000,
+      });
+      if (unloadRes.status < 200 || unloadRes.status >= 300) {
+        this.log(`[bmoe] session/unload 응답 오류(${unloadRes.status}) — 프로세스 종료 폴백`);
+        return false;
+      }
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        if (proc.exited) return false;
+        try {
+          const infoRes = await httpRequest({
+            port: proc.port,
+            method: 'GET',
+            path: '/api/info',
+            timeoutMs: 3000,
+          });
+          if (infoRes.status >= 200 && infoRes.status < 300) {
+            const parsed = JSON.parse(infoRes.text) as { state?: string };
+            if (String(parsed?.state || '').toLowerCase() === 'empty') {
+              this.log(`[bmoe] session/unload 완료(state=empty) — 빈 데몬 대기 보관 (pid=${proc.pid})`);
+              return true;
+            }
+          }
+        } catch {
+          // retry briefly
+        }
+        if (attempt < 4) await sleep(150);
+      }
+      this.log('[bmoe] /api/info state=empty 미확인 — 프로세스 종료 폴백');
+      return false;
+    } catch (err) {
+      this.log(`[bmoe] session/unload 실패(${err instanceof Error ? err.message : String(err)}) — 프로세스 종료 폴백`);
+      return false;
+    }
+  }
+
+  private async tryRestoreParkedBmoe(
+    proc: ManagedProc,
+    model: ModelEntry,
+    timeoutMs: number,
+    signal: AbortSignal
+  ): Promise<boolean> {
+    if (proc.exited) return false;
+    const norm = (v: unknown) =>
+      typeof v === 'string' ? normalizeSlashPath(v.trim()).toLowerCase() : '';
+    const targetAbs = norm(model.absolutePath);
+    const targetBase = path.basename(targetAbs);
+
+    const waitHealth = () =>
+      this.waitReady(
+        proc,
+        async () => {
+          try {
+            const r = await httpRequest({ port: proc.port, method: 'GET', path: '/health', timeoutMs: 3000 });
+            return r.status === 200;
+          } catch {
+            return false;
+          }
+        },
+        timeoutMs,
+        signal,
+        'BigMoeOnEdge'
+      );
+
+    try {
+      const runsRes = await httpRequest({
+        port: proc.port,
+        method: 'GET',
+        path: '/api/runs',
+        signal,
+        timeoutMs: 5000,
+      });
+      if (runsRes.status >= 200 && runsRes.status < 300) {
+        const parsed = JSON.parse(runsRes.text) as unknown;
+        const list: Array<Record<string, unknown>> = Array.isArray(parsed)
+          ? parsed
+          : Array.isArray((parsed as { runs?: unknown[] })?.runs)
+            ? ((parsed as { runs: Array<Record<string, unknown>> }).runs)
+            : [];
+        const loadable = list.filter((r) => r && r.loadable === true && r.id !== undefined && r.id !== null);
+        const matchesModel = (r: Record<string, unknown>) => {
+          const candidates = [r.model, r.model_path, r.modelPath, r.filename, r.name]
+            .map(norm)
+            .filter(Boolean);
+          if (candidates.length === 0) return false;
+          return candidates.some((c) => c === targetAbs || c === targetBase || c.endsWith(`/${targetBase}`));
+        };
+        const matched = loadable.filter(matchesModel);
+        const pool = matched.length > 0 ? matched : loadable.filter((r) => !r.model && !r.model_path && !r.modelPath);
+        if (pool.length > 0) {
+          const score = (r: Record<string, unknown>, idx: number) => {
+            const ts = Number(r.updated_at ?? r.created_at ?? r.timestamp ?? 0);
+            return Number.isFinite(ts) && ts > 0 ? ts : idx;
+          };
+          let best = pool[0];
+          let bestScore = score(best, 0);
+          for (let i = 1; i < pool.length; i += 1) {
+            const sc = score(pool[i], i);
+            if (sc >= bestScore) {
+              bestScore = sc;
+              best = pool[i];
+            }
+          }
+          const loadRes = await httpRequest({
+            port: proc.port,
+            method: 'POST',
+            path: '/api/runs/load',
+            body: { id: best.id },
+            signal,
+            timeoutMs: 15000,
+          });
+          if (loadRes.status >= 200 && loadRes.status < 300) {
+            await waitHealth();
+            this.log(`[bmoe] runs/load 즉시 복원 완료 (id=${String(best.id)}, pid=${proc.pid})`);
+            return true;
+          }
+        }
+      }
+    } catch (err) {
+      if (signal.aborted) throw err;
+      this.log(`[bmoe] runs/load 시도 실패(${err instanceof Error ? err.message : String(err)}) — session/load 시도`);
+    }
+
+    try {
+      const sesRes = await httpRequest({
+        port: proc.port,
+        method: 'POST',
+        path: '/api/session/load',
+        body: { model: model.absolutePath },
+        signal,
+        timeoutMs: 15000,
+      });
+      if (sesRes.status >= 200 && sesRes.status < 300) {
+        await waitHealth();
+        this.log(`[bmoe] session/load 복원 완료 (pid=${proc.pid})`);
+        return true;
+      }
+    } catch (err) {
+      if (signal.aborted) throw err;
+      this.log(`[bmoe] session/load 실패(${err instanceof Error ? err.message : String(err)}) — 신규 기동 폴백`);
+    }
+    return false;
+  }
+
+  private async trySaveLlamaSlotSnapshot(proc: ManagedProc): Promise<void> {
+    if (proc.engineKind !== 'llama' || proc.exited || !proc.slotSnapshotEnabled || !proc.slotSaveDir) {
+      return;
+    }
+    const filename = `${proc.key}.bin`;
+    try {
+      mkdirSync(proc.slotSaveDir, { recursive: true });
+      const res = await httpRequest({
+        port: proc.port,
+        method: 'POST',
+        path: '/slots/0?action=save',
+        body: { filename },
+        timeoutMs: 8000,
+      });
+      if (res.status >= 200 && res.status < 300) {
+        this.log(`[llama] NVMe KV 슬롯 스냅샷 저장 완료 (${filename})`);
+      } else {
+        this.log(`[llama] KV 슬롯 스냅샷 저장 건너뜀 (HTTP ${res.status})`);
+      }
+      pruneSlotCacheDir(proc.slotSaveDir, 2);
+    } catch (err) {
+      this.log(`[llama] KV 슬롯 스냅샷 저장 실패(무시): ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private async tryRestoreLlamaSlotSnapshot(proc: ManagedProc, signal: AbortSignal): Promise<void> {
+    if (proc.engineKind !== 'llama' || proc.exited || !proc.slotSnapshotEnabled || !proc.slotSaveDir) {
+      return;
+    }
+    const filename = `${proc.key}.bin`;
+    const fullPath = path.join(proc.slotSaveDir, filename);
+    if (!existsSync(fullPath)) return;
+    try {
+      const res = await httpRequest({
+        port: proc.port,
+        method: 'POST',
+        path: '/slots/0?action=restore',
+        body: { filename },
+        signal,
+        timeoutMs: 8000,
+      });
+      if (res.status >= 200 && res.status < 300) {
+        this.log(`[llama] NVMe KV 슬롯 스냅샷 복원 완료 (${filename})`);
+      } else {
+        this.log(`[llama] KV 슬롯 스냅샷 복원 실패(무시, HTTP ${res.status})`);
+      }
+    } catch (err) {
+      if (signal.aborted) throw err;
+      this.log(`[llama] KV 슬롯 스냅샷 복원 실패(무시): ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private async unloadLlmForMediaSwitch(): Promise<void> {
+    if (!this.llm) return;
+    this.clearIdleTimer();
+    this.setState('UNLOADING');
+    const proc = this.llm;
+    this.llm = null;
+    this.lastLlmWarnings = [];
+
+    if (proc.engineKind === 'bmoe' && !proc.exited) {
+      const parked = await this.tryParkBmoeDaemon(proc);
+      if (parked) {
+        if (this.parkedBmoe && this.parkedBmoe !== proc) {
+          this.clearParkedBmoeIdleTimer();
+          const stale = this.parkedBmoe;
+          this.parkedBmoe = null;
+          await this.stopProc(stale);
+        }
+        this.parkedBmoe = proc;
+        this.scheduleParkedBmoeIdle();
+        return;
+      }
+      await this.stopProc(proc);
+      return;
+    }
+
+    if (proc.engineKind === 'llama' && !proc.exited) {
+      await this.trySaveLlamaSlotSnapshot(proc);
+    }
+    await this.stopProc(proc);
+  }
+
   private scheduleIdle() {
     this.clearIdleTimer();
     const sec = this.deps.getConfig().llm_idle_timeout_sec;
@@ -980,6 +1318,9 @@ export class VramManager extends EventEmitter {
       }
     }
     const llmAlive = Boolean(this.llm && !this.llm.exited);
+    if (opts.llmChanged && this.parkedBmoe && !this.parkedBmoe.exited) {
+      this.parkedBmoe.key = '';
+    }
     const llmBusy = this.state === 'LLM_GENERATING' || this.state === 'LLM_LOADING' || this.activeRequests > 0;
     const llmReloadOnNextRequest = Boolean(opts.llmChanged && llmAlive);
     return {
@@ -1009,19 +1350,36 @@ export class VramManager extends EventEmitter {
   private async idleUnload() {
     const release = await this.acquire();
     try {
-      if (!this.llm || this.state !== 'LLM_READY') return;
-      const remain = this.idleDeadline - Date.now();
-      if (remain > 50) {
-        this.idleTimer = setTimeout(() => void this.idleUnload(), remain);
+      if (this.llm && this.state === 'LLM_READY') {
+        const remain = this.idleDeadline - Date.now();
+        if (remain > 50) {
+          this.idleTimer = setTimeout(() => void this.idleUnload(), remain);
+          return;
+        }
+        this.setState('UNLOADING');
+        const proc = this.llm;
+        this.llm = null;
+        this.lastLlmWarnings = [];
+        this.idleDeadline = 0;
+        if (proc.engineKind === 'llama' && !proc.exited) {
+          await this.trySaveLlamaSlotSnapshot(proc);
+        }
+        await this.stopProc(proc);
+        if (this.parkedBmoe) {
+          this.clearParkedBmoeIdleTimer();
+          const parked = this.parkedBmoe;
+          this.parkedBmoe = null;
+          await this.stopProc(parked);
+        }
+        this.setState('IDLE');
         return;
       }
-      this.setState('UNLOADING');
-      const proc = this.llm;
-      this.llm = null;
-      this.lastLlmWarnings = [];
-      this.idleDeadline = 0;
-      await this.stopProc(proc);
-      this.setState('IDLE');
+      if (!this.llm && this.parkedBmoe && !this.current) {
+        this.clearParkedBmoeIdleTimer();
+        const parked = this.parkedBmoe;
+        this.parkedBmoe = null;
+        await this.stopProc(parked);
+      }
     } finally {
       release();
     }
@@ -1062,7 +1420,11 @@ export class VramManager extends EventEmitter {
     return {};
   }
 
-  private async ensureLlm(model: ModelEntry, preset: LlmPreset, signal: AbortSignal): Promise<{ port: number; preset: LlmPreset }> {
+  private async ensureLlm(
+    model: ModelEntry,
+    preset: LlmPreset,
+    signal: AbortSignal
+  ): Promise<{ port: number; preset: LlmPreset; reused: boolean }> {
     const cfg = this.deps.getConfig();
     const catalog = this.deps.getCatalog();
     const rt = this.deps.getRuntime();
@@ -1102,7 +1464,7 @@ export class VramManager extends EventEmitter {
       this.lastLlmRoutingReason = decision.reason;
 
       if (this.llm && !this.llm.exited && this.llm.key === key && this.llm.engineKind === 'bmoe') {
-        return { port: this.llm.port, preset: probeArgs.preset };
+        return { port: this.llm.port, preset: probeArgs.preset, reused: true };
       }
       const bmoeWarnings = [...extraResolutionWarnings, ...probeArgs.warnings];
       if (rt.backend === 'cuda' && !rt.bmoeCudaPackReady) {
@@ -1115,8 +1477,37 @@ export class VramManager extends EventEmitter {
         this.setState('UNLOADING');
         const old = this.llm;
         this.llm = null;
+        if (old.engineKind === 'llama' && !old.exited) {
+          await this.trySaveLlamaSlotSnapshot(old);
+        }
         await this.stopProc(old);
       }
+      if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+
+      // SD/Video 전환 후 빈 상태로 보관된 동일 설정 bmoe-server가 있으면 runs/load로 즉시 복원
+      if (this.parkedBmoe && !this.parkedBmoe.exited && this.parkedBmoe.key === key) {
+        this.clearParkedBmoeIdleTimer();
+        const parked = this.parkedBmoe;
+        this.parkedBmoe = null;
+        this.setState('LLM_LOADING');
+        try {
+          const restored = await this.tryRestoreParkedBmoe(parked, model, cfg.llm_load_timeout_sec * 1000, signal);
+          if (restored) {
+            this.llm = parked;
+            return { port: parked.port, preset: probeArgs.preset, reused: false };
+          }
+          await this.stopProc(parked);
+        } catch (err) {
+          await this.stopProc(parked);
+          throw err;
+        }
+      } else if (this.parkedBmoe) {
+        this.clearParkedBmoeIdleTimer();
+        const staleParked = this.parkedBmoe;
+        this.parkedBmoe = null;
+        await this.stopProc(staleParked);
+      }
+
       if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
       this.setState('LLM_LOADING');
       const port = await findFreePort();
@@ -1161,7 +1552,7 @@ export class VramManager extends EventEmitter {
           signal,
           'BigMoeOnEdge'
         );
-        return { port, preset: built.preset };
+        return { port, preset: built.preset, reused: false };
       } catch (err) {
         await this.stopProc(proc);
         if (this.llm === proc) this.llm = null;
@@ -1195,12 +1586,21 @@ export class VramManager extends EventEmitter {
         ? Math.max(1, Math.min(4, Math.round(preset.specMtpDraftMax)))
         : undefined;
 
+    const slotSnapshotEnabled = Boolean(
+      probe?.ok && probe.flags.has('--slot-save-path') && !isSwaOrHybridLlamaModel(model)
+    );
+    const slotSaveDir = slotSnapshotEnabled ? path.join(cfg.runtime_dir, 'slot-cache') : undefined;
+    if (slotSaveDir) {
+      mkdirSync(slotSaveDir, { recursive: true });
+    }
+
     const probeArgs = buildLlamaArgs({
       modelPath: model.absolutePath,
       draftModelPath,
       specMtpEnabled: mtpRequested,
       specMtpModelPath,
       specMtpDraftMax,
+      slotSaveDir,
       host: '127.0.0.1',
       port: 0,
       preset,
@@ -1213,13 +1613,22 @@ export class VramManager extends EventEmitter {
     this.lastLlmRoutingReason = decision.reason;
 
     if (this.llm && !this.llm.exited && this.llm.key === key && this.llm.engineKind === 'llama') {
-      return { port: this.llm.port, preset: probeArgs.preset };
+      return { port: this.llm.port, preset: probeArgs.preset, reused: true };
     }
     this.lastLlmWarnings = [...extraResolutionWarnings, ...probeArgs.warnings];
+    if (this.parkedBmoe) {
+      this.clearParkedBmoeIdleTimer();
+      const staleParked = this.parkedBmoe;
+      this.parkedBmoe = null;
+      await this.stopProc(staleParked);
+    }
     if (this.llm) {
       this.setState('UNLOADING');
       const old = this.llm;
       this.llm = null;
+      if (old.engineKind === 'llama' && !old.exited) {
+        await this.trySaveLlamaSlotSnapshot(old);
+      }
       await this.stopProc(old);
     }
     if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
@@ -1231,6 +1640,7 @@ export class VramManager extends EventEmitter {
       specMtpEnabled: mtpRequested,
       specMtpModelPath,
       specMtpDraftMax,
+      slotSaveDir,
       host: '127.0.0.1',
       port,
       preset,
@@ -1251,6 +1661,8 @@ export class VramManager extends EventEmitter {
       modelId: model.id,
       modelName: model.displayName,
     });
+    proc.slotSaveDir = slotSaveDir ?? null;
+    proc.slotSnapshotEnabled = slotSnapshotEnabled;
     proc.logs.push(startMsg);
     this.llm = proc;
     try {
@@ -1268,7 +1680,8 @@ export class VramManager extends EventEmitter {
         signal,
         'LLM'
       );
-      return { port, preset: built.preset };
+      await this.tryRestoreLlamaSlotSnapshot(proc, signal);
+      return { port, preset: built.preset, reused: false };
     } catch (err) {
       await this.stopProc(proc);
       if (this.llm === proc) this.llm = null;
@@ -1291,6 +1704,7 @@ export class VramManager extends EventEmitter {
         const fallbackBuilt = buildLlamaArgs({
           modelPath: model.absolutePath,
           specMtpEnabled: false,
+          slotSaveDir,
           host: '127.0.0.1',
           port: fallbackPort,
           preset: standalonePreset,
@@ -1309,6 +1723,8 @@ export class VramManager extends EventEmitter {
           modelId: model.id,
           modelName: model.displayName,
         });
+        fallbackProc.slotSaveDir = slotSaveDir ?? null;
+        fallbackProc.slotSnapshotEnabled = slotSnapshotEnabled;
         this.llm = fallbackProc;
         try {
           await this.waitReady(
@@ -1325,8 +1741,9 @@ export class VramManager extends EventEmitter {
             signal,
             'LLM'
           );
+          await this.tryRestoreLlamaSlotSnapshot(fallbackProc, signal);
           this.lastLlmWarnings = [...extraResolutionWarnings, ...fallbackBuilt.warnings, fallbackNote];
-          return { port: fallbackPort, preset: fallbackBuilt.preset };
+          return { port: fallbackPort, preset: fallbackBuilt.preset, reused: false };
         } catch (fallbackErr) {
           await this.stopProc(fallbackProc);
           if (this.llm === fallbackProc) this.llm = null;
@@ -1337,10 +1754,102 @@ export class VramManager extends EventEmitter {
     }
   }
 
+  /** 채팅방 진입용 단일 플라이트 백그라운드 LLM 프리로드 (SD/Video 보호 + 유휴 언로드 유지). */
+  async preloadLlm(modelRef?: string | null): Promise<LlmPreloadResult> {
+    let model: ModelEntry;
+    try {
+      model = this.resolveLlmModel(modelRef);
+    } catch {
+      return { ok: false, skipped: 'no_model', state: this.state };
+    }
+
+    if (this.preloadInFlight && this.preloadInFlight.modelId === model.id) {
+      return this.preloadInFlight.promise;
+    }
+
+    if (
+      this.current !== null ||
+      this.state === 'SD_LOADING' ||
+      this.state === 'SD_GENERATING' ||
+      this.state === 'VIDEO_LOADING' ||
+      this.state === 'VIDEO_GENERATING' ||
+      this.hasQueuedOrRunningSdWork() ||
+      this.hasActiveVideoWork()
+    ) {
+      return { ok: false, skipped: 'busy', state: this.state };
+    }
+
+    const ac = new AbortController();
+    let entry!: { modelId: string; ac: AbortController; promise: Promise<LlmPreloadResult> };
+    const promise = (async (): Promise<LlmPreloadResult> => {
+      const release = await this.acquire();
+      try {
+        if (
+          ac.signal.aborted ||
+          this.hasQueuedOrRunningSdWork() ||
+          this.hasActiveVideoWork()
+        ) {
+          return { ok: false, skipped: ac.signal.aborted ? 'aborted' : 'busy', state: this.state };
+        }
+        this.current = { kind: 'llm', isPreload: true, abort: () => ac.abort() };
+        this.clearIdleTimer();
+        if (this.sd) {
+          this.clearSdTimer();
+          this.setState('UNLOADING');
+          const sdProc = this.sd;
+          this.sd = null;
+          await this.stopProc(sdProc);
+        }
+        if (ac.signal.aborted) {
+          return { ok: false, skipped: 'aborted', state: this.state };
+        }
+        const preset = this.llmPresetFor(model);
+        const { reused } = await this.ensureLlm(model, preset, ac.signal);
+        const engineKind = this.llm?.engineKind ?? this.lastLlmEngineKind;
+        return { ok: true, alreadyReady: reused, modelId: model.id, engineKind };
+      } catch (err) {
+        if (ac.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+          return { ok: false, skipped: 'aborted', state: this.state };
+        }
+        this.log(`[preload] LLM 프리로드 실패(무시): ${err instanceof Error ? err.message : String(err)}`);
+        return { ok: false, skipped: 'error', state: this.state };
+      } finally {
+        if (this.current?.isPreload) {
+          this.current = null;
+        }
+        if (this.preloadInFlight === entry) {
+          this.preloadInFlight = null;
+        }
+        if (this.llm && !this.llm.exited) {
+          this.setState('LLM_READY');
+          this.scheduleIdle();
+        } else {
+          this.llm = null;
+          this.lastLlmWarnings = [];
+          if (!this.hasQueuedOrRunningSdWork() && !this.hasActiveVideoWork()) {
+            this.setState('IDLE');
+          }
+        }
+        release();
+      }
+    })();
+
+    entry = { modelId: model.id, ac, promise };
+    this.preloadInFlight = entry;
+    return promise;
+  }
+
   /** LLM 요청 실행: SD가 떠 있으면 먼저 종료하고, 모델이 바뀌면 재기동합니다. 영상 생성 중에는 409로 차단합니다. */
   async withLlm<T>(
     opts: { modelRef?: string | null; signal?: AbortSignal },
-    fn: (ctx: { port: number; preset: LlmPreset; model: ModelEntry; signal: AbortSignal; warnings: string[] }) => Promise<T>
+    fn: (ctx: {
+      port: number;
+      preset: LlmPreset;
+      model: ModelEntry;
+      signal: AbortSignal;
+      warnings: string[];
+      engineKind: ActiveLlmEngineKind;
+    }) => Promise<T>
   ): Promise<T> {
     if (this.hasActiveVideoWork()) {
       throw new HttpError(409, '영상 생성이 진행 중입니다. 완료되거나 중단한 뒤 다시 시도해 주세요.', 'ENGINE_BUSY');
@@ -1365,8 +1874,16 @@ export class VramManager extends EventEmitter {
       }
       const preset = this.llmPresetFor(model);
       const { port, preset: effective } = await this.ensureLlm(model, preset, ac.signal);
+      const engineKind = this.llm?.engineKind ?? this.lastLlmEngineKind;
       this.setState('LLM_GENERATING');
-      return await fn({ port, preset: effective, model, signal: ac.signal, warnings: this.lastLlmWarnings });
+      return await fn({
+        port,
+        preset: effective,
+        model,
+        signal: ac.signal,
+        warnings: this.lastLlmWarnings,
+        engineKind,
+      });
     } finally {
       this.current = null;
       this.activeRequests -= 1;
@@ -1623,6 +2140,7 @@ export class VramManager extends EventEmitter {
     };
     this.jobs.set(id, rec);
     this.pruneJobs();
+    this.abortPreloadIfActive();
     void this.processSdJob(rec);
     return job;
   }
@@ -2204,15 +2722,10 @@ export class VramManager extends EventEmitter {
       job.startedAt = Date.now();
       const signal = rec.ac.signal;
 
-      // 1) LLM 종료(VRAM 반환 확인)
+      // 1) LLM 언로드 (BMoE는 session/unload로 빈 데몬 대기 보관, llama-server는 KV 슬롯 스냅샷 저장 후 종료)
       if (this.llm) {
         this.setStage(rec, 'unloading_llm', 3);
-        this.clearIdleTimer();
-        this.setState('UNLOADING');
-        const proc = this.llm;
-        this.llm = null;
-        this.lastLlmWarnings = [];
-        await this.stopProc(proc);
+        await this.unloadLlmForMediaSwitch();
       }
       if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
 
@@ -2914,6 +3427,9 @@ export class VramManager extends EventEmitter {
       this.current = null;
       if (this.llm && !this.llm.exited) this.setState('LLM_READY');
       else this.setState('IDLE');
+      if (this.parkedBmoe && !this.parkedBmoe.exited) {
+        this.scheduleParkedBmoeIdle();
+      }
       release();
     }
   }
@@ -3003,6 +3519,9 @@ export class VramManager extends EventEmitter {
   }
 
   createVideoJob(req: VideoGenerateRequest): VideoJob {
+    if (this.preloadInFlight && this.activeRequests === 0) {
+      this.abortPreloadIfActive();
+    }
     const activeWork = this.getActiveWorkStatus();
     if (activeWork.busy) {
       throw new HttpError(409, activeWork.reason || '다른 엔진 작업이 진행 중입니다. 완료 후 다시 시도해 주세요.', 'ENGINE_BUSY');
@@ -3236,19 +3755,21 @@ export class VramManager extends EventEmitter {
       job.startedAt = Date.now();
       const signal = rec.ac.signal;
 
-      // 1) 기존 LLM / SD 프로세스 모두 언로드 (VRAM 상호 배제)
+      // 1) 기존 LLM / SD 프로세스 언로드 (VRAM 상호 배제)
       if (this.llm || this.sd) {
         this.setVideoStage(rec, 'unloading_engines', 4);
-        this.clearIdleTimer();
         this.clearSdTimer();
-        this.setState('UNLOADING');
-        const oldLlm = this.llm;
         const oldSd = this.sd;
-        this.llm = null;
         this.sd = null;
-        this.lastLlmWarnings = [];
         this.lastSdWarnings = [];
-        await Promise.all([this.stopProc(oldLlm), this.stopProc(oldSd)]);
+        if (this.llm) {
+          await this.unloadLlmForMediaSwitch();
+        } else {
+          this.setState('UNLOADING');
+        }
+        if (oldSd) {
+          await this.stopProc(oldSd);
+        }
       }
       if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
 
@@ -3511,6 +4032,9 @@ export class VramManager extends EventEmitter {
       else this.setVideoStage(rec, 'cancelled', job.percent);
       this.current = null;
       this.setState('IDLE');
+      if (this.parkedBmoe && !this.parkedBmoe.exited) {
+        this.scheduleParkedBmoeIdle();
+      }
       release();
     }
   }
@@ -3522,6 +4046,7 @@ export class VramManager extends EventEmitter {
     const commaIdx = rawImg.indexOf(',');
     const imgB64 = commaIdx >= 0 ? rawImg.slice(commaIdx + 1) : rawImg;
 
+    this.abortPreloadIfActive();
     const release = await this.acquire();
     const ac = new AbortController();
     const onOuterAbort = () => ac.abort();
@@ -3543,11 +4068,7 @@ export class VramManager extends EventEmitter {
     try {
       this.current = { kind: 'sd', abort: () => ac.abort() };
       if (this.llm) {
-        this.clearIdleTimer();
-        this.setState('UNLOADING');
-        const oldLlm = this.llm;
-        this.llm = null;
-        await this.stopProc(oldLlm);
+        await this.unloadLlmForMediaSwitch();
       }
       if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError');
 
@@ -3789,6 +4310,9 @@ export class VramManager extends EventEmitter {
       this.pruneStagedPoolDirs(cfg.runtime_dir, 8);
       this.current = null;
       this.setState('IDLE');
+      if (this.parkedBmoe && !this.parkedBmoe.exited) {
+        this.scheduleParkedBmoeIdle();
+      }
       release();
     }
   }
@@ -3820,6 +4344,13 @@ export class VramManager extends EventEmitter {
         this.llm = null;
         await this.stopProc(old);
         this.setState('IDLE');
+        stoppedRunningBmoe = true;
+      }
+      if (this.parkedBmoe && !this.parkedBmoe.exited) {
+        this.clearParkedBmoeIdleTimer();
+        const oldParked = this.parkedBmoe;
+        this.parkedBmoe = null;
+        await this.stopProc(oldParked);
         stoppedRunningBmoe = true;
       }
       const cfg = this.deps.getConfig();
@@ -3867,16 +4398,19 @@ export class VramManager extends EventEmitter {
     };
   }
 
-  /** 진행 중인 작업을 중단하고 LLM·SD·영상 프로세스를 모두 종료합니다. */
+  /** 진행 중인 작업을 중단하고 LLM·대기 BMoE·SD·영상 프로세스를 모두 종료합니다. */
   async unloadAll(): Promise<void> {
+    this.abortPreloadIfActive();
     this.current?.abort();
     const release = await this.acquire();
     try {
       this.clearIdleTimer();
+      this.clearParkedBmoeIdleTimer();
       this.clearSdTimer();
-      if (this.llm || this.sd || this.video) this.setState('UNLOADING');
-      const procs = [this.llm, this.sd, this.video];
+      if (this.llm || this.parkedBmoe || this.sd || this.video) this.setState('UNLOADING');
+      const procs = [this.llm, this.parkedBmoe, this.sd, this.video];
       this.llm = null;
+      this.parkedBmoe = null;
       this.sd = null;
       this.video = null;
       this.lastLlmWarnings = [];
@@ -3916,9 +4450,8 @@ export class VramManager extends EventEmitter {
       else if (r.job.status === 'running') videoRunning += 1;
     }
     const llmBusy =
-      this.state === 'LLM_LOADING' ||
-      this.state === 'LLM_GENERATING' ||
-      this.activeRequests > 0;
+      this.activeRequests > 0 ||
+      ((this.state === 'LLM_LOADING' || this.state === 'LLM_GENERATING') && !this.preloadInFlight);
     const sdBusy =
       this.state === 'SD_LOADING' ||
       this.state === 'SD_GENERATING' ||

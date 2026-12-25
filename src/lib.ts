@@ -133,6 +133,8 @@ export {
   isQwenImage21TurboModelName,
   isFlowMatchingDitModelName,
   computeAdaptiveDitFlowShift,
+  isSwaOrHybridLlamaModel,
+  pruneSlotCacheDir,
 } from './vramManager';
 export {
   configFilePath,

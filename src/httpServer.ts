@@ -408,8 +408,8 @@ async function handleChat(ctx: AppContext, req: IncomingMessage, res: ServerResp
     if (!res.writableEnded) clientAbort.abort();
   });
   try {
-    await ctx.manager.withLlm({ modelRef, signal: clientAbort.signal }, async ({ port, preset, model, signal }) => {
-      const payload = mergeSamplingBody({ ...body, model: model.displayName }, preset);
+    await ctx.manager.withLlm({ modelRef, signal: clientAbort.signal }, async ({ port, preset, model, signal, engineKind }) => {
+      const payload = mergeSamplingBody({ ...body, model: model.displayName }, preset, { engineKind });
       const data = Buffer.from(JSON.stringify(payload));
       await new Promise<void>((resolve, reject) => {
         const up = http.request(
@@ -1149,6 +1149,13 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
     await handleChat(ctx, req, res);
     return;
   }
+  if (method === 'POST' && p === '/api/llm/preload') {
+    const body = await readJson(req);
+    const modelRef = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
+    const result = await ctx.manager.preloadLlm(modelRef);
+    sendJson(res, 200, result);
+    return;
+  }
 
   if (method === 'POST' && p === '/api/sd/generate') {
     const body = await readJson(req);
@@ -1344,7 +1351,7 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
         ? pickString(body, 'model', 'modelId') || auxCfg.modelId || undefined
         : pickString(body, 'model', 'modelId') || undefined;
 
-    await ctx.manager.withLlm({ modelRef, signal: clientAbort.signal }, async ({ port, preset, model, signal }) => {
+    await ctx.manager.withLlm({ modelRef, signal: clientAbort.signal }, async ({ port, preset, model, signal, engineKind }) => {
       const chatPayload = mergeSamplingBody(
         {
           model: model.displayName,
@@ -1358,7 +1365,8 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
               : {}),
           ...(body.jsonMode === true ? { response_format: { type: 'json_object' } } : {}),
         },
-        preset
+        preset,
+        { engineKind }
       );
       const dataBuf = Buffer.from(JSON.stringify(chatPayload), 'utf8');
       const llmJson = await new Promise<Record<string, unknown>>((resolve, reject) => {

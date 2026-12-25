@@ -7,7 +7,7 @@ import {
   type ArgGroup,
   type HelpProbe,
 } from './flagGuard';
-import type { LlmPreset } from './types';
+import type { ActiveLlmEngineKind, LlmPreset } from './types';
 
 export interface LlamaArgsInput {
   modelPath: string;
@@ -15,6 +15,7 @@ export interface LlamaArgsInput {
   specMtpEnabled?: boolean;
   specMtpModelPath?: string;
   specMtpDraftMax?: number;
+  slotSaveDir?: string;
   host: string;
   port: number;
   preset: LlmPreset;
@@ -72,6 +73,7 @@ export function buildBmoeArgs(input: BmoeArgsInput): LlamaArgsResult {
   if (typeof p.bmoe_cache_mb === 'number' && p.bmoe_cache_mb > 0) {
     add(['--cache-mb'], Math.round(p.bmoe_cache_mb));
   }
+  // bmoe_prefill_device === 'gpu' is treated as 'auto' (never pass unsupported '--prefill-device gpu')
   if (p.bmoe_prefill_device === 'cpu') {
     add(['--prefill-device'], 'cpu');
   }
@@ -80,6 +82,23 @@ export function buildBmoeArgs(input: BmoeArgsInput): LlamaArgsResult {
   }
 
   const extraGroups = groupExtraArgs(p.extra_args);
+  const hasExtraBmoeFlag = (flags: string[]) =>
+    extraGroups.some((grp) => {
+      const f = (grp[0] || '').toLowerCase();
+      return flags.some((t) => f === t.toLowerCase() || f.startsWith(`${t.toLowerCase()}=`));
+    });
+
+  if (probe?.ok && probe.flags.has('--parent-pid') && !hasExtraBmoeFlag(['--parent-pid'])) {
+    add(['--parent-pid'], process.pid);
+  }
+  const rawBmoeCtxCp =
+    typeof p.bmoe_ctx_checkpoints === 'number' && Number.isFinite(p.bmoe_ctx_checkpoints)
+      ? Math.min(64, Math.max(0, Math.round(p.bmoe_ctx_checkpoints)))
+      : 16;
+  if (rawBmoeCtxCp > 0 && probe?.ok && probe.flags.has('--ctx-checkpoints') && !hasExtraBmoeFlag(['--ctx-checkpoints'])) {
+    add(['--ctx-checkpoints'], rawBmoeCtxCp);
+  }
+
   for (const group of extraGroups) {
     const flag = (group[0] || '').toLowerCase();
     if (flag === '--host' || flag === '--port' || flag === '-m' || flag === '--model') continue;
@@ -163,6 +182,26 @@ export function buildLlamaArgs(input: LlamaArgsInput): LlamaArgsResult {
       const f = (grp[0] || '').toLowerCase();
       return flags.some((t) => f === t.toLowerCase() || f.startsWith(`${t.toLowerCase()}=`));
     });
+
+  // 부팅 가속 · 장문 컨텍스트 체크포인트 · NVMe KV 슬롯 캐시
+  if (probe?.ok && probe.flags.has('--no-warmup') && !hasExtraFlag(['--no-warmup'])) {
+    add(['--no-warmup']);
+  }
+  if (
+    probe?.ok &&
+    (probe.flags.has('--ctx-checkpoints') || probe.flags.has('-ctxcp')) &&
+    !hasExtraFlag(['--ctx-checkpoints', '-ctxcp'])
+  ) {
+    add(['--ctx-checkpoints', '-ctxcp'], 32);
+  }
+  if (
+    input.slotSaveDir &&
+    probe?.ok &&
+    probe.flags.has('--slot-save-path') &&
+    !hasExtraFlag(['--slot-save-path'])
+  ) {
+    add(['--slot-save-path'], input.slotSaveDir);
+  }
 
   // MTP / 투기적 디코딩
   const mtpEnabled =
@@ -309,6 +348,14 @@ export function sanitizeChatCompletionBody(
   // hard_limits(0.0, 0.99)
   clampOrDropFloat('adaptive_decay', 0, 0.99);
 
+  // 구형 reasoning_budget 키는 reasoning_budget_tokens로 이관하고 삭제해 llama-server 400 오류 방지
+  if ('reasoning_budget' in out) {
+    if (out.reasoning_budget_tokens === undefined || out.reasoning_budget_tokens === null) {
+      out.reasoning_budget_tokens = out.reasoning_budget;
+    }
+    delete out.reasoning_budget;
+  }
+
   // hard_limits(-1, INT32_MAX)
   clampOrDropInt('n_predict', -1, INT32_MAX);
   clampOrDropInt('n_keep', -1, INT32_MAX);
@@ -344,7 +391,11 @@ export function sanitizeChatCompletionBody(
 }
 
 /** 요청별 샘플링 값 병합 (요청 > 프리셋) + llama-server 스키마 정규화 */
-export function mergeSamplingBody(body: Record<string, unknown>, preset: LlmPreset): Record<string, unknown> {
+export function mergeSamplingBody(
+  body: Record<string, unknown>,
+  preset: LlmPreset,
+  opts?: { engineKind?: ActiveLlmEngineKind }
+): Record<string, unknown> {
   const out = sanitizeChatCompletionBody(body, preset);
   const fill = (key: string, value: unknown) => {
     if (out[key] === undefined || out[key] === null) out[key] = value;
@@ -360,8 +411,18 @@ export function mergeSamplingBody(body: Record<string, unknown>, preset: LlmPres
   if (preset.max_tokens > 0 && out.max_tokens === undefined && out.max_completion_tokens === undefined) {
     out.max_tokens = preset.max_tokens;
   }
-  if (preset.enable_thinking !== 'auto' && out.chat_template_kwargs === undefined) {
-    out.chat_template_kwargs = { enable_thinking: preset.enable_thinking === 'on' };
+  if (preset.enable_thinking === 'off') {
+    if (out.chat_template_kwargs === undefined) {
+      out.chat_template_kwargs = { enable_thinking: false };
+    }
+    if (out.reasoning_budget_tokens === undefined || out.reasoning_budget_tokens === null) {
+      out.reasoning_budget_tokens = 0;
+    }
+  } else if (preset.enable_thinking === 'on' && out.chat_template_kwargs === undefined) {
+    out.chat_template_kwargs = { enable_thinking: true };
+  }
+  if (opts?.engineKind === 'llama' && out.cache_prompt === undefined) {
+    out.cache_prompt = true;
   }
   return sanitizeChatCompletionBody(out, preset);
 }

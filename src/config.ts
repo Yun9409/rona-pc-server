@@ -33,6 +33,7 @@ export function defaultLlmPreset(): LlmPreset {
     bmoe_cache_mb: 0,
     bmoe_prefill_device: 'auto',
     bmoe_auto_plan: true,
+    bmoe_ctx_checkpoints: 16,
     fit: 'on',
     fit_ctx: 4096,
     n_gpu_layers: 'auto',
@@ -365,6 +366,7 @@ export function sanitizeLlmPreset(input: unknown, base: LlmPreset = defaultLlmPr
     bmoe_cache_mb: Math.round(num(src.bmoe_cache_mb, base.bmoe_cache_mb ?? 0, 0, 524288)),
     bmoe_prefill_device: oneOf(src.bmoe_prefill_device, ['auto', 'cpu', 'gpu'] as const, base.bmoe_prefill_device ?? 'auto'),
     bmoe_auto_plan: bool(src.bmoe_auto_plan, base.bmoe_auto_plan ?? true),
+    bmoe_ctx_checkpoints: Math.round(num(src.bmoe_ctx_checkpoints, base.bmoe_ctx_checkpoints ?? 16, 0, 64)),
     fit: oneOf(src.fit, ['on', 'off'] as const, base.fit),
     fit_ctx: Math.round(num(src.fit_ctx, base.fit_ctx, 256, 1048576)),
     n_gpu_layers,
@@ -735,6 +737,10 @@ export function validateLlmPresetPatch(input: unknown): ValidationResult<Partial
   const bmoeCacheMb = checkNumRange(input, 'bmoe_cache_mb', 'BigMoeOnEdge 전문가 캐시(MiB)', 0, 524288, true);
   if (!bmoeCacheMb.ok) return bmoeCacheMb;
   if (bmoeCacheMb.value !== undefined) out.bmoe_cache_mb = bmoeCacheMb.value;
+
+  const bmoeCtxCheckpoints = checkNumRange(input, 'bmoe_ctx_checkpoints', 'BigMoeOnEdge 컨텍스트 체크포인트', 0, 64, true);
+  if (!bmoeCtxCheckpoints.ok) return bmoeCtxCheckpoints;
+  if (bmoeCtxCheckpoints.value !== undefined) out.bmoe_ctx_checkpoints = bmoeCtxCheckpoints.value;
 
   const fit = checkEnum(input, 'fit', '자동 메모리 맞춤', ['on', 'off'] as const);
   if (!fit.ok) return fit;

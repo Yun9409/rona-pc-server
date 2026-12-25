@@ -66,6 +66,7 @@ function defaultLlmPreset() {
     bmoe_cache_mb: 0,
     bmoe_prefill_device: "auto",
     bmoe_auto_plan: true,
+    bmoe_ctx_checkpoints: 16,
     fit: "on",
     fit_ctx: 4096,
     n_gpu_layers: "auto",
@@ -357,6 +358,7 @@ function sanitizeLlmPreset(input, base = defaultLlmPreset()) {
     bmoe_cache_mb: Math.round(num(src.bmoe_cache_mb, base.bmoe_cache_mb ?? 0, 0, 524288)),
     bmoe_prefill_device: oneOf(src.bmoe_prefill_device, ["auto", "cpu", "gpu"], base.bmoe_prefill_device ?? "auto"),
     bmoe_auto_plan: bool(src.bmoe_auto_plan, base.bmoe_auto_plan ?? true),
+    bmoe_ctx_checkpoints: Math.round(num(src.bmoe_ctx_checkpoints, base.bmoe_ctx_checkpoints ?? 16, 0, 64)),
     fit: oneOf(src.fit, ["on", "off"], base.fit),
     fit_ctx: Math.round(num(src.fit_ctx, base.fit_ctx, 256, 1048576)),
     n_gpu_layers,
@@ -660,6 +662,9 @@ function validateLlmPresetPatch(input) {
   const bmoeCacheMb = checkNumRange(input, "bmoe_cache_mb", "BigMoeOnEdge \uC804\uBB38\uAC00 \uCE90\uC2DC(MiB)", 0, 524288, true);
   if (!bmoeCacheMb.ok) return bmoeCacheMb;
   if (bmoeCacheMb.value !== void 0) out.bmoe_cache_mb = bmoeCacheMb.value;
+  const bmoeCtxCheckpoints = checkNumRange(input, "bmoe_ctx_checkpoints", "BigMoeOnEdge \uCEE8\uD14D\uC2A4\uD2B8 \uCCB4\uD06C\uD3EC\uC778\uD2B8", 0, 64, true);
+  if (!bmoeCtxCheckpoints.ok) return bmoeCtxCheckpoints;
+  if (bmoeCtxCheckpoints.value !== void 0) out.bmoe_ctx_checkpoints = bmoeCtxCheckpoints.value;
   const fit = checkEnum(input, "fit", "\uC790\uB3D9 \uBA54\uBAA8\uB9AC \uB9DE\uCDA4", ["on", "off"]);
   if (!fit.ok) return fit;
   if (fit.value !== void 0) out.fit = fit.value;
@@ -5238,6 +5243,17 @@ function buildBmoeArgs(input) {
     add(["--devices"], "cpu");
   }
   const extraGroups = groupExtraArgs(p.extra_args);
+  const hasExtraBmoeFlag = (flags) => extraGroups.some((grp) => {
+    const f = (grp[0] || "").toLowerCase();
+    return flags.some((t) => f === t.toLowerCase() || f.startsWith(`${t.toLowerCase()}=`));
+  });
+  if (probe?.ok && probe.flags.has("--parent-pid") && !hasExtraBmoeFlag(["--parent-pid"])) {
+    add(["--parent-pid"], process.pid);
+  }
+  const rawBmoeCtxCp = typeof p.bmoe_ctx_checkpoints === "number" && Number.isFinite(p.bmoe_ctx_checkpoints) ? Math.min(64, Math.max(0, Math.round(p.bmoe_ctx_checkpoints))) : 16;
+  if (rawBmoeCtxCp > 0 && probe?.ok && probe.flags.has("--ctx-checkpoints") && !hasExtraBmoeFlag(["--ctx-checkpoints"])) {
+    add(["--ctx-checkpoints"], rawBmoeCtxCp);
+  }
   for (const group of extraGroups) {
     const flag = (group[0] || "").toLowerCase();
     if (flag === "--host" || flag === "--port" || flag === "-m" || flag === "--model") continue;
@@ -5308,6 +5324,15 @@ function buildLlamaArgs(input) {
     const f = (grp[0] || "").toLowerCase();
     return flags.some((t) => f === t.toLowerCase() || f.startsWith(`${t.toLowerCase()}=`));
   });
+  if (probe?.ok && probe.flags.has("--no-warmup") && !hasExtraFlag(["--no-warmup"])) {
+    add(["--no-warmup"]);
+  }
+  if (probe?.ok && (probe.flags.has("--ctx-checkpoints") || probe.flags.has("-ctxcp")) && !hasExtraFlag(["--ctx-checkpoints", "-ctxcp"])) {
+    add(["--ctx-checkpoints", "-ctxcp"], 32);
+  }
+  if (input.slotSaveDir && probe?.ok && probe.flags.has("--slot-save-path") && !hasExtraFlag(["--slot-save-path"])) {
+    add(["--slot-save-path"], input.slotSaveDir);
+  }
   const mtpEnabled = input.specMtpEnabled !== void 0 ? Boolean(input.specMtpEnabled) : p.specMtpEnabled === true || p.speculative_mode === "draft-mtp";
   const mtpCaps = probeLlamaMtpCapabilities(probe);
   if (mtpEnabled) {
@@ -5417,6 +5442,12 @@ function sanitizeChatCompletionBody(body, preset) {
   clampOrDropInt("n_cmpl", 1, maxParallel);
   clampOrDropInt("n", 1, maxParallel);
   clampOrDropFloat("adaptive_decay", 0, 0.99);
+  if ("reasoning_budget" in out) {
+    if (out.reasoning_budget_tokens === void 0 || out.reasoning_budget_tokens === null) {
+      out.reasoning_budget_tokens = out.reasoning_budget;
+    }
+    delete out.reasoning_budget;
+  }
   clampOrDropInt("n_predict", -1, INT32_MAX);
   clampOrDropInt("n_keep", -1, INT32_MAX);
   clampOrDropInt("reasoning_budget_tokens", -1, INT32_MAX);
@@ -5442,7 +5473,7 @@ function sanitizeChatCompletionBody(body, preset) {
   }
   return out;
 }
-function mergeSamplingBody(body, preset) {
+function mergeSamplingBody(body, preset, opts) {
   const out = sanitizeChatCompletionBody(body, preset);
   const fill = (key, value) => {
     if (out[key] === void 0 || out[key] === null) out[key] = value;
@@ -5458,8 +5489,18 @@ function mergeSamplingBody(body, preset) {
   if (preset.max_tokens > 0 && out.max_tokens === void 0 && out.max_completion_tokens === void 0) {
     out.max_tokens = preset.max_tokens;
   }
-  if (preset.enable_thinking !== "auto" && out.chat_template_kwargs === void 0) {
-    out.chat_template_kwargs = { enable_thinking: preset.enable_thinking === "on" };
+  if (preset.enable_thinking === "off") {
+    if (out.chat_template_kwargs === void 0) {
+      out.chat_template_kwargs = { enable_thinking: false };
+    }
+    if (out.reasoning_budget_tokens === void 0 || out.reasoning_budget_tokens === null) {
+      out.reasoning_budget_tokens = 0;
+    }
+  } else if (preset.enable_thinking === "on" && out.chat_template_kwargs === void 0) {
+    out.chat_template_kwargs = { enable_thinking: true };
+  }
+  if (opts?.engineKind === "llama" && out.cache_prompt === void 0) {
+    out.cache_prompt = true;
   }
   return sanitizeChatCompletionBody(out, preset);
 }
@@ -6102,6 +6143,32 @@ var STATE_LABELS = {
   VIDEO_GENERATING: "\uC601\uC0C1 \uC0DD\uC131 \uC911",
   UNLOADING: "\uBA54\uBAA8\uB9AC \uC815\uB9AC \uC911"
 };
+function isSwaOrHybridLlamaModel(model) {
+  const combined = `${model.gguf?.architecture || ""} ${model.filename || ""} ${model.displayName || ""}`.toLowerCase();
+  return /gemma[-_.\s]?4|\bring\b|ring\d|\bswa\b/.test(combined);
+}
+function pruneSlotCacheDir(slotSaveDir, maxFiles = 2) {
+  if (!slotSaveDir || !existsSync9(slotSaveDir)) return;
+  try {
+    const bins = readdirSync4(slotSaveDir, { withFileTypes: true }).filter((d) => d.isFile() && d.name.toLowerCase().endsWith(".bin")).map((d) => {
+      const full = path9.join(slotSaveDir, d.name);
+      let mtimeMs = 0;
+      try {
+        mtimeMs = statSync8(full).mtimeMs;
+      } catch {
+        mtimeMs = 0;
+      }
+      return { full, mtimeMs };
+    }).sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (let i = Math.max(0, maxFiles); i < bins.length; i += 1) {
+      try {
+        rmSync5(bins[i].full, { force: true });
+      } catch {
+      }
+    }
+  } catch {
+  }
+}
 function normalizeSlashPath(p) {
   return p.replace(/\\/g, "/").replace(/\/+/g, "/").replace(/\/+$/, "");
 }
@@ -6529,6 +6596,10 @@ var VramManager = class extends EventEmitter {
   state = "IDLE";
   mutexTail = Promise.resolve();
   llm = null;
+  parkedBmoe = null;
+  parkedBmoeIdleTimer = null;
+  parkedBmoeIdleDeadline = 0;
+  preloadInFlight = null;
   sd = null;
   video = null;
   sdTimer = null;
@@ -6718,6 +6789,261 @@ ${this.tail(proc)}`);
     this.idleTimer = null;
     this.idleDeadline = 0;
   }
+  clearParkedBmoeIdleTimer() {
+    if (this.parkedBmoeIdleTimer) clearTimeout(this.parkedBmoeIdleTimer);
+    this.parkedBmoeIdleTimer = null;
+    this.parkedBmoeIdleDeadline = 0;
+  }
+  scheduleParkedBmoeIdle() {
+    this.clearParkedBmoeIdleTimer();
+    const sec = this.deps.getConfig().llm_idle_timeout_sec;
+    if (sec < 0 || !this.parkedBmoe || this.parkedBmoe.exited) return;
+    const ms = Math.max(200, Math.round(sec * 1e3));
+    this.parkedBmoeIdleDeadline = Date.now() + ms;
+    this.parkedBmoeIdleTimer = setTimeout(() => void this.idleTerminateParkedBmoe(), ms);
+  }
+  async idleTerminateParkedBmoe() {
+    const release = await this.acquire();
+    try {
+      if (!this.parkedBmoe) return;
+      if (this.current || this.hasQueuedOrRunningSdWork() || this.hasActiveVideoWork()) return;
+      const remain = this.parkedBmoeIdleDeadline - Date.now();
+      if (remain > 50) {
+        if (this.parkedBmoeIdleTimer) clearTimeout(this.parkedBmoeIdleTimer);
+        this.parkedBmoeIdleTimer = setTimeout(() => void this.idleTerminateParkedBmoe(), remain);
+        return;
+      }
+      this.clearParkedBmoeIdleTimer();
+      const parked = this.parkedBmoe;
+      this.parkedBmoe = null;
+      await this.stopProc(parked);
+      this.log("[bmoe] \uC720\uD734 \uC2DC\uAC04 \uACBD\uACFC \u2014 \uB300\uAE30 \uC911\uC778 bmoe-server \uD504\uB85C\uC138\uC2A4 \uC885\uB8CC");
+    } finally {
+      release();
+    }
+  }
+  abortPreloadIfActive() {
+    if (this.preloadInFlight && !this.preloadInFlight.ac.signal.aborted) {
+      this.preloadInFlight.ac.abort();
+    }
+  }
+  hasQueuedOrRunningSdWork() {
+    if (this.state === "SD_LOADING" || this.state === "SD_GENERATING") return true;
+    for (const r of this.jobs.values()) {
+      if (r.job.status === "queued" || r.job.status === "running") return true;
+    }
+    return false;
+  }
+  async tryParkBmoeDaemon(proc) {
+    if (proc.exited) return false;
+    try {
+      const unloadRes = await httpRequest({
+        port: proc.port,
+        method: "POST",
+        path: "/api/session/unload",
+        body: {},
+        timeoutMs: 1e4
+      });
+      if (unloadRes.status < 200 || unloadRes.status >= 300) {
+        this.log(`[bmoe] session/unload \uC751\uB2F5 \uC624\uB958(${unloadRes.status}) \u2014 \uD504\uB85C\uC138\uC2A4 \uC885\uB8CC \uD3F4\uBC31`);
+        return false;
+      }
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        if (proc.exited) return false;
+        try {
+          const infoRes = await httpRequest({
+            port: proc.port,
+            method: "GET",
+            path: "/api/info",
+            timeoutMs: 3e3
+          });
+          if (infoRes.status >= 200 && infoRes.status < 300) {
+            const parsed = JSON.parse(infoRes.text);
+            if (String(parsed?.state || "").toLowerCase() === "empty") {
+              this.log(`[bmoe] session/unload \uC644\uB8CC(state=empty) \u2014 \uBE48 \uB370\uBAAC \uB300\uAE30 \uBCF4\uAD00 (pid=${proc.pid})`);
+              return true;
+            }
+          }
+        } catch {
+        }
+        if (attempt < 4) await sleep(150);
+      }
+      this.log("[bmoe] /api/info state=empty \uBBF8\uD655\uC778 \u2014 \uD504\uB85C\uC138\uC2A4 \uC885\uB8CC \uD3F4\uBC31");
+      return false;
+    } catch (err) {
+      this.log(`[bmoe] session/unload \uC2E4\uD328(${err instanceof Error ? err.message : String(err)}) \u2014 \uD504\uB85C\uC138\uC2A4 \uC885\uB8CC \uD3F4\uBC31`);
+      return false;
+    }
+  }
+  async tryRestoreParkedBmoe(proc, model, timeoutMs, signal) {
+    if (proc.exited) return false;
+    const norm = (v) => typeof v === "string" ? normalizeSlashPath(v.trim()).toLowerCase() : "";
+    const targetAbs = norm(model.absolutePath);
+    const targetBase = path9.basename(targetAbs);
+    const waitHealth = () => this.waitReady(
+      proc,
+      async () => {
+        try {
+          const r = await httpRequest({ port: proc.port, method: "GET", path: "/health", timeoutMs: 3e3 });
+          return r.status === 200;
+        } catch {
+          return false;
+        }
+      },
+      timeoutMs,
+      signal,
+      "BigMoeOnEdge"
+    );
+    try {
+      const runsRes = await httpRequest({
+        port: proc.port,
+        method: "GET",
+        path: "/api/runs",
+        signal,
+        timeoutMs: 5e3
+      });
+      if (runsRes.status >= 200 && runsRes.status < 300) {
+        const parsed = JSON.parse(runsRes.text);
+        const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.runs) ? parsed.runs : [];
+        const loadable = list.filter((r) => r && r.loadable === true && r.id !== void 0 && r.id !== null);
+        const matchesModel = (r) => {
+          const candidates = [r.model, r.model_path, r.modelPath, r.filename, r.name].map(norm).filter(Boolean);
+          if (candidates.length === 0) return false;
+          return candidates.some((c) => c === targetAbs || c === targetBase || c.endsWith(`/${targetBase}`));
+        };
+        const matched = loadable.filter(matchesModel);
+        const pool = matched.length > 0 ? matched : loadable.filter((r) => !r.model && !r.model_path && !r.modelPath);
+        if (pool.length > 0) {
+          const score = (r, idx) => {
+            const ts = Number(r.updated_at ?? r.created_at ?? r.timestamp ?? 0);
+            return Number.isFinite(ts) && ts > 0 ? ts : idx;
+          };
+          let best = pool[0];
+          let bestScore = score(best, 0);
+          for (let i = 1; i < pool.length; i += 1) {
+            const sc = score(pool[i], i);
+            if (sc >= bestScore) {
+              bestScore = sc;
+              best = pool[i];
+            }
+          }
+          const loadRes = await httpRequest({
+            port: proc.port,
+            method: "POST",
+            path: "/api/runs/load",
+            body: { id: best.id },
+            signal,
+            timeoutMs: 15e3
+          });
+          if (loadRes.status >= 200 && loadRes.status < 300) {
+            await waitHealth();
+            this.log(`[bmoe] runs/load \uC989\uC2DC \uBCF5\uC6D0 \uC644\uB8CC (id=${String(best.id)}, pid=${proc.pid})`);
+            return true;
+          }
+        }
+      }
+    } catch (err) {
+      if (signal.aborted) throw err;
+      this.log(`[bmoe] runs/load \uC2DC\uB3C4 \uC2E4\uD328(${err instanceof Error ? err.message : String(err)}) \u2014 session/load \uC2DC\uB3C4`);
+    }
+    try {
+      const sesRes = await httpRequest({
+        port: proc.port,
+        method: "POST",
+        path: "/api/session/load",
+        body: { model: model.absolutePath },
+        signal,
+        timeoutMs: 15e3
+      });
+      if (sesRes.status >= 200 && sesRes.status < 300) {
+        await waitHealth();
+        this.log(`[bmoe] session/load \uBCF5\uC6D0 \uC644\uB8CC (pid=${proc.pid})`);
+        return true;
+      }
+    } catch (err) {
+      if (signal.aborted) throw err;
+      this.log(`[bmoe] session/load \uC2E4\uD328(${err instanceof Error ? err.message : String(err)}) \u2014 \uC2E0\uADDC \uAE30\uB3D9 \uD3F4\uBC31`);
+    }
+    return false;
+  }
+  async trySaveLlamaSlotSnapshot(proc) {
+    if (proc.engineKind !== "llama" || proc.exited || !proc.slotSnapshotEnabled || !proc.slotSaveDir) {
+      return;
+    }
+    const filename = `${proc.key}.bin`;
+    try {
+      mkdirSync7(proc.slotSaveDir, { recursive: true });
+      const res = await httpRequest({
+        port: proc.port,
+        method: "POST",
+        path: "/slots/0?action=save",
+        body: { filename },
+        timeoutMs: 8e3
+      });
+      if (res.status >= 200 && res.status < 300) {
+        this.log(`[llama] NVMe KV \uC2AC\uB86F \uC2A4\uB0C5\uC0F7 \uC800\uC7A5 \uC644\uB8CC (${filename})`);
+      } else {
+        this.log(`[llama] KV \uC2AC\uB86F \uC2A4\uB0C5\uC0F7 \uC800\uC7A5 \uAC74\uB108\uB700 (HTTP ${res.status})`);
+      }
+      pruneSlotCacheDir(proc.slotSaveDir, 2);
+    } catch (err) {
+      this.log(`[llama] KV \uC2AC\uB86F \uC2A4\uB0C5\uC0F7 \uC800\uC7A5 \uC2E4\uD328(\uBB34\uC2DC): ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  async tryRestoreLlamaSlotSnapshot(proc, signal) {
+    if (proc.engineKind !== "llama" || proc.exited || !proc.slotSnapshotEnabled || !proc.slotSaveDir) {
+      return;
+    }
+    const filename = `${proc.key}.bin`;
+    const fullPath = path9.join(proc.slotSaveDir, filename);
+    if (!existsSync9(fullPath)) return;
+    try {
+      const res = await httpRequest({
+        port: proc.port,
+        method: "POST",
+        path: "/slots/0?action=restore",
+        body: { filename },
+        signal,
+        timeoutMs: 8e3
+      });
+      if (res.status >= 200 && res.status < 300) {
+        this.log(`[llama] NVMe KV \uC2AC\uB86F \uC2A4\uB0C5\uC0F7 \uBCF5\uC6D0 \uC644\uB8CC (${filename})`);
+      } else {
+        this.log(`[llama] KV \uC2AC\uB86F \uC2A4\uB0C5\uC0F7 \uBCF5\uC6D0 \uC2E4\uD328(\uBB34\uC2DC, HTTP ${res.status})`);
+      }
+    } catch (err) {
+      if (signal.aborted) throw err;
+      this.log(`[llama] KV \uC2AC\uB86F \uC2A4\uB0C5\uC0F7 \uBCF5\uC6D0 \uC2E4\uD328(\uBB34\uC2DC): ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  async unloadLlmForMediaSwitch() {
+    if (!this.llm) return;
+    this.clearIdleTimer();
+    this.setState("UNLOADING");
+    const proc = this.llm;
+    this.llm = null;
+    this.lastLlmWarnings = [];
+    if (proc.engineKind === "bmoe" && !proc.exited) {
+      const parked = await this.tryParkBmoeDaemon(proc);
+      if (parked) {
+        if (this.parkedBmoe && this.parkedBmoe !== proc) {
+          this.clearParkedBmoeIdleTimer();
+          const stale = this.parkedBmoe;
+          this.parkedBmoe = null;
+          await this.stopProc(stale);
+        }
+        this.parkedBmoe = proc;
+        this.scheduleParkedBmoeIdle();
+        return;
+      }
+      await this.stopProc(proc);
+      return;
+    }
+    if (proc.engineKind === "llama" && !proc.exited) {
+      await this.trySaveLlamaSlotSnapshot(proc);
+    }
+    await this.stopProc(proc);
+  }
   scheduleIdle() {
     this.clearIdleTimer();
     const sec = this.deps.getConfig().llm_idle_timeout_sec;
@@ -6745,6 +7071,9 @@ ${this.tail(proc)}`);
       }
     }
     const llmAlive = Boolean(this.llm && !this.llm.exited);
+    if (opts.llmChanged && this.parkedBmoe && !this.parkedBmoe.exited) {
+      this.parkedBmoe.key = "";
+    }
     const llmBusy = this.state === "LLM_GENERATING" || this.state === "LLM_LOADING" || this.activeRequests > 0;
     const llmReloadOnNextRequest = Boolean(opts.llmChanged && llmAlive);
     return {
@@ -6772,19 +7101,36 @@ ${this.tail(proc)}`);
   async idleUnload() {
     const release = await this.acquire();
     try {
-      if (!this.llm || this.state !== "LLM_READY") return;
-      const remain = this.idleDeadline - Date.now();
-      if (remain > 50) {
-        this.idleTimer = setTimeout(() => void this.idleUnload(), remain);
+      if (this.llm && this.state === "LLM_READY") {
+        const remain = this.idleDeadline - Date.now();
+        if (remain > 50) {
+          this.idleTimer = setTimeout(() => void this.idleUnload(), remain);
+          return;
+        }
+        this.setState("UNLOADING");
+        const proc = this.llm;
+        this.llm = null;
+        this.lastLlmWarnings = [];
+        this.idleDeadline = 0;
+        if (proc.engineKind === "llama" && !proc.exited) {
+          await this.trySaveLlamaSlotSnapshot(proc);
+        }
+        await this.stopProc(proc);
+        if (this.parkedBmoe) {
+          this.clearParkedBmoeIdleTimer();
+          const parked = this.parkedBmoe;
+          this.parkedBmoe = null;
+          await this.stopProc(parked);
+        }
+        this.setState("IDLE");
         return;
       }
-      this.setState("UNLOADING");
-      const proc = this.llm;
-      this.llm = null;
-      this.lastLlmWarnings = [];
-      this.idleDeadline = 0;
-      await this.stopProc(proc);
-      this.setState("IDLE");
+      if (!this.llm && this.parkedBmoe && !this.current) {
+        this.clearParkedBmoeIdleTimer();
+        const parked = this.parkedBmoe;
+        this.parkedBmoe = null;
+        await this.stopProc(parked);
+      }
     } finally {
       release();
     }
@@ -6854,7 +7200,7 @@ ${this.tail(proc)}`);
       this.lastLlmActiveBackend = activeBackend2;
       this.lastLlmRoutingReason = decision.reason;
       if (this.llm && !this.llm.exited && this.llm.key === key2 && this.llm.engineKind === "bmoe") {
-        return { port: this.llm.port, preset: probeArgs2.preset };
+        return { port: this.llm.port, preset: probeArgs2.preset, reused: true };
       }
       const bmoeWarnings = [...extraResolutionWarnings, ...probeArgs2.warnings];
       if (rt.backend === "cuda" && !rt.bmoeCudaPackReady) {
@@ -6867,7 +7213,33 @@ ${this.tail(proc)}`);
         this.setState("UNLOADING");
         const old = this.llm;
         this.llm = null;
+        if (old.engineKind === "llama" && !old.exited) {
+          await this.trySaveLlamaSlotSnapshot(old);
+        }
         await this.stopProc(old);
+      }
+      if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+      if (this.parkedBmoe && !this.parkedBmoe.exited && this.parkedBmoe.key === key2) {
+        this.clearParkedBmoeIdleTimer();
+        const parked = this.parkedBmoe;
+        this.parkedBmoe = null;
+        this.setState("LLM_LOADING");
+        try {
+          const restored = await this.tryRestoreParkedBmoe(parked, model, cfg.llm_load_timeout_sec * 1e3, signal);
+          if (restored) {
+            this.llm = parked;
+            return { port: parked.port, preset: probeArgs2.preset, reused: false };
+          }
+          await this.stopProc(parked);
+        } catch (err) {
+          await this.stopProc(parked);
+          throw err;
+        }
+      } else if (this.parkedBmoe) {
+        this.clearParkedBmoeIdleTimer();
+        const staleParked = this.parkedBmoe;
+        this.parkedBmoe = null;
+        await this.stopProc(staleParked);
       }
       if (signal.aborted) throw new DOMException("Aborted", "AbortError");
       this.setState("LLM_LOADING");
@@ -6913,7 +7285,7 @@ ${this.tail(proc)}`);
           signal,
           "BigMoeOnEdge"
         );
-        return { port: port2, preset: built2.preset };
+        return { port: port2, preset: built2.preset, reused: false };
       } catch (err) {
         await this.stopProc(proc2);
         if (this.llm === proc2) this.llm = null;
@@ -6940,12 +7312,20 @@ ${this.tail(proc)}`);
       draftModelPath = draft.absolutePath;
     }
     const specMtpDraftMax = mtpRequested && preset.specMtpEnabled && preset.specMtpDraftMax !== void 0 && preset.spec_draft_n_max === 16 ? Math.max(1, Math.min(4, Math.round(preset.specMtpDraftMax))) : void 0;
+    const slotSnapshotEnabled = Boolean(
+      probe?.ok && probe.flags.has("--slot-save-path") && !isSwaOrHybridLlamaModel(model)
+    );
+    const slotSaveDir = slotSnapshotEnabled ? path9.join(cfg.runtime_dir, "slot-cache") : void 0;
+    if (slotSaveDir) {
+      mkdirSync7(slotSaveDir, { recursive: true });
+    }
     const probeArgs = buildLlamaArgs({
       modelPath: model.absolutePath,
       draftModelPath,
       specMtpEnabled: mtpRequested,
       specMtpModelPath,
       specMtpDraftMax,
+      slotSaveDir,
       host: "127.0.0.1",
       port: 0,
       preset,
@@ -6957,13 +7337,22 @@ ${this.tail(proc)}`);
     this.lastLlmActiveBackend = activeBackend;
     this.lastLlmRoutingReason = decision.reason;
     if (this.llm && !this.llm.exited && this.llm.key === key && this.llm.engineKind === "llama") {
-      return { port: this.llm.port, preset: probeArgs.preset };
+      return { port: this.llm.port, preset: probeArgs.preset, reused: true };
     }
     this.lastLlmWarnings = [...extraResolutionWarnings, ...probeArgs.warnings];
+    if (this.parkedBmoe) {
+      this.clearParkedBmoeIdleTimer();
+      const staleParked = this.parkedBmoe;
+      this.parkedBmoe = null;
+      await this.stopProc(staleParked);
+    }
     if (this.llm) {
       this.setState("UNLOADING");
       const old = this.llm;
       this.llm = null;
+      if (old.engineKind === "llama" && !old.exited) {
+        await this.trySaveLlamaSlotSnapshot(old);
+      }
       await this.stopProc(old);
     }
     if (signal.aborted) throw new DOMException("Aborted", "AbortError");
@@ -6975,6 +7364,7 @@ ${this.tail(proc)}`);
       specMtpEnabled: mtpRequested,
       specMtpModelPath,
       specMtpDraftMax,
+      slotSaveDir,
       host: "127.0.0.1",
       port,
       preset,
@@ -6995,6 +7385,8 @@ ${this.tail(proc)}`);
       modelId: model.id,
       modelName: model.displayName
     });
+    proc.slotSaveDir = slotSaveDir ?? null;
+    proc.slotSnapshotEnabled = slotSnapshotEnabled;
     proc.logs.push(startMsg);
     this.llm = proc;
     try {
@@ -7012,7 +7404,8 @@ ${this.tail(proc)}`);
         signal,
         "LLM"
       );
-      return { port, preset: built.preset };
+      await this.tryRestoreLlamaSlotSnapshot(proc, signal);
+      return { port, preset: built.preset, reused: false };
     } catch (err) {
       await this.stopProc(proc);
       if (this.llm === proc) this.llm = null;
@@ -7031,6 +7424,7 @@ ${this.tail(proc)}`);
         const fallbackBuilt = buildLlamaArgs({
           modelPath: model.absolutePath,
           specMtpEnabled: false,
+          slotSaveDir,
           host: "127.0.0.1",
           port: fallbackPort,
           preset: standalonePreset,
@@ -7049,6 +7443,8 @@ ${this.tail(proc)}`);
           modelId: model.id,
           modelName: model.displayName
         });
+        fallbackProc.slotSaveDir = slotSaveDir ?? null;
+        fallbackProc.slotSnapshotEnabled = slotSnapshotEnabled;
         this.llm = fallbackProc;
         try {
           await this.waitReady(
@@ -7065,8 +7461,9 @@ ${this.tail(proc)}`);
             signal,
             "LLM"
           );
+          await this.tryRestoreLlamaSlotSnapshot(fallbackProc, signal);
           this.lastLlmWarnings = [...extraResolutionWarnings, ...fallbackBuilt.warnings, fallbackNote];
-          return { port: fallbackPort, preset: fallbackBuilt.preset };
+          return { port: fallbackPort, preset: fallbackBuilt.preset, reused: false };
         } catch (fallbackErr) {
           await this.stopProc(fallbackProc);
           if (this.llm === fallbackProc) this.llm = null;
@@ -7075,6 +7472,74 @@ ${this.tail(proc)}`);
       }
       throw err;
     }
+  }
+  /** 채팅방 진입용 단일 플라이트 백그라운드 LLM 프리로드 (SD/Video 보호 + 유휴 언로드 유지). */
+  async preloadLlm(modelRef) {
+    let model;
+    try {
+      model = this.resolveLlmModel(modelRef);
+    } catch {
+      return { ok: false, skipped: "no_model", state: this.state };
+    }
+    if (this.preloadInFlight && this.preloadInFlight.modelId === model.id) {
+      return this.preloadInFlight.promise;
+    }
+    if (this.current !== null || this.state === "SD_LOADING" || this.state === "SD_GENERATING" || this.state === "VIDEO_LOADING" || this.state === "VIDEO_GENERATING" || this.hasQueuedOrRunningSdWork() || this.hasActiveVideoWork()) {
+      return { ok: false, skipped: "busy", state: this.state };
+    }
+    const ac = new AbortController();
+    let entry;
+    const promise = (async () => {
+      const release = await this.acquire();
+      try {
+        if (ac.signal.aborted || this.hasQueuedOrRunningSdWork() || this.hasActiveVideoWork()) {
+          return { ok: false, skipped: ac.signal.aborted ? "aborted" : "busy", state: this.state };
+        }
+        this.current = { kind: "llm", isPreload: true, abort: () => ac.abort() };
+        this.clearIdleTimer();
+        if (this.sd) {
+          this.clearSdTimer();
+          this.setState("UNLOADING");
+          const sdProc = this.sd;
+          this.sd = null;
+          await this.stopProc(sdProc);
+        }
+        if (ac.signal.aborted) {
+          return { ok: false, skipped: "aborted", state: this.state };
+        }
+        const preset = this.llmPresetFor(model);
+        const { reused } = await this.ensureLlm(model, preset, ac.signal);
+        const engineKind = this.llm?.engineKind ?? this.lastLlmEngineKind;
+        return { ok: true, alreadyReady: reused, modelId: model.id, engineKind };
+      } catch (err) {
+        if (ac.signal.aborted || err instanceof DOMException && err.name === "AbortError") {
+          return { ok: false, skipped: "aborted", state: this.state };
+        }
+        this.log(`[preload] LLM \uD504\uB9AC\uB85C\uB4DC \uC2E4\uD328(\uBB34\uC2DC): ${err instanceof Error ? err.message : String(err)}`);
+        return { ok: false, skipped: "error", state: this.state };
+      } finally {
+        if (this.current?.isPreload) {
+          this.current = null;
+        }
+        if (this.preloadInFlight === entry) {
+          this.preloadInFlight = null;
+        }
+        if (this.llm && !this.llm.exited) {
+          this.setState("LLM_READY");
+          this.scheduleIdle();
+        } else {
+          this.llm = null;
+          this.lastLlmWarnings = [];
+          if (!this.hasQueuedOrRunningSdWork() && !this.hasActiveVideoWork()) {
+            this.setState("IDLE");
+          }
+        }
+        release();
+      }
+    })();
+    entry = { modelId: model.id, ac, promise };
+    this.preloadInFlight = entry;
+    return promise;
   }
   /** LLM 요청 실행: SD가 떠 있으면 먼저 종료하고, 모델이 바뀌면 재기동합니다. 영상 생성 중에는 409로 차단합니다. */
   async withLlm(opts, fn) {
@@ -7101,8 +7566,16 @@ ${this.tail(proc)}`);
       }
       const preset = this.llmPresetFor(model);
       const { port, preset: effective } = await this.ensureLlm(model, preset, ac.signal);
+      const engineKind = this.llm?.engineKind ?? this.lastLlmEngineKind;
       this.setState("LLM_GENERATING");
-      return await fn({ port, preset: effective, model, signal: ac.signal, warnings: this.lastLlmWarnings });
+      return await fn({
+        port,
+        preset: effective,
+        model,
+        signal: ac.signal,
+        warnings: this.lastLlmWarnings,
+        engineKind
+      });
     } finally {
       this.current = null;
       this.activeRequests -= 1;
@@ -7334,6 +7807,7 @@ ${this.tail(proc)}`);
     };
     this.jobs.set(id, rec);
     this.pruneJobs();
+    this.abortPreloadIfActive();
     void this.processSdJob(rec);
     return job;
   }
@@ -7839,12 +8313,7 @@ ${this.tail(proc)}`);
       const signal = rec.ac.signal;
       if (this.llm) {
         this.setStage(rec, "unloading_llm", 3);
-        this.clearIdleTimer();
-        this.setState("UNLOADING");
-        const proc = this.llm;
-        this.llm = null;
-        this.lastLlmWarnings = [];
-        await this.stopProc(proc);
+        await this.unloadLlmForMediaSwitch();
       }
       if (signal.aborted) throw new DOMException("Aborted", "AbortError");
       const { binary, prefix, env } = this.sdBinary();
@@ -8396,6 +8865,9 @@ ${this.tail(sdProc)}`);
       this.current = null;
       if (this.llm && !this.llm.exited) this.setState("LLM_READY");
       else this.setState("IDLE");
+      if (this.parkedBmoe && !this.parkedBmoe.exited) {
+        this.scheduleParkedBmoeIdle();
+      }
       release();
     }
   }
@@ -8468,6 +8940,9 @@ ${this.tail(sdProc)}`);
     return this.videoJobs.get(id) ?? null;
   }
   createVideoJob(req) {
+    if (this.preloadInFlight && this.activeRequests === 0) {
+      this.abortPreloadIfActive();
+    }
     const activeWork = this.getActiveWorkStatus();
     if (activeWork.busy) {
       throw new HttpError(409, activeWork.reason || "\uB2E4\uB978 \uC5D4\uC9C4 \uC791\uC5C5\uC774 \uC9C4\uD589 \uC911\uC785\uB2C8\uB2E4. \uC644\uB8CC \uD6C4 \uB2E4\uC2DC \uC2DC\uB3C4\uD574 \uC8FC\uC138\uC694.", "ENGINE_BUSY");
@@ -8680,16 +9155,18 @@ ${this.tail(sdProc)}`);
       const signal = rec.ac.signal;
       if (this.llm || this.sd) {
         this.setVideoStage(rec, "unloading_engines", 4);
-        this.clearIdleTimer();
         this.clearSdTimer();
-        this.setState("UNLOADING");
-        const oldLlm = this.llm;
         const oldSd = this.sd;
-        this.llm = null;
         this.sd = null;
-        this.lastLlmWarnings = [];
         this.lastSdWarnings = [];
-        await Promise.all([this.stopProc(oldLlm), this.stopProc(oldSd)]);
+        if (this.llm) {
+          await this.unloadLlmForMediaSwitch();
+        } else {
+          this.setState("UNLOADING");
+        }
+        if (oldSd) {
+          await this.stopProc(oldSd);
+        }
       }
       if (signal.aborted) throw new DOMException("Aborted", "AbortError");
       const { binary, prefix, env } = this.sdBinary();
@@ -8924,6 +9401,9 @@ ${this.tail(proc)}`);
       else this.setVideoStage(rec, "cancelled", job.percent);
       this.current = null;
       this.setState("IDLE");
+      if (this.parkedBmoe && !this.parkedBmoe.exited) {
+        this.scheduleParkedBmoeIdle();
+      }
       release();
     }
   }
@@ -8933,6 +9413,7 @@ ${this.tail(proc)}`);
     if (!rawImg) throw new HttpError(400, "\uC5C5\uC2A4\uCF00\uC77C\uD560 \uC6D0\uBCF8 \uC774\uBBF8\uC9C0(image)\uAC00 \uD544\uC694\uD569\uB2C8\uB2E4.");
     const commaIdx = rawImg.indexOf(",");
     const imgB64 = commaIdx >= 0 ? rawImg.slice(commaIdx + 1) : rawImg;
+    this.abortPreloadIfActive();
     const release = await this.acquire();
     const ac = new AbortController();
     const onOuterAbort = () => ac.abort();
@@ -8951,11 +9432,7 @@ ${this.tail(proc)}`);
     try {
       this.current = { kind: "sd", abort: () => ac.abort() };
       if (this.llm) {
-        this.clearIdleTimer();
-        this.setState("UNLOADING");
-        const oldLlm = this.llm;
-        this.llm = null;
-        await this.stopProc(oldLlm);
+        await this.unloadLlmForMediaSwitch();
       }
       if (ac.signal.aborted) throw new DOMException("Aborted", "AbortError");
       const wantStem = upscalerEntry ? stripFileExt(upscalerEntry.filename) : upscalerRef ? stripFileExt(upscalerRef) : "";
@@ -9147,6 +9624,9 @@ ${this.tail(proc)}`);
       this.pruneStagedPoolDirs(cfg.runtime_dir, 8);
       this.current = null;
       this.setState("IDLE");
+      if (this.parkedBmoe && !this.parkedBmoe.exited) {
+        this.scheduleParkedBmoeIdle();
+      }
       release();
     }
   }
@@ -9171,6 +9651,13 @@ ${this.tail(proc)}`);
         this.llm = null;
         await this.stopProc(old);
         this.setState("IDLE");
+        stoppedRunningBmoe = true;
+      }
+      if (this.parkedBmoe && !this.parkedBmoe.exited) {
+        this.clearParkedBmoeIdleTimer();
+        const oldParked = this.parkedBmoe;
+        this.parkedBmoe = null;
+        await this.stopProc(oldParked);
         stoppedRunningBmoe = true;
       }
       const cfg = this.deps.getConfig();
@@ -9207,16 +9694,19 @@ ${this.tail(proc)}`);
       lines
     };
   }
-  /** 진행 중인 작업을 중단하고 LLM·SD·영상 프로세스를 모두 종료합니다. */
+  /** 진행 중인 작업을 중단하고 LLM·대기 BMoE·SD·영상 프로세스를 모두 종료합니다. */
   async unloadAll() {
+    this.abortPreloadIfActive();
     this.current?.abort();
     const release = await this.acquire();
     try {
       this.clearIdleTimer();
+      this.clearParkedBmoeIdleTimer();
       this.clearSdTimer();
-      if (this.llm || this.sd || this.video) this.setState("UNLOADING");
-      const procs = [this.llm, this.sd, this.video];
+      if (this.llm || this.parkedBmoe || this.sd || this.video) this.setState("UNLOADING");
+      const procs = [this.llm, this.parkedBmoe, this.sd, this.video];
       this.llm = null;
+      this.parkedBmoe = null;
       this.sd = null;
       this.video = null;
       this.lastLlmWarnings = [];
@@ -9241,7 +9731,7 @@ ${this.tail(proc)}`);
       if (r.job.status === "queued") videoQueued += 1;
       else if (r.job.status === "running") videoRunning += 1;
     }
-    const llmBusy = this.state === "LLM_LOADING" || this.state === "LLM_GENERATING" || this.activeRequests > 0;
+    const llmBusy = this.activeRequests > 0 || (this.state === "LLM_LOADING" || this.state === "LLM_GENERATING") && !this.preloadInFlight;
     const sdBusy = this.state === "SD_LOADING" || this.state === "SD_GENERATING" || sdQueued > 0 || sdRunning > 0;
     const videoBusy = this.state === "VIDEO_LOADING" || this.state === "VIDEO_GENERATING" || videoQueued > 0 || videoRunning > 0;
     const busy = llmBusy || sdBusy || videoBusy;
@@ -10525,8 +11015,8 @@ async function handleChat(ctx, req, res) {
     if (!res.writableEnded) clientAbort.abort();
   });
   try {
-    await ctx.manager.withLlm({ modelRef, signal: clientAbort.signal }, async ({ port, preset, model, signal }) => {
-      const payload = mergeSamplingBody({ ...body, model: model.displayName }, preset);
+    await ctx.manager.withLlm({ modelRef, signal: clientAbort.signal }, async ({ port, preset, model, signal, engineKind }) => {
+      const payload = mergeSamplingBody({ ...body, model: model.displayName }, preset, { engineKind });
       const data = Buffer.from(JSON.stringify(payload));
       await new Promise((resolve, reject) => {
         const up = http3.request(
@@ -11204,6 +11694,13 @@ async function route(ctx, req, res) {
     await handleChat(ctx, req, res);
     return;
   }
+  if (method === "POST" && p === "/api/llm/preload") {
+    const body = await readJson(req);
+    const modelRef = typeof body.model === "string" && body.model.trim() ? body.model.trim() : void 0;
+    const result = await ctx.manager.preloadLlm(modelRef);
+    sendJson(res, 200, result);
+    return;
+  }
   if (method === "POST" && p === "/api/sd/generate") {
     const body = await readJson(req);
     const job = ctx.manager.createSdJob(normalizeSdBody(body));
@@ -11382,7 +11879,7 @@ async function route(ctx, req, res) {
       return;
     }
     const modelRef = effMode === "local_cuda" ? pickString(body, "model", "modelId") || auxCfg.modelId || void 0 : pickString(body, "model", "modelId") || void 0;
-    await ctx.manager.withLlm({ modelRef, signal: clientAbort.signal }, async ({ port, preset, model, signal }) => {
+    await ctx.manager.withLlm({ modelRef, signal: clientAbort.signal }, async ({ port, preset, model, signal, engineKind }) => {
       const chatPayload = mergeSamplingBody(
         {
           model: model.displayName,
@@ -11392,7 +11889,8 @@ async function route(ctx, req, res) {
           ...typeof body.max_tokens === "number" ? { max_tokens: body.max_tokens } : typeof body.maxOutputTokens === "number" ? { max_tokens: body.maxOutputTokens } : {},
           ...body.jsonMode === true ? { response_format: { type: "json_object" } } : {}
         },
-        preset
+        preset,
+        { engineKind }
       );
       const dataBuf = Buffer.from(JSON.stringify(chatPayload), "utf8");
       const llmJson = await new Promise((resolve, reject) => {

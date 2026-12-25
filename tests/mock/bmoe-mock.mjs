@@ -1,6 +1,6 @@
-// 테스트용 bmoe-server 대역: v0.59.0 --help, /health, /v1/chat/completions 및 stdout/stderr 로그를 흉내 냅니다.
+// 테스트용 bmoe-server 대역: v0.59.0 --help, /health, /api/info, /api/runs, /api/runs/load, /api/session/unload, /api/session/load, /v1/chat/completions
 import http from 'node:http';
-import { writeFileSync } from 'node:fs';
+import { appendFileSync, writeFileSync } from 'node:fs';
 
 const argv = process.argv.slice(2);
 const HELP = `
@@ -19,6 +19,8 @@ usage: bmoe-server [options]
   --cache-mb N
   --prefill-device MODE
   --devices LIST
+  --parent-pid PID
+  --ctx-checkpoints N
 `;
 
 if (argv.includes('--help')) {
@@ -32,9 +34,28 @@ const get = (flag) => {
 };
 
 const port = Number(get('--port'));
+const modelPath = get('-m') || get('--model') || '';
 const logDir = process.env.MOCK_BMOE_LOG_DIR;
+const logEvent = (ev) => {
+  if (!logDir) return;
+  try {
+    appendFileSync(`${logDir}/bmoe-events.log`, `${ev} pid=${process.pid}\n`);
+  } catch {}
+};
+
 if (logDir) {
   writeFileSync(`${logDir}/bmoe-args.json`, JSON.stringify(argv));
+  writeFileSync(`${logDir}/bmoe-pid.txt`, String(process.pid));
+  logEvent('bmoe-start');
+}
+
+let sessionState = 'loaded';
+const loadMs = Number(process.env.MOCK_BMOE_LOAD_MS || 0);
+let ready = loadMs <= 0;
+if (!ready) {
+  setTimeout(() => {
+    ready = true;
+  }, loadMs);
 }
 
 console.log(`[bmoe-server] starting mock on port ${port}`);
@@ -42,8 +63,69 @@ console.error(`[bmoe-server] backend=cuda ready`);
 
 const server = http.createServer((req, res) => {
   if (req.url === '/health') {
+    const ok = ready && sessionState === 'loaded';
+    res.writeHead(ok ? 200 : 503, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ status: ok ? 'ok' : 'empty', engine: 'bmoe' }));
+    return;
+  }
+  if (req.method === 'GET' && req.url === '/api/info') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ status: 'ok', engine: 'bmoe' }));
+    res.end(JSON.stringify({ state: sessionState, model: sessionState === 'loaded' ? modelPath : null }));
+    return;
+  }
+  if (req.method === 'GET' && req.url === '/api/runs') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify([
+        {
+          id: 'run-latest-1',
+          loadable: true,
+          model: modelPath,
+          updated_at: Date.now(),
+        },
+      ])
+    );
+    return;
+  }
+  if (req.method === 'POST' && req.url === '/api/session/unload') {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      if (process.env.MOCK_BMOE_FAIL_UNLOAD === '1') {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'simulated unload error' }));
+        return;
+      }
+      sessionState = 'empty';
+      logEvent('bmoe-session-unload');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, state: 'empty' }));
+    });
+    return;
+  }
+  if (req.method === 'POST' && req.url === '/api/runs/load') {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      sessionState = 'loaded';
+      ready = true;
+      logEvent(`bmoe-runs-load:${body.id || ''}`);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, id: body.id || 'run-latest-1' }));
+    });
+    return;
+  }
+  if (req.method === 'POST' && req.url === '/api/session/load') {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      sessionState = 'loaded';
+      ready = true;
+      logEvent('bmoe-session-load');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
     return;
   }
   if (req.method === 'POST' && req.url === '/v1/chat/completions') {
@@ -51,6 +133,7 @@ const server = http.createServer((req, res) => {
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      if (logDir) writeFileSync(`${logDir}/bmoe-last-body.json`, JSON.stringify(body));
       console.log(`[bmoe-server] completion request model=${body.model || 'unknown'}`);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(

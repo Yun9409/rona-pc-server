@@ -104,6 +104,8 @@ export interface LlmPreset {
   bmoe_prefill_device?: 'auto' | 'cpu' | 'gpu';
   /** BigMoeOnEdge 자동 하드웨어 플래닝 (--auto) */
   bmoe_auto_plan?: boolean;
+  /** BigMoeOnEdge SWA 장문 컨텍스트 체크포인트 수 (0~64, 기본 16) */
+  bmoe_ctx_checkpoints?: number;
   // 오프로드 / 메모리 배치
   fit: 'on' | 'off';
   fit_ctx: number;
