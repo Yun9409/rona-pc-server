@@ -1,6 +1,6 @@
 import { normalizeFsPath } from './config';
 import { filterArgsByHelp, groupExtraArgs, pickFlag, type ArgGroup, type HelpProbe } from './flagGuard';
-import type { SdLoraApplyMode, SdPreset } from './types';
+import type { GpuInfo, SdLoraApplyMode, SdPreset } from './types';
 
 export interface SdArgsInput {
   host: string;
@@ -17,8 +17,10 @@ export interface SdArgsInput {
   clipVisionPath?: string;
   tokenizerPath?: string;
   upscalerModelPath?: string;
+  hiresUpscalersDir?: string;
   loraDir?: string;
   modelDirs?: string[];
+  gpu?: Pick<GpuInfo, 'backend' | 'computeCap' | 'smArch' | 'deviceName'> | null;
   preset: SdPreset;
   probe: HelpProbe | null;
 }
@@ -71,6 +73,38 @@ export function normalizeLoraApplyMode(raw?: string): SdLoraApplyMode {
   return VALID_LORA_APPLY_MODES.has(clean) ? clean : 'auto';
 }
 
+function isBlackwellGpu(gpu?: SdArgsInput['gpu']): boolean {
+  if (!gpu) return false;
+  const smMatch = String(gpu.smArch || '').match(/(\d+)/);
+  if (smMatch && Number.parseInt(smMatch[1], 10) >= 100) return true;
+  const ccMatch = String(gpu.computeCap || '').match(/^(\d+)(?:\.(\d+))?/);
+  if (ccMatch && Number.parseInt(ccMatch[1], 10) >= 10) return true;
+  if (/\bRTX\s*50\d{2}\b|\bB[12]00\b|\bBlackwell\b/i.test(String(gpu.deviceName || ''))) return true;
+  return false;
+}
+
+const ADVANCED_ATTN_TOKEN_RE = /(?:^|[=,])(sage(?:\d+(?:\+\+)?)?|int8|i8|sol|spark)(?=$|,)/i;
+const SAGE3_TOKEN_RE = /(^|[=,])sage3(?=$|,)/gi;
+
+function sanitizeAttnTypeExpr(
+  raw: string,
+  gpu: SdArgsInput['gpu'],
+  guardWarnings: string[]
+): string {
+  const clean = raw.trim();
+  if (!clean) return '';
+  if (SAGE3_TOKEN_RE.test(clean) && !isBlackwellGpu(gpu)) {
+    SAGE3_TOKEN_RE.lastIndex = 0;
+    const downgraded = clean.replace(SAGE3_TOKEN_RE, '$1sage2');
+    guardWarnings.push(
+      '비-Blackwell GPU에서는 sage3가 지원되지 않아 sage2로 자동 조정했습니다.'
+    );
+    return downgraded;
+  }
+  SAGE3_TOKEN_RE.lastIndex = 0;
+  return clean;
+}
+
 function resolveFlashAttnValue(p: SdPreset): string {
   const explicitMode = (p.flash_attn_mode || '').trim();
   if (explicitMode) return explicitMode;
@@ -97,6 +131,7 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
   const probe = input.probe;
   const g: ArgGroup[] = [];
   const unsupported: string[] = [];
+  const attnWarnings: string[] = [];
   const extraGroups = groupExtraArgs(p.extra_args);
   const extraFlags = new Set(extraGroups.map((grp) => grp[0]).filter((f) => typeof f === 'string' && f.startsWith('-')));
 
@@ -129,6 +164,8 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
   addPath(['--clip_vision'], input.clipVisionPath);
   addPath(['--tokenizer'], input.tokenizerPath);
   addPath(['--upscale-model'], input.upscalerModelPath);
+  const cleanHiresUpscalersDir = input.hiresUpscalersDir ? normalizeFsPath(input.hiresUpscalersDir) : '';
+  if (cleanHiresUpscalersDir) addOptional(['--hires-upscalers-dir'], cleanHiresUpscalersDir);
   addPath(['--lora-model-dir'], input.loraDir);
   if (!input.loraDir && Array.isArray(input.modelDirs) && input.modelDirs.length > 0) {
     const seen = new Set<string>();
@@ -142,19 +179,50 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
     }
   }
 
-  // 안드로이드 sd-server 실행 규격과 동기화: 모듈별 --flash-attn 우선, 구형 빌드는 --diffusion-fa/--fa 폴백
+  // 최신 sd-server --attn-type (SageAttention/Flash) 우선 지원, 미지정 시 기존 --flash-attn 동작 유지
   const hasExtraAttn =
     extraFlags.has('--flash-attn') ||
     extraFlags.has('--attn-type') ||
     extraFlags.has('--diffusion-fa') ||
     extraFlags.has('--fa');
+  const explicitAttnType = (p.attn_type || '').trim();
   const flashAttnVal = resolveFlashAttnValue(p);
-  if (!hasExtraAttn && flashAttnVal) {
-    const modernFlag = pickFlag(probe, ['--flash-attn']);
-    if (modernFlag) {
-      g.push([modernFlag, flashAttnVal]);
-    } else if (flashAttnVal.toLowerCase() !== 'off') {
-      add(['--diffusion-fa', '--fa']);
+  if (!hasExtraAttn) {
+    if (explicitAttnType) {
+      const guardedAttn = sanitizeAttnTypeExpr(explicitAttnType, input.gpu, attnWarnings);
+      const attnTypeFlag = probe && probe.ok ? pickFlag(probe, ['--attn-type']) : '--attn-type';
+      if (attnTypeFlag) {
+        g.push([attnTypeFlag, guardedAttn]);
+      } else {
+        attnWarnings.push(
+          `현재 sd-server가 --attn-type(${guardedAttn})을 지원하지 않아 --flash-attn으로 폴백했습니다.`
+        );
+        const modernFlag = pickFlag(probe, ['--flash-attn']);
+        if (modernFlag) {
+          g.push([modernFlag, guardedAttn.toLowerCase() === 'off' ? 'off' : 'off,diffusion=on,vae=on']);
+        } else if (guardedAttn.toLowerCase() !== 'off') {
+          add(['--diffusion-fa', '--fa']);
+        }
+      }
+    } else if (flashAttnVal) {
+      if (ADVANCED_ATTN_TOKEN_RE.test(flashAttnVal)) {
+        const guardedAttn = sanitizeAttnTypeExpr(flashAttnVal, input.gpu, attnWarnings);
+        const attnTypeFlag = pickFlag(probe, ['--attn-type']);
+        if (attnTypeFlag) {
+          g.push([attnTypeFlag, guardedAttn]);
+        } else {
+          const modernFlag = pickFlag(probe, ['--flash-attn']);
+          if (modernFlag) g.push([modernFlag, 'off,diffusion=on,vae=on']);
+          else add(['--diffusion-fa', '--fa']);
+        }
+      } else {
+        const modernFlag = pickFlag(probe, ['--flash-attn']);
+        if (modernFlag) {
+          g.push([modernFlag, flashAttnVal]);
+        } else if (flashAttnVal.toLowerCase() !== 'off') {
+          add(['--diffusion-fa', '--fa']);
+        }
+      }
     }
   }
 
@@ -212,13 +280,18 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
       strippedHexagon.push(group[0]);
       continue;
     }
+    if ((flag === '--attn-type' || flag === '--flash-attn') && group.length >= 2) {
+      const guarded = sanitizeAttnTypeExpr(group[1], input.gpu, attnWarnings);
+      g.push([group[0], guarded, ...group.slice(2)]);
+      continue;
+    }
     g.push(group);
   }
 
   const filtered = filterArgsByHelp(g, probe);
   const args = filtered.args;
   const droppedFlags = [...unsupported, ...filtered.droppedFlags, ...strippedHexagon];
-  const warnings: string[] = [];
+  const warnings: string[] = [...attnWarnings];
   if (strippedHexagon.length > 0) {
     warnings.push(`PC CUDA 경로에서 Android Hexagon 전용 옵션을 제외했습니다: ${[...new Set(strippedHexagon)].join(', ')}`);
   }

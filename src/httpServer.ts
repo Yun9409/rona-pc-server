@@ -195,8 +195,31 @@ function pickNumber(obj: Record<string, unknown>, ...keys: string[]): number | u
   return undefined;
 }
 
+function pickBool(obj: Record<string, unknown>, ...keys: string[]): boolean | undefined {
+  for (const k of keys) {
+    const v = obj[k];
+    if (typeof v === 'boolean') return v;
+  }
+  return undefined;
+}
+
+function pickRecord(obj: Record<string, unknown>, ...keys: string[]): Record<string, unknown> | undefined {
+  for (const k of keys) {
+    const v = obj[k];
+    if (v && typeof v === 'object' && !Array.isArray(v)) return v as Record<string, unknown>;
+  }
+  return undefined;
+}
+
 function normalizeSdBody(body: Record<string, unknown>): SdGenerateRequest {
   const lorasRaw = Array.isArray(body.loras) ? (body.loras as unknown[]) : [];
+  const rawSigmas = body.custom_sigmas ?? body.customSigmas;
+  const custom_sigmas =
+    typeof rawSigmas === 'string'
+      ? rawSigmas
+      : Array.isArray(rawSigmas)
+        ? rawSigmas.filter((n): n is number => typeof n === 'number' && Number.isFinite(n))
+        : undefined;
   return {
     prompt: pickString(body, 'prompt') || '',
     negative_prompt: pickString(body, 'negative_prompt', 'negativePrompt'),
@@ -209,6 +232,11 @@ function normalizeSdBody(body: Record<string, unknown>): SdGenerateRequest {
     scheduler: pickString(body, 'scheduler'),
     clip_skip: pickNumber(body, 'clip_skip', 'clipSkip'),
     flow_shift: pickNumber(body, 'flow_shift', 'flowShift'),
+    eta: pickNumber(body, 'eta'),
+    timestep_shift: pickNumber(body, 'timestep_shift', 'timestepShift', 'shifted_timestep'),
+    shifted_timestep: pickNumber(body, 'shifted_timestep', 'timestep_shift', 'timestepShift'),
+    custom_sigmas,
+    batch_count: pickNumber(body, 'batch_count', 'batchCount', 'n_iter'),
     guidance: pickNumber(body, 'guidance'),
     distilled_guidance: pickNumber(body, 'distilled_guidance', 'distilledGuidance', 'imgDistilledCfg'),
     model: pickString(body, 'model', 'model_id', 'modelId'),
@@ -235,6 +263,26 @@ function normalizeSdBody(body: Record<string, unknown>): SdGenerateRequest {
         : undefined,
     img_cfg: pickNumber(body, 'img_cfg', 'imgCfg'),
     denoising_strength: pickNumber(body, 'denoising_strength', 'denoisingStrength'),
+    cache_mode: pickString(body, 'cache_mode', 'cacheMode'),
+    cache_option: pickString(body, 'cache_option', 'cacheOption'),
+    scm_mask: pickString(body, 'scm_mask', 'scmMask'),
+    scm_policy_dynamic: pickBool(body, 'scm_policy_dynamic', 'scmPolicyDynamic'),
+    stepCache: pickRecord(body, 'stepCache', 'step_cache'),
+    enable_hr: pickBool(body, 'enable_hr', 'enableHr'),
+    hr_upscaler: pickString(body, 'hr_upscaler', 'hrUpscaler'),
+    hr_scale: pickNumber(body, 'hr_scale', 'hrScale'),
+    hr_resize_x: pickNumber(body, 'hr_resize_x', 'hrResizeX'),
+    hr_resize_y: pickNumber(body, 'hr_resize_y', 'hrResizeY'),
+    hr_steps: pickNumber(body, 'hr_steps', 'hrSteps'),
+    hr_second_pass_steps: pickNumber(body, 'hr_second_pass_steps', 'hrSecondPassSteps'),
+    hr_tile_size: pickNumber(body, 'hr_tile_size', 'hrTileSize'),
+    hires: pickRecord(body, 'hires'),
+    hiresFix: pickRecord(body, 'hiresFix', 'hires_fix'),
+    slg: pickRecord(body, 'slg'),
+    vae_tiling_params: pickRecord(body, 'vae_tiling_params', 'vaeTilingParams'),
+    vaeTiling: pickRecord(body, 'vaeTiling', 'vae_tiling'),
+    sdcpp_ext: pickRecord(body, 'sdcpp_ext'),
+    sdcppExt: pickRecord(body, 'sdcppExt'),
     sd: body.sd && typeof body.sd === 'object' ? (body.sd as SdGenerateRequest['sd']) : undefined,
   };
 }
@@ -1106,8 +1154,9 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
     });
     const upReq: SdUpscaleRequest = {
       image: pickString(body, 'image', 'image_b64', 'dataUrl') || '',
-      upscaler_model: pickString(body, 'upscaler_model', 'upscalerModel', 'model'),
+      upscaler_model: pickString(body, 'upscaler_model', 'upscalerModel', 'upscaler', 'model'),
       upscale_factor: pickNumber(body, 'upscale_factor', 'upscaleFactor', 'scale'),
+      repeats: pickNumber(body, 'repeats'),
       tile_size: pickNumber(body, 'tile_size', 'tileSize'),
       sd: body.sd && typeof body.sd === 'object' ? (body.sd as SdUpscaleRequest['sd']) : undefined,
     };

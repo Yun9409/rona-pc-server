@@ -421,7 +421,21 @@ export function sanitizeLlmPreset(input: unknown, base: LlmPreset = defaultLlmPr
 
 export const SD_LORA_APPLY_MODES: readonly SdLoraApplyMode[] = ['auto', 'immediately', 'at_runtime', 'merge', 'forward'];
 
-const SD_FLASH_ATTN_VALUES = new Set(['on', 'off', 'auto', 'flash', 'sage', 'int8', 'i8', 'sol', 'spark']);
+const SD_FLASH_ATTN_VALUES = new Set([
+  'on',
+  'off',
+  'auto',
+  'flash',
+  'sage',
+  'sage1',
+  'sage2',
+  'sage2++',
+  'sage3',
+  'int8',
+  'i8',
+  'sol',
+  'spark',
+]);
 const SD_FLASH_ATTN_MODULES = new Set([
   'diffusion',
   'dit',
@@ -611,6 +625,16 @@ export function validateSdPresetPatch(input: unknown): ValidationResult<Partial<
       return fail('flash_attn_mode', 'Flash Attention 세부 모드 값이 올바르지 않습니다.');
     }
     out.flash_attn_mode = input.flash_attn_mode.trim();
+  }
+
+  if ('attn_type' in input && input.attn_type !== undefined) {
+    if (typeof input.attn_type !== 'string') {
+      return fail('attn_type', '어텐션 방식 값은 문자열이어야 합니다.');
+    }
+    if (!isValidSdFlashAttnExpr(input.attn_type)) {
+      return fail('attn_type', '어텐션 방식 설정 값이 올바르지 않습니다.');
+    }
+    out.attn_type = input.attn_type.trim();
   }
 
   for (const [key, label, maxLen] of [
@@ -835,6 +859,7 @@ export function sanitizeSdPreset(input: unknown, base: SdPreset = defaultSdPrese
   return {
     flash_attn: sanitizeSdFlashAttn(src.flash_attn, base.flash_attn),
     flash_attn_mode: str(src.flash_attn_mode, base.flash_attn_mode ?? '').trim(),
+    attn_type: str(src.attn_type, base.attn_type ?? '').trim(),
     offload_to_cpu: bool(src.offload_to_cpu, base.offload_to_cpu),
     clip_on_cpu: bool(src.clip_on_cpu, base.clip_on_cpu),
     vae_on_cpu: bool(src.vae_on_cpu, base.vae_on_cpu),

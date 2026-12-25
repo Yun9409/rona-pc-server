@@ -156,6 +156,7 @@ export type SdLoraApplyMode = 'auto' | 'immediately' | 'at_runtime' | 'merge' | 
 export interface SdPreset {
   flash_attn: boolean | string;
   flash_attn_mode?: string;
+  attn_type?: string;
   offload_to_cpu: boolean;
   clip_on_cpu: boolean;
   vae_on_cpu: boolean;
@@ -233,6 +234,7 @@ export interface SdUpscaleRequest {
   image: string;
   upscaler_model?: string;
   upscale_factor?: number;
+  repeats?: number;
   tile_size?: number;
   sd?: Partial<SdPreset>;
 }
@@ -418,6 +420,11 @@ export interface SdGenerateRequest {
   scheduler?: string;
   clip_skip?: number;
   flow_shift?: number;
+  eta?: number;
+  timestep_shift?: number;
+  shifted_timestep?: number;
+  custom_sigmas?: string | number[];
+  batch_count?: number;
   guidance?: number;
   distilled_guidance?: number;
   model?: string;
@@ -432,6 +439,26 @@ export interface SdGenerateRequest {
   ref_images?: string[];
   img_cfg?: number;
   denoising_strength?: number;
+  cache_mode?: string;
+  cache_option?: string;
+  scm_mask?: string;
+  scm_policy_dynamic?: boolean;
+  stepCache?: Record<string, unknown>;
+  enable_hr?: boolean;
+  hr_upscaler?: string;
+  hr_scale?: number;
+  hr_resize_x?: number;
+  hr_resize_y?: number;
+  hr_steps?: number;
+  hr_second_pass_steps?: number;
+  hr_tile_size?: number;
+  hires?: Record<string, unknown>;
+  hiresFix?: Record<string, unknown>;
+  slg?: Record<string, unknown>;
+  vae_tiling_params?: Record<string, unknown>;
+  vaeTiling?: Record<string, unknown>;
+  sdcpp_ext?: Record<string, unknown>;
+  sdcppExt?: Record<string, unknown>;
   sd?: Partial<SdPreset>;
 }
 

@@ -18,10 +18,12 @@ usage: sd-server [options]
   --clip_vision PATH
   --tokenizer PATH
   --upscale-model PATH
+  --hires-upscalers-dir DIR
   --lora-model-dir DIR
   --model-dir DIR
   --listen-ip IP
   --listen-port PORT
+  --attn-type TYPE
   --flash-attn MODE
   --diffusion-fa
   --offload-to-cpu
@@ -57,6 +59,7 @@ const getAll = (flag) => {
 };
 const port = Number(get('--listen-port'));
 const loraDirArg = get('--lora-model-dir');
+const hiresUpscalersDirArg = get('--hires-upscalers-dir');
 const modelDirArgs = getAll('--model-dir');
 const logDir = process.env.MOCK_LOG_DIR;
 if (logDir) {
@@ -144,6 +147,24 @@ function scanLoras() {
   return out;
 }
 
+function scanUpscalers() {
+  const out = [
+    { name: 'None', model: false },
+    { name: 'Lanczos', model: false },
+    { name: 'Nearest', model: false },
+    { name: 'Latent', model: false },
+  ];
+  if (hiresUpscalersDirArg && existsSync(hiresUpscalersDirArg)) {
+    for (const ent of readdirSync(hiresUpscalersDirArg, { withFileTypes: true })) {
+      if (!ent.isFile()) continue;
+      const ext = path.extname(ent.name).toLowerCase();
+      if (!['.pth', '.pt', '.safetensors', '.gguf', '.ckpt'].includes(ext)) continue;
+      out.push({ name: path.basename(ent.name, ext), model: true });
+    }
+  }
+  return out;
+}
+
 const PNG_1x1 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
 // Minimal EBML WebM header + segment stub for unit testing binary container handling
@@ -163,6 +184,7 @@ setTimeout(() => {
       res.end(
         JSON.stringify({
           supported_modes: ['img_gen', 'vid_gen'],
+          upscalers: scanUpscalers(),
           output_formats_by_mode: {
             img_gen: ['png', 'jpeg', 'webp'],
             vid_gen: ['webm', 'avi', 'webp'],
@@ -306,7 +328,10 @@ setTimeout(() => {
       req.on('data', (c) => chunks.push(c));
       req.on('end', () => {
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
-        if (logDir) writeFileSync(`${logDir}/sd-upscale-body.json`, JSON.stringify(body));
+        if (logDir) {
+          writeFileSync(`${logDir}/sd-upscale-body.json`, JSON.stringify(body));
+          writeFileSync(`${logDir}/sd-upscale-pid.txt`, String(process.pid));
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ b64_json: PNG_1x1, width: 2, height: 2 }));
       });

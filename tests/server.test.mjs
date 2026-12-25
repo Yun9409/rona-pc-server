@@ -2010,7 +2010,9 @@ describe('PC 서버 실제 영상 생성 백엔드 (VIDEO 상호배제 · 인증
     const badMtpPath = path.join(modelsRoot, 'llm', 'draft', 'gemma-4-fail-mtp-assistant.gguf');
     writeFileSync(badMtpPath, Buffer.alloc(16, 9));
     const model = ctx.catalog.models.find((m) => m.category === 'llm' && m.filename === 'test-model-q4.gguf');
+    const prevIdleTimeout = ctx.config.llm_idle_timeout_sec;
     try {
+      ctx.applyConfig({ llm_idle_timeout_sec: 300 });
       await ctx.manager.unloadAll();
       const saveRes = await req(port, 'PATCH', '/api/engine/settings', {
         headers: auth,
@@ -2046,6 +2048,7 @@ describe('PC 서버 실제 영상 생성 백엔드 (VIDEO 상호배제 · 인증
         },
       });
       await ctx.manager.unloadAll();
+      ctx.applyConfig({ llm_idle_timeout_sec: prevIdleTimeout });
     }
   });
 });

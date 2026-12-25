@@ -409,7 +409,21 @@ function sanitizeLlmPreset(input, base = defaultLlmPreset()) {
   };
 }
 var SD_LORA_APPLY_MODES = ["auto", "immediately", "at_runtime", "merge", "forward"];
-var SD_FLASH_ATTN_VALUES = /* @__PURE__ */ new Set(["on", "off", "auto", "flash", "sage", "int8", "i8", "sol", "spark"]);
+var SD_FLASH_ATTN_VALUES = /* @__PURE__ */ new Set([
+  "on",
+  "off",
+  "auto",
+  "flash",
+  "sage",
+  "sage1",
+  "sage2",
+  "sage2++",
+  "sage3",
+  "int8",
+  "i8",
+  "sol",
+  "spark"
+]);
 var SD_FLASH_ATTN_MODULES = /* @__PURE__ */ new Set([
   "diffusion",
   "dit",
@@ -551,6 +565,15 @@ function validateSdPresetPatch(input) {
       return fail("flash_attn_mode", "Flash Attention \uC138\uBD80 \uBAA8\uB4DC \uAC12\uC774 \uC62C\uBC14\uB974\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.");
     }
     out.flash_attn_mode = input.flash_attn_mode.trim();
+  }
+  if ("attn_type" in input && input.attn_type !== void 0) {
+    if (typeof input.attn_type !== "string") {
+      return fail("attn_type", "\uC5B4\uD150\uC158 \uBC29\uC2DD \uAC12\uC740 \uBB38\uC790\uC5F4\uC774\uC5B4\uC57C \uD569\uB2C8\uB2E4.");
+    }
+    if (!isValidSdFlashAttnExpr(input.attn_type)) {
+      return fail("attn_type", "\uC5B4\uD150\uC158 \uBC29\uC2DD \uC124\uC815 \uAC12\uC774 \uC62C\uBC14\uB974\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.");
+    }
+    out.attn_type = input.attn_type.trim();
   }
   for (const [key, label, maxLen] of [
     ["weight_type", "\uAC00\uC911\uCE58 \uC591\uC790\uD654 \uD615\uC2DD", 64],
@@ -738,6 +761,7 @@ function sanitizeSdPreset(input, base = defaultSdPreset()) {
   return {
     flash_attn: sanitizeSdFlashAttn(src.flash_attn, base.flash_attn),
     flash_attn_mode: str(src.flash_attn_mode, base.flash_attn_mode ?? "").trim(),
+    attn_type: str(src.attn_type, base.attn_type ?? "").trim(),
     offload_to_cpu: bool(src.offload_to_cpu, base.offload_to_cpu),
     clip_on_cpu: bool(src.clip_on_cpu, base.clip_on_cpu),
     vae_on_cpu: bool(src.vae_on_cpu, base.vae_on_cpu),
@@ -4992,7 +5016,7 @@ var ServerUpdater = class {
 import { execFile as execFile4, spawn as spawn3 } from "node:child_process";
 import { createHash as createHash6, randomBytes as randomBytes2, randomInt } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { copyFileSync, existsSync as existsSync9, linkSync, mkdirSync as mkdirSync7, rmSync as rmSync5, statSync as statSync8, writeFileSync as writeFileSync6 } from "node:fs";
+import { copyFileSync, existsSync as existsSync9, linkSync, mkdirSync as mkdirSync7, readdirSync as readdirSync4, rmSync as rmSync5, statSync as statSync8, writeFileSync as writeFileSync6 } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import path9 from "node:path";
@@ -5461,6 +5485,31 @@ function normalizeLoraApplyMode(raw) {
   if (!clean || clean === "default" || clean === "auto") return "auto";
   return VALID_LORA_APPLY_MODES.has(clean) ? clean : "auto";
 }
+function isBlackwellGpu(gpu) {
+  if (!gpu) return false;
+  const smMatch = String(gpu.smArch || "").match(/(\d+)/);
+  if (smMatch && Number.parseInt(smMatch[1], 10) >= 100) return true;
+  const ccMatch = String(gpu.computeCap || "").match(/^(\d+)(?:\.(\d+))?/);
+  if (ccMatch && Number.parseInt(ccMatch[1], 10) >= 10) return true;
+  if (/\bRTX\s*50\d{2}\b|\bB[12]00\b|\bBlackwell\b/i.test(String(gpu.deviceName || ""))) return true;
+  return false;
+}
+var ADVANCED_ATTN_TOKEN_RE = /(?:^|[=,])(sage(?:\d+(?:\+\+)?)?|int8|i8|sol|spark)(?=$|,)/i;
+var SAGE3_TOKEN_RE = /(^|[=,])sage3(?=$|,)/gi;
+function sanitizeAttnTypeExpr(raw, gpu, guardWarnings) {
+  const clean = raw.trim();
+  if (!clean) return "";
+  if (SAGE3_TOKEN_RE.test(clean) && !isBlackwellGpu(gpu)) {
+    SAGE3_TOKEN_RE.lastIndex = 0;
+    const downgraded = clean.replace(SAGE3_TOKEN_RE, "$1sage2");
+    guardWarnings.push(
+      "\uBE44-Blackwell GPU\uC5D0\uC11C\uB294 sage3\uAC00 \uC9C0\uC6D0\uB418\uC9C0 \uC54A\uC544 sage2\uB85C \uC790\uB3D9 \uC870\uC815\uD588\uC2B5\uB2C8\uB2E4."
+    );
+    return downgraded;
+  }
+  SAGE3_TOKEN_RE.lastIndex = 0;
+  return clean;
+}
 function resolveFlashAttnValue(p) {
   const explicitMode = (p.flash_attn_mode || "").trim();
   if (explicitMode) return explicitMode;
@@ -5485,6 +5534,7 @@ function buildSdArgs(input) {
   const probe = input.probe;
   const g = [];
   const unsupported = [];
+  const attnWarnings = [];
   const extraGroups = groupExtraArgs(p.extra_args);
   const extraFlags = new Set(extraGroups.map((grp) => grp[0]).filter((f) => typeof f === "string" && f.startsWith("-")));
   const add = (aliases, ...values) => {
@@ -5514,6 +5564,8 @@ function buildSdArgs(input) {
   addPath(["--clip_vision"], input.clipVisionPath);
   addPath(["--tokenizer"], input.tokenizerPath);
   addPath(["--upscale-model"], input.upscalerModelPath);
+  const cleanHiresUpscalersDir = input.hiresUpscalersDir ? normalizeFsPath(input.hiresUpscalersDir) : "";
+  if (cleanHiresUpscalersDir) addOptional(["--hires-upscalers-dir"], cleanHiresUpscalersDir);
   addPath(["--lora-model-dir"], input.loraDir);
   if (!input.loraDir && Array.isArray(input.modelDirs) && input.modelDirs.length > 0) {
     const seen = /* @__PURE__ */ new Set();
@@ -5527,13 +5579,44 @@ function buildSdArgs(input) {
     }
   }
   const hasExtraAttn = extraFlags.has("--flash-attn") || extraFlags.has("--attn-type") || extraFlags.has("--diffusion-fa") || extraFlags.has("--fa");
+  const explicitAttnType = (p.attn_type || "").trim();
   const flashAttnVal = resolveFlashAttnValue(p);
-  if (!hasExtraAttn && flashAttnVal) {
-    const modernFlag = pickFlag(probe, ["--flash-attn"]);
-    if (modernFlag) {
-      g.push([modernFlag, flashAttnVal]);
-    } else if (flashAttnVal.toLowerCase() !== "off") {
-      add(["--diffusion-fa", "--fa"]);
+  if (!hasExtraAttn) {
+    if (explicitAttnType) {
+      const guardedAttn = sanitizeAttnTypeExpr(explicitAttnType, input.gpu, attnWarnings);
+      const attnTypeFlag = probe && probe.ok ? pickFlag(probe, ["--attn-type"]) : "--attn-type";
+      if (attnTypeFlag) {
+        g.push([attnTypeFlag, guardedAttn]);
+      } else {
+        attnWarnings.push(
+          `\uD604\uC7AC sd-server\uAC00 --attn-type(${guardedAttn})\uC744 \uC9C0\uC6D0\uD558\uC9C0 \uC54A\uC544 --flash-attn\uC73C\uB85C \uD3F4\uBC31\uD588\uC2B5\uB2C8\uB2E4.`
+        );
+        const modernFlag = pickFlag(probe, ["--flash-attn"]);
+        if (modernFlag) {
+          g.push([modernFlag, guardedAttn.toLowerCase() === "off" ? "off" : "off,diffusion=on,vae=on"]);
+        } else if (guardedAttn.toLowerCase() !== "off") {
+          add(["--diffusion-fa", "--fa"]);
+        }
+      }
+    } else if (flashAttnVal) {
+      if (ADVANCED_ATTN_TOKEN_RE.test(flashAttnVal)) {
+        const guardedAttn = sanitizeAttnTypeExpr(flashAttnVal, input.gpu, attnWarnings);
+        const attnTypeFlag = pickFlag(probe, ["--attn-type"]);
+        if (attnTypeFlag) {
+          g.push([attnTypeFlag, guardedAttn]);
+        } else {
+          const modernFlag = pickFlag(probe, ["--flash-attn"]);
+          if (modernFlag) g.push([modernFlag, "off,diffusion=on,vae=on"]);
+          else add(["--diffusion-fa", "--fa"]);
+        }
+      } else {
+        const modernFlag = pickFlag(probe, ["--flash-attn"]);
+        if (modernFlag) {
+          g.push([modernFlag, flashAttnVal]);
+        } else if (flashAttnVal.toLowerCase() !== "off") {
+          add(["--diffusion-fa", "--fa"]);
+        }
+      }
     }
   }
   if (p.offload_to_cpu) add(["--offload-to-cpu"]);
@@ -5579,12 +5662,17 @@ function buildSdArgs(input) {
       strippedHexagon.push(group[0]);
       continue;
     }
+    if ((flag === "--attn-type" || flag === "--flash-attn") && group.length >= 2) {
+      const guarded = sanitizeAttnTypeExpr(group[1], input.gpu, attnWarnings);
+      g.push([group[0], guarded, ...group.slice(2)]);
+      continue;
+    }
     g.push(group);
   }
   const filtered = filterArgsByHelp(g, probe);
   const args = filtered.args;
   const droppedFlags = [...unsupported, ...filtered.droppedFlags, ...strippedHexagon];
-  const warnings = [];
+  const warnings = [...attnWarnings];
   if (strippedHexagon.length > 0) {
     warnings.push(`PC CUDA \uACBD\uB85C\uC5D0\uC11C Android Hexagon \uC804\uC6A9 \uC635\uC158\uC744 \uC81C\uC678\uD588\uC2B5\uB2C8\uB2E4: ${[...new Set(strippedHexagon)].join(", ")}`);
   }
@@ -6007,6 +6095,155 @@ function computeSdServerRootId(dirPath) {
     hash = hash * prime & mask;
   }
   return `@${hash.toString(16).padStart(16, "0")}`;
+}
+var INLINE_LORA_TAG_RE = /<lora:([^:>]+)(?::([+-]?\d+(?:\.\d+)?))?>/gi;
+function extractInlinePromptLoraTags(prompt) {
+  const raw = String(prompt || "");
+  if (!raw || !/<lora:/i.test(raw)) {
+    return { cleanedPrompt: raw.trim(), tags: [] };
+  }
+  const tags = [];
+  const re = new RegExp(INLINE_LORA_TAG_RE.source, "gi");
+  let m;
+  while ((m = re.exec(raw)) !== null) {
+    const name = String(m[1] || "").trim();
+    const weight = m[2] !== void 0 ? Number(m[2]) : 1;
+    if (name && Number.isFinite(weight) && weight !== 0) {
+      tags.push({ name, weight });
+    }
+  }
+  const cleanedPrompt = raw.replace(new RegExp(INLINE_LORA_TAG_RE.source, "gi"), "").replace(/(?:\s*,\s*){2,}/g, ", ").replace(/\s{2,}/g, " ").replace(/^[,\s]+|[,\s]+$/g, "").trim();
+  return { cleanedPrompt, tags };
+}
+var SDCPP_SUPPORTED_CACHE_MODES = /* @__PURE__ */ new Set([
+  "disabled",
+  "easycache",
+  "ucache",
+  "dbcache",
+  "taylorseer",
+  "cache-dit",
+  "spectrum"
+]);
+var SDCPP_LOW_STEP_CACHE_LIMIT = 8;
+function normalizePcStepCacheMode(raw) {
+  const clean = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (!clean || clean === "default") return "";
+  if (clean === "cache_dit") return "cache-dit";
+  return SDCPP_SUPPORTED_CACHE_MODES.has(clean) ? clean : "";
+}
+function fmtOptNum(v) {
+  return String(Number(v.toFixed(6)));
+}
+function normOptRatio(raw) {
+  const n = typeof raw === "number" ? raw : typeof raw === "string" && raw.trim() !== "" ? Number(raw) : NaN;
+  if (!Number.isFinite(n) || n < 0) return void 0;
+  if (n <= 1) return n;
+  if (n <= 100) return n / 100;
+  return void 0;
+}
+function numVal(raw) {
+  const n = typeof raw === "number" ? raw : typeof raw === "string" && raw.trim() !== "" ? Number(raw) : NaN;
+  return Number.isFinite(n) ? n : void 0;
+}
+function serializePcStepCacheOption(sc, mode) {
+  if (!mode || mode === "disabled") return void 0;
+  const explicit = typeof sc.cache_option === "string" && sc.cache_option.trim() ? sc.cache_option.trim() : typeof sc.cacheOption === "string" && sc.cacheOption.trim() ? sc.cacheOption.trim() : "";
+  if (explicit) return explicit;
+  const parts = [];
+  if (mode === "easycache" || mode === "ucache") {
+    const threshold = numVal(sc.reuseThreshold ?? sc.reuse_threshold ?? sc.threshold);
+    if (threshold !== void 0 && threshold >= 0) parts.push(`threshold=${fmtOptNum(threshold)}`);
+    const rawStart = normOptRatio(sc.startPercent ?? sc.start_percent ?? sc.start);
+    const rawEnd = normOptRatio(sc.endPercent ?? sc.end_percent ?? sc.end);
+    const start = rawStart !== void 0 && rawStart >= 0 && rawStart < 1 ? rawStart : void 0;
+    const end = rawEnd !== void 0 && rawEnd > 0 && rawEnd <= 1 ? rawEnd : void 0;
+    if (start !== void 0 && end !== void 0) {
+      if (start < end) {
+        parts.push(`start=${fmtOptNum(start)}`);
+        parts.push(`end=${fmtOptNum(end)}`);
+      }
+    } else if (start !== void 0) {
+      parts.push(`start=${fmtOptNum(start)}`);
+    } else if (end !== void 0) {
+      parts.push(`end=${fmtOptNum(end)}`);
+    }
+    const decay = numVal(sc.errorDecayRate ?? sc.error_decay_rate ?? sc.decay);
+    if (decay !== void 0 && decay >= 0) parts.push(`decay=${fmtOptNum(decay)}`);
+    const relative = numVal(sc.relativeL1Threshold ?? sc.relative_l1_threshold ?? sc.relative);
+    if (relative !== void 0 && relative >= 0) parts.push(`relative=${fmtOptNum(relative)}`);
+  } else if (mode === "dbcache" || mode === "taylorseer" || mode === "cache-dit") {
+    const fn = numVal(sc.fnComputeBlocks ?? sc.fn_compute_blocks ?? sc.Fn);
+    if (fn !== void 0 && fn >= 0) parts.push(`Fn=${Math.round(fn)}`);
+    const bn = numVal(sc.bnComputeBlocks ?? sc.bn_compute_blocks ?? sc.Bn);
+    if (bn !== void 0 && bn >= 0) parts.push(`Bn=${Math.round(bn)}`);
+    const threshold = numVal(sc.residualDiffThreshold ?? sc.residual_diff_threshold ?? sc.threshold);
+    if (threshold !== void 0 && threshold >= 0) parts.push(`threshold=${fmtOptNum(threshold)}`);
+    const warmup = numVal(sc.maxWarmupSteps ?? sc.max_warmup_steps ?? sc.warmup);
+    if (warmup !== void 0 && warmup >= 0) parts.push(`warmup=${Math.round(warmup)}`);
+  } else if (mode === "spectrum") {
+    const w = numVal(sc.spectrumW ?? sc.spectrum_w ?? sc.w);
+    if (w !== void 0) parts.push(`w=${fmtOptNum(w)}`);
+    const m = numVal(sc.spectrumM ?? sc.spectrum_m ?? sc.m);
+    if (m !== void 0 && m >= 0) parts.push(`m=${Math.round(m)}`);
+    const lam = numVal(sc.spectrumLam ?? sc.spectrum_lam ?? sc.lam);
+    if (lam !== void 0) parts.push(`lam=${fmtOptNum(lam)}`);
+    const win = numVal(sc.spectrumWindow ?? sc.spectrum_window ?? sc.window);
+    if (win !== void 0 && win >= 0) parts.push(`window=${Math.round(win)}`);
+    const flex = numVal(sc.spectrumFlex ?? sc.spectrum_flex ?? sc.flex);
+    if (flex !== void 0) parts.push(`flex=${fmtOptNum(flex)}`);
+    const warmup = numVal(sc.maxWarmupSteps ?? sc.max_warmup_steps ?? sc.warmup);
+    if (warmup !== void 0 && warmup >= 0) parts.push(`warmup=${Math.round(warmup)}`);
+    const stop = normOptRatio(sc.spectrumStopPercent ?? sc.spectrum_stop_percent ?? sc.stop);
+    if (stop !== void 0 && stop > 0 && stop <= 1) parts.push(`stop=${fmtOptNum(stop)}`);
+  }
+  return parts.length > 0 ? parts.join(",") : void 0;
+}
+function parseNumberList(raw, integersOnly = false) {
+  if (Array.isArray(raw)) {
+    const nums = raw.map((v) => Number(v)).filter((n) => Number.isFinite(n) && n >= 0 && (!integersOnly || Number.isInteger(n)));
+    return nums.length > 0 ? nums : void 0;
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    const nums = raw.trim().split(/[,\s]+/).map((s) => Number(s.trim())).filter((n) => Number.isFinite(n) && n >= 0 && (!integersOnly || Number.isInteger(n)));
+    return nums.length > 0 ? nums : void 0;
+  }
+  return void 0;
+}
+var BUILTIN_HIRES_UPSCALERS = {
+  none: "None",
+  lanczos: "Lanczos",
+  nearest: "Nearest",
+  latent: "Latent",
+  "latent (nearest)": "Latent (nearest)",
+  "latent (nearest-exact)": "Latent (nearest-exact)",
+  "latent (antialiased)": "Latent (antialiased)",
+  "latent (bicubic)": "Latent (bicubic)",
+  "latent (bicubic antialiased)": "Latent (bicubic antialiased)"
+};
+function stripFileExt(nameOrPath) {
+  const base = nameOrPath.split(/[\\/]/).pop() || nameOrPath;
+  return base.replace(/\.(safetensors|gguf|ckpt|pt|pth|bin|sft)$/i, "").trim() || base;
+}
+function inferUpscalerNativeScale(nameOrPath) {
+  const s = String(nameOrPath || "").toLowerCase();
+  if (/(?:^|[^0-9])(2x|x2)(?:[^0-9]|$)/.test(s)) return 2;
+  if (/(?:^|[^0-9])(8x|x8)(?:[^0-9]|$)/.test(s)) return 8;
+  return 4;
+}
+function resolveHiresUpscalerName(raw, catalog, mountedEntries) {
+  const clean = (raw || "").trim();
+  if (!clean || clean.toLowerCase() === "default") return "";
+  const builtin = BUILTIN_HIRES_UPSCALERS[clean.toLowerCase()];
+  if (builtin) return builtin;
+  const wantStem = stripFileExt(clean).toLowerCase();
+  const wantLow = clean.toLowerCase();
+  const mountedHit = mountedEntries.find(
+    (m) => m.entry.id === clean || m.stem.toLowerCase() === wantStem || m.fileName.toLowerCase() === wantLow || m.entry.displayName.toLowerCase() === wantStem || m.entry.filename.toLowerCase() === wantLow
+  );
+  if (mountedHit) return mountedHit.stem;
+  const catHit = resolveModelRef(catalog, clean, ["upscalers"]);
+  if (catHit) return stripFileExt(catHit.filename);
+  return stripFileExt(clean);
 }
 function stripRedundantLoraTags(prompt, entries) {
   if (!prompt || entries.length === 0 || !/<lora:/i.test(prompt)) return prompt.trim();
@@ -6733,14 +6970,9 @@ ${this.tail(proc)}`);
     const tokenizer = need(req.tokenizer, ["text_encoders"], "Tokenizer");
     const loras = [];
     const initialWarnings = [];
+    const explicitLoraIds = /* @__PURE__ */ new Set();
+    const activeLoraIds = /* @__PURE__ */ new Set();
     for (const l of req.loras || []) {
-      if (l.enabled === false) continue;
-      const weight = typeof l.weight === "number" && Number.isFinite(l.weight) ? l.weight : 1;
-      if (weight === 0) {
-        const zeroLabel = l.name || l.path || l.id || "(\uC774\uB984 \uC5C6\uC74C)";
-        this.log(`LoRA \uAC00\uC911\uCE58\uAC00 0\uC774\uC5B4\uC11C \uC801\uC6A9\uC744 \uAC74\uB108\uB701\uB2C8\uB2E4: ${zeroLabel}`);
-        continue;
-      }
       const candidates = [l.id, l.path, l.name].map((v) => typeof v === "string" ? v.trim() : "").filter(Boolean);
       let entry = null;
       for (const ref of candidates) {
@@ -6749,6 +6981,14 @@ ${this.tail(proc)}`);
           entry = hit;
           break;
         }
+      }
+      if (entry) explicitLoraIds.add(entry.id);
+      if (l.enabled === false) continue;
+      const weight = typeof l.weight === "number" && Number.isFinite(l.weight) ? l.weight : 1;
+      if (weight === 0) {
+        const zeroLabel = l.name || l.path || l.id || "(\uC774\uB984 \uC5C6\uC74C)";
+        this.log(`LoRA \uAC00\uC911\uCE58\uAC00 0\uC774\uC5B4\uC11C \uC801\uC6A9\uC744 \uAC74\uB108\uB701\uB2C8\uB2E4: ${zeroLabel}`);
+        continue;
       }
       if (!entry) {
         const label = l.name || l.path || l.id || "(\uC2DD\uBCC4\uC790 \uC5C6\uC74C)";
@@ -6763,8 +7003,38 @@ ${this.tail(proc)}`);
         initialWarnings.push(msg);
         continue;
       }
-      loras.push({ entry, weight });
+      if (!activeLoraIds.has(entry.id)) {
+        activeLoraIds.add(entry.id);
+        loras.push({ entry, weight });
+      }
     }
+    const inlineExtracted = extractInlinePromptLoraTags(req.prompt);
+    const cleanedReqPrompt = inlineExtracted.cleanedPrompt || req.prompt.trim();
+    if (inlineExtracted.tags.length > 0) {
+      for (const tag of inlineExtracted.tags) {
+        const tagNorm = stripFileExt(tag.name).toLowerCase();
+        const hit = resolveModelRef(catalog, tag.name, ["loras"]) ?? catalog.models.find(
+          (m) => m.category === "loras" && (m.filename.toLowerCase() === tag.name.toLowerCase() || m.displayName.toLowerCase() === tagNorm || stripFileExt(m.filename).toLowerCase() === tagNorm)
+        ) ?? null;
+        if (!hit) {
+          this.log(`\uACBD\uACE0: \uD504\uB86C\uD504\uD2B8 \uC778\uB77C\uC778 LoRA\uB97C \uCE74\uD0C8\uB85C\uADF8\uC5D0\uC11C \uCC3E\uC744 \uC218 \uC5C6\uC5B4 \uAC74\uB108\uB701\uB2C8\uB2E4: ${tag.name}`);
+          continue;
+        }
+        if (explicitLoraIds.has(hit.id) || activeLoraIds.has(hit.id)) {
+          continue;
+        }
+        if (!existsSync9(hit.absolutePath)) {
+          this.log(`\uACBD\uACE0: \uD504\uB86C\uD504\uD2B8 \uC778\uB77C\uC778 LoRA \uD30C\uC77C\uC774 \uB514\uC2A4\uD06C\uC5D0 \uC5C6\uC5B4 \uAC74\uB108\uB701\uB2C8\uB2E4: ${hit.relativePath}`);
+          continue;
+        }
+        activeLoraIds.add(hit.id);
+        loras.push({ entry: hit, weight: tag.weight });
+      }
+    }
+    const normalizedReq = {
+      ...req,
+      prompt: cleanedReqPrompt
+    };
     const effectiveSdPreset = this.sdPresetFor(model, req.sd);
     const ontologyAdviceEnabled = this.deps.getConfig().ontologyAdviceEnabled !== false;
     const ontologyEval = evaluateSdGenerationOntology({
@@ -6826,7 +7096,7 @@ ${this.tail(proc)}`);
     };
     const rec = {
       job,
-      req,
+      req: normalizedReq,
       ac: new AbortController(),
       cancelled: false,
       model,
@@ -7038,11 +7308,27 @@ ${this.tail(proc)}`);
       });
       return { loraDir: null, modelDirs, stagedDir: null, items: items2, warnings };
     }
-    const stagedDir = normalizeFsPath(path9.join(workDir, "lora-links", rec.job.id));
+    const sortedValid = [...valid].sort(
+      (a, b) => normKey(a.entry.absolutePath).localeCompare(normKey(b.entry.absolutePath))
+    );
+    const sigItems = sortedValid.map(({ entry }) => {
+      const absNorm = normKey(entry.absolutePath);
+      let size = entry.sizeBytes || 0;
+      let mtimeMs = entry.modifiedAt || 0;
+      try {
+        const st = statSync8(entry.absolutePath);
+        size = st.size;
+        mtimeMs = Math.round(st.mtimeMs);
+      } catch {
+      }
+      return [absNorm, size, mtimeMs];
+    });
+    const setHash = createHash6("sha1").update(JSON.stringify(sigItems)).digest("hex");
+    const stagedDir = normalizeFsPath(path9.join(workDir, "lora-links", setHash.slice(0, 16)));
     mkdirSync7(stagedDir, { recursive: true });
     const items = [];
     const usedNames = /* @__PURE__ */ new Set();
-    for (const { entry, weight } of valid) {
+    for (const { entry, weight } of sortedValid) {
       const ext = path9.extname(entry.filename);
       const baseStem = path9.basename(entry.filename, ext);
       let stem = baseStem;
@@ -7056,16 +7342,30 @@ ${this.tail(proc)}`);
       const dest = path9.join(stagedDir, fileName);
       let ok = false;
       try {
-        linkSync(entry.absolutePath, dest);
-        ok = true;
+        const srcStat = statSync8(entry.absolutePath);
+        if (existsSync9(dest)) {
+          const dstStat = statSync8(dest);
+          if (dstStat.isFile() && dstStat.size === srcStat.size) {
+            ok = true;
+          } else {
+            rmSync5(dest, { force: true });
+          }
+        }
       } catch {
+      }
+      if (!ok) {
         try {
-          copyFileSync(entry.absolutePath, dest);
+          linkSync(entry.absolutePath, dest);
           ok = true;
-        } catch (err) {
-          const msg = `LoRA \uD30C\uC77C \uC900\uBE44\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4: ${entry.relativePath} (${err instanceof Error ? err.message : String(err)})`;
-          this.log(`\uACBD\uACE0: ${msg}`);
-          warnings.push(msg);
+        } catch {
+          try {
+            copyFileSync(entry.absolutePath, dest);
+            ok = true;
+          } catch (err) {
+            const msg = `LoRA \uD30C\uC77C \uC900\uBE44\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4: ${entry.relativePath} (${err instanceof Error ? err.message : String(err)})`;
+            this.log(`\uACBD\uACE0: ${msg}`);
+            warnings.push(msg);
+          }
         }
       }
       if (ok) {
@@ -7073,6 +7373,129 @@ ${this.tail(proc)}`);
       }
     }
     return { loraDir: items.length > 0 ? stagedDir : null, modelDirs: [], stagedDir, items, warnings };
+  }
+  prepareHiresUpscalersDir(catalog, workDir) {
+    const valid = catalog.models.filter(
+      (m) => m.category === "upscalers" && Boolean(m.absolutePath) && existsSync9(m.absolutePath)
+    );
+    if (valid.length === 0) {
+      return { dir: null, stagedDir: null, entries: [] };
+    }
+    const normKey = (p) => {
+      const n = normalizeFsPath(p);
+      return process.platform === "win32" ? n.toLowerCase() : n;
+    };
+    const uniqueParents = [];
+    const seenParents = /* @__PURE__ */ new Set();
+    for (const entry of valid) {
+      const parent = normalizeFsPath(path9.dirname(entry.absolutePath));
+      const pk = normKey(parent);
+      if (!seenParents.has(pk)) {
+        seenParents.add(pk);
+        uniqueParents.push(parent);
+      }
+    }
+    if (uniqueParents.length === 1) {
+      return {
+        dir: uniqueParents[0],
+        stagedDir: null,
+        entries: valid.map((entry) => ({
+          entry,
+          stem: stripFileExt(entry.filename),
+          fileName: entry.filename
+        }))
+      };
+    }
+    const sorted = [...valid].sort(
+      (a, b) => normKey(a.absolutePath).localeCompare(normKey(b.absolutePath))
+    );
+    const sigItems = sorted.map((entry) => {
+      let size = entry.sizeBytes || 0;
+      let mtimeMs = entry.modifiedAt || 0;
+      try {
+        const st = statSync8(entry.absolutePath);
+        size = st.size;
+        mtimeMs = Math.round(st.mtimeMs);
+      } catch {
+      }
+      return [normKey(entry.absolutePath), size, mtimeMs];
+    });
+    const setHash = createHash6("sha1").update(JSON.stringify(sigItems)).digest("hex");
+    const stagedDir = normalizeFsPath(path9.join(workDir, "upscaler-links", setHash.slice(0, 16)));
+    mkdirSync7(stagedDir, { recursive: true });
+    const entries = [];
+    const usedNames = /* @__PURE__ */ new Set();
+    for (const entry of sorted) {
+      const ext = path9.extname(entry.filename);
+      const baseStem = path9.basename(entry.filename, ext);
+      let stem = baseStem;
+      let n = 1;
+      while (usedNames.has(`${stem}${ext}`.toLowerCase())) {
+        n += 1;
+        stem = `${baseStem}_${n}`;
+      }
+      const fileName = `${stem}${ext}`;
+      usedNames.add(fileName.toLowerCase());
+      const dest = path9.join(stagedDir, fileName);
+      let ok = false;
+      try {
+        const srcStat = statSync8(entry.absolutePath);
+        if (existsSync9(dest)) {
+          const dstStat = statSync8(dest);
+          if (dstStat.isFile() && dstStat.size === srcStat.size) ok = true;
+          else rmSync5(dest, { force: true });
+        }
+      } catch {
+      }
+      if (!ok) {
+        try {
+          linkSync(entry.absolutePath, dest);
+          ok = true;
+        } catch {
+          try {
+            copyFileSync(entry.absolutePath, dest);
+            ok = true;
+          } catch {
+            ok = false;
+          }
+        }
+      }
+      if (ok) entries.push({ entry, stem, fileName });
+    }
+    return { dir: entries.length > 0 ? stagedDir : null, stagedDir: entries.length > 0 ? stagedDir : null, entries };
+  }
+  pruneStagedPoolDirs(workDir, maxKeep = 8) {
+    const normKey = (p) => {
+      const n = normalizeFsPath(p);
+      return process.platform === "win32" ? n.toLowerCase() : n;
+    };
+    const activeSet = /* @__PURE__ */ new Set();
+    if (this.sd?.stagedLoraDir) activeSet.add(normKey(this.sd.stagedLoraDir));
+    if (this.sd?.stagedUpscalersDir) activeSet.add(normKey(this.sd.stagedUpscalersDir));
+    for (const poolName of ["lora-links", "upscaler-links"]) {
+      const poolDir = path9.join(workDir, poolName);
+      if (!existsSync9(poolDir)) continue;
+      try {
+        const subdirs = readdirSync4(poolDir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => {
+          const full = normalizeFsPath(path9.join(poolDir, d.name));
+          let mtimeMs = 0;
+          try {
+            mtimeMs = statSync8(full).mtimeMs;
+          } catch {
+            mtimeMs = 0;
+          }
+          return { full, key: normKey(full), mtimeMs };
+        }).sort((a, b) => b.mtimeMs - a.mtimeMs);
+        for (let i = maxKeep; i < subdirs.length; i += 1) {
+          if (activeSet.has(subdirs[i].key)) continue;
+          try {
+            rmSync5(subdirs[i].full, { recursive: true, force: true });
+          } catch {
+          }
+        }
+      } catch {
+      }
+    }
   }
   async verifyLorasWithSdServer(sdProc, mount, signal) {
     const warnings = [];
@@ -7230,6 +7653,7 @@ ${this.tail(proc)}`);
         if (autoTok.warning) job.warnings.push(autoTok.warning);
       }
       const lora = this.prepareLoraMount(rec, cfg.runtime_dir, probe);
+      const upscalerMount = this.prepareHiresUpscalersDir(this.deps.getCatalog(), cfg.runtime_dir);
       stagedLoraDir = lora.stagedDir;
       job.warnings.push(...lora.warnings);
       const isCheckpoint = rec.model.category === "checkpoints";
@@ -7244,8 +7668,10 @@ ${this.tail(proc)}`);
         t5xxlPath: rec.t5xxl?.absolutePath,
         llmEncoderPath: rec.llmEncoder?.absolutePath,
         tokenizerPath,
+        hiresUpscalersDir: upscalerMount.dir || void 0,
         loraDir: lora.loraDir || void 0,
         modelDirs: lora.modelDirs.length > 0 ? lora.modelDirs : void 0,
+        gpu: this.deps.getGpu?.() ?? null,
         preset,
         probe
       };
@@ -7255,6 +7681,9 @@ ${this.tail(proc)}`);
       job.warnings.push(...keyArgs.warnings);
       if (this.sd && !this.sd.exited && this.sd.key === key) {
         this.clearSdTimer();
+        if (lora.stagedDir) this.sd.stagedLoraDir = lora.stagedDir;
+        if (upscalerMount.dir) this.sd.hiresUpscalersDir = upscalerMount.dir;
+        if (upscalerMount.stagedDir) this.sd.stagedUpscalersDir = upscalerMount.stagedDir;
       } else {
         if (this.sd) {
           this.clearSdTimer();
@@ -7279,6 +7708,9 @@ ${this.tail(proc)}`);
           modelId: rec.model.id,
           modelName: rec.model.displayName
         });
+        proc.stagedLoraDir = lora.stagedDir;
+        proc.hiresUpscalersDir = upscalerMount.dir;
+        proc.stagedUpscalersDir = upscalerMount.stagedDir;
         this.sd = proc;
         try {
           await this.waitReady(proc, () => tcpReady(port), cfg.sd_load_timeout_sec * 1e3, signal, "\uC774\uBBF8\uC9C0 \uBAA8\uB378");
@@ -7370,6 +7802,8 @@ ${this.tail(proc)}`);
         rec.upstreamPort = sdProc.port;
         this.enterJobPhase(rec, "conditioning");
         let b64 = "";
+        const sdcppExtRaw = (rec.req.sdcpp_ext && typeof rec.req.sdcpp_ext === "object" ? rec.req.sdcpp_ext : null) || (rec.req.sdcppExt && typeof rec.req.sdcppExt === "object" ? rec.req.sdcppExt : null);
+        const sdcppGenExt = sdcppExtRaw && typeof sdcppExtRaw.generate === "object" && sdcppExtRaw.generate !== null ? sdcppExtRaw.generate : null;
         let useLegacyTxt2Img = false;
         const hasRefImages = Array.isArray(rec.req.ref_images) && rec.req.ref_images.length > 0;
         const hasInputImage = Boolean(rec.req.init_image) || hasRefImages;
@@ -7380,6 +7814,20 @@ ${this.tail(proc)}`);
           hasInputImage,
           imgCfg: typeof rec.req.img_cfg === "number" ? rec.req.img_cfg : void 0
         });
+        const rawSlg = (sdcppGenExt?.slg && typeof sdcppGenExt.slg === "object" ? sdcppGenExt.slg : null) || (rec.req.slg && typeof rec.req.slg === "object" ? rec.req.slg : null);
+        if (rawSlg) {
+          const slgScale = numVal(rawSlg.scale);
+          if (slgScale !== void 0 && slgScale > 0) {
+            const slgOut = { scale: slgScale };
+            const layers = parseNumberList(rawSlg.layers ?? rawSlg.skipLayers ?? rawSlg.skip_layers, true);
+            if (layers && layers.length > 0) slgOut.layers = layers;
+            const layerStart = numVal(rawSlg.layer_start ?? rawSlg.layerStart);
+            if (layerStart !== void 0) slgOut.layer_start = layerStart;
+            const layerEnd = numVal(rawSlg.layer_end ?? rawSlg.layerEnd);
+            if (layerEnd !== void 0) slgOut.layer_end = layerEnd;
+            guidanceObj.slg = slgOut;
+          }
+        }
         const sampleParamsObj = {
           sample_steps: job.totalSteps,
           guidance: guidanceObj
@@ -7390,16 +7838,35 @@ ${this.tail(proc)}`);
         if (typeof body.scheduler === "string" && body.scheduler) {
           sampleParamsObj.scheduler = body.scheduler;
         }
-        if (typeof body.flow_shift === "number") {
-          sampleParamsObj.flow_shift = body.flow_shift;
+        const effFlowShift = numVal(body.flow_shift ?? sdcppGenExt?.flowShift);
+        if (effFlowShift !== void 0) {
+          sampleParamsObj.flow_shift = effFlowShift;
         }
+        const effEta = numVal(rec.req.eta ?? sdcppGenExt?.eta);
+        if (effEta !== void 0) {
+          sampleParamsObj.eta = effEta;
+        }
+        const effTimestepShift = numVal(
+          rec.req.shifted_timestep ?? rec.req.timestep_shift ?? sdcppGenExt?.timestepShift ?? sdcppGenExt?.shifted_timestep
+        );
+        if (effTimestepShift !== void 0) {
+          sampleParamsObj.shifted_timestep = Math.round(effTimestepShift);
+        }
+        const effCustomSigmas = parseNumberList(
+          rec.req.custom_sigmas ?? sdcppGenExt?.customSigmas ?? sdcppGenExt?.custom_sigmas,
+          false
+        );
+        if (effCustomSigmas && effCustomSigmas.length >= 2) {
+          sampleParamsObj.custom_sigmas = effCustomSigmas;
+        }
+        const batchCount = typeof rec.req.batch_count === "number" && Number.isFinite(rec.req.batch_count) ? Math.max(1, Math.min(8, Math.round(rec.req.batch_count))) : 1;
         const imgGenBody = {
           prompt,
           negative_prompt: rec.req.negative_prompt || "",
           width: job.width,
           height: job.height,
           seed: job.seed,
-          batch_count: 1,
+          batch_count: batchCount,
           embed_image_metadata: true,
           output_format: "png",
           output_compression: 100,
@@ -7420,6 +7887,94 @@ ${this.tail(proc)}`);
         if (hasRefImages && Array.isArray(rec.req.ref_images)) {
           imgGenBody.ref_images = rec.req.ref_images.filter((x) => typeof x === "string" && x.trim().length > 0).map((x) => x.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/i, ""));
         }
+        const rawSc = (sdcppGenExt?.stepCache && typeof sdcppGenExt.stepCache === "object" ? sdcppGenExt.stepCache : null) || (rec.req.stepCache && typeof rec.req.stepCache === "object" ? rec.req.stepCache : null);
+        const mergedSc = {
+          ...rawSc || {},
+          ...rec.req.cache_mode !== void 0 ? { mode: rec.req.cache_mode } : {},
+          ...rec.req.cache_option !== void 0 ? { cache_option: rec.req.cache_option } : {},
+          ...rec.req.scm_mask !== void 0 ? { scmMask: rec.req.scm_mask } : {},
+          ...rec.req.scm_policy_dynamic !== void 0 ? { scmPolicyDynamic: rec.req.scm_policy_dynamic } : {}
+        };
+        const normCacheMode = normalizePcStepCacheMode(mergedSc.mode);
+        const allowLowStepCache = mergedSc.allowLowStepCache === true || mergedSc.allow_low_step_cache === true;
+        const lowStepGuarded = Boolean(normCacheMode) && normCacheMode !== "disabled" && job.totalSteps <= SDCPP_LOW_STEP_CACHE_LIMIT && !allowLowStepCache;
+        if (normCacheMode && !lowStepGuarded) {
+          imgGenBody.cache_mode = normCacheMode;
+          if (normCacheMode !== "disabled") {
+            const cacheOption = serializePcStepCacheOption(mergedSc, normCacheMode);
+            if (cacheOption) imgGenBody.cache_option = cacheOption;
+            const scmMask = typeof mergedSc.scmMask === "string" && mergedSc.scmMask.trim() ? mergedSc.scmMask.trim() : typeof mergedSc.scm_mask === "string" && mergedSc.scm_mask.trim() ? mergedSc.scm_mask.trim() : "";
+            if (scmMask) imgGenBody.scm_mask = scmMask;
+            if (typeof mergedSc.scmPolicyDynamic === "boolean") {
+              imgGenBody.scm_policy_dynamic = mergedSc.scmPolicyDynamic;
+            } else if (typeof mergedSc.scm_policy_dynamic === "boolean") {
+              imgGenBody.scm_policy_dynamic = mergedSc.scm_policy_dynamic;
+            } else if (mergedSc.scmPolicy === "dynamic") {
+              imgGenBody.scm_policy_dynamic = true;
+            } else if (mergedSc.scmPolicy === "static") {
+              imgGenBody.scm_policy_dynamic = false;
+            }
+          }
+        }
+        const rawHires = (sdcppGenExt?.hiresFix && typeof sdcppGenExt.hiresFix === "object" ? sdcppGenExt.hiresFix : null) || (rec.req.hires && typeof rec.req.hires === "object" ? rec.req.hires : null) || (rec.req.hiresFix && typeof rec.req.hiresFix === "object" ? rec.req.hiresFix : null);
+        const hiresEnabledFlag = rawHires?.enabled === true || rawHires?.enabled === "on" || rawHires?.enabled === void 0 && rec.req.enable_hr === true;
+        let hiresTargetLongEdge = 0;
+        if (hiresEnabledFlag) {
+          const hiresObj = { enabled: true };
+          const rawUp = typeof rawHires?.upscalerModel === "string" && rawHires.upscalerModel.trim() || typeof rawHires?.upscaler === "string" && rawHires.upscaler.trim() || typeof rec.req.hr_upscaler === "string" && rec.req.hr_upscaler.trim() || "";
+          const resolvedUp = resolveHiresUpscalerName(rawUp, this.deps.getCatalog(), upscalerMount.entries);
+          if (resolvedUp) hiresObj.upscaler = resolvedUp;
+          const hrScale = numVal(rawHires?.scale ?? rec.req.hr_scale);
+          if (hrScale !== void 0 && hrScale > 0) hiresObj.scale = hrScale;
+          const hrW = numVal(rawHires?.target_width ?? rawHires?.width ?? rec.req.hr_resize_x);
+          if (hrW !== void 0 && hrW > 0) hiresObj.target_width = Math.round(hrW);
+          const hrH = numVal(rawHires?.target_height ?? rawHires?.height ?? rec.req.hr_resize_y);
+          if (hrH !== void 0 && hrH > 0) hiresObj.target_height = Math.round(hrH);
+          const hrSteps = numVal(rawHires?.steps ?? rec.req.hr_steps ?? rec.req.hr_second_pass_steps);
+          if (hrSteps !== void 0 && hrSteps > 0) hiresObj.steps = Math.round(hrSteps);
+          const hrDenoise = numVal(rawHires?.denoising_strength ?? rawHires?.denoisingStrength);
+          if (hrDenoise !== void 0 && hrDenoise >= 0 && hrDenoise <= 1) {
+            hiresObj.denoising_strength = hrDenoise;
+          }
+          const hrTile = numVal(rawHires?.upscale_tile_size ?? rawHires?.tileSize ?? rec.req.hr_tile_size);
+          if (hrTile !== void 0 && hrTile > 0) {
+            hiresObj.upscale_tile_size = Math.round(hrTile);
+          }
+          const hrSigmas = parseNumberList(rawHires?.custom_sigmas ?? rawHires?.customSigmas, false);
+          if (hrSigmas && hrSigmas.length >= 2) {
+            hiresObj.custom_sigmas = hrSigmas;
+          }
+          const effHrW = typeof hiresObj.target_width === "number" ? hiresObj.target_width : typeof hiresObj.scale === "number" ? Math.round(job.width * hiresObj.scale) : job.width;
+          const effHrH = typeof hiresObj.target_height === "number" ? hiresObj.target_height : typeof hiresObj.scale === "number" ? Math.round(job.height * hiresObj.scale) : job.height;
+          hiresTargetLongEdge = Math.max(effHrW, effHrH);
+          imgGenBody.hires = hiresObj;
+        }
+        const rawVt = (sdcppGenExt?.vaeTiling && typeof sdcppGenExt.vaeTiling === "object" ? sdcppGenExt.vaeTiling : null) || (rec.req.vae_tiling_params && typeof rec.req.vae_tiling_params === "object" ? rec.req.vae_tiling_params : null) || (rec.req.vaeTiling && typeof rec.req.vaeTiling === "object" ? rec.req.vaeTiling : null);
+        const explicitVtEnabled = typeof rawVt?.enabled === "boolean" ? rawVt.enabled : rawVt?.enabled === "on" ? true : rawVt?.enabled === "off" ? false : void 0;
+        const effectiveLongEdge = Math.max(job.width, job.height, hiresTargetLongEdge);
+        const autoVaeTile = effectiveLongEdge >= 1280 || Boolean(preset.vae_tiling);
+        const vaeTilingEnabled = explicitVtEnabled === false ? false : explicitVtEnabled === true ? true : autoVaeTile;
+        const vtTileW = numVal(rawVt?.tile_size_w ?? rawVt?.tileSizeX);
+        const vtTileH = numVal(rawVt?.tile_size_h ?? rawVt?.tileSizeY);
+        const vtOverlap = numVal(rawVt?.target_overlap ?? rawVt?.targetOverlap);
+        const vtRelW = numVal(rawVt?.rel_size_w ?? rawVt?.relSizeX);
+        const vtRelH = numVal(rawVt?.rel_size_h ?? rawVt?.relSizeY);
+        const vaeTilingParams = { enabled: vaeTilingEnabled };
+        if (vaeTilingEnabled) {
+          const defaultTilePx = preset.vae_tile_size > 0 ? preset.vae_tile_size : 512;
+          if (vtTileW !== void 0 && vtTileW > 0) vaeTilingParams.tile_size_w = Math.round(vtTileW);
+          else if (!(vtRelW !== void 0 && vtRelW > 0)) vaeTilingParams.tile_size_w = defaultTilePx;
+          if (vtTileH !== void 0 && vtTileH > 0) vaeTilingParams.tile_size_h = Math.round(vtTileH);
+          else if (!(vtRelH !== void 0 && vtRelH > 0)) vaeTilingParams.tile_size_h = defaultTilePx;
+          if (vtOverlap !== void 0 && vtOverlap > 0) {
+            vaeTilingParams.target_overlap = vtOverlap;
+          } else {
+            vaeTilingParams.target_overlap = typeof preset.vae_tile_overlap === "number" && Number.isFinite(preset.vae_tile_overlap) ? preset.vae_tile_overlap : 0.125;
+          }
+          if (vtRelW !== void 0 && vtRelW > 0) vaeTilingParams.rel_size_w = vtRelW;
+          if (vtRelH !== void 0 && vtRelH > 0) vaeTilingParams.rel_size_h = vtRelH;
+        }
+        imgGenBody.vae_tiling_params = vaeTilingParams;
         const submitRes = await httpRequest({
           port: sdProc.port,
           method: "POST",
@@ -7583,7 +8138,7 @@ ${this.tail(sdProc)}`);
     } finally {
       try {
         const grace = cfg.sd_unload_grace_sec;
-        const keepResident = succeeded && grace > 0 && this.sd && !this.sd.exited && rec.loras.length === 0;
+        const keepResident = succeeded && grace > 0 && this.sd && !this.sd.exited;
         if (this.sd && !keepResident) {
           this.setStage(rec, "cleanup", 97);
           this.setState("UNLOADING");
@@ -7598,7 +8153,14 @@ ${this.tail(sdProc)}`);
       } catch (e) {
         this.log(`SD \uC815\uB9AC \uC911 \uC624\uB958: ${e instanceof Error ? e.message : String(e)}`);
       }
-      if (stagedLoraDir) rmSync5(stagedLoraDir, { recursive: true, force: true });
+      if (stagedLoraDir) {
+        const activeLoraDir = this.sd?.stagedLoraDir || null;
+        if (activeLoraDir !== stagedLoraDir) {
+          this.pruneStagedPoolDirs(cfg.runtime_dir, 8);
+        }
+      } else {
+        this.pruneStagedPoolDirs(cfg.runtime_dir, 8);
+      }
       job.status = outcome;
       job.finishedAt = Date.now();
       if (job.startedAt) job.elapsedMs = job.finishedAt - job.startedAt;
@@ -8157,6 +8719,9 @@ ${this.tail(proc)}`);
     const catalog = this.deps.getCatalog();
     const upscalerRef = (req.upscaler_model || "").trim();
     const upscalerEntry = upscalerRef ? resolveModelRef(catalog, upscalerRef, ["upscalers"]) : catalog.models.find((m) => m.category === "upscalers") ?? null;
+    const upscalerMount = this.prepareHiresUpscalersDir(catalog, cfg.runtime_dir);
+    let reusedExistingSd = false;
+    let builtWarnings = [];
     try {
       this.current = { kind: "sd", abort: () => ac.abort() };
       if (this.llm) {
@@ -8167,59 +8732,130 @@ ${this.tail(proc)}`);
         await this.stopProc(oldLlm);
       }
       if (ac.signal.aborted) throw new DOMException("Aborted", "AbortError");
-      const { binary, prefix, env } = this.sdBinary();
-      const probe = await probeSupportedFlags(binary, prefix, env);
-      const preset = sanitizeSdPreset(req.sd, this.deps.getPresets().sd_default);
-      const argInput = {
-        host: "127.0.0.1",
-        port: 0,
-        upscalerModelPath: upscalerEntry?.absolutePath,
-        preset,
-        probe
-      };
-      const builtKey = buildSdArgs(argInput);
-      const key = createHash6("sha1").update(`upscale:${JSON.stringify(builtKey.args)}`).digest("hex");
-      if (!this.sd || this.sd.exited || this.sd.key !== key) {
-        if (this.sd) {
-          this.clearSdTimer();
-          this.setState("UNLOADING");
-          const oldSd = this.sd;
-          this.sd = null;
-          await this.stopProc(oldSd);
-        }
-        this.setState("SD_LOADING");
-        const port = await findFreePort();
-        const built = buildSdArgs({ ...argInput, port });
-        this.log(`sd-server \uC5C5\uC2A4\uCF00\uC77C \uC2E4\uD589 \uC778\uC790: ${built.args.join(" ")}`);
-        const proc = this.spawnManaged({
-          kind: "sd",
-          binary,
-          prefixArgs: prefix,
-          args: built.args,
-          env,
-          port,
-          key,
-          modelId: upscalerEntry?.id || "upscaler",
-          modelName: upscalerEntry?.displayName || upscalerRef || "upscaler"
-        });
-        this.sd = proc;
+      const wantStem = upscalerEntry ? stripFileExt(upscalerEntry.filename) : upscalerRef ? stripFileExt(upscalerRef) : "";
+      const wantFile = upscalerEntry?.filename || upscalerRef;
+      let resolvedUpscalerName = wantStem || wantFile;
+      if (this.sd && !this.sd.exited) {
+        let capsUpscalers = [];
         try {
-          await this.waitReady(proc, () => tcpReady(port), cfg.sd_load_timeout_sec * 1e3, ac.signal, "\uC5C5\uC2A4\uCF00\uC77C \uC5D4\uC9C4");
-        } catch (err) {
-          await this.stopProc(proc);
-          if (this.sd === proc) this.sd = null;
-          throw err;
+          const capRes = await httpRequest({
+            port: this.sd.port,
+            method: "GET",
+            path: "/sdcpp/v1/capabilities",
+            signal: ac.signal,
+            timeoutMs: 3e3
+          });
+          if (capRes.status >= 200 && capRes.status < 300) {
+            const capJson = JSON.parse(capRes.text);
+            if (Array.isArray(capJson?.upscalers)) {
+              capsUpscalers = capJson.upscalers.map((item) => {
+                if (typeof item === "string") return { name: item.trim(), model: true };
+                if (item && typeof item === "object") {
+                  const obj = item;
+                  return {
+                    name: typeof obj.name === "string" ? obj.name.trim() : "",
+                    model: typeof obj.model === "boolean" ? obj.model : true
+                  };
+                }
+                return { name: "", model: false };
+              }).filter((u) => Boolean(u.name));
+            }
+          }
+        } catch {
+          capsUpscalers = [];
+        }
+        const modelCapsUpscalers = capsUpscalers.filter((u) => u.model !== false);
+        const capMatch = wantStem ? modelCapsUpscalers.find(
+          (u) => u.name.toLowerCase() === wantStem.toLowerCase() || u.name.toLowerCase() === wantFile.toLowerCase() || stripFileExt(u.name).toLowerCase() === wantStem.toLowerCase()
+        ) : modelCapsUpscalers[0];
+        const mountedDir = this.sd.hiresUpscalersDir || "";
+        const hasMountedInDir = Boolean(
+          mountedDir && existsSync9(mountedDir) && (upscalerEntry ? existsSync9(path9.join(mountedDir, upscalerEntry.filename)) || upscalerMount.entries.some(
+            (e) => e.entry.id === upscalerEntry.id && existsSync9(path9.join(mountedDir, e.fileName))
+          ) : upscalerMount.entries.some((e) => existsSync9(path9.join(mountedDir, e.fileName))))
+        );
+        const hasMatchingUpscaleArg = Boolean(
+          upscalerEntry && this.sd.args.some(
+            (a, idx) => a === "--upscale-model" && idx + 1 < this.sd.args.length && normalizeFsPath(this.sd.args[idx + 1]).toLowerCase() === normalizeFsPath(upscalerEntry.absolutePath).toLowerCase()
+          )
+        );
+        if (capMatch || hasMountedInDir || hasMatchingUpscaleArg) {
+          reusedExistingSd = true;
+          this.clearSdTimer();
+          if (capMatch?.name) resolvedUpscalerName = capMatch.name;
+          this.log(
+            `\uC2E4\uD589 \uC911\uC778 sd-server(PID=${this.sd.pid}, \uD3EC\uD2B8=${this.sd.port})\uB97C \uC720\uC9C0\uD55C \uCC44 \uB2E8\uB3C5 \uC5C5\uC2A4\uCF00\uC77C\uC744 \uC2E4\uD589\uD569\uB2C8\uB2E4 (${resolvedUpscalerName || "\uAE30\uBCF8 \uC5C5\uC2A4\uCF00\uC77C\uB7EC"}).`
+          );
+        }
+      }
+      if (!reusedExistingSd) {
+        const { binary, prefix, env } = this.sdBinary();
+        const probe = await probeSupportedFlags(binary, prefix, env);
+        const preset = sanitizeSdPreset(req.sd, this.deps.getPresets().sd_default);
+        const argInput = {
+          host: "127.0.0.1",
+          port: 0,
+          upscalerModelPath: upscalerEntry?.absolutePath,
+          hiresUpscalersDir: upscalerMount.dir || void 0,
+          gpu: this.deps.getGpu?.() ?? null,
+          preset,
+          probe
+        };
+        const builtKey = buildSdArgs(argInput);
+        builtWarnings = builtKey.warnings;
+        const key = createHash6("sha1").update(`upscale:${JSON.stringify(builtKey.args)}`).digest("hex");
+        if (!this.sd || this.sd.exited || this.sd.key !== key) {
+          if (this.sd) {
+            this.clearSdTimer();
+            this.setState("UNLOADING");
+            const oldSd = this.sd;
+            this.sd = null;
+            await this.stopProc(oldSd);
+          }
+          this.setState("SD_LOADING");
+          const port = await findFreePort();
+          const built = buildSdArgs({ ...argInput, port });
+          this.log(`sd-server \uC5C5\uC2A4\uCF00\uC77C \uC2E4\uD589 \uC778\uC790: ${built.args.join(" ")}`);
+          const proc = this.spawnManaged({
+            kind: "sd",
+            binary,
+            prefixArgs: prefix,
+            args: built.args,
+            env,
+            port,
+            key,
+            modelId: upscalerEntry?.id || "upscaler",
+            modelName: upscalerEntry?.displayName || upscalerRef || "upscaler"
+          });
+          proc.hiresUpscalersDir = upscalerMount.dir;
+          proc.stagedUpscalersDir = upscalerMount.stagedDir;
+          this.sd = proc;
+          try {
+            await this.waitReady(proc, () => tcpReady(port), cfg.sd_load_timeout_sec * 1e3, ac.signal, "\uC5C5\uC2A4\uCF00\uC77C \uC5D4\uC9C4");
+          } catch (err) {
+            await this.stopProc(proc);
+            if (this.sd === proc) this.sd = null;
+            throw err;
+          }
         }
       }
       const sdProc = this.sd;
       this.setState("SD_GENERATING");
+      const requestedFactor = typeof req.upscale_factor === "number" && Number.isFinite(req.upscale_factor) && req.upscale_factor > 0 ? req.upscale_factor : 2;
+      const nativeScale = inferUpscalerNativeScale(resolvedUpscalerName || wantFile);
+      const repeats = typeof req.repeats === "number" && Number.isFinite(req.repeats) ? Math.max(1, Math.min(4, Math.round(req.repeats))) : nativeScale === 2 && requestedFactor >= 4 ? Math.max(1, Math.min(4, Math.round(requestedFactor / 2))) : 1;
+      const tileSize = typeof req.tile_size === "number" && Number.isFinite(req.tile_size) && req.tile_size > 0 ? Math.round(req.tile_size) : 256;
       const payload = {
         image: imgB64,
-        upscale_factor: typeof req.upscale_factor === "number" && Number.isFinite(req.upscale_factor) ? req.upscale_factor : 2,
-        tile_size: typeof req.tile_size === "number" && Number.isFinite(req.tile_size) ? req.tile_size : 128
+        upscaler: resolvedUpscalerName || "",
+        repeats,
+        tile_size: tileSize,
+        output_format: "png",
+        output_compression: 100,
+        upscale_factor: requestedFactor
       };
-      if (upscalerEntry?.filename || upscalerRef) {
-        payload.upscaler_model = upscalerEntry?.filename || upscalerRef;
+      if (wantFile) {
+        payload.upscaler_model = wantFile;
       }
       const upRes = await httpRequest({
         port: sdProc.port,
@@ -8269,11 +8905,11 @@ ${this.tail(proc)}`);
         height: typeof parsed.height === "number" ? parsed.height : void 0,
         model: upscalerEntry?.displayName || upscalerRef || "sd-server-upscale",
         elapsedMs: Date.now() - startedAt,
-        warnings: builtKey.warnings
+        warnings: builtWarnings
       };
     } finally {
       outerSignal?.removeEventListener("abort", onOuterAbort);
-      if (this.sd && cfg.sd_unload_grace_sec <= 0) {
+      if (this.sd && cfg.sd_unload_grace_sec <= 0 && !reusedExistingSd) {
         const proc = this.sd;
         this.sd = null;
         await this.stopProc(proc).catch(() => void 0);
@@ -8282,6 +8918,7 @@ ${this.tail(proc)}`);
         this.sdResidentUntil = Date.now() + cfg.sd_unload_grace_sec * 1e3;
         this.sdTimer = setTimeout(() => void this.sdGraceUnload(), cfg.sd_unload_grace_sec * 1e3);
       }
+      this.pruneStagedPoolDirs(cfg.runtime_dir, 8);
       this.current = null;
       this.setState("IDLE");
       release();
@@ -8564,7 +9201,7 @@ async function createContext(opts = {}) {
 
 // src/httpServer.ts
 import { timingSafeEqual } from "node:crypto";
-import { createReadStream as createReadStream4, existsSync as existsSync12, readdirSync as readdirSync4, readFileSync as readFileSync7, statSync as statSync9 } from "node:fs";
+import { createReadStream as createReadStream4, existsSync as existsSync12, readdirSync as readdirSync5, readFileSync as readFileSync7, statSync as statSync9 } from "node:fs";
 import http3 from "node:http";
 import path12 from "node:path";
 
@@ -9470,8 +10107,24 @@ function pickNumber(obj, ...keys) {
   }
   return void 0;
 }
+function pickBool(obj, ...keys) {
+  for (const k of keys) {
+    const v = obj[k];
+    if (typeof v === "boolean") return v;
+  }
+  return void 0;
+}
+function pickRecord(obj, ...keys) {
+  for (const k of keys) {
+    const v = obj[k];
+    if (v && typeof v === "object" && !Array.isArray(v)) return v;
+  }
+  return void 0;
+}
 function normalizeSdBody(body) {
   const lorasRaw = Array.isArray(body.loras) ? body.loras : [];
+  const rawSigmas = body.custom_sigmas ?? body.customSigmas;
+  const custom_sigmas = typeof rawSigmas === "string" ? rawSigmas : Array.isArray(rawSigmas) ? rawSigmas.filter((n) => typeof n === "number" && Number.isFinite(n)) : void 0;
   return {
     prompt: pickString(body, "prompt") || "",
     negative_prompt: pickString(body, "negative_prompt", "negativePrompt"),
@@ -9484,6 +10137,11 @@ function normalizeSdBody(body) {
     scheduler: pickString(body, "scheduler"),
     clip_skip: pickNumber(body, "clip_skip", "clipSkip"),
     flow_shift: pickNumber(body, "flow_shift", "flowShift"),
+    eta: pickNumber(body, "eta"),
+    timestep_shift: pickNumber(body, "timestep_shift", "timestepShift", "shifted_timestep"),
+    shifted_timestep: pickNumber(body, "shifted_timestep", "timestep_shift", "timestepShift"),
+    custom_sigmas,
+    batch_count: pickNumber(body, "batch_count", "batchCount", "n_iter"),
     guidance: pickNumber(body, "guidance"),
     distilled_guidance: pickNumber(body, "distilled_guidance", "distilledGuidance", "imgDistilledCfg"),
     model: pickString(body, "model", "model_id", "modelId"),
@@ -9504,6 +10162,26 @@ function normalizeSdBody(body) {
     ref_images: Array.isArray(body.ref_images) ? body.ref_images.filter((x) => typeof x === "string" && x.trim().length > 0) : Array.isArray(body.refImages) ? body.refImages.filter((x) => typeof x === "string" && x.trim().length > 0) : void 0,
     img_cfg: pickNumber(body, "img_cfg", "imgCfg"),
     denoising_strength: pickNumber(body, "denoising_strength", "denoisingStrength"),
+    cache_mode: pickString(body, "cache_mode", "cacheMode"),
+    cache_option: pickString(body, "cache_option", "cacheOption"),
+    scm_mask: pickString(body, "scm_mask", "scmMask"),
+    scm_policy_dynamic: pickBool(body, "scm_policy_dynamic", "scmPolicyDynamic"),
+    stepCache: pickRecord(body, "stepCache", "step_cache"),
+    enable_hr: pickBool(body, "enable_hr", "enableHr"),
+    hr_upscaler: pickString(body, "hr_upscaler", "hrUpscaler"),
+    hr_scale: pickNumber(body, "hr_scale", "hrScale"),
+    hr_resize_x: pickNumber(body, "hr_resize_x", "hrResizeX"),
+    hr_resize_y: pickNumber(body, "hr_resize_y", "hrResizeY"),
+    hr_steps: pickNumber(body, "hr_steps", "hrSteps"),
+    hr_second_pass_steps: pickNumber(body, "hr_second_pass_steps", "hrSecondPassSteps"),
+    hr_tile_size: pickNumber(body, "hr_tile_size", "hrTileSize"),
+    hires: pickRecord(body, "hires"),
+    hiresFix: pickRecord(body, "hiresFix", "hires_fix"),
+    slg: pickRecord(body, "slg"),
+    vae_tiling_params: pickRecord(body, "vae_tiling_params", "vaeTilingParams"),
+    vaeTiling: pickRecord(body, "vaeTiling", "vae_tiling"),
+    sdcpp_ext: pickRecord(body, "sdcpp_ext"),
+    sdcppExt: pickRecord(body, "sdcppExt"),
     sd: body.sd && typeof body.sd === "object" ? body.sd : void 0
   };
 }
@@ -9844,7 +10522,7 @@ var OUTPUT_NAME = /^[A-Za-z0-9._ \-()\uAC00-\uD7A3]+\.(png|jpg|jpeg|webp|webm|mp
 function listOutputs(ctx, limit, offset) {
   const dir = ctx.config.outputs_dir;
   if (!existsSync12(dir)) return { total: 0, items: [] };
-  const files = readdirSync4(dir).filter((n) => OUTPUT_NAME.test(n)).map((n) => {
+  const files = readdirSync5(dir).filter((n) => OUTPUT_NAME.test(n)).map((n) => {
     const st = statSync9(path12.join(dir, n));
     return { name: n, mtime: st.mtimeMs, size: st.size };
   }).sort((a, b) => b.mtime - a.mtime);
@@ -10304,8 +10982,9 @@ async function route(ctx, req, res) {
     });
     const upReq = {
       image: pickString(body, "image", "image_b64", "dataUrl") || "",
-      upscaler_model: pickString(body, "upscaler_model", "upscalerModel", "model"),
+      upscaler_model: pickString(body, "upscaler_model", "upscalerModel", "upscaler", "model"),
       upscale_factor: pickNumber(body, "upscale_factor", "upscaleFactor", "scale"),
+      repeats: pickNumber(body, "repeats"),
       tile_size: pickNumber(body, "tile_size", "tileSize"),
       sd: body.sd && typeof body.sd === "object" ? body.sd : void 0
     };

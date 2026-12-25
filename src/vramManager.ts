@@ -1,7 +1,7 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes, randomInt } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { copyFileSync, existsSync, linkSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
@@ -125,6 +125,9 @@ interface ManagedProc {
   args: string[];
   modelId: string;
   modelName: string;
+  stagedLoraDir?: string | null;
+  hiresUpscalersDir?: string | null;
+  stagedUpscalersDir?: string | null;
   startedAt: number;
   logs: string[];
   exited: boolean;
@@ -207,6 +210,197 @@ function computeSdServerRootId(dirPath: string): string {
     hash = (hash * prime) & mask;
   }
   return `@${hash.toString(16).padStart(16, '0')}`;
+}
+
+const INLINE_LORA_TAG_RE = /<lora:([^:>]+)(?::([+-]?\d+(?:\.\d+)?))?>/gi;
+
+function extractInlinePromptLoraTags(prompt: string): {
+  cleanedPrompt: string;
+  tags: Array<{ name: string; weight: number }>;
+} {
+  const raw = String(prompt || '');
+  if (!raw || !/<lora:/i.test(raw)) {
+    return { cleanedPrompt: raw.trim(), tags: [] };
+  }
+  const tags: Array<{ name: string; weight: number }> = [];
+  const re = new RegExp(INLINE_LORA_TAG_RE.source, 'gi');
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(raw)) !== null) {
+    const name = String(m[1] || '').trim();
+    const weight = m[2] !== undefined ? Number(m[2]) : 1;
+    if (name && Number.isFinite(weight) && weight !== 0) {
+      tags.push({ name, weight });
+    }
+  }
+  const cleanedPrompt = raw
+    .replace(new RegExp(INLINE_LORA_TAG_RE.source, 'gi'), '')
+    .replace(/(?:\s*,\s*){2,}/g, ', ')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[,\s]+|[,\s]+$/g, '')
+    .trim();
+  return { cleanedPrompt, tags };
+}
+
+const SDCPP_SUPPORTED_CACHE_MODES = new Set([
+  'disabled',
+  'easycache',
+  'ucache',
+  'dbcache',
+  'taylorseer',
+  'cache-dit',
+  'spectrum',
+]);
+
+const SDCPP_LOW_STEP_CACHE_LIMIT = 8;
+
+function normalizePcStepCacheMode(raw: unknown): string {
+  const clean = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (!clean || clean === 'default') return '';
+  if (clean === 'cache_dit') return 'cache-dit';
+  return SDCPP_SUPPORTED_CACHE_MODES.has(clean) ? clean : '';
+}
+
+function fmtOptNum(v: number): string {
+  return String(Number(v.toFixed(6)));
+}
+
+function normOptRatio(raw: unknown): number | undefined {
+  const n = typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
+  if (!Number.isFinite(n) || n < 0) return undefined;
+  if (n <= 1) return n;
+  if (n <= 100) return n / 100;
+  return undefined;
+}
+
+function numVal(raw: unknown): number | undefined {
+  const n = typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
+  return Number.isFinite(n) ? n : undefined;
+}
+
+function serializePcStepCacheOption(sc: Record<string, unknown>, mode: string): string | undefined {
+  if (!mode || mode === 'disabled') return undefined;
+  const explicit =
+    typeof sc.cache_option === 'string' && sc.cache_option.trim()
+      ? sc.cache_option.trim()
+      : typeof sc.cacheOption === 'string' && sc.cacheOption.trim()
+        ? sc.cacheOption.trim()
+        : '';
+  if (explicit) return explicit;
+  const parts: string[] = [];
+  if (mode === 'easycache' || mode === 'ucache') {
+    const threshold = numVal(sc.reuseThreshold ?? sc.reuse_threshold ?? sc.threshold);
+    if (threshold !== undefined && threshold >= 0) parts.push(`threshold=${fmtOptNum(threshold)}`);
+    const rawStart = normOptRatio(sc.startPercent ?? sc.start_percent ?? sc.start);
+    const rawEnd = normOptRatio(sc.endPercent ?? sc.end_percent ?? sc.end);
+    const start = rawStart !== undefined && rawStart >= 0 && rawStart < 1 ? rawStart : undefined;
+    const end = rawEnd !== undefined && rawEnd > 0 && rawEnd <= 1 ? rawEnd : undefined;
+    if (start !== undefined && end !== undefined) {
+      if (start < end) {
+        parts.push(`start=${fmtOptNum(start)}`);
+        parts.push(`end=${fmtOptNum(end)}`);
+      }
+    } else if (start !== undefined) {
+      parts.push(`start=${fmtOptNum(start)}`);
+    } else if (end !== undefined) {
+      parts.push(`end=${fmtOptNum(end)}`);
+    }
+    const decay = numVal(sc.errorDecayRate ?? sc.error_decay_rate ?? sc.decay);
+    if (decay !== undefined && decay >= 0) parts.push(`decay=${fmtOptNum(decay)}`);
+    const relative = numVal(sc.relativeL1Threshold ?? sc.relative_l1_threshold ?? sc.relative);
+    if (relative !== undefined && relative >= 0) parts.push(`relative=${fmtOptNum(relative)}`);
+  } else if (mode === 'dbcache' || mode === 'taylorseer' || mode === 'cache-dit') {
+    const fn = numVal(sc.fnComputeBlocks ?? sc.fn_compute_blocks ?? sc.Fn);
+    if (fn !== undefined && fn >= 0) parts.push(`Fn=${Math.round(fn)}`);
+    const bn = numVal(sc.bnComputeBlocks ?? sc.bn_compute_blocks ?? sc.Bn);
+    if (bn !== undefined && bn >= 0) parts.push(`Bn=${Math.round(bn)}`);
+    const threshold = numVal(sc.residualDiffThreshold ?? sc.residual_diff_threshold ?? sc.threshold);
+    if (threshold !== undefined && threshold >= 0) parts.push(`threshold=${fmtOptNum(threshold)}`);
+    const warmup = numVal(sc.maxWarmupSteps ?? sc.max_warmup_steps ?? sc.warmup);
+    if (warmup !== undefined && warmup >= 0) parts.push(`warmup=${Math.round(warmup)}`);
+  } else if (mode === 'spectrum') {
+    const w = numVal(sc.spectrumW ?? sc.spectrum_w ?? sc.w);
+    if (w !== undefined) parts.push(`w=${fmtOptNum(w)}`);
+    const m = numVal(sc.spectrumM ?? sc.spectrum_m ?? sc.m);
+    if (m !== undefined && m >= 0) parts.push(`m=${Math.round(m)}`);
+    const lam = numVal(sc.spectrumLam ?? sc.spectrum_lam ?? sc.lam);
+    if (lam !== undefined) parts.push(`lam=${fmtOptNum(lam)}`);
+    const win = numVal(sc.spectrumWindow ?? sc.spectrum_window ?? sc.window);
+    if (win !== undefined && win >= 0) parts.push(`window=${Math.round(win)}`);
+    const flex = numVal(sc.spectrumFlex ?? sc.spectrum_flex ?? sc.flex);
+    if (flex !== undefined) parts.push(`flex=${fmtOptNum(flex)}`);
+    const warmup = numVal(sc.maxWarmupSteps ?? sc.max_warmup_steps ?? sc.warmup);
+    if (warmup !== undefined && warmup >= 0) parts.push(`warmup=${Math.round(warmup)}`);
+    const stop = normOptRatio(sc.spectrumStopPercent ?? sc.spectrum_stop_percent ?? sc.stop);
+    if (stop !== undefined && stop > 0 && stop <= 1) parts.push(`stop=${fmtOptNum(stop)}`);
+  }
+  return parts.length > 0 ? parts.join(',') : undefined;
+}
+
+function parseNumberList(raw: unknown, integersOnly = false): number[] | undefined {
+  if (Array.isArray(raw)) {
+    const nums = raw
+      .map((v) => Number(v))
+      .filter((n) => Number.isFinite(n) && n >= 0 && (!integersOnly || Number.isInteger(n)));
+    return nums.length > 0 ? nums : undefined;
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const nums = raw
+      .trim()
+      .split(/[,\s]+/)
+      .map((s) => Number(s.trim()))
+      .filter((n) => Number.isFinite(n) && n >= 0 && (!integersOnly || Number.isInteger(n)));
+    return nums.length > 0 ? nums : undefined;
+  }
+  return undefined;
+}
+
+const BUILTIN_HIRES_UPSCALERS: Record<string, string> = {
+  none: 'None',
+  lanczos: 'Lanczos',
+  nearest: 'Nearest',
+  latent: 'Latent',
+  'latent (nearest)': 'Latent (nearest)',
+  'latent (nearest-exact)': 'Latent (nearest-exact)',
+  'latent (antialiased)': 'Latent (antialiased)',
+  'latent (bicubic)': 'Latent (bicubic)',
+  'latent (bicubic antialiased)': 'Latent (bicubic antialiased)',
+};
+
+function stripFileExt(nameOrPath: string): string {
+  const base = nameOrPath.split(/[\\/]/).pop() || nameOrPath;
+  return base.replace(/\.(safetensors|gguf|ckpt|pt|pth|bin|sft)$/i, '').trim() || base;
+}
+
+function inferUpscalerNativeScale(nameOrPath?: string): number {
+  const s = String(nameOrPath || '').toLowerCase();
+  if (/(?:^|[^0-9])(2x|x2)(?:[^0-9]|$)/.test(s)) return 2;
+  if (/(?:^|[^0-9])(8x|x8)(?:[^0-9]|$)/.test(s)) return 8;
+  return 4;
+}
+
+function resolveHiresUpscalerName(
+  raw: string | undefined,
+  catalog: ModelCatalog,
+  mountedEntries: Array<{ entry: ModelEntry; stem: string; fileName: string }>
+): string {
+  const clean = (raw || '').trim();
+  if (!clean || clean.toLowerCase() === 'default') return '';
+  const builtin = BUILTIN_HIRES_UPSCALERS[clean.toLowerCase()];
+  if (builtin) return builtin;
+  const wantStem = stripFileExt(clean).toLowerCase();
+  const wantLow = clean.toLowerCase();
+  const mountedHit = mountedEntries.find(
+    (m) =>
+      m.entry.id === clean ||
+      m.stem.toLowerCase() === wantStem ||
+      m.fileName.toLowerCase() === wantLow ||
+      m.entry.displayName.toLowerCase() === wantStem ||
+      m.entry.filename.toLowerCase() === wantLow
+  );
+  if (mountedHit) return mountedHit.stem;
+  const catHit = resolveModelRef(catalog, clean, ['upscalers']);
+  if (catHit) return stripFileExt(catHit.filename);
+  return stripFileExt(clean);
 }
 
 /** sd-server는 구조화 `lora` 필드로만 LoRA를 적용하므로 활성 LoRA와 중복되는 프롬프트 `<lora:...>` 태그를 정리합니다. */
@@ -1027,14 +1221,9 @@ export class VramManager extends EventEmitter {
     const tokenizer = need(req.tokenizer, ['text_encoders'], 'Tokenizer');
     const loras: JobRecord['loras'] = [];
     const initialWarnings: string[] = [];
+    const explicitLoraIds = new Set<string>();
+    const activeLoraIds = new Set<string>();
     for (const l of req.loras || []) {
-      if (l.enabled === false) continue;
-      const weight = typeof l.weight === 'number' && Number.isFinite(l.weight) ? l.weight : 1;
-      if (weight === 0) {
-        const zeroLabel = l.name || l.path || l.id || '(이름 없음)';
-        this.log(`LoRA 가중치가 0이어서 적용을 건너뜁니다: ${zeroLabel}`);
-        continue;
-      }
       const candidates = [l.id, l.path, l.name]
         .map((v) => (typeof v === 'string' ? v.trim() : ''))
         .filter(Boolean);
@@ -1045,6 +1234,14 @@ export class VramManager extends EventEmitter {
           entry = hit;
           break;
         }
+      }
+      if (entry) explicitLoraIds.add(entry.id);
+      if (l.enabled === false) continue;
+      const weight = typeof l.weight === 'number' && Number.isFinite(l.weight) ? l.weight : 1;
+      if (weight === 0) {
+        const zeroLabel = l.name || l.path || l.id || '(이름 없음)';
+        this.log(`LoRA 가중치가 0이어서 적용을 건너뜁니다: ${zeroLabel}`);
+        continue;
       }
       if (!entry) {
         const label = l.name || l.path || l.id || '(식별자 없음)';
@@ -1059,8 +1256,47 @@ export class VramManager extends EventEmitter {
         initialWarnings.push(msg);
         continue;
       }
-      loras.push({ entry, weight });
+      if (!activeLoraIds.has(entry.id)) {
+        activeLoraIds.add(entry.id);
+        loras.push({ entry, weight });
+      }
     }
+
+    // 프롬프트 내 인라인 <lora:이름:가중치> 태그 자동 추출 → 카탈로그 매칭 후 구조화 LoRA로 병합
+    const inlineExtracted = extractInlinePromptLoraTags(req.prompt);
+    const cleanedReqPrompt = inlineExtracted.cleanedPrompt || req.prompt.trim();
+    if (inlineExtracted.tags.length > 0) {
+      for (const tag of inlineExtracted.tags) {
+        const tagNorm = stripFileExt(tag.name).toLowerCase();
+        const hit =
+          resolveModelRef(catalog, tag.name, ['loras']) ??
+          catalog.models.find(
+            (m) =>
+              m.category === 'loras' &&
+              (m.filename.toLowerCase() === tag.name.toLowerCase() ||
+                m.displayName.toLowerCase() === tagNorm ||
+                stripFileExt(m.filename).toLowerCase() === tagNorm)
+          ) ??
+          null;
+        if (!hit) {
+          this.log(`경고: 프롬프트 인라인 LoRA를 카탈로그에서 찾을 수 없어 건너뜁니다: ${tag.name}`);
+          continue;
+        }
+        if (explicitLoraIds.has(hit.id) || activeLoraIds.has(hit.id)) {
+          continue;
+        }
+        if (!existsSync(hit.absolutePath)) {
+          this.log(`경고: 프롬프트 인라인 LoRA 파일이 디스크에 없어 건너뜁니다: ${hit.relativePath}`);
+          continue;
+        }
+        activeLoraIds.add(hit.id);
+        loras.push({ entry: hit, weight: tag.weight });
+      }
+    }
+    const normalizedReq: SdGenerateRequest = {
+      ...req,
+      prompt: cleanedReqPrompt,
+    };
 
     const effectiveSdPreset = this.sdPresetFor(model, req.sd);
     const ontologyAdviceEnabled = this.deps.getConfig().ontologyAdviceEnabled !== false;
@@ -1124,7 +1360,7 @@ export class VramManager extends EventEmitter {
     };
     const rec: JobRecord = {
       job,
-      req,
+      req: normalizedReq,
       ac: new AbortController(),
       cancelled: false,
       model,
@@ -1362,12 +1598,29 @@ export class VramManager extends EventEmitter {
       return { loraDir: null, modelDirs, stagedDir: null, items, warnings };
     }
 
-    // 3) 그 외 다중 폴더: sd-server가 외부 심볼릭 링크를 거부하므로 하드링크 → 실패(다른 드라이브 등) 시 임시 복사 사용
-    const stagedDir = normalizeFsPath(path.join(workDir, 'lora-links', rec.job.id));
+    // 3) 그 외 다중 폴더: 선택된 LoRA 집합의 정렬된 (경로, 크기, mtime) SHA-1 해시로 스테이징 폴더 고정 재사용
+    const sortedValid = [...valid].sort((a, b) =>
+      normKey(a.entry.absolutePath).localeCompare(normKey(b.entry.absolutePath))
+    );
+    const sigItems = sortedValid.map(({ entry }) => {
+      const absNorm = normKey(entry.absolutePath);
+      let size = entry.sizeBytes || 0;
+      let mtimeMs = entry.modifiedAt || 0;
+      try {
+        const st = statSync(entry.absolutePath);
+        size = st.size;
+        mtimeMs = Math.round(st.mtimeMs);
+      } catch {
+        // fallback to catalog stats
+      }
+      return [absNorm, size, mtimeMs];
+    });
+    const setHash = createHash('sha1').update(JSON.stringify(sigItems)).digest('hex');
+    const stagedDir = normalizeFsPath(path.join(workDir, 'lora-links', setHash.slice(0, 16)));
     mkdirSync(stagedDir, { recursive: true });
     const items: PreparedLoraItem[] = [];
     const usedNames = new Set<string>();
-    for (const { entry, weight } of valid) {
+    for (const { entry, weight } of sortedValid) {
       const ext = path.extname(entry.filename);
       const baseStem = path.basename(entry.filename, ext);
       let stem = baseStem;
@@ -1381,16 +1634,31 @@ export class VramManager extends EventEmitter {
       const dest = path.join(stagedDir, fileName);
       let ok = false;
       try {
-        linkSync(entry.absolutePath, dest);
-        ok = true;
+        const srcStat = statSync(entry.absolutePath);
+        if (existsSync(dest)) {
+          const dstStat = statSync(dest);
+          if (dstStat.isFile() && dstStat.size === srcStat.size) {
+            ok = true;
+          } else {
+            rmSync(dest, { force: true });
+          }
+        }
       } catch {
+        // proceed to link/copy
+      }
+      if (!ok) {
         try {
-          copyFileSync(entry.absolutePath, dest);
+          linkSync(entry.absolutePath, dest);
           ok = true;
-        } catch (err) {
-          const msg = `LoRA 파일 준비에 실패했습니다: ${entry.relativePath} (${err instanceof Error ? err.message : String(err)})`;
-          this.log(`경고: ${msg}`);
-          warnings.push(msg);
+        } catch {
+          try {
+            copyFileSync(entry.absolutePath, dest);
+            ok = true;
+          } catch (err) {
+            const msg = `LoRA 파일 준비에 실패했습니다: ${entry.relativePath} (${err instanceof Error ? err.message : String(err)})`;
+            this.log(`경고: ${msg}`);
+            warnings.push(msg);
+          }
         }
       }
       if (ok) {
@@ -1398,6 +1666,148 @@ export class VramManager extends EventEmitter {
       }
     }
     return { loraDir: items.length > 0 ? stagedDir : null, modelDirs: [], stagedDir, items, warnings };
+  }
+
+  private prepareHiresUpscalersDir(
+    catalog: ModelCatalog,
+    workDir: string
+  ): {
+    dir: string | null;
+    stagedDir: string | null;
+    entries: Array<{ entry: ModelEntry; stem: string; fileName: string }>;
+  } {
+    const valid = catalog.models.filter(
+      (m) => m.category === 'upscalers' && Boolean(m.absolutePath) && existsSync(m.absolutePath)
+    );
+    if (valid.length === 0) {
+      return { dir: null, stagedDir: null, entries: [] };
+    }
+    const normKey = (p: string) => {
+      const n = normalizeFsPath(p);
+      return process.platform === 'win32' ? n.toLowerCase() : n;
+    };
+    const uniqueParents: string[] = [];
+    const seenParents = new Set<string>();
+    for (const entry of valid) {
+      const parent = normalizeFsPath(path.dirname(entry.absolutePath));
+      const pk = normKey(parent);
+      if (!seenParents.has(pk)) {
+        seenParents.add(pk);
+        uniqueParents.push(parent);
+      }
+    }
+    // sd-server는 --hires-upscalers-dir 최상위 파일만 스캔하므로, 모든 파일이 한 폴더 최상위에 있으면 무복사 직접 마운트
+    if (uniqueParents.length === 1) {
+      return {
+        dir: uniqueParents[0],
+        stagedDir: null,
+        entries: valid.map((entry) => ({
+          entry,
+          stem: stripFileExt(entry.filename),
+          fileName: entry.filename,
+        })),
+      };
+    }
+
+    const sorted = [...valid].sort((a, b) =>
+      normKey(a.absolutePath).localeCompare(normKey(b.absolutePath))
+    );
+    const sigItems = sorted.map((entry) => {
+      let size = entry.sizeBytes || 0;
+      let mtimeMs = entry.modifiedAt || 0;
+      try {
+        const st = statSync(entry.absolutePath);
+        size = st.size;
+        mtimeMs = Math.round(st.mtimeMs);
+      } catch {
+        // fallback
+      }
+      return [normKey(entry.absolutePath), size, mtimeMs];
+    });
+    const setHash = createHash('sha1').update(JSON.stringify(sigItems)).digest('hex');
+    const stagedDir = normalizeFsPath(path.join(workDir, 'upscaler-links', setHash.slice(0, 16)));
+    mkdirSync(stagedDir, { recursive: true });
+    const entries: Array<{ entry: ModelEntry; stem: string; fileName: string }> = [];
+    const usedNames = new Set<string>();
+    for (const entry of sorted) {
+      const ext = path.extname(entry.filename);
+      const baseStem = path.basename(entry.filename, ext);
+      let stem = baseStem;
+      let n = 1;
+      while (usedNames.has(`${stem}${ext}`.toLowerCase())) {
+        n += 1;
+        stem = `${baseStem}_${n}`;
+      }
+      const fileName = `${stem}${ext}`;
+      usedNames.add(fileName.toLowerCase());
+      const dest = path.join(stagedDir, fileName);
+      let ok = false;
+      try {
+        const srcStat = statSync(entry.absolutePath);
+        if (existsSync(dest)) {
+          const dstStat = statSync(dest);
+          if (dstStat.isFile() && dstStat.size === srcStat.size) ok = true;
+          else rmSync(dest, { force: true });
+        }
+      } catch {
+        // proceed
+      }
+      if (!ok) {
+        try {
+          linkSync(entry.absolutePath, dest);
+          ok = true;
+        } catch {
+          try {
+            copyFileSync(entry.absolutePath, dest);
+            ok = true;
+          } catch {
+            ok = false;
+          }
+        }
+      }
+      if (ok) entries.push({ entry, stem, fileName });
+    }
+    return { dir: entries.length > 0 ? stagedDir : null, stagedDir: entries.length > 0 ? stagedDir : null, entries };
+  }
+
+  private pruneStagedPoolDirs(workDir: string, maxKeep = 8): void {
+    const normKey = (p: string) => {
+      const n = normalizeFsPath(p);
+      return process.platform === 'win32' ? n.toLowerCase() : n;
+    };
+    const activeSet = new Set<string>();
+    if (this.sd?.stagedLoraDir) activeSet.add(normKey(this.sd.stagedLoraDir));
+    if (this.sd?.stagedUpscalersDir) activeSet.add(normKey(this.sd.stagedUpscalersDir));
+
+    for (const poolName of ['lora-links', 'upscaler-links']) {
+      const poolDir = path.join(workDir, poolName);
+      if (!existsSync(poolDir)) continue;
+      try {
+        const subdirs = readdirSync(poolDir, { withFileTypes: true })
+          .filter((d) => d.isDirectory())
+          .map((d) => {
+            const full = normalizeFsPath(path.join(poolDir, d.name));
+            let mtimeMs = 0;
+            try {
+              mtimeMs = statSync(full).mtimeMs;
+            } catch {
+              mtimeMs = 0;
+            }
+            return { full, key: normKey(full), mtimeMs };
+          })
+          .sort((a, b) => b.mtimeMs - a.mtimeMs);
+        for (let i = maxKeep; i < subdirs.length; i += 1) {
+          if (activeSet.has(subdirs[i].key)) continue;
+          try {
+            rmSync(subdirs[i].full, { recursive: true, force: true });
+          } catch {
+            // ignore busy folder
+          }
+        }
+      } catch {
+        // ignore read error
+      }
+    }
   }
 
   private async verifyLorasWithSdServer(
@@ -1588,6 +1998,7 @@ export class VramManager extends EventEmitter {
         if (autoTok.warning) job.warnings.push(autoTok.warning);
       }
       const lora = this.prepareLoraMount(rec, cfg.runtime_dir, probe);
+      const upscalerMount = this.prepareHiresUpscalersDir(this.deps.getCatalog(), cfg.runtime_dir);
       stagedLoraDir = lora.stagedDir;
       job.warnings.push(...lora.warnings);
       const isCheckpoint = rec.model.category === 'checkpoints';
@@ -1602,8 +2013,10 @@ export class VramManager extends EventEmitter {
         t5xxlPath: rec.t5xxl?.absolutePath,
         llmEncoderPath: rec.llmEncoder?.absolutePath,
         tokenizerPath,
+        hiresUpscalersDir: upscalerMount.dir || undefined,
         loraDir: lora.loraDir || undefined,
         modelDirs: lora.modelDirs.length > 0 ? lora.modelDirs : undefined,
+        gpu: this.deps.getGpu?.() ?? null,
         preset,
         probe,
       };
@@ -1614,6 +2027,9 @@ export class VramManager extends EventEmitter {
 
       if (this.sd && !this.sd.exited && this.sd.key === key) {
         this.clearSdTimer();
+        if (lora.stagedDir) this.sd.stagedLoraDir = lora.stagedDir;
+        if (upscalerMount.dir) this.sd.hiresUpscalersDir = upscalerMount.dir;
+        if (upscalerMount.stagedDir) this.sd.stagedUpscalersDir = upscalerMount.stagedDir;
       } else {
         if (this.sd) {
           this.clearSdTimer();
@@ -1638,6 +2054,9 @@ export class VramManager extends EventEmitter {
           modelId: rec.model.id,
           modelName: rec.model.displayName,
         });
+        proc.stagedLoraDir = lora.stagedDir;
+        proc.hiresUpscalersDir = upscalerMount.dir;
+        proc.stagedUpscalersDir = upscalerMount.stagedDir;
         this.sd = proc;
         try {
           await this.waitReady(proc, () => tcpReady(port), cfg.sd_load_timeout_sec * 1000, signal, '이미지 모델');
@@ -1743,6 +2162,14 @@ export class VramManager extends EventEmitter {
         this.enterJobPhase(rec, 'conditioning');
         let b64 = '';
 
+        const sdcppExtRaw =
+          (rec.req.sdcpp_ext && typeof rec.req.sdcpp_ext === 'object' ? rec.req.sdcpp_ext : null) ||
+          (rec.req.sdcppExt && typeof rec.req.sdcppExt === 'object' ? rec.req.sdcppExt : null);
+        const sdcppGenExt =
+          sdcppExtRaw && typeof sdcppExtRaw.generate === 'object' && sdcppExtRaw.generate !== null
+            ? (sdcppExtRaw.generate as Record<string, unknown>)
+            : null;
+
         // 우선 현대식 sd-server 비동기 API(/sdcpp/v1/img_gen + /sdcpp/v1/jobs/:id)를 시도해
         // 실시간 중간 스텝 미리보기(preview: 'proj')와 정확한 단계별 DiT 타이머를 수집합니다.
         let useLegacyTxt2Img = false;
@@ -1755,6 +2182,27 @@ export class VramManager extends EventEmitter {
           hasInputImage,
           imgCfg: typeof rec.req.img_cfg === 'number' ? rec.req.img_cfg : undefined,
         });
+
+        // SLG (Skip Layer Guidance)
+        const rawSlg =
+          (sdcppGenExt?.slg && typeof sdcppGenExt.slg === 'object'
+            ? (sdcppGenExt.slg as Record<string, unknown>)
+            : null) ||
+          (rec.req.slg && typeof rec.req.slg === 'object' ? rec.req.slg : null);
+        if (rawSlg) {
+          const slgScale = numVal(rawSlg.scale);
+          if (slgScale !== undefined && slgScale > 0) {
+            const slgOut: Record<string, unknown> = { scale: slgScale };
+            const layers = parseNumberList(rawSlg.layers ?? rawSlg.skipLayers ?? rawSlg.skip_layers, true);
+            if (layers && layers.length > 0) slgOut.layers = layers;
+            const layerStart = numVal(rawSlg.layer_start ?? rawSlg.layerStart);
+            if (layerStart !== undefined) slgOut.layer_start = layerStart;
+            const layerEnd = numVal(rawSlg.layer_end ?? rawSlg.layerEnd);
+            if (layerEnd !== undefined) slgOut.layer_end = layerEnd;
+            guidanceObj.slg = slgOut;
+          }
+        }
+
         const sampleParamsObj: Record<string, unknown> = {
           sample_steps: job.totalSteps,
           guidance: guidanceObj,
@@ -1765,16 +2213,39 @@ export class VramManager extends EventEmitter {
         if (typeof body.scheduler === 'string' && body.scheduler) {
           sampleParamsObj.scheduler = body.scheduler;
         }
-        if (typeof body.flow_shift === 'number') {
-          sampleParamsObj.flow_shift = body.flow_shift;
+        const effFlowShift = numVal(body.flow_shift ?? sdcppGenExt?.flowShift);
+        if (effFlowShift !== undefined) {
+          sampleParamsObj.flow_shift = effFlowShift;
         }
+        const effEta = numVal(rec.req.eta ?? sdcppGenExt?.eta);
+        if (effEta !== undefined) {
+          sampleParamsObj.eta = effEta;
+        }
+        const effTimestepShift = numVal(
+          rec.req.shifted_timestep ?? rec.req.timestep_shift ?? sdcppGenExt?.timestepShift ?? sdcppGenExt?.shifted_timestep
+        );
+        if (effTimestepShift !== undefined) {
+          sampleParamsObj.shifted_timestep = Math.round(effTimestepShift);
+        }
+        const effCustomSigmas = parseNumberList(
+          rec.req.custom_sigmas ?? sdcppGenExt?.customSigmas ?? sdcppGenExt?.custom_sigmas,
+          false
+        );
+        if (effCustomSigmas && effCustomSigmas.length >= 2) {
+          sampleParamsObj.custom_sigmas = effCustomSigmas;
+        }
+
+        const batchCount =
+          typeof rec.req.batch_count === 'number' && Number.isFinite(rec.req.batch_count)
+            ? Math.max(1, Math.min(8, Math.round(rec.req.batch_count)))
+            : 1;
         const imgGenBody: Record<string, unknown> = {
           prompt,
           negative_prompt: rec.req.negative_prompt || '',
           width: job.width,
           height: job.height,
           seed: job.seed,
-          batch_count: 1,
+          batch_count: batchCount,
           embed_image_metadata: true,
           output_format: 'png',
           output_compression: 100,
@@ -1797,6 +2268,156 @@ export class VramManager extends EventEmitter {
             .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
             .map((x) => x.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/i, ''));
         }
+
+        // Step Cache (cache_mode, cache_option, scm_mask, scm_policy_dynamic + 저스텝 보호)
+        const rawSc =
+          (sdcppGenExt?.stepCache && typeof sdcppGenExt.stepCache === 'object'
+            ? (sdcppGenExt.stepCache as Record<string, unknown>)
+            : null) ||
+          (rec.req.stepCache && typeof rec.req.stepCache === 'object' ? rec.req.stepCache : null);
+        const mergedSc: Record<string, unknown> = {
+          ...(rawSc || {}),
+          ...(rec.req.cache_mode !== undefined ? { mode: rec.req.cache_mode } : {}),
+          ...(rec.req.cache_option !== undefined ? { cache_option: rec.req.cache_option } : {}),
+          ...(rec.req.scm_mask !== undefined ? { scmMask: rec.req.scm_mask } : {}),
+          ...(rec.req.scm_policy_dynamic !== undefined
+            ? { scmPolicyDynamic: rec.req.scm_policy_dynamic }
+            : {}),
+        };
+        const normCacheMode = normalizePcStepCacheMode(mergedSc.mode);
+        const allowLowStepCache =
+          mergedSc.allowLowStepCache === true || mergedSc.allow_low_step_cache === true;
+        const lowStepGuarded =
+          Boolean(normCacheMode) &&
+          normCacheMode !== 'disabled' &&
+          job.totalSteps <= SDCPP_LOW_STEP_CACHE_LIMIT &&
+          !allowLowStepCache;
+        if (normCacheMode && !lowStepGuarded) {
+          imgGenBody.cache_mode = normCacheMode;
+          if (normCacheMode !== 'disabled') {
+            const cacheOption = serializePcStepCacheOption(mergedSc, normCacheMode);
+            if (cacheOption) imgGenBody.cache_option = cacheOption;
+            const scmMask =
+              typeof mergedSc.scmMask === 'string' && mergedSc.scmMask.trim()
+                ? mergedSc.scmMask.trim()
+                : typeof mergedSc.scm_mask === 'string' && mergedSc.scm_mask.trim()
+                  ? mergedSc.scm_mask.trim()
+                  : '';
+            if (scmMask) imgGenBody.scm_mask = scmMask;
+            if (typeof mergedSc.scmPolicyDynamic === 'boolean') {
+              imgGenBody.scm_policy_dynamic = mergedSc.scmPolicyDynamic;
+            } else if (typeof mergedSc.scm_policy_dynamic === 'boolean') {
+              imgGenBody.scm_policy_dynamic = mergedSc.scm_policy_dynamic;
+            } else if (mergedSc.scmPolicy === 'dynamic') {
+              imgGenBody.scm_policy_dynamic = true;
+            } else if (mergedSc.scmPolicy === 'static') {
+              imgGenBody.scm_policy_dynamic = false;
+            }
+          }
+        }
+
+        // Native Hires.fix
+        const rawHires =
+          (sdcppGenExt?.hiresFix && typeof sdcppGenExt.hiresFix === 'object'
+            ? (sdcppGenExt.hiresFix as Record<string, unknown>)
+            : null) ||
+          (rec.req.hires && typeof rec.req.hires === 'object' ? rec.req.hires : null) ||
+          (rec.req.hiresFix && typeof rec.req.hiresFix === 'object' ? rec.req.hiresFix : null);
+        const hiresEnabledFlag =
+          rawHires?.enabled === true ||
+          rawHires?.enabled === 'on' ||
+          (rawHires?.enabled === undefined && rec.req.enable_hr === true);
+        let hiresTargetLongEdge = 0;
+        if (hiresEnabledFlag) {
+          const hiresObj: Record<string, unknown> = { enabled: true };
+          const rawUp =
+            (typeof rawHires?.upscalerModel === 'string' && rawHires.upscalerModel.trim()) ||
+            (typeof rawHires?.upscaler === 'string' && rawHires.upscaler.trim()) ||
+            (typeof rec.req.hr_upscaler === 'string' && rec.req.hr_upscaler.trim()) ||
+            '';
+          const resolvedUp = resolveHiresUpscalerName(rawUp, this.deps.getCatalog(), upscalerMount.entries);
+          if (resolvedUp) hiresObj.upscaler = resolvedUp;
+          const hrScale = numVal(rawHires?.scale ?? rec.req.hr_scale);
+          if (hrScale !== undefined && hrScale > 0) hiresObj.scale = hrScale;
+          const hrW = numVal(rawHires?.target_width ?? rawHires?.width ?? rec.req.hr_resize_x);
+          if (hrW !== undefined && hrW > 0) hiresObj.target_width = Math.round(hrW);
+          const hrH = numVal(rawHires?.target_height ?? rawHires?.height ?? rec.req.hr_resize_y);
+          if (hrH !== undefined && hrH > 0) hiresObj.target_height = Math.round(hrH);
+          const hrSteps = numVal(rawHires?.steps ?? rec.req.hr_steps ?? rec.req.hr_second_pass_steps);
+          if (hrSteps !== undefined && hrSteps > 0) hiresObj.steps = Math.round(hrSteps);
+          const hrDenoise = numVal(rawHires?.denoising_strength ?? rawHires?.denoisingStrength);
+          if (hrDenoise !== undefined && hrDenoise >= 0 && hrDenoise <= 1) {
+            hiresObj.denoising_strength = hrDenoise;
+          }
+          const hrTile = numVal(rawHires?.upscale_tile_size ?? rawHires?.tileSize ?? rec.req.hr_tile_size);
+          if (hrTile !== undefined && hrTile > 0) {
+            hiresObj.upscale_tile_size = Math.round(hrTile);
+          }
+          const hrSigmas = parseNumberList(rawHires?.custom_sigmas ?? rawHires?.customSigmas, false);
+          if (hrSigmas && hrSigmas.length >= 2) {
+            hiresObj.custom_sigmas = hrSigmas;
+          }
+          const effHrW =
+            typeof hiresObj.target_width === 'number'
+              ? hiresObj.target_width
+              : typeof hiresObj.scale === 'number'
+                ? Math.round(job.width * hiresObj.scale)
+                : job.width;
+          const effHrH =
+            typeof hiresObj.target_height === 'number'
+              ? hiresObj.target_height
+              : typeof hiresObj.scale === 'number'
+                ? Math.round(job.height * hiresObj.scale)
+                : job.height;
+          hiresTargetLongEdge = Math.max(effHrW, effHrH);
+          imgGenBody.hires = hiresObj;
+        }
+
+        // VAE Tiling (explicit setting + 8GB VRAM OOM 방지를 위한 장변 >= 1280 자동 활성화)
+        const rawVt =
+          (sdcppGenExt?.vaeTiling && typeof sdcppGenExt.vaeTiling === 'object'
+            ? (sdcppGenExt.vaeTiling as Record<string, unknown>)
+            : null) ||
+          (rec.req.vae_tiling_params && typeof rec.req.vae_tiling_params === 'object'
+            ? rec.req.vae_tiling_params
+            : null) ||
+          (rec.req.vaeTiling && typeof rec.req.vaeTiling === 'object' ? rec.req.vaeTiling : null);
+        const explicitVtEnabled =
+          typeof rawVt?.enabled === 'boolean'
+            ? rawVt.enabled
+            : rawVt?.enabled === 'on'
+              ? true
+              : rawVt?.enabled === 'off'
+                ? false
+                : undefined;
+        const effectiveLongEdge = Math.max(job.width, job.height, hiresTargetLongEdge);
+        const autoVaeTile = effectiveLongEdge >= 1280 || Boolean(preset.vae_tiling);
+        const vaeTilingEnabled =
+          explicitVtEnabled === false ? false : explicitVtEnabled === true ? true : autoVaeTile;
+        const vtTileW = numVal(rawVt?.tile_size_w ?? rawVt?.tileSizeX);
+        const vtTileH = numVal(rawVt?.tile_size_h ?? rawVt?.tileSizeY);
+        const vtOverlap = numVal(rawVt?.target_overlap ?? rawVt?.targetOverlap);
+        const vtRelW = numVal(rawVt?.rel_size_w ?? rawVt?.relSizeX);
+        const vtRelH = numVal(rawVt?.rel_size_h ?? rawVt?.relSizeY);
+        const vaeTilingParams: Record<string, unknown> = { enabled: vaeTilingEnabled };
+        if (vaeTilingEnabled) {
+          const defaultTilePx = preset.vae_tile_size > 0 ? preset.vae_tile_size : 512;
+          if (vtTileW !== undefined && vtTileW > 0) vaeTilingParams.tile_size_w = Math.round(vtTileW);
+          else if (!(vtRelW !== undefined && vtRelW > 0)) vaeTilingParams.tile_size_w = defaultTilePx;
+          if (vtTileH !== undefined && vtTileH > 0) vaeTilingParams.tile_size_h = Math.round(vtTileH);
+          else if (!(vtRelH !== undefined && vtRelH > 0)) vaeTilingParams.tile_size_h = defaultTilePx;
+          if (vtOverlap !== undefined && vtOverlap > 0) {
+            vaeTilingParams.target_overlap = vtOverlap;
+          } else {
+            vaeTilingParams.target_overlap =
+              typeof preset.vae_tile_overlap === 'number' && Number.isFinite(preset.vae_tile_overlap)
+                ? preset.vae_tile_overlap
+                : 0.125;
+          }
+          if (vtRelW !== undefined && vtRelW > 0) vaeTilingParams.rel_size_w = vtRelW;
+          if (vtRelH !== undefined && vtRelH > 0) vaeTilingParams.rel_size_h = vtRelH;
+        }
+        imgGenBody.vae_tiling_params = vaeTilingParams;
 
         // 구형 Mock/sd-server에서 /sdcpp/v1/img_gen 미지원 시 즉시 /sdapi/v1/txt2img 폴백하도록 짧은 타임아웃 적용
         const submitRes = await httpRequest({
@@ -1980,10 +2601,10 @@ export class VramManager extends EventEmitter {
         this.log(`이미지 작업 실패: ${job.error}`);
       }
     } finally {
-      // 4) 성공·실패·취소와 관계없이 SD 프로세스 정리(기본 즉시)
+      // 4) 성공·실패·취소와 관계없이 SD 프로세스 정리(유지 시간 설정 시 LoRA 포함 재사용)
       try {
         const grace = cfg.sd_unload_grace_sec;
-        const keepResident = succeeded && grace > 0 && this.sd && !this.sd.exited && rec.loras.length === 0;
+        const keepResident = succeeded && grace > 0 && this.sd && !this.sd.exited;
         if (this.sd && !keepResident) {
           this.setStage(rec, 'cleanup', 97);
           this.setState('UNLOADING');
@@ -1998,7 +2619,14 @@ export class VramManager extends EventEmitter {
       } catch (e) {
         this.log(`SD 정리 중 오류: ${e instanceof Error ? e.message : String(e)}`);
       }
-      if (stagedLoraDir) rmSync(stagedLoraDir, { recursive: true, force: true });
+      if (stagedLoraDir) {
+        const activeLoraDir = this.sd?.stagedLoraDir || null;
+        if (activeLoraDir !== stagedLoraDir) {
+          this.pruneStagedPoolDirs(cfg.runtime_dir, 8);
+        }
+      } else {
+        this.pruneStagedPoolDirs(cfg.runtime_dir, 8);
+      }
       job.status = outcome;
       job.finishedAt = Date.now();
       if (job.startedAt) job.elapsedMs = job.finishedAt - job.startedAt;
@@ -2630,6 +3258,9 @@ export class VramManager extends EventEmitter {
     const upscalerEntry = upscalerRef
       ? resolveModelRef(catalog, upscalerRef, ['upscalers'])
       : catalog.models.find((m) => m.category === 'upscalers') ?? null;
+    const upscalerMount = this.prepareHiresUpscalersDir(catalog, cfg.runtime_dir);
+    let reusedExistingSd = false;
+    let builtWarnings: string[] = [];
 
     try {
       this.current = { kind: 'sd', abort: () => ac.abort() };
@@ -2642,61 +3273,172 @@ export class VramManager extends EventEmitter {
       }
       if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError');
 
-      const { binary, prefix, env } = this.sdBinary();
-      const probe = await probeSupportedFlags(binary, prefix, env);
-      const preset = sanitizeSdPreset(req.sd, this.deps.getPresets().sd_default);
-      const argInput = {
-        host: '127.0.0.1',
-        port: 0,
-        upscalerModelPath: upscalerEntry?.absolutePath,
-        preset,
-        probe,
-      };
-      const builtKey = buildSdArgs(argInput);
-      const key = createHash('sha1').update(`upscale:${JSON.stringify(builtKey.args)}`).digest('hex');
+      const wantStem = upscalerEntry
+        ? stripFileExt(upscalerEntry.filename)
+        : upscalerRef
+          ? stripFileExt(upscalerRef)
+          : '';
+      const wantFile = upscalerEntry?.filename || upscalerRef;
+      let resolvedUpscalerName = wantStem || wantFile;
 
-      if (!this.sd || this.sd.exited || this.sd.key !== key) {
-        if (this.sd) {
-          this.clearSdTimer();
-          this.setState('UNLOADING');
-          const oldSd = this.sd;
-          this.sd = null;
-          await this.stopProc(oldSd);
-        }
-        this.setState('SD_LOADING');
-        const port = await findFreePort();
-        const built = buildSdArgs({ ...argInput, port });
-        this.log(`sd-server 업스케일 실행 인자: ${built.args.join(' ')}`);
-        const proc = this.spawnManaged({
-          kind: 'sd',
-          binary,
-          prefixArgs: prefix,
-          args: built.args,
-          env,
-          port,
-          key,
-          modelId: upscalerEntry?.id || 'upscaler',
-          modelName: upscalerEntry?.displayName || upscalerRef || 'upscaler',
-        });
-        this.sd = proc;
+      // 이미 실행 중인 DiT sd-server에 해당 업스케일러가 마운트되어 있으면 프로세스를 죽이지 않고 즉시 재사용
+      if (this.sd && !this.sd.exited) {
+        let capsUpscalers: Array<{ name: string; model?: boolean }> = [];
         try {
-          await this.waitReady(proc, () => tcpReady(port), cfg.sd_load_timeout_sec * 1000, ac.signal, '업스케일 엔진');
-        } catch (err) {
-          await this.stopProc(proc);
-          if (this.sd === proc) this.sd = null;
-          throw err;
+          const capRes = await httpRequest({
+            port: this.sd.port,
+            method: 'GET',
+            path: '/sdcpp/v1/capabilities',
+            signal: ac.signal,
+            timeoutMs: 3000,
+          });
+          if (capRes.status >= 200 && capRes.status < 300) {
+            const capJson = JSON.parse(capRes.text) as { upscalers?: unknown };
+            if (Array.isArray(capJson?.upscalers)) {
+              capsUpscalers = capJson.upscalers
+                .map((item) => {
+                  if (typeof item === 'string') return { name: item.trim(), model: true };
+                  if (item && typeof item === 'object') {
+                    const obj = item as { name?: unknown; model?: unknown };
+                    return {
+                      name: typeof obj.name === 'string' ? obj.name.trim() : '',
+                      model: typeof obj.model === 'boolean' ? obj.model : true,
+                    };
+                  }
+                  return { name: '', model: false };
+                })
+                .filter((u) => Boolean(u.name));
+            }
+          }
+        } catch {
+          capsUpscalers = [];
+        }
+
+        const modelCapsUpscalers = capsUpscalers.filter((u) => u.model !== false);
+        const capMatch = wantStem
+          ? modelCapsUpscalers.find(
+              (u) =>
+                u.name.toLowerCase() === wantStem.toLowerCase() ||
+                u.name.toLowerCase() === wantFile.toLowerCase() ||
+                stripFileExt(u.name).toLowerCase() === wantStem.toLowerCase()
+            )
+          : modelCapsUpscalers[0];
+
+        const mountedDir = this.sd.hiresUpscalersDir || '';
+        const hasMountedInDir = Boolean(
+          mountedDir &&
+            existsSync(mountedDir) &&
+            (upscalerEntry
+              ? existsSync(path.join(mountedDir, upscalerEntry.filename)) ||
+                upscalerMount.entries.some(
+                  (e) =>
+                    e.entry.id === upscalerEntry.id &&
+                    existsSync(path.join(mountedDir, e.fileName))
+                )
+              : upscalerMount.entries.some((e) => existsSync(path.join(mountedDir, e.fileName))))
+        );
+        const hasMatchingUpscaleArg = Boolean(
+          upscalerEntry &&
+            this.sd.args.some(
+              (a, idx) =>
+                a === '--upscale-model' &&
+                idx + 1 < this.sd!.args.length &&
+                normalizeFsPath(this.sd!.args[idx + 1]).toLowerCase() ===
+                  normalizeFsPath(upscalerEntry.absolutePath).toLowerCase()
+            )
+        );
+
+        if (capMatch || hasMountedInDir || hasMatchingUpscaleArg) {
+          reusedExistingSd = true;
+          this.clearSdTimer();
+          if (capMatch?.name) resolvedUpscalerName = capMatch.name;
+          this.log(
+            `실행 중인 sd-server(PID=${this.sd.pid}, 포트=${this.sd.port})를 유지한 채 단독 업스케일을 실행합니다 (${resolvedUpscalerName || '기본 업스케일러'}).`
+          );
+        }
+      }
+
+      if (!reusedExistingSd) {
+        const { binary, prefix, env } = this.sdBinary();
+        const probe = await probeSupportedFlags(binary, prefix, env);
+        const preset = sanitizeSdPreset(req.sd, this.deps.getPresets().sd_default);
+        const argInput = {
+          host: '127.0.0.1',
+          port: 0,
+          upscalerModelPath: upscalerEntry?.absolutePath,
+          hiresUpscalersDir: upscalerMount.dir || undefined,
+          gpu: this.deps.getGpu?.() ?? null,
+          preset,
+          probe,
+        };
+        const builtKey = buildSdArgs(argInput);
+        builtWarnings = builtKey.warnings;
+        const key = createHash('sha1').update(`upscale:${JSON.stringify(builtKey.args)}`).digest('hex');
+
+        if (!this.sd || this.sd.exited || this.sd.key !== key) {
+          if (this.sd) {
+            this.clearSdTimer();
+            this.setState('UNLOADING');
+            const oldSd = this.sd;
+            this.sd = null;
+            await this.stopProc(oldSd);
+          }
+          this.setState('SD_LOADING');
+          const port = await findFreePort();
+          const built = buildSdArgs({ ...argInput, port });
+          this.log(`sd-server 업스케일 실행 인자: ${built.args.join(' ')}`);
+          const proc = this.spawnManaged({
+            kind: 'sd',
+            binary,
+            prefixArgs: prefix,
+            args: built.args,
+            env,
+            port,
+            key,
+            modelId: upscalerEntry?.id || 'upscaler',
+            modelName: upscalerEntry?.displayName || upscalerRef || 'upscaler',
+          });
+          proc.hiresUpscalersDir = upscalerMount.dir;
+          proc.stagedUpscalersDir = upscalerMount.stagedDir;
+          this.sd = proc;
+          try {
+            await this.waitReady(proc, () => tcpReady(port), cfg.sd_load_timeout_sec * 1000, ac.signal, '업스케일 엔진');
+          } catch (err) {
+            await this.stopProc(proc);
+            if (this.sd === proc) this.sd = null;
+            throw err;
+          }
         }
       }
 
       const sdProc = this.sd as ManagedProc;
       this.setState('SD_GENERATING');
+      const requestedFactor =
+        typeof req.upscale_factor === 'number' && Number.isFinite(req.upscale_factor) && req.upscale_factor > 0
+          ? req.upscale_factor
+          : 2;
+      const nativeScale = inferUpscalerNativeScale(resolvedUpscalerName || wantFile);
+      const repeats =
+        typeof req.repeats === 'number' && Number.isFinite(req.repeats)
+          ? Math.max(1, Math.min(4, Math.round(req.repeats)))
+          : nativeScale === 2 && requestedFactor >= 4
+            ? Math.max(1, Math.min(4, Math.round(requestedFactor / 2)))
+            : 1;
+      const tileSize =
+        typeof req.tile_size === 'number' && Number.isFinite(req.tile_size) && req.tile_size > 0
+          ? Math.round(req.tile_size)
+          : 256;
       const payload: Record<string, unknown> = {
         image: imgB64,
-        upscale_factor: typeof req.upscale_factor === 'number' && Number.isFinite(req.upscale_factor) ? req.upscale_factor : 2,
-        tile_size: typeof req.tile_size === 'number' && Number.isFinite(req.tile_size) ? req.tile_size : 128,
+        upscaler: resolvedUpscalerName || '',
+        repeats,
+        tile_size: tileSize,
+        output_format: 'png',
+        output_compression: 100,
+        upscale_factor: requestedFactor,
       };
-      if (upscalerEntry?.filename || upscalerRef) {
-        payload.upscaler_model = upscalerEntry?.filename || upscalerRef;
+      if (wantFile) {
+        payload.upscaler_model = wantFile;
       }
 
       const upRes = await httpRequest({
@@ -2753,11 +3495,11 @@ export class VramManager extends EventEmitter {
         height: typeof parsed.height === 'number' ? parsed.height : undefined,
         model: upscalerEntry?.displayName || upscalerRef || 'sd-server-upscale',
         elapsedMs: Date.now() - startedAt,
-        warnings: builtKey.warnings,
+        warnings: builtWarnings,
       };
     } finally {
       outerSignal?.removeEventListener('abort', onOuterAbort);
-      if (this.sd && cfg.sd_unload_grace_sec <= 0) {
+      if (this.sd && cfg.sd_unload_grace_sec <= 0 && !reusedExistingSd) {
         const proc = this.sd;
         this.sd = null;
         await this.stopProc(proc).catch(() => undefined);
@@ -2766,6 +3508,7 @@ export class VramManager extends EventEmitter {
         this.sdResidentUntil = Date.now() + cfg.sd_unload_grace_sec * 1000;
         this.sdTimer = setTimeout(() => void this.sdGraceUnload(), cfg.sd_unload_grace_sec * 1000);
       }
+      this.pruneStagedPoolDirs(cfg.runtime_dir, 8);
       this.current = null;
       this.setState('IDLE');
       release();

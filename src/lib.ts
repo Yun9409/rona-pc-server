@@ -105,6 +105,7 @@ export {
   BMOE_CUDA_PACK_MARKER_WIN,
   BMOE_RELEASE_REPOS,
   BMOE_TARGET_VERSION,
+  TARGET_SD_TAG,
   bmoeDataDirFor,
   clearBmoePlanCache,
   hasBmoeCudaPack,
