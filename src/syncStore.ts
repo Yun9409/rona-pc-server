@@ -134,10 +134,60 @@ function dedupeGreetingMessages(messages: Record<string, unknown>[]): Record<str
   return out;
 }
 
+const MAX_DELETED_MESSAGES_PER_SESSION = 500;
+
+function readDeletedMessagesMap(payload: Record<string, unknown>): Record<string, number> {
+  const out: Record<string, number> = {};
+  const candidates: unknown[] = [payload.deletedMessages];
+  if (isPlainObj(payload.session)) {
+    candidates.push(payload.session.deletedMessages);
+  }
+  for (const cand of candidates) {
+    if (!isPlainObj(cand)) continue;
+    for (const [rawId, rawTs] of Object.entries(cand)) {
+      const id = rawId.trim();
+      const ts = typeof rawTs === 'number' && Number.isFinite(rawTs) && rawTs > 0 ? Math.round(rawTs) : 0;
+      if (id && ts > 0) {
+        out[id] = Math.max(out[id] || 0, ts);
+      }
+    }
+  }
+  return out;
+}
+
+function readClearedBeforeTs(payload: Record<string, unknown>): number {
+  const top =
+    typeof payload.clearedBeforeTs === 'number' && Number.isFinite(payload.clearedBeforeTs) && payload.clearedBeforeTs > 0
+      ? Math.round(payload.clearedBeforeTs)
+      : 0;
+  const nested =
+    isPlainObj(payload.session) &&
+    typeof payload.session.clearedBeforeTs === 'number' &&
+    Number.isFinite(payload.session.clearedBeforeTs) &&
+    payload.session.clearedBeforeTs > 0
+      ? Math.round(payload.session.clearedBeforeTs)
+      : 0;
+  return Math.max(top, nested);
+}
+
+function trimDeletedMessagesMap(
+  map: Record<string, number>,
+  maxEntries = MAX_DELETED_MESSAGES_PER_SESSION
+): Record<string, number> {
+  const entries = Object.entries(map).filter(
+    ([id, ts]) => Boolean(id) && typeof ts === 'number' && Number.isFinite(ts) && ts > 0
+  );
+  if (entries.length <= maxEntries) {
+    return Object.fromEntries(entries);
+  }
+  entries.sort((a, b) => b[1] - a[1]);
+  return Object.fromEntries(entries.slice(0, maxEntries));
+}
+
 /**
  * 채팅 세션 payload를 충돌 안전 병합합니다:
- * - 메시지 ID 단위 append-only 합집합 병합 (PC와 모바일에서 번갈아 채팅해도 메시지 유실 0건)
- * - 동일 메시지 ID의 수정/삭제(deletedAt)만 updatedAt/deletedAt 기준 LWW 처리
+ * - 메시지 ID 단위 합집합 병합 + deletedMessages / clearedBeforeTs 기준 LWW 삭제 반영
+ * - 동일 메시지 ID의 수정/삭제는 updatedAt/deletedMessages 기준 최신 시각 우선(LWW)
  * - 기기별 init-* 첫인사 말풍선 중복 증식 자동 정리
  */
 export function mergeChatPayload(
@@ -156,6 +206,15 @@ export function mergeChatPayload(
     incomingUpdatedAt >= existingUpdatedAt
       ? { ...existingPayload, ...incomingPayload }
       : { ...incomingPayload, ...existingPayload };
+
+  const mergedDeletedMessages = readDeletedMessagesMap(existingPayload);
+  for (const [id, ts] of Object.entries(readDeletedMessagesMap(incomingPayload))) {
+    mergedDeletedMessages[id] = Math.max(mergedDeletedMessages[id] || 0, ts);
+  }
+  const mergedClearedBeforeTs = Math.max(
+    readClearedBeforeTs(existingPayload),
+    readClearedBeforeTs(incomingPayload)
+  );
 
   if (!exMsgs && !inMsgs) {
     return baseMeta;
@@ -189,8 +248,29 @@ export function mergeChatPayload(
   ingest(exMsgs);
   ingest(inMsgs);
 
+  const surviving: Array<{ msg: Record<string, unknown>; order: number }> = [];
+  for (const [id, entry] of byId.entries()) {
+    const msgTs = messageUpdatedAt(entry.msg) || messageTimestamp(entry.msg, 0);
+    const delTs = mergedDeletedMessages[id] || 0;
+    if (delTs > 0) {
+      if (delTs >= msgTs) {
+        continue;
+      }
+      delete mergedDeletedMessages[id];
+    }
+    if (
+      mergedClearedBeforeTs > 0 &&
+      !isGreetingLikeMessage(entry.msg) &&
+      msgTs > 0 &&
+      msgTs <= mergedClearedBeforeTs
+    ) {
+      continue;
+    }
+    surviving.push(entry);
+  }
+
   const mergedMessages = dedupeGreetingMessages(
-    Array.from(byId.values())
+    surviving
       .sort((a, b) => {
         const ta = messageTimestamp(a.msg, a.order);
         const tb = messageTimestamp(b.msg, b.order);
@@ -200,10 +280,37 @@ export function mergeChatPayload(
       .map((entry) => entry.msg)
   );
 
-  return {
+  const trimmedDeleted = trimDeletedMessagesMap(mergedDeletedMessages);
+  const hasDeleted = Object.keys(trimmedDeleted).length > 0;
+  const out: Record<string, unknown> = {
     ...baseMeta,
     messages: mergedMessages,
   };
+  if (hasDeleted) {
+    out.deletedMessages = trimmedDeleted;
+  } else {
+    delete out.deletedMessages;
+  }
+  if (mergedClearedBeforeTs > 0) {
+    out.clearedBeforeTs = mergedClearedBeforeTs;
+  } else {
+    delete out.clearedBeforeTs;
+  }
+  if (isPlainObj(out.session)) {
+    const nextSession: Record<string, unknown> = { ...out.session };
+    if (hasDeleted) {
+      nextSession.deletedMessages = trimmedDeleted;
+    } else {
+      delete nextSession.deletedMessages;
+    }
+    if (mergedClearedBeforeTs > 0) {
+      nextSession.clearedBeforeTs = mergedClearedBeforeTs;
+    } else {
+      delete nextSession.clearedBeforeTs;
+    }
+    out.session = nextSession;
+  }
+  return out;
 }
 
 function strField(obj: Record<string, unknown>, key: string): string {
@@ -524,12 +631,23 @@ export class SyncStore {
       const bucket = this.state.records[raw.namespace];
       const existing = bucket[id];
 
-      // 명시적 삭제 tombstone 최우선 처리 (신규/기존 모두 영구 기록 + SSE 삭제 전파)
+      // 명시적 삭제 tombstone 엄격 LWW 처리 (deletedAt >= updatedAt일 때만 삭제 확정 + SSE 전파)
       if (incomingDeletedAt) {
-        const existingEffTs = existing ? Math.max(existing.updatedAt, existing.deletedAt || 0) : 0;
-        if (!existing || !existing.deletedAt || incomingDeletedAt >= existing.deletedAt) {
+        const existingIsPlaceholder = Boolean(
+          existing &&
+            !existing.deletedAt &&
+            isUnmodifiedDefaultPlaceholderRecord(raw.namespace, id, existing.payload)
+        );
+        const canApplyDelete = !existing
+          ? true
+          : existing.deletedAt
+            ? incomingDeletedAt >= existing.deletedAt
+            : existingIsPlaceholder || incomingDeletedAt >= existing.updatedAt;
+        if (canApplyDelete) {
           this.state.cursor += 1;
-          const tombTs = Math.max(incomingDeletedAt, existingEffTs);
+          const tombTs = existingIsPlaceholder
+            ? Math.max(incomingDeletedAt, existing?.updatedAt || 0)
+            : incomingDeletedAt;
           const tomb: SyncRecord = {
             id,
             namespace: raw.namespace,
@@ -632,11 +750,11 @@ export class SyncStore {
         !existing.deletedAt &&
         isUnmodifiedDefaultPlaceholderRecord(raw.namespace, id, existing.payload);
       const shouldWinLww =
+        Boolean(existing.deletedAt) ||
         (existingIsPlaceholder && !incomingIsPlaceholder) ||
         incomingUpdatedAt > existing.updatedAt ||
         (incomingUpdatedAt === existing.updatedAt &&
-          (Boolean(existing.deletedAt) ||
-            JSON.stringify(existing.payload) !== JSON.stringify(raw.payload)));
+          JSON.stringify(existing.payload) !== JSON.stringify(raw.payload));
 
       if (shouldWinLww) {
         this.state.cursor += 1;

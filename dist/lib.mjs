@@ -3126,6 +3126,40 @@ function dedupeGreetingMessages(messages) {
   }
   return out;
 }
+var MAX_DELETED_MESSAGES_PER_SESSION = 500;
+function readDeletedMessagesMap(payload) {
+  const out = {};
+  const candidates = [payload.deletedMessages];
+  if (isPlainObj(payload.session)) {
+    candidates.push(payload.session.deletedMessages);
+  }
+  for (const cand of candidates) {
+    if (!isPlainObj(cand)) continue;
+    for (const [rawId, rawTs] of Object.entries(cand)) {
+      const id = rawId.trim();
+      const ts = typeof rawTs === "number" && Number.isFinite(rawTs) && rawTs > 0 ? Math.round(rawTs) : 0;
+      if (id && ts > 0) {
+        out[id] = Math.max(out[id] || 0, ts);
+      }
+    }
+  }
+  return out;
+}
+function readClearedBeforeTs(payload) {
+  const top = typeof payload.clearedBeforeTs === "number" && Number.isFinite(payload.clearedBeforeTs) && payload.clearedBeforeTs > 0 ? Math.round(payload.clearedBeforeTs) : 0;
+  const nested = isPlainObj(payload.session) && typeof payload.session.clearedBeforeTs === "number" && Number.isFinite(payload.session.clearedBeforeTs) && payload.session.clearedBeforeTs > 0 ? Math.round(payload.session.clearedBeforeTs) : 0;
+  return Math.max(top, nested);
+}
+function trimDeletedMessagesMap(map, maxEntries = MAX_DELETED_MESSAGES_PER_SESSION) {
+  const entries = Object.entries(map).filter(
+    ([id, ts]) => Boolean(id) && typeof ts === "number" && Number.isFinite(ts) && ts > 0
+  );
+  if (entries.length <= maxEntries) {
+    return Object.fromEntries(entries);
+  }
+  entries.sort((a, b) => b[1] - a[1]);
+  return Object.fromEntries(entries.slice(0, maxEntries));
+}
 function mergeChatPayload(existingPayload, incomingPayload, existingUpdatedAt, incomingUpdatedAt) {
   if (!isPlainObj(existingPayload) || !isPlainObj(incomingPayload)) {
     return incomingUpdatedAt >= existingUpdatedAt ? incomingPayload : existingPayload;
@@ -3133,6 +3167,14 @@ function mergeChatPayload(existingPayload, incomingPayload, existingUpdatedAt, i
   const exMsgs = Array.isArray(existingPayload.messages) ? existingPayload.messages : null;
   const inMsgs = Array.isArray(incomingPayload.messages) ? incomingPayload.messages : null;
   const baseMeta = incomingUpdatedAt >= existingUpdatedAt ? { ...existingPayload, ...incomingPayload } : { ...incomingPayload, ...existingPayload };
+  const mergedDeletedMessages = readDeletedMessagesMap(existingPayload);
+  for (const [id, ts] of Object.entries(readDeletedMessagesMap(incomingPayload))) {
+    mergedDeletedMessages[id] = Math.max(mergedDeletedMessages[id] || 0, ts);
+  }
+  const mergedClearedBeforeTs = Math.max(
+    readClearedBeforeTs(existingPayload),
+    readClearedBeforeTs(incomingPayload)
+  );
   if (!exMsgs && !inMsgs) {
     return baseMeta;
   }
@@ -3161,18 +3203,60 @@ function mergeChatPayload(existingPayload, incomingPayload, existingUpdatedAt, i
   };
   ingest(exMsgs);
   ingest(inMsgs);
+  const surviving = [];
+  for (const [id, entry] of byId.entries()) {
+    const msgTs = messageUpdatedAt(entry.msg) || messageTimestamp(entry.msg, 0);
+    const delTs = mergedDeletedMessages[id] || 0;
+    if (delTs > 0) {
+      if (delTs >= msgTs) {
+        continue;
+      }
+      delete mergedDeletedMessages[id];
+    }
+    if (mergedClearedBeforeTs > 0 && !isGreetingLikeMessage(entry.msg) && msgTs > 0 && msgTs <= mergedClearedBeforeTs) {
+      continue;
+    }
+    surviving.push(entry);
+  }
   const mergedMessages = dedupeGreetingMessages(
-    Array.from(byId.values()).sort((a, b) => {
+    surviving.sort((a, b) => {
       const ta = messageTimestamp(a.msg, a.order);
       const tb = messageTimestamp(b.msg, b.order);
       if (ta !== tb) return ta - tb;
       return a.order - b.order;
     }).map((entry) => entry.msg)
   );
-  return {
+  const trimmedDeleted = trimDeletedMessagesMap(mergedDeletedMessages);
+  const hasDeleted = Object.keys(trimmedDeleted).length > 0;
+  const out = {
     ...baseMeta,
     messages: mergedMessages
   };
+  if (hasDeleted) {
+    out.deletedMessages = trimmedDeleted;
+  } else {
+    delete out.deletedMessages;
+  }
+  if (mergedClearedBeforeTs > 0) {
+    out.clearedBeforeTs = mergedClearedBeforeTs;
+  } else {
+    delete out.clearedBeforeTs;
+  }
+  if (isPlainObj(out.session)) {
+    const nextSession = { ...out.session };
+    if (hasDeleted) {
+      nextSession.deletedMessages = trimmedDeleted;
+    } else {
+      delete nextSession.deletedMessages;
+    }
+    if (mergedClearedBeforeTs > 0) {
+      nextSession.clearedBeforeTs = mergedClearedBeforeTs;
+    } else {
+      delete nextSession.clearedBeforeTs;
+    }
+    out.session = nextSession;
+  }
+  return out;
 }
 function strField(obj, key) {
   const v = obj[key];
@@ -3431,10 +3515,13 @@ var SyncStore = class {
       const bucket = this.state.records[raw.namespace];
       const existing = bucket[id];
       if (incomingDeletedAt) {
-        const existingEffTs = existing ? Math.max(existing.updatedAt, existing.deletedAt || 0) : 0;
-        if (!existing || !existing.deletedAt || incomingDeletedAt >= existing.deletedAt) {
+        const existingIsPlaceholder2 = Boolean(
+          existing && !existing.deletedAt && isUnmodifiedDefaultPlaceholderRecord(raw.namespace, id, existing.payload)
+        );
+        const canApplyDelete = !existing ? true : existing.deletedAt ? incomingDeletedAt >= existing.deletedAt : existingIsPlaceholder2 || incomingDeletedAt >= existing.updatedAt;
+        if (canApplyDelete) {
           this.state.cursor += 1;
-          const tombTs = Math.max(incomingDeletedAt, existingEffTs);
+          const tombTs = existingIsPlaceholder2 ? Math.max(incomingDeletedAt, existing?.updatedAt || 0) : incomingDeletedAt;
           const tomb = {
             id,
             namespace: raw.namespace,
@@ -3515,7 +3602,7 @@ var SyncStore = class {
         continue;
       }
       const existingIsPlaceholder = !existing.deletedAt && isUnmodifiedDefaultPlaceholderRecord(raw.namespace, id, existing.payload);
-      const shouldWinLww = existingIsPlaceholder && !incomingIsPlaceholder || incomingUpdatedAt > existing.updatedAt || incomingUpdatedAt === existing.updatedAt && (Boolean(existing.deletedAt) || JSON.stringify(existing.payload) !== JSON.stringify(raw.payload));
+      const shouldWinLww = Boolean(existing.deletedAt) || existingIsPlaceholder && !incomingIsPlaceholder || incomingUpdatedAt > existing.updatedAt || incomingUpdatedAt === existing.updatedAt && JSON.stringify(existing.payload) !== JSON.stringify(raw.payload);
       if (shouldWinLww) {
         this.state.cursor += 1;
         const nextRec = {

@@ -896,4 +896,240 @@ describe('RONA Sync 실시간 양방향 동기화 허브', () => {
     const st2 = await req(port, 'GET', '/api/sync/status', { headers: authHeaders });
     assert.equal(st2.json.counts.risuData, 1);
   });
+
+  it('채팅 메시지 삭제(deletedMessages)·초기화(clearedBeforeTs) LWW 병합 시 삭제된 메시지가 부활하지 않고 동시 신규 메시지는 유지됨', async () => {
+    // 1) 초기 세션 푸시 (인사말 + m1 + m2)
+    await req(port, 'POST', '/api/sync/push', {
+      headers: authHeaders,
+      body: {
+        deviceId: 'phone-a',
+        changes: [
+          {
+            id: 'solo:char-x:sess-del-msg',
+            namespace: 'chats',
+            updatedAt: 900_000,
+            payload: {
+              kind: 'solo',
+              charId: 'char-x',
+              session: { id: 'sess-del-msg', name: '테스트방', updatedAt: new Date(900_000).toISOString() },
+              messages: [
+                { id: 'init-char-x', role: 'assistant', content: '안녕하세요', createdAt: '시작', greetingIndex: 0 },
+                { id: 'm1', role: 'user', content: '첫 질문', timestamp: 900_100 },
+                { id: 'm2', role: 'assistant', content: '지울 응답', timestamp: 900_200 },
+              ],
+            },
+          },
+        ],
+      },
+    });
+
+    // 2) 기기 A에서 m2 삭제 + 재생성(m2_new) 푸시
+    const delMsgPush = await req(port, 'POST', '/api/sync/push', {
+      headers: authHeaders,
+      body: {
+        deviceId: 'phone-a',
+        changes: [
+          {
+            id: 'solo:char-x:sess-del-msg',
+            namespace: 'chats',
+            updatedAt: 901_000,
+            payload: {
+              kind: 'solo',
+              charId: 'char-x',
+              session: {
+                id: 'sess-del-msg',
+                name: '테스트방',
+                updatedAt: new Date(901_000).toISOString(),
+                deletedMessages: { m2: 901_000 },
+              },
+              deletedMessages: { m2: 901_000 },
+              messages: [
+                { id: 'init-char-x', role: 'assistant', content: '안녕하세요', createdAt: '시작', greetingIndex: 0 },
+                { id: 'm1', role: 'user', content: '첫 질문', timestamp: 900_100 },
+                { id: 'm2_new', role: 'assistant', content: '재생성 응답', timestamp: 901_100 },
+              ],
+            },
+          },
+        ],
+      },
+    });
+    assert.equal(delMsgPush.status, 200);
+    assert.equal(delMsgPush.json.merged, 1);
+
+    // 3) 기기 B가 아직 m2를 가진 과거 사본에 m3를 추가해 푸시 -> m2는 부활하지 않고 m3는 정상 병합
+    const peerPush = await req(port, 'POST', '/api/sync/push', {
+      headers: authHeaders,
+      body: {
+        deviceId: 'pc-b',
+        changes: [
+          {
+            id: 'solo:char-x:sess-del-msg',
+            namespace: 'chats',
+            updatedAt: 901_500,
+            payload: {
+              kind: 'solo',
+              charId: 'char-x',
+              session: { id: 'sess-del-msg', name: '테스트방', updatedAt: new Date(901_500).toISOString() },
+              messages: [
+                { id: 'init-char-x', role: 'assistant', content: '안녕하세요', createdAt: '시작', greetingIndex: 0 },
+                { id: 'm1', role: 'user', content: '첫 질문', timestamp: 900_100 },
+                { id: 'm2', role: 'assistant', content: '지울 응답', timestamp: 900_200 },
+                { id: 'm3', role: 'user', content: '기기 B 신규 질문', timestamp: 901_500 },
+              ],
+            },
+          },
+        ],
+      },
+    });
+    assert.equal(peerPush.status, 200);
+    const pulled = await req(port, 'POST', '/api/sync/pull', {
+      headers: authHeaders,
+      body: { sinceCursor: 0, namespaces: ['chats'] },
+    });
+    const rec = pulled.json.records.find((r) => r.id === 'solo:char-x:sess-del-msg');
+    assert.ok(rec);
+    assert.deepEqual(
+      rec.payload.messages.map((m) => m.id),
+      ['init-char-x', 'm1', 'm2_new', 'm3']
+    );
+    assert.equal(rec.payload.deletedMessages.m2, 901_000);
+    assert.equal(rec.payload.session.deletedMessages.m2, 901_000);
+
+    // 4) 더 최근 시각으로 m2가 수정되면 deletedMessages를 해제하고 살아남음 + clearedBeforeTs 검증
+    const revived = lib.mergeChatPayload(
+      rec.payload,
+      {
+        ...rec.payload,
+        clearedBeforeTs: 901_200,
+        messages: [
+          ...rec.payload.messages,
+          { id: 'm2', role: 'assistant', content: '최신 수정본', timestamp: 900_200, updatedAt: 902_000 },
+        ],
+      },
+      901_500,
+      902_000
+    );
+    assert.deepEqual(
+      revived.messages.map((m) => m.id),
+      ['init-char-x', 'm2', 'm3']
+    );
+    assert.equal(revived.deletedMessages?.m2, undefined);
+    assert.equal(revived.clearedBeforeTs, 901_200);
+    assert.equal(revived.session.clearedBeforeTs, 901_200);
+  });
+
+  it('툼스톤 이후 더 최신 수정본(incomingUpdatedAt > deletedAt)이 승리하며, chats 재생성 시 죽은 옛 payload와 합집합되지 않음', async () => {
+    // 1) 채팅방 생성 -> 삭제(t=950_000) -> 과거 사본(t=950_000 이하) 거부 -> 더 최신 수정본(t=960_000)으로 복구
+    await req(port, 'POST', '/api/sync/push', {
+      headers: authHeaders,
+      body: {
+        deviceId: 'phone-a',
+        changes: [
+          {
+            id: 'solo:char-revive:sess-1',
+            namespace: 'chats',
+            updatedAt: 940_000,
+            payload: {
+              kind: 'solo',
+              charId: 'char-revive',
+              session: { id: 'sess-1', name: '옛 채팅방' },
+              messages: [{ id: 'old-m1', role: 'user', content: '죽은 옛 메시지', timestamp: 940_000 }],
+            },
+          },
+        ],
+      },
+    });
+    const delRes = await req(port, 'POST', '/api/sync/push', {
+      headers: authHeaders,
+      body: {
+        deviceId: 'phone-a',
+        changes: [
+          {
+            id: 'solo:char-revive:sess-1',
+            namespace: 'chats',
+            updatedAt: 950_000,
+            deleted: true,
+            deletedAt: 950_000,
+          },
+        ],
+      },
+    });
+    assert.equal(delRes.status, 200);
+    assert.equal(delRes.json.applied, 1);
+
+    const staleAttempt = await req(port, 'POST', '/api/sync/push', {
+      headers: authHeaders,
+      body: {
+        deviceId: 'pc-b',
+        changes: [
+          {
+            id: 'solo:char-revive:sess-1',
+            namespace: 'chats',
+            updatedAt: 950_000,
+            payload: {
+              kind: 'solo',
+              charId: 'char-revive',
+              session: { id: 'sess-1', name: '좀비' },
+              messages: [{ id: 'old-m1', role: 'user', content: '좀비', timestamp: 940_000 }],
+            },
+          },
+        ],
+      },
+    });
+    assert.equal(staleAttempt.json.skipped, 1);
+
+    const newerRevive = await req(port, 'POST', '/api/sync/push', {
+      headers: authHeaders,
+      body: {
+        deviceId: 'pc-b',
+        changes: [
+          {
+            id: 'solo:char-revive:sess-1',
+            namespace: 'chats',
+            updatedAt: 960_000,
+            payload: {
+              kind: 'solo',
+              charId: 'char-revive',
+              session: { id: 'sess-1', name: '새로 작성된 채팅방' },
+              messages: [{ id: 'new-m1', role: 'user', content: '새 메시지', timestamp: 960_000 }],
+            },
+          },
+        ],
+      },
+    });
+    assert.equal(newerRevive.status, 200);
+    assert.equal(newerRevive.json.applied, 1);
+
+    // 더 과거 시각(t=955_000)의 지연 삭제가 들어와도 t=960_000 최신 수정본이 승리해 유지됨
+    const staleDelete = await req(port, 'POST', '/api/sync/push', {
+      headers: authHeaders,
+      body: {
+        deviceId: 'phone-a',
+        changes: [
+          {
+            id: 'solo:char-revive:sess-1',
+            namespace: 'chats',
+            updatedAt: 955_000,
+            deleted: true,
+            deletedAt: 955_000,
+          },
+        ],
+      },
+    });
+    assert.equal(staleDelete.json.skipped, 1);
+
+    const pulled = await req(port, 'POST', '/api/sync/pull', {
+      headers: authHeaders,
+      body: { sinceCursor: 0, namespaces: ['chats'] },
+    });
+    const activeRec = pulled.json.records.find((r) => r.id === 'solo:char-revive:sess-1');
+    assert.ok(activeRec);
+    assert.equal(activeRec.deleted, undefined);
+    assert.equal(activeRec.deletedAt, undefined);
+    assert.equal(activeRec.updatedAt, 960_000);
+    assert.deepEqual(
+      activeRec.payload.messages.map((m) => m.id),
+      ['new-m1']
+    );
+  });
 });
