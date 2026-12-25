@@ -1972,8 +1972,15 @@ function isMoeModelName(name) {
   if (DEEPSEEK_MOE_RE.test(clean) && !DISTILL_RE.test(clean)) return true;
   return false;
 }
+var DRAFT_MTP_FILENAME_PREFIXES = ["mtp-", "dflash-", "draft-"];
+function isDraftOrMtpCompanionFilename(name) {
+  const base = (name || "").replace(/\\/g, "/").split("/").pop()?.trim().toLowerCase() ?? "";
+  if (!base) return false;
+  return DRAFT_MTP_FILENAME_PREFIXES.some((prefix) => base.startsWith(prefix));
+}
 function inspectGgufMoeMetadata(filePath, fallbackName) {
   const nameForFallback = fallbackName || path3.basename(filePath || "");
+  const isCompanionByFilename = isDraftOrMtpCompanionFilename(nameForFallback);
   const fallbackResult = () => {
     const byName = isMoeModelName(nameForFallback);
     return {
@@ -1981,7 +1988,8 @@ function inspectGgufMoeMetadata(filePath, fallbackName) {
       architecture: "",
       expertCount: 0,
       expertUsedCount: 0,
-      detectionSource: byName ? "filename" : "none"
+      detectionSource: byName ? "filename" : "none",
+      isDraftOrMtpCompanion: isCompanionByFilename
     };
   };
   if (!filePath || !filePath.toLowerCase().endsWith(".gguf") || !existsSync3(filePath)) {
@@ -1999,11 +2007,16 @@ function inspectGgufMoeMetadata(filePath, fallbackName) {
     let architecture = "";
     let expertCount = 0;
     let expertUsedCount = 0;
+    let blockCount = 0;
+    let nextnPredictLayers = 0;
+    let hasTargetLayers = false;
     for (let i = 0; i < nKv; i += 1) {
       const key = reader.readString();
       const type = reader.readU32();
       if (key === "general.architecture" && type === 8) {
         architecture = reader.readString().trim();
+      } else if (key === "general.type" && type === 8) {
+        reader.readString();
       } else if (key === "expert_count" || key.endsWith(".expert_count")) {
         const v = reader.readIntValue(type);
         if (typeof v === "number" && Number.isFinite(v) && v > 0) {
@@ -2014,24 +2027,36 @@ function inspectGgufMoeMetadata(filePath, fallbackName) {
         if (typeof v === "number" && Number.isFinite(v) && v > 0) {
           expertUsedCount = Math.max(expertUsedCount, Math.round(v));
         }
+      } else if (key === "block_count" || key.endsWith(".block_count")) {
+        const v = reader.readIntValue(type);
+        if (typeof v === "number" && Number.isFinite(v) && v > 0) {
+          blockCount = Math.max(blockCount, Math.round(v));
+        }
+      } else if (key === "nextn_predict_layers" || key.endsWith(".nextn_predict_layers")) {
+        const v = reader.readIntValue(type);
+        if (typeof v === "number" && Number.isFinite(v) && v > 0) {
+          nextnPredictLayers = Math.max(nextnPredictLayers, Math.round(v));
+        }
+      } else if (key === "target_layers" || key.endsWith(".target_layers")) {
+        hasTargetLayers = true;
+        reader.skipValue(type);
       } else {
         if (architecture && (key === "tokenizer.ggml.tokens" || key === "tokenizer.ggml.merges")) {
           break;
         }
         reader.skipValue(type);
       }
-      if (architecture && expertCount > 0 && expertUsedCount > 0) {
-        break;
-      }
     }
     const archLower = architecture.toLowerCase();
     const isMoe = expertCount > 0 || archLower.includes("moe");
+    const isDraftOrMtpCompanion = archLower.endsWith("-assistant") || archLower === "dflash" || archLower.endsWith("dflash") || hasTargetLayers || blockCount > 0 && nextnPredictLayers >= blockCount || isCompanionByFilename;
     return {
       isMoe,
       architecture,
       expertCount,
       expertUsedCount,
-      detectionSource: "gguf_metadata"
+      detectionSource: "gguf_metadata",
+      isDraftOrMtpCompanion
     };
   } catch {
     return fallbackResult();
@@ -2881,23 +2906,26 @@ function scanModels(config) {
           continue;
         }
         if (!st.isFile()) continue;
-        const key = `${category}|${process.platform === "win32" ? real.toLowerCase() : real}`;
+        const realKey = process.platform === "win32" ? real.toLowerCase() : real;
+        if (category === "llm" && seen.has(`llm|${realKey}`)) continue;
+        const gguf = category === "llm" && ext === ".gguf" ? inspectGgufMoeMetadata(real, ent.name) : void 0;
+        const finalCategory = category === "llm" && gguf?.isDraftOrMtpCompanion === true ? "draft_mtp" : category;
+        const key = `${finalCategory}|${realKey}`;
         if (seen.has(key)) continue;
         seen.add(key);
         fileCount += 1;
         const relativePath = path4.relative(realRoot, path4.join(realDir, ent.name)).replace(/\\/g, "/");
         const baseEntry = {
-          id: makeModelId(category, real),
+          id: makeModelId(finalCategory, real),
           filename: ent.name,
           displayName: path4.basename(ent.name, ext),
-          category,
+          category: finalCategory,
           relativePath,
           sizeBytes: st.size,
           modifiedAt: Math.round(st.mtimeMs),
           absolutePath: real,
           rootPath: realRoot
         };
-        const gguf = category === "llm" && ext === ".gguf" ? inspectGgufMoeMetadata(real, ent.name) : void 0;
         models.push({
           ...baseEntry,
           ...gguf ? { gguf } : {},
@@ -5551,6 +5579,64 @@ function buildBmoeArgs(input) {
   if (rawBmoeCtxCp > 0 && probe?.ok && probe.flags.has("--ctx-checkpoints") && !hasExtraBmoeFlag(["--ctx-checkpoints"])) {
     add(["--ctx-checkpoints"], rawBmoeCtxCp);
   }
+  const mtpEnabled = input.specMtpEnabled !== void 0 ? Boolean(input.specMtpEnabled) : p.specMtpEnabled === true || p.speculative_mode === "draft-mtp";
+  const hasExplicitSpecMode = hasExtraBmoeFlag(["--mtp", "--drafter", "--ngram"]);
+  const addBmoeDraftWidth = (useMtpDefault) => {
+    if (hasExtraBmoeFlag(["--draft"])) return;
+    let clampedDraft;
+    if (useMtpDefault && typeof input.specMtpDraftMax === "number" && Number.isFinite(input.specMtpDraftMax)) {
+      clampedDraft = Math.max(1, Math.min(8, Math.round(input.specMtpDraftMax)));
+    } else if (useMtpDefault && p.spec_draft_n_max === 16) {
+      const fallbackDraft = typeof p.specMtpDraftMax === "number" && Number.isFinite(p.specMtpDraftMax) ? p.specMtpDraftMax : 4;
+      clampedDraft = Math.max(1, Math.min(8, Math.round(fallbackDraft)));
+    } else {
+      const rawDraft = typeof p.spec_draft_n_max === "number" && Number.isFinite(p.spec_draft_n_max) ? Math.round(p.spec_draft_n_max) : 4;
+      clampedDraft = Math.max(1, Math.min(8, rawDraft));
+      if (rawDraft > 8) {
+        warnings.push(
+          `BigMoeOnEdge\uC758 --draft \uCD5C\uB300\uAC12\uC740 8\uC774\uC5B4\uC11C \uC124\uC815\uAC12(${rawDraft})\uC744 8\uB85C \uC81C\uD55C\uD588\uC2B5\uB2C8\uB2E4.`
+        );
+      }
+    }
+    add(["--draft"], clampedDraft);
+  };
+  const addBmoePMin = () => {
+    if (typeof p.spec_draft_p_min === "number" && Number.isFinite(p.spec_draft_p_min) && p.spec_draft_p_min > 0 && !hasExtraBmoeFlag(["--mtp-p-min"])) {
+      const clampedPMin = Math.max(0, Math.min(1, p.spec_draft_p_min));
+      add(["--mtp-p-min"], clampedPMin);
+    }
+  };
+  if (mtpEnabled) {
+    if (!hasExplicitSpecMode) {
+      add(["--mtp"]);
+    }
+    const externalMtpPath = (input.specMtpModelPath || input.draftModelPath || "").trim();
+    if (externalMtpPath) {
+      if (!hasExtraBmoeFlag(["--mtp-head"])) {
+        add(["--mtp-head"], externalMtpPath);
+      }
+      if (input.cudaAvailable === true && p.n_gpu_layers !== 0 && (!probe || !probe.ok || probe.flags.has("--mtp-head-on-devices")) && !hasExtraBmoeFlag(["--mtp-head-on-devices", "--no-mtp-head-on-devices"])) {
+        add(["--mtp-head-on-devices"]);
+      }
+    }
+    addBmoeDraftWidth(true);
+    addBmoePMin();
+  } else if (p.speculative_mode === "draft-model") {
+    const drafterPath = (input.draftModelPath || "").trim();
+    if (drafterPath) {
+      if (!hasExplicitSpecMode) {
+        add(["--drafter"]);
+      }
+      if (!hasExtraBmoeFlag(["--drafter-file"])) {
+        add(["--drafter-file"], drafterPath);
+      }
+      if (input.cudaAvailable === true && p.n_gpu_layers !== 0 && (!probe || !probe.ok || probe.flags.has("--drafter-on-devices")) && !hasExtraBmoeFlag(["--drafter-on-devices", "--no-drafter-on-devices"])) {
+        add(["--drafter-on-devices"]);
+      }
+      addBmoeDraftWidth(false);
+      addBmoePMin();
+    }
+  }
   for (const group of extraGroups) {
     const flag = (group[0] || "").toLowerCase();
     if (flag === "--host" || flag === "--port" || flag === "-m" || flag === "--model") continue;
@@ -7490,14 +7576,39 @@ ${this.tail(proc)}`);
     const extraResolutionWarnings = [];
     if (decision.warning) extraResolutionWarnings.push(decision.warning);
     this.log(`LLM \uB77C\uC6B0\uD305 \uACB0\uC815: ${decision.activeEngine} (${decision.reason}) \u2014 \uBAA8\uB378: ${model.displayName}`);
+    const mtpRequested = preset.specMtpEnabled === true || preset.speculative_mode === "draft-mtp";
+    let draftModelPath;
+    let specMtpModelPath;
+    if (mtpRequested) {
+      const mtpResolved = this.resolveExternalMtpPath(catalog, preset, model.absolutePath);
+      specMtpModelPath = mtpResolved.resolvedPath;
+      if (mtpResolved.warning) extraResolutionWarnings.push(mtpResolved.warning);
+      if (!specMtpModelPath && !preset.specMtpModelPath && preset.draft_model_id) {
+        throw new HttpError(404, `\uB4DC\uB798\uD504\uD2B8/MTP \uBAA8\uB378\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4: ${preset.draft_model_id}`);
+      }
+    } else if (preset.speculative_mode !== "none" && preset.draft_model_id) {
+      const draft = resolveModelRef(catalog, preset.draft_model_id, ["draft_mtp", "llm"]);
+      if (!draft) {
+        throw new HttpError(404, `\uB4DC\uB798\uD504\uD2B8/MTP \uBAA8\uB378\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4: ${preset.draft_model_id}`);
+      }
+      draftModelPath = draft.absolutePath;
+    }
+    const specMtpDraftMax = mtpRequested && preset.specMtpEnabled && preset.specMtpDraftMax !== void 0 && preset.spec_draft_n_max === 16 ? Math.max(1, Math.min(4, Math.round(preset.specMtpDraftMax))) : void 0;
+    const bmoeSpecMtpDraftMax = mtpRequested && preset.spec_draft_n_max === 16 ? Math.max(1, Math.min(8, Math.round(preset.specMtpDraftMax ?? 4))) : void 0;
     if (decision.activeEngine === "bmoe" && bmoe) {
       const probe2 = await probeSupportedFlags(bmoe.binary, bmoe.prefix, bmoe.env);
       const dataDir = bmoeDataDirFor(cfg.runtime_dir);
       mkdirSync7(dataDir, { recursive: true });
       const modelsDir = path9.dirname(model.absolutePath);
       const hostTotalRamMb = Math.round(os4.totalmem() / (1024 * 1024));
+      const bmoeCudaAvailable = rt.backend === "cuda" && rt.bmoeCudaPackReady;
       const probeArgs2 = buildBmoeArgs({
         modelPath: model.absolutePath,
+        draftModelPath,
+        specMtpEnabled: mtpRequested,
+        specMtpModelPath,
+        specMtpDraftMax: bmoeSpecMtpDraftMax,
+        cudaAvailable: bmoeCudaAvailable,
         host: "127.0.0.1",
         port: 0,
         dataDir,
@@ -7559,6 +7670,11 @@ ${this.tail(proc)}`);
       const port2 = await findFreePort();
       const built2 = buildBmoeArgs({
         modelPath: model.absolutePath,
+        draftModelPath,
+        specMtpEnabled: mtpRequested,
+        specMtpModelPath,
+        specMtpDraftMax: bmoeSpecMtpDraftMax,
+        cudaAvailable: bmoeCudaAvailable,
         host: "127.0.0.1",
         port: port2,
         dataDir,
@@ -7604,29 +7720,84 @@ ${this.tail(proc)}`);
       } catch (err) {
         await this.stopProc(proc2);
         if (this.llm === proc2) this.llm = null;
+        if ((mtpRequested || preset.speculative_mode !== "none") && !signal.aborted) {
+          const hadExternalSpec = Boolean(specMtpModelPath || draftModelPath);
+          const fallbackNote = hadExternalSpec ? "BigMoeOnEdge \uC678\uBD80 MTP/\uB4DC\uB798\uD504\uD2B8 \uBAA8\uB378 \uBD88\uC77C\uCE58 \uB610\uB294 \uBA54\uBAA8\uB9AC \uC624\uB958\uB85C \uBA54\uC778 \uBAA8\uB378 \uB2E8\uB3C5 \uC2E4\uD589\uC73C\uB85C \uD3F4\uBC31\uD588\uC2B5\uB2C8\uB2E4." : "BigMoeOnEdge MTP/\uD22C\uAE30\uC801 \uB514\uCF54\uB529 \uBD80\uD305 \uC2E4\uD328\uB85C \uBA54\uC778 \uBAA8\uB378 \uB2E8\uB3C5 \uC2E4\uD589\uC73C\uB85C \uD3F4\uBC31\uD588\uC2B5\uB2C8\uB2E4.";
+          this.log(
+            `BigMoeOnEdge \uD22C\uAE30\uC801 \uB514\uCF54\uB529 \uC2E4\uD589 \uC2E4\uD328 \uAC10\uC9C0 \u2192 \uBA54\uC778 \uBAA8\uB378 \uB2E8\uB3C5 \uC2E4\uD589\uC73C\uB85C 1\uD68C \uC7AC\uC2DC\uB3C4: ${err instanceof Error ? err.message : String(err)}`
+          );
+          const standalonePreset = {
+            ...preset,
+            speculative_mode: "none",
+            specMtpEnabled: false,
+            specMtpModelPath: "",
+            draft_model_id: ""
+          };
+          const fallbackPort = await findFreePort();
+          const fallbackBuilt = buildBmoeArgs({
+            modelPath: model.absolutePath,
+            specMtpEnabled: false,
+            cudaAvailable: bmoeCudaAvailable,
+            host: "127.0.0.1",
+            port: fallbackPort,
+            dataDir,
+            modelsDir,
+            preset: standalonePreset,
+            probe: probe2,
+            hostTotalRamMb,
+            modelSizeBytes: model.sizeBytes
+          });
+          const fallbackStartMsg = `[rona] ${activeBackend2} \uB2E8\uB3C5 \uD3F4\uBC31 \uC2DC\uC791 (port=${fallbackPort}, model=${model.displayName})`;
+          this.log(`bmoe-server \uB2E8\uB3C5 \uD3F4\uBC31 \uC2E4\uD589 \uC778\uC790: ${fallbackBuilt.args.join(" ")}`);
+          this.pushLlmLog(fallbackStartMsg);
+          const fallbackProc = this.spawnManaged({
+            kind: "llm",
+            engineKind: "bmoe",
+            binary: bmoe.binary,
+            prefixArgs: bmoe.prefix,
+            args: fallbackBuilt.args,
+            env: bmoe.env,
+            port: fallbackPort,
+            key: key2,
+            modelId: model.id,
+            modelName: model.displayName
+          });
+          fallbackProc.logs.push(fallbackStartMsg);
+          this.llm = fallbackProc;
+          try {
+            await this.waitReady(
+              fallbackProc,
+              async () => {
+                try {
+                  const r = await httpRequest({ port: fallbackPort, method: "GET", path: "/health", timeoutMs: 3e3 });
+                  return r.status === 200;
+                } catch {
+                  return false;
+                }
+              },
+              cfg.llm_load_timeout_sec * 1e3,
+              signal,
+              "BigMoeOnEdge"
+            );
+            const fallbackWarnings = [...extraResolutionWarnings, ...fallbackBuilt.warnings, fallbackNote];
+            if (rt.backend === "cuda" && !rt.bmoeCudaPackReady) {
+              fallbackWarnings.push(
+                "BigMoeOnEdge CUDA \uD329(ggml-cuda.dll)\uC774 \uAC10\uC9C0\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4. [BigMoeOnEdge CUDA \uC124\uCE58]\uB97C \uC2E4\uD589\uD558\uBA74 CUDA \uAC00\uC18D\uC744 \uC0AC\uC6A9\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4."
+              );
+            }
+            this.lastLlmWarnings = fallbackWarnings;
+            return { port: fallbackPort, preset: fallbackBuilt.preset, reused: false };
+          } catch (fallbackErr) {
+            await this.stopProc(fallbackProc);
+            if (this.llm === fallbackProc) this.llm = null;
+            throw fallbackErr;
+          }
+        }
         throw err;
       }
     }
     const { binary, prefix, env } = this.llmBinary();
     const probe = await probeSupportedFlags(binary, prefix, env);
-    const mtpRequested = preset.specMtpEnabled === true || preset.speculative_mode === "draft-mtp";
-    let draftModelPath;
-    let specMtpModelPath;
-    if (mtpRequested) {
-      const mtpResolved = this.resolveExternalMtpPath(catalog, preset, model.absolutePath);
-      specMtpModelPath = mtpResolved.resolvedPath;
-      if (mtpResolved.warning) extraResolutionWarnings.push(mtpResolved.warning);
-      if (!specMtpModelPath && !preset.specMtpModelPath && preset.draft_model_id) {
-        throw new HttpError(404, `\uB4DC\uB798\uD504\uD2B8/MTP \uBAA8\uB378\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4: ${preset.draft_model_id}`);
-      }
-    } else if (preset.speculative_mode !== "none" && preset.draft_model_id) {
-      const draft = resolveModelRef(catalog, preset.draft_model_id, ["draft_mtp", "llm"]);
-      if (!draft) {
-        throw new HttpError(404, `\uB4DC\uB798\uD504\uD2B8/MTP \uBAA8\uB378\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4: ${preset.draft_model_id}`);
-      }
-      draftModelPath = draft.absolutePath;
-    }
-    const specMtpDraftMax = mtpRequested && preset.specMtpEnabled && preset.specMtpDraftMax !== void 0 && preset.spec_draft_n_max === 16 ? Math.max(1, Math.min(4, Math.round(preset.specMtpDraftMax))) : void 0;
     const slotSnapshotEnabled = Boolean(
       probe?.ok && probe.flags.has("--slot-save-path") && !isSwaOrHybridLlamaModel(model)
     );

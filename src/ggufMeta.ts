@@ -209,12 +209,22 @@ export function isMoeModelName(name: string): boolean {
   return false;
 }
 
+const DRAFT_MTP_FILENAME_PREFIXES = ['mtp-', 'dflash-', 'draft-'] as const;
+
+function isDraftOrMtpCompanionFilename(name: string): boolean {
+  const base = (name || '').replace(/\\/g, '/').split('/').pop()?.trim().toLowerCase() ?? '';
+  if (!base) return false;
+  return DRAFT_MTP_FILENAME_PREFIXES.some((prefix) => base.startsWith(prefix));
+}
+
 /**
- * GGUF v2/v3 헤더 KV 테이블에서 `general.architecture`, `*.expert_count`, `*.expert_used_count`를 빠르게 읽어
- * MoE 모델 여부를 판별합니다. 유효한 GGUF 헤더가 없는 경우에만 파일명 휴리스틱으로 폴백합니다.
+ * GGUF v2/v3 헤더 KV 테이블에서 `general.architecture`, `general.type`, `*.expert_count`, `*.expert_used_count`,
+ * `*.block_count`, `*.nextn_predict_layers`, `*.target_layers`를 빠르게 읽어
+ * MoE 모델 여부 및 보조 드래프트/MTP 파일 여부를 판별합니다. 유효한 GGUF 헤더가 없는 경우에만 파일명 휴리스틱으로 폴백합니다.
  */
 export function inspectGgufMoeMetadata(filePath: string, fallbackName?: string): GgufMoeInfo {
   const nameForFallback = fallbackName || path.basename(filePath || '');
+  const isCompanionByFilename = isDraftOrMtpCompanionFilename(nameForFallback);
   const fallbackResult = (): GgufMoeInfo => {
     const byName = isMoeModelName(nameForFallback);
     return {
@@ -223,6 +233,7 @@ export function inspectGgufMoeMetadata(filePath: string, fallbackName?: string):
       expertCount: 0,
       expertUsedCount: 0,
       detectionSource: byName ? 'filename' : 'none',
+      isDraftOrMtpCompanion: isCompanionByFilename,
     };
   };
 
@@ -243,12 +254,17 @@ export function inspectGgufMoeMetadata(filePath: string, fallbackName?: string):
     let architecture = '';
     let expertCount = 0;
     let expertUsedCount = 0;
+    let blockCount = 0;
+    let nextnPredictLayers = 0;
+    let hasTargetLayers = false;
 
     for (let i = 0; i < nKv; i += 1) {
       const key = reader.readString();
       const type = reader.readU32();
       if (key === 'general.architecture' && type === 8) {
         architecture = reader.readString().trim();
+      } else if (key === 'general.type' && type === 8) {
+        reader.readString();
       } else if (key === 'expert_count' || key.endsWith('.expert_count')) {
         const v = reader.readIntValue(type);
         if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
@@ -259,6 +275,19 @@ export function inspectGgufMoeMetadata(filePath: string, fallbackName?: string):
         if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
           expertUsedCount = Math.max(expertUsedCount, Math.round(v));
         }
+      } else if (key === 'block_count' || key.endsWith('.block_count')) {
+        const v = reader.readIntValue(type);
+        if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+          blockCount = Math.max(blockCount, Math.round(v));
+        }
+      } else if (key === 'nextn_predict_layers' || key.endsWith('.nextn_predict_layers')) {
+        const v = reader.readIntValue(type);
+        if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+          nextnPredictLayers = Math.max(nextnPredictLayers, Math.round(v));
+        }
+      } else if (key === 'target_layers' || key.endsWith('.target_layers')) {
+        hasTargetLayers = true;
+        reader.skipValue(type);
       } else {
         // 토크나이저 대형 문자열 배열 구간에 도달했고 이미 핵심 아키텍처를 확인했다면 조기 종료
         if (architecture && (key === 'tokenizer.ggml.tokens' || key === 'tokenizer.ggml.merges')) {
@@ -266,19 +295,24 @@ export function inspectGgufMoeMetadata(filePath: string, fallbackName?: string):
         }
         reader.skipValue(type);
       }
-      if (architecture && expertCount > 0 && expertUsedCount > 0) {
-        break;
-      }
     }
 
     const archLower = architecture.toLowerCase();
     const isMoe = expertCount > 0 || archLower.includes('moe');
+    const isDraftOrMtpCompanion =
+      archLower.endsWith('-assistant') ||
+      archLower === 'dflash' ||
+      archLower.endsWith('dflash') ||
+      hasTargetLayers ||
+      (blockCount > 0 && nextnPredictLayers >= blockCount) ||
+      isCompanionByFilename;
     return {
       isMoe,
       architecture,
       expertCount,
       expertUsedCount,
       detectionSource: 'gguf_metadata',
+      isDraftOrMtpCompanion,
     };
   } catch {
     return fallbackResult();

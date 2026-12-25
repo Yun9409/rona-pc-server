@@ -1445,14 +1445,48 @@ export class VramManager extends EventEmitter {
     if (decision.warning) extraResolutionWarnings.push(decision.warning);
     this.log(`LLM 라우팅 결정: ${decision.activeEngine} (${decision.reason}) — 모델: ${model.displayName}`);
 
+    const mtpRequested = preset.specMtpEnabled === true || preset.speculative_mode === 'draft-mtp';
+    let draftModelPath: string | undefined;
+    let specMtpModelPath: string | undefined;
+
+    if (mtpRequested) {
+      const mtpResolved = this.resolveExternalMtpPath(catalog, preset, model.absolutePath);
+      specMtpModelPath = mtpResolved.resolvedPath;
+      if (mtpResolved.warning) extraResolutionWarnings.push(mtpResolved.warning);
+      if (!specMtpModelPath && !preset.specMtpModelPath && preset.draft_model_id) {
+        throw new HttpError(404, `드래프트/MTP 모델을 찾을 수 없습니다: ${preset.draft_model_id}`);
+      }
+    } else if (preset.speculative_mode !== 'none' && preset.draft_model_id) {
+      const draft = resolveModelRef(catalog, preset.draft_model_id, ['draft_mtp', 'llm']);
+      if (!draft) {
+        throw new HttpError(404, `드래프트/MTP 모델을 찾을 수 없습니다: ${preset.draft_model_id}`);
+      }
+      draftModelPath = draft.absolutePath;
+    }
+
+    const specMtpDraftMax =
+      mtpRequested && preset.specMtpEnabled && preset.specMtpDraftMax !== undefined && preset.spec_draft_n_max === 16
+        ? Math.max(1, Math.min(4, Math.round(preset.specMtpDraftMax)))
+        : undefined;
+    const bmoeSpecMtpDraftMax =
+      mtpRequested && preset.spec_draft_n_max === 16
+        ? Math.max(1, Math.min(8, Math.round(preset.specMtpDraftMax ?? 4)))
+        : undefined;
+
     if (decision.activeEngine === 'bmoe' && bmoe) {
       const probe = await probeSupportedFlags(bmoe.binary, bmoe.prefix, bmoe.env);
       const dataDir = bmoeDataDirFor(cfg.runtime_dir);
       mkdirSync(dataDir, { recursive: true });
       const modelsDir = path.dirname(model.absolutePath);
       const hostTotalRamMb = Math.round(os.totalmem() / (1024 * 1024));
+      const bmoeCudaAvailable = rt.backend === 'cuda' && rt.bmoeCudaPackReady;
       const probeArgs = buildBmoeArgs({
         modelPath: model.absolutePath,
+        draftModelPath,
+        specMtpEnabled: mtpRequested,
+        specMtpModelPath,
+        specMtpDraftMax: bmoeSpecMtpDraftMax,
+        cudaAvailable: bmoeCudaAvailable,
         host: '127.0.0.1',
         port: 0,
         dataDir,
@@ -1518,6 +1552,11 @@ export class VramManager extends EventEmitter {
       const port = await findFreePort();
       const built = buildBmoeArgs({
         modelPath: model.absolutePath,
+        draftModelPath,
+        specMtpEnabled: mtpRequested,
+        specMtpModelPath,
+        specMtpDraftMax: bmoeSpecMtpDraftMax,
+        cudaAvailable: bmoeCudaAvailable,
         host: '127.0.0.1',
         port,
         dataDir,
@@ -1563,35 +1602,89 @@ export class VramManager extends EventEmitter {
       } catch (err) {
         await this.stopProc(proc);
         if (this.llm === proc) this.llm = null;
+
+        // MTP/드래프트 부팅 실패 시 투기적 디코딩 옵션을 해제하고 메인 모델 단독으로 1회 폴백 재시도
+        if ((mtpRequested || preset.speculative_mode !== 'none') && !signal.aborted) {
+          const hadExternalSpec = Boolean(specMtpModelPath || draftModelPath);
+          const fallbackNote = hadExternalSpec
+            ? 'BigMoeOnEdge 외부 MTP/드래프트 모델 불일치 또는 메모리 오류로 메인 모델 단독 실행으로 폴백했습니다.'
+            : 'BigMoeOnEdge MTP/투기적 디코딩 부팅 실패로 메인 모델 단독 실행으로 폴백했습니다.';
+          this.log(
+            `BigMoeOnEdge 투기적 디코딩 실행 실패 감지 → 메인 모델 단독 실행으로 1회 재시도: ${err instanceof Error ? err.message : String(err)}`
+          );
+          const standalonePreset: LlmPreset = {
+            ...preset,
+            speculative_mode: 'none',
+            specMtpEnabled: false,
+            specMtpModelPath: '',
+            draft_model_id: '',
+          };
+          const fallbackPort = await findFreePort();
+          const fallbackBuilt = buildBmoeArgs({
+            modelPath: model.absolutePath,
+            specMtpEnabled: false,
+            cudaAvailable: bmoeCudaAvailable,
+            host: '127.0.0.1',
+            port: fallbackPort,
+            dataDir,
+            modelsDir,
+            preset: standalonePreset,
+            probe,
+            hostTotalRamMb,
+            modelSizeBytes: model.sizeBytes,
+          });
+          const fallbackStartMsg = `[rona] ${activeBackend} 단독 폴백 시작 (port=${fallbackPort}, model=${model.displayName})`;
+          this.log(`bmoe-server 단독 폴백 실행 인자: ${fallbackBuilt.args.join(' ')}`);
+          this.pushLlmLog(fallbackStartMsg);
+          const fallbackProc = this.spawnManaged({
+            kind: 'llm',
+            engineKind: 'bmoe',
+            binary: bmoe.binary,
+            prefixArgs: bmoe.prefix,
+            args: fallbackBuilt.args,
+            env: bmoe.env,
+            port: fallbackPort,
+            key,
+            modelId: model.id,
+            modelName: model.displayName,
+          });
+          fallbackProc.logs.push(fallbackStartMsg);
+          this.llm = fallbackProc;
+          try {
+            await this.waitReady(
+              fallbackProc,
+              async () => {
+                try {
+                  const r = await httpRequest({ port: fallbackPort, method: 'GET', path: '/health', timeoutMs: 3000 });
+                  return r.status === 200;
+                } catch {
+                  return false;
+                }
+              },
+              cfg.llm_load_timeout_sec * 1000,
+              signal,
+              'BigMoeOnEdge'
+            );
+            const fallbackWarnings = [...extraResolutionWarnings, ...fallbackBuilt.warnings, fallbackNote];
+            if (rt.backend === 'cuda' && !rt.bmoeCudaPackReady) {
+              fallbackWarnings.push(
+                'BigMoeOnEdge CUDA 팩(ggml-cuda.dll)이 감지되지 않았습니다. [BigMoeOnEdge CUDA 설치]를 실행하면 CUDA 가속을 사용할 수 있습니다.'
+              );
+            }
+            this.lastLlmWarnings = fallbackWarnings;
+            return { port: fallbackPort, preset: fallbackBuilt.preset, reused: false };
+          } catch (fallbackErr) {
+            await this.stopProc(fallbackProc);
+            if (this.llm === fallbackProc) this.llm = null;
+            throw fallbackErr;
+          }
+        }
         throw err;
       }
     }
 
     const { binary, prefix, env } = this.llmBinary();
     const probe = await probeSupportedFlags(binary, prefix, env);
-    const mtpRequested = preset.specMtpEnabled === true || preset.speculative_mode === 'draft-mtp';
-    let draftModelPath: string | undefined;
-    let specMtpModelPath: string | undefined;
-
-    if (mtpRequested) {
-      const mtpResolved = this.resolveExternalMtpPath(catalog, preset, model.absolutePath);
-      specMtpModelPath = mtpResolved.resolvedPath;
-      if (mtpResolved.warning) extraResolutionWarnings.push(mtpResolved.warning);
-      if (!specMtpModelPath && !preset.specMtpModelPath && preset.draft_model_id) {
-        throw new HttpError(404, `드래프트/MTP 모델을 찾을 수 없습니다: ${preset.draft_model_id}`);
-      }
-    } else if (preset.speculative_mode !== 'none' && preset.draft_model_id) {
-      const draft = resolveModelRef(catalog, preset.draft_model_id, ['draft_mtp', 'llm']);
-      if (!draft) {
-        throw new HttpError(404, `드래프트/MTP 모델을 찾을 수 없습니다: ${preset.draft_model_id}`);
-      }
-      draftModelPath = draft.absolutePath;
-    }
-
-    const specMtpDraftMax =
-      mtpRequested && preset.specMtpEnabled && preset.specMtpDraftMax !== undefined && preset.spec_draft_n_max === 16
-        ? Math.max(1, Math.min(4, Math.round(preset.specMtpDraftMax)))
-        : undefined;
 
     const slotSnapshotEnabled = Boolean(
       probe?.ok && probe.flags.has('--slot-save-path') && !isSwaOrHybridLlamaModel(model)

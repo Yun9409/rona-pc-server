@@ -226,23 +226,27 @@ export function scanModels(config: ServerConfig): ModelCatalog {
           continue;
         }
         if (!st.isFile()) continue;
-        const key = `${category}|${process.platform === 'win32' ? real.toLowerCase() : real}`;
+        const realKey = process.platform === 'win32' ? real.toLowerCase() : real;
+        if (category === 'llm' && seen.has(`llm|${realKey}`)) continue;
+        const gguf = category === 'llm' && ext === '.gguf' ? inspectGgufMoeMetadata(real, ent.name) : undefined;
+        const finalCategory: ModelCategory =
+          category === 'llm' && gguf?.isDraftOrMtpCompanion === true ? 'draft_mtp' : category;
+        const key = `${finalCategory}|${realKey}`;
         if (seen.has(key)) continue;
         seen.add(key);
         fileCount += 1;
         const relativePath = path.relative(realRoot, path.join(realDir, ent.name)).replace(/\\/g, '/');
         const baseEntry = {
-          id: makeModelId(category, real),
+          id: makeModelId(finalCategory, real),
           filename: ent.name,
           displayName: path.basename(ent.name, ext),
-          category,
+          category: finalCategory,
           relativePath,
           sizeBytes: st.size,
           modifiedAt: Math.round(st.mtimeMs),
           absolutePath: real,
           rootPath: realRoot,
         };
-        const gguf = category === 'llm' && ext === '.gguf' ? inspectGgufMoeMetadata(real, ent.name) : undefined;
         models.push({
           ...baseEntry,
           ...(gguf ? { gguf } : {}),

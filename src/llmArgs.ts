@@ -36,6 +36,11 @@ function flashAttnValueStyle(probe: HelpProbe | null): boolean {
 
 export interface BmoeArgsInput {
   modelPath: string;
+  draftModelPath?: string;
+  specMtpEnabled?: boolean;
+  specMtpModelPath?: string;
+  specMtpDraftMax?: number;
+  cudaAvailable?: boolean;
   host: string;
   port: number;
   dataDir: string;
@@ -169,6 +174,93 @@ export function buildBmoeArgs(input: BmoeArgsInput): LlamaArgsResult {
       : 16;
   if (rawBmoeCtxCp > 0 && probe?.ok && probe.flags.has('--ctx-checkpoints') && !hasExtraBmoeFlag(['--ctx-checkpoints'])) {
     add(['--ctx-checkpoints'], rawBmoeCtxCp);
+  }
+
+  // 투기적 디코딩 (MTP / 외부 드래프트 모델)
+  const mtpEnabled =
+    input.specMtpEnabled !== undefined
+      ? Boolean(input.specMtpEnabled)
+      : p.specMtpEnabled === true || p.speculative_mode === 'draft-mtp';
+  const hasExplicitSpecMode = hasExtraBmoeFlag(['--mtp', '--drafter', '--ngram']);
+
+  const addBmoeDraftWidth = (useMtpDefault: boolean) => {
+    if (hasExtraBmoeFlag(['--draft'])) return;
+    let clampedDraft: number;
+    if (useMtpDefault && typeof input.specMtpDraftMax === 'number' && Number.isFinite(input.specMtpDraftMax)) {
+      clampedDraft = Math.max(1, Math.min(8, Math.round(input.specMtpDraftMax)));
+    } else if (useMtpDefault && p.spec_draft_n_max === 16) {
+      const fallbackDraft =
+        typeof p.specMtpDraftMax === 'number' && Number.isFinite(p.specMtpDraftMax)
+          ? p.specMtpDraftMax
+          : 4;
+      clampedDraft = Math.max(1, Math.min(8, Math.round(fallbackDraft)));
+    } else {
+      const rawDraft =
+        typeof p.spec_draft_n_max === 'number' && Number.isFinite(p.spec_draft_n_max)
+          ? Math.round(p.spec_draft_n_max)
+          : 4;
+      clampedDraft = Math.max(1, Math.min(8, rawDraft));
+      if (rawDraft > 8) {
+        warnings.push(
+          `BigMoeOnEdge의 --draft 최대값은 8이어서 설정값(${rawDraft})을 8로 제한했습니다.`
+        );
+      }
+    }
+    add(['--draft'], clampedDraft);
+  };
+
+  const addBmoePMin = () => {
+    if (
+      typeof p.spec_draft_p_min === 'number' &&
+      Number.isFinite(p.spec_draft_p_min) &&
+      p.spec_draft_p_min > 0 &&
+      !hasExtraBmoeFlag(['--mtp-p-min'])
+    ) {
+      const clampedPMin = Math.max(0, Math.min(1, p.spec_draft_p_min));
+      add(['--mtp-p-min'], clampedPMin);
+    }
+  };
+
+  if (mtpEnabled) {
+    if (!hasExplicitSpecMode) {
+      add(['--mtp']);
+    }
+    const externalMtpPath = (input.specMtpModelPath || input.draftModelPath || '').trim();
+    if (externalMtpPath) {
+      if (!hasExtraBmoeFlag(['--mtp-head'])) {
+        add(['--mtp-head'], externalMtpPath);
+      }
+      if (
+        input.cudaAvailable === true &&
+        p.n_gpu_layers !== 0 &&
+        (!probe || !probe.ok || probe.flags.has('--mtp-head-on-devices')) &&
+        !hasExtraBmoeFlag(['--mtp-head-on-devices', '--no-mtp-head-on-devices'])
+      ) {
+        add(['--mtp-head-on-devices']);
+      }
+    }
+    addBmoeDraftWidth(true);
+    addBmoePMin();
+  } else if (p.speculative_mode === 'draft-model') {
+    const drafterPath = (input.draftModelPath || '').trim();
+    if (drafterPath) {
+      if (!hasExplicitSpecMode) {
+        add(['--drafter']);
+      }
+      if (!hasExtraBmoeFlag(['--drafter-file'])) {
+        add(['--drafter-file'], drafterPath);
+      }
+      if (
+        input.cudaAvailable === true &&
+        p.n_gpu_layers !== 0 &&
+        (!probe || !probe.ok || probe.flags.has('--drafter-on-devices')) &&
+        !hasExtraBmoeFlag(['--drafter-on-devices', '--no-drafter-on-devices'])
+      ) {
+        add(['--drafter-on-devices']);
+      }
+      addBmoeDraftWidth(false);
+      addBmoePMin();
+    }
   }
 
   for (const group of extraGroups) {

@@ -224,7 +224,7 @@ describe('하드웨어·CUDA 런타임', () => {
 describe('모델 폴더 (무복사 스캔)', () => {
   it('ComfyUI 표준 폴더와 직접 지정 폴더를 분류', () => {
     const cat = lib.publicCatalog(ctx.catalog);
-    assert.equal(cat.counts.llm, 3); // llm 폴더 하위의 draft 폴더도 함께 인식
+    assert.equal(cat.counts.llm, 2); // llm/draft/mtp-draft.gguf는 draft_mtp로 자동 재분류되어 llm 오염 방지
     assert.equal(cat.counts.draft_mtp, 1);
     assert.equal(cat.counts.checkpoints, 2);
     assert.equal(cat.counts.diffusion_models, 2); // diffusion_models + unet
@@ -269,7 +269,7 @@ describe('모델 폴더 (무복사 스캔)', () => {
     const auth = { Authorization: 'Bearer test-token-1234' };
     const r = await req(port, 'POST', '/api/models/rescan', { headers: auth });
     assert.equal(r.status, 200);
-    assert.equal(r.json.counts.llm, 4);
+    assert.equal(r.json.counts.llm, 3);
     rmSync(path.join(modelsRoot, 'llm', 'late-added.gguf'));
     await req(port, 'POST', '/api/models/rescan', { headers: auth });
   });

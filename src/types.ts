@@ -38,6 +38,7 @@ export interface GgufMoeInfo {
   expertCount: number;
   expertUsedCount: number;
   detectionSource: 'gguf_metadata' | 'filename' | 'none';
+  isDraftOrMtpCompanion?: boolean;
 }
 
 export interface ModelEntry {

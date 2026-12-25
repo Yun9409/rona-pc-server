@@ -26,6 +26,17 @@ usage: bmoe-server [options]
   --devices LIST
   --parent-pid PID
   --ctx-checkpoints N
+  --mtp
+  --mtp-head FILE
+  --mtp-head-on-devices
+  --no-mtp-head-on-devices
+  --drafter
+  --drafter-file FILE
+  --drafter-on-devices
+  --no-drafter-on-devices
+  --ngram
+  --draft N
+  --mtp-p-min P
 `;
 
 if (argv.includes('--help')) {
@@ -37,6 +48,12 @@ const get = (flag) => {
   const i = argv.indexOf(flag);
   return i >= 0 ? argv[i + 1] : undefined;
 };
+
+const mtpHead = get('--mtp-head') || get('--drafter-file') || '';
+if (mtpHead && mtpHead.toLowerCase().includes('fail-mtp')) {
+  console.error('[bmoe-server] error: incompatible external MTP/drafter model');
+  process.exit(1);
+}
 
 const port = Number(get('--port'));
 const modelPath = get('-m') || get('--model') || '';
