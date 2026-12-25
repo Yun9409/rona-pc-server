@@ -417,6 +417,127 @@ function serializePcStepCacheOption(sc: Record<string, unknown>, mode: string): 
   return parts.length > 0 ? parts.join(',') : undefined;
 }
 
+export const QWEN_IMAGE_2_1_TURBO_CUSTOM_SIGMAS: readonly number[] = Object.freeze([
+  1.0,
+  0.978453,
+  0.95418,
+  0.926626,
+  0.89508,
+  0.845148,
+  0.704534,
+  0.414568,
+  0.0,
+]);
+
+function isBackslashEscaped(str: string, index: number): boolean {
+  let count = 0;
+  for (let i = index - 1; i >= 0 && str[i] === '\\'; i--) {
+    count++;
+  }
+  return count % 2 === 1;
+}
+
+export function sanitizeSdCppPromptAttention(prompt: string): string {
+  const src = typeof prompt === 'string' ? prompt : String(prompt ?? '');
+  if (!src || !src.includes('(') || !src.includes(':')) return src;
+
+  const openStack: number[] = [];
+  const escapePositions = new Set<number>();
+
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === '\\') {
+      i++;
+      continue;
+    }
+    if (ch === '(') {
+      openStack.push(i);
+    } else if (ch === ')') {
+      if (openStack.length === 0) continue;
+      const openIdx = openStack.pop()!;
+      const inner = src.slice(openIdx + 1, i);
+      const tailMatch = /:(\s*)([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*$/.exec(inner);
+      if (!tailMatch) continue;
+      const colonIdx = tailMatch.index;
+      if (isBackslashEscaped(inner, colonIdx)) continue;
+
+      const beforeColon = inner.slice(0, colonIdx);
+      const wsAfterColon = tailMatch[1] || '';
+      const weight = Number(tailMatch[2]);
+
+      const isNumericRatioOrTime = /(?:^|[^A-Za-z0-9_])\d+(?:\.\d+)?\s*$/.test(beforeColon);
+      const hasSpaceAfterColon = wsAfterColon.length > 0;
+      const isOutOfSafeWeightRange = !Number.isFinite(weight) || weight < 0 || weight > 5;
+      const hasEmptySubject = beforeColon.trim().length === 0;
+
+      if (
+        isNumericRatioOrTime ||
+        hasSpaceAfterColon ||
+        isOutOfSafeWeightRange ||
+        hasEmptySubject
+      ) {
+        escapePositions.add(openIdx);
+        escapePositions.add(i);
+      }
+    }
+  }
+
+  if (escapePositions.size === 0) return src;
+  let out = '';
+  for (let i = 0; i < src.length; i++) {
+    out += escapePositions.has(i) ? `\\${src[i]}` : src[i];
+  }
+  return out;
+}
+
+export function isQwenImage21TurboModelName(name?: string): boolean {
+  const raw = String(name || '').toLowerCase();
+  if (!raw) return false;
+  if (/qwen[-_.\s]?image[-_.\s]?2[._-]?1[-_.\s]?turbo/.test(raw)) return true;
+  const norm = raw.replace(/[-_/\\]+/g, ' ');
+  const hasQwen = /\bqwen/.test(norm);
+  const has21 = /(?:^|[^0-9])2[.\s]1(?:[^0-9]|$)/.test(norm);
+  const hasTurbo = /\bturbo\b/.test(norm);
+  return hasQwen && has21 && hasTurbo;
+}
+
+export function isFlowMatchingDitModelName(name?: string): boolean {
+  const raw = String(name || '').toLowerCase();
+  if (!raw) return false;
+  if (/\b(sdxl|sd15|sd1\.5|illustrious|noobai|pony)\b/i.test(raw)) return false;
+  return /\b(flux|moss|qwen|anima|z[_-]?image|sd3(?:\.5)?|wan|chroma|dit|lumina|hidream)\b/i.test(
+    raw.replace(/[_\-./\\]+/g, ' ')
+  );
+}
+
+export function computeAdaptiveDitFlowShift(width: number, height: number): number {
+  const safeW = Number.isFinite(width) && width > 0 ? width : 1024;
+  const safeH = Number.isFinite(height) && height > 0 ? height : 1024;
+  const seqLen = Math.max(64, Math.round(safeW / 16) * Math.round(safeH / 16));
+  const baseSeq = 256;
+  const maxSeq = 4096;
+  const baseShift = 0.5;
+  const maxShift = 1.15;
+  const slope = (maxShift - baseShift) / (maxSeq - baseSeq);
+  const raw = baseShift + (seqLen - baseSeq) * slope;
+  const clamped = Math.min(1.35, Math.max(0.5, raw));
+  return Number(clamped.toFixed(4));
+}
+
+export function parseCustomSigmasList(raw: unknown): number[] | undefined {
+  if (typeof raw === 'string' && raw.trim()) {
+    const normalizedPreset = raw.trim().toLowerCase().replace(/[\s_]+/g, '-');
+    if (
+      normalizedPreset === 'qwen-image-2.1-turbo' ||
+      normalizedPreset === 'qwen-image-2-1-turbo'
+    ) {
+      return [...QWEN_IMAGE_2_1_TURBO_CUSTOM_SIGMAS];
+    }
+  }
+  const nums = parseNumberList(raw, false);
+  return nums && nums.length >= 2 ? nums : undefined;
+}
+
 function parseNumberList(raw: unknown, integersOnly = false): number[] | undefined {
   if (Array.isArray(raw)) {
     const nums = raw
@@ -2212,13 +2333,16 @@ export class VramManager extends EventEmitter {
         const verifiedLoras = await this.verifyLorasWithSdServer(sdProc, lora, signal);
         job.warnings.push(...verifiedLoras.warnings);
         const activeLoras = verifiedLoras.items;
-        const prompt = stripRedundantLoraTags(
-          rec.req.prompt.trim(),
-          activeLoras.map((l) => l.entry)
+        const prompt = sanitizeSdCppPromptAttention(
+          stripRedundantLoraTags(
+            rec.req.prompt.trim(),
+            activeLoras.map((l) => l.entry)
+          )
         );
+        const negativePrompt = sanitizeSdCppPromptAttention(rec.req.negative_prompt || '');
         body = {
           prompt,
-          negative_prompt: rec.req.negative_prompt || '',
+          negative_prompt: negativePrompt,
           width: job.width,
           height: job.height,
           steps: job.totalSteps,
@@ -2331,9 +2455,27 @@ export class VramManager extends EventEmitter {
         if (typeof body.scheduler === 'string' && body.scheduler) {
           sampleParamsObj.scheduler = body.scheduler;
         }
-        const effFlowShift = numVal(body.flow_shift ?? sdcppGenExt?.flowShift);
+        const activeModelHint = `${rec.model.displayName} ${rec.model.filename} ${rec.model.relativePath}`;
+        const explicitFlowShift = numVal(
+          body.flow_shift ?? sdcppGenExt?.flowShift ?? sdcppGenExt?.flow_shift
+        );
+        const wantsAutoFlowShift =
+          rec.req.auto_flow_shift === true ||
+          sdcppGenExt?.autoFlowShift === true ||
+          sdcppGenExt?.auto_flow_shift === true;
+        const isFlowMatchingModel =
+          rec.model.category === 'diffusion_models'
+            ? !/\b(sdxl|sd15|sd1\.5|illustrious|noobai|pony)\b/i.test(activeModelHint)
+            : isFlowMatchingDitModelName(activeModelHint);
+        const effFlowShift =
+          explicitFlowShift !== undefined
+            ? explicitFlowShift
+            : wantsAutoFlowShift && isFlowMatchingModel
+              ? computeAdaptiveDitFlowShift(job.width, job.height)
+              : undefined;
         if (effFlowShift !== undefined) {
           sampleParamsObj.flow_shift = effFlowShift;
+          body.flow_shift = effFlowShift;
         }
         const effEta = numVal(rec.req.eta ?? sdcppGenExt?.eta);
         if (effEta !== undefined) {
@@ -2345,10 +2487,18 @@ export class VramManager extends EventEmitter {
         if (effTimestepShift !== undefined) {
           sampleParamsObj.shifted_timestep = Math.round(effTimestepShift);
         }
-        const effCustomSigmas = parseNumberList(
-          rec.req.custom_sigmas ?? sdcppGenExt?.customSigmas ?? sdcppGenExt?.custom_sigmas,
-          false
-        );
+        const rawCustomSigmasInput =
+          rec.req.custom_sigmas ?? sdcppGenExt?.customSigmas ?? sdcppGenExt?.custom_sigmas;
+        const hasManualCustomSigmas =
+          (typeof rawCustomSigmasInput === 'string' && rawCustomSigmasInput.trim().length > 0) ||
+          (Array.isArray(rawCustomSigmasInput) && rawCustomSigmasInput.length > 0);
+        const effCustomSigmas =
+          parseCustomSigmasList(rawCustomSigmasInput) ||
+          (!hasManualCustomSigmas &&
+          job.totalSteps === 8 &&
+          isQwenImage21TurboModelName(activeModelHint)
+            ? [...QWEN_IMAGE_2_1_TURBO_CUSTOM_SIGMAS]
+            : undefined);
         if (effCustomSigmas && effCustomSigmas.length >= 2) {
           sampleParamsObj.custom_sigmas = effCustomSigmas;
         }
@@ -2369,7 +2519,7 @@ export class VramManager extends EventEmitter {
               : 'proj';
         const imgGenBody: Record<string, unknown> = {
           prompt,
-          negative_prompt: rec.req.negative_prompt || '',
+          negative_prompt: negativePrompt,
           width: job.width,
           height: job.height,
           seed: job.seed,
@@ -2481,7 +2631,7 @@ export class VramManager extends EventEmitter {
           if (hrTile !== undefined && hrTile > 0) {
             hiresObj.upscale_tile_size = Math.round(hrTile);
           }
-          const hrSigmas = parseNumberList(rawHires?.custom_sigmas ?? rawHires?.customSigmas, false);
+          const hrSigmas = parseCustomSigmasList(rawHires?.custom_sigmas ?? rawHires?.customSigmas);
           if (hrSigmas && hrSigmas.length >= 2) {
             hiresObj.custom_sigmas = hrSigmas;
           }

@@ -423,6 +423,7 @@ export interface SdGenerateRequest {
   scheduler?: string;
   clip_skip?: number;
   flow_shift?: number;
+  auto_flow_shift?: boolean;
   eta?: number;
   timestep_shift?: number;
   shifted_timestep?: number;

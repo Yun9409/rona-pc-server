@@ -6308,6 +6308,106 @@ function serializePcStepCacheOption(sc, mode) {
   }
   return parts.length > 0 ? parts.join(",") : void 0;
 }
+var QWEN_IMAGE_2_1_TURBO_CUSTOM_SIGMAS = Object.freeze([
+  1,
+  0.978453,
+  0.95418,
+  0.926626,
+  0.89508,
+  0.845148,
+  0.704534,
+  0.414568,
+  0
+]);
+function isBackslashEscaped(str2, index) {
+  let count = 0;
+  for (let i = index - 1; i >= 0 && str2[i] === "\\"; i--) {
+    count++;
+  }
+  return count % 2 === 1;
+}
+function sanitizeSdCppPromptAttention(prompt) {
+  const src = typeof prompt === "string" ? prompt : String(prompt ?? "");
+  if (!src || !src.includes("(") || !src.includes(":")) return src;
+  const openStack = [];
+  const escapePositions = /* @__PURE__ */ new Set();
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (ch === "(") {
+      openStack.push(i);
+    } else if (ch === ")") {
+      if (openStack.length === 0) continue;
+      const openIdx = openStack.pop();
+      const inner = src.slice(openIdx + 1, i);
+      const tailMatch = /:(\s*)([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*$/.exec(inner);
+      if (!tailMatch) continue;
+      const colonIdx = tailMatch.index;
+      if (isBackslashEscaped(inner, colonIdx)) continue;
+      const beforeColon = inner.slice(0, colonIdx);
+      const wsAfterColon = tailMatch[1] || "";
+      const weight = Number(tailMatch[2]);
+      const isNumericRatioOrTime = /(?:^|[^A-Za-z0-9_])\d+(?:\.\d+)?\s*$/.test(beforeColon);
+      const hasSpaceAfterColon = wsAfterColon.length > 0;
+      const isOutOfSafeWeightRange = !Number.isFinite(weight) || weight < 0 || weight > 5;
+      const hasEmptySubject = beforeColon.trim().length === 0;
+      if (isNumericRatioOrTime || hasSpaceAfterColon || isOutOfSafeWeightRange || hasEmptySubject) {
+        escapePositions.add(openIdx);
+        escapePositions.add(i);
+      }
+    }
+  }
+  if (escapePositions.size === 0) return src;
+  let out = "";
+  for (let i = 0; i < src.length; i++) {
+    out += escapePositions.has(i) ? `\\${src[i]}` : src[i];
+  }
+  return out;
+}
+function isQwenImage21TurboModelName(name) {
+  const raw = String(name || "").toLowerCase();
+  if (!raw) return false;
+  if (/qwen[-_.\s]?image[-_.\s]?2[._-]?1[-_.\s]?turbo/.test(raw)) return true;
+  const norm = raw.replace(/[-_/\\]+/g, " ");
+  const hasQwen = /\bqwen/.test(norm);
+  const has21 = /(?:^|[^0-9])2[.\s]1(?:[^0-9]|$)/.test(norm);
+  const hasTurbo = /\bturbo\b/.test(norm);
+  return hasQwen && has21 && hasTurbo;
+}
+function isFlowMatchingDitModelName(name) {
+  const raw = String(name || "").toLowerCase();
+  if (!raw) return false;
+  if (/\b(sdxl|sd15|sd1\.5|illustrious|noobai|pony)\b/i.test(raw)) return false;
+  return /\b(flux|moss|qwen|anima|z[_-]?image|sd3(?:\.5)?|wan|chroma|dit|lumina|hidream)\b/i.test(
+    raw.replace(/[_\-./\\]+/g, " ")
+  );
+}
+function computeAdaptiveDitFlowShift(width, height) {
+  const safeW = Number.isFinite(width) && width > 0 ? width : 1024;
+  const safeH = Number.isFinite(height) && height > 0 ? height : 1024;
+  const seqLen = Math.max(64, Math.round(safeW / 16) * Math.round(safeH / 16));
+  const baseSeq = 256;
+  const maxSeq = 4096;
+  const baseShift = 0.5;
+  const maxShift = 1.15;
+  const slope = (maxShift - baseShift) / (maxSeq - baseSeq);
+  const raw = baseShift + (seqLen - baseSeq) * slope;
+  const clamped = Math.min(1.35, Math.max(0.5, raw));
+  return Number(clamped.toFixed(4));
+}
+function parseCustomSigmasList(raw) {
+  if (typeof raw === "string" && raw.trim()) {
+    const normalizedPreset = raw.trim().toLowerCase().replace(/[\s_]+/g, "-");
+    if (normalizedPreset === "qwen-image-2.1-turbo" || normalizedPreset === "qwen-image-2-1-turbo") {
+      return [...QWEN_IMAGE_2_1_TURBO_CUSTOM_SIGMAS];
+    }
+  }
+  const nums = parseNumberList(raw, false);
+  return nums && nums.length >= 2 ? nums : void 0;
+}
 function parseNumberList(raw, integersOnly = false) {
   if (Array.isArray(raw)) {
     const nums = raw.map((v) => Number(v)).filter((n) => Number.isFinite(n) && n >= 0 && (!integersOnly || Number.isInteger(n)));
@@ -7885,13 +7985,16 @@ ${this.tail(proc)}`);
         const verifiedLoras = await this.verifyLorasWithSdServer(sdProc, lora, signal);
         job.warnings.push(...verifiedLoras.warnings);
         const activeLoras = verifiedLoras.items;
-        const prompt = stripRedundantLoraTags(
-          rec.req.prompt.trim(),
-          activeLoras.map((l) => l.entry)
+        const prompt = sanitizeSdCppPromptAttention(
+          stripRedundantLoraTags(
+            rec.req.prompt.trim(),
+            activeLoras.map((l) => l.entry)
+          )
         );
+        const negativePrompt = sanitizeSdCppPromptAttention(rec.req.negative_prompt || "");
         body = {
           prompt,
-          negative_prompt: rec.req.negative_prompt || "",
+          negative_prompt: negativePrompt,
           width: job.width,
           height: job.height,
           steps: job.totalSteps,
@@ -7977,9 +8080,16 @@ ${this.tail(proc)}`);
         if (typeof body.scheduler === "string" && body.scheduler) {
           sampleParamsObj.scheduler = body.scheduler;
         }
-        const effFlowShift = numVal(body.flow_shift ?? sdcppGenExt?.flowShift);
+        const activeModelHint = `${rec.model.displayName} ${rec.model.filename} ${rec.model.relativePath}`;
+        const explicitFlowShift = numVal(
+          body.flow_shift ?? sdcppGenExt?.flowShift ?? sdcppGenExt?.flow_shift
+        );
+        const wantsAutoFlowShift = rec.req.auto_flow_shift === true || sdcppGenExt?.autoFlowShift === true || sdcppGenExt?.auto_flow_shift === true;
+        const isFlowMatchingModel = rec.model.category === "diffusion_models" ? !/\b(sdxl|sd15|sd1\.5|illustrious|noobai|pony)\b/i.test(activeModelHint) : isFlowMatchingDitModelName(activeModelHint);
+        const effFlowShift = explicitFlowShift !== void 0 ? explicitFlowShift : wantsAutoFlowShift && isFlowMatchingModel ? computeAdaptiveDitFlowShift(job.width, job.height) : void 0;
         if (effFlowShift !== void 0) {
           sampleParamsObj.flow_shift = effFlowShift;
+          body.flow_shift = effFlowShift;
         }
         const effEta = numVal(rec.req.eta ?? sdcppGenExt?.eta);
         if (effEta !== void 0) {
@@ -7991,10 +8101,9 @@ ${this.tail(proc)}`);
         if (effTimestepShift !== void 0) {
           sampleParamsObj.shifted_timestep = Math.round(effTimestepShift);
         }
-        const effCustomSigmas = parseNumberList(
-          rec.req.custom_sigmas ?? sdcppGenExt?.customSigmas ?? sdcppGenExt?.custom_sigmas,
-          false
-        );
+        const rawCustomSigmasInput = rec.req.custom_sigmas ?? sdcppGenExt?.customSigmas ?? sdcppGenExt?.custom_sigmas;
+        const hasManualCustomSigmas = typeof rawCustomSigmasInput === "string" && rawCustomSigmasInput.trim().length > 0 || Array.isArray(rawCustomSigmasInput) && rawCustomSigmasInput.length > 0;
+        const effCustomSigmas = parseCustomSigmasList(rawCustomSigmasInput) || (!hasManualCustomSigmas && job.totalSteps === 8 && isQwenImage21TurboModelName(activeModelHint) ? [...QWEN_IMAGE_2_1_TURBO_CUSTOM_SIGMAS] : void 0);
         if (effCustomSigmas && effCustomSigmas.length >= 2) {
           sampleParamsObj.custom_sigmas = effCustomSigmas;
         }
@@ -8004,7 +8113,7 @@ ${this.tail(proc)}`);
         const effectivePreview = previewDisabled ? "none" : rec.tae?.absolutePath ? "tae" : previewExplicit === "tae" || previewExplicit === "proj" ? previewExplicit : "proj";
         const imgGenBody = {
           prompt,
-          negative_prompt: rec.req.negative_prompt || "",
+          negative_prompt: negativePrompt,
           width: job.width,
           height: job.height,
           seed: job.seed,
@@ -8082,7 +8191,7 @@ ${this.tail(proc)}`);
           if (hrTile !== void 0 && hrTile > 0) {
             hiresObj.upscale_tile_size = Math.round(hrTile);
           }
-          const hrSigmas = parseNumberList(rawHires?.custom_sigmas ?? rawHires?.customSigmas, false);
+          const hrSigmas = parseCustomSigmasList(rawHires?.custom_sigmas ?? rawHires?.customSigmas);
           if (hrSigmas && hrSigmas.length >= 2) {
             hiresObj.custom_sigmas = hrSigmas;
           }
@@ -10279,6 +10388,7 @@ function normalizeSdBody(body) {
     scheduler: pickString(body, "scheduler"),
     clip_skip: pickNumber(body, "clip_skip", "clipSkip"),
     flow_shift: pickNumber(body, "flow_shift", "flowShift"),
+    auto_flow_shift: pickBool(body, "auto_flow_shift", "autoFlowShift"),
     eta: pickNumber(body, "eta"),
     timestep_shift: pickNumber(body, "timestep_shift", "timestepShift", "shifted_timestep"),
     shifted_timestep: pickNumber(body, "shifted_timestep", "timestep_shift", "timestepShift"),
@@ -11691,6 +11801,7 @@ export {
   DESKTOP_UPDATE_SKEW_MS,
   HttpError,
   MODEL_SCAN_CACHE_TTL_MS,
+  QWEN_IMAGE_2_1_TURBO_CUSTOM_SIGMAS,
   SD_SEED_MAX,
   SD_SEED_MIN,
   SERVER_VERSION,
@@ -11711,6 +11822,7 @@ export {
   checkDesktopReleaseUpdate,
   clearBmoePlanCache,
   compareVersions,
+  computeAdaptiveDitFlowShift,
   configFilePath,
   createContext,
   createHttpServer,
@@ -11749,8 +11861,10 @@ export {
   installState,
   invalidateModelScanCache,
   isAllowedExternalProxyUrl,
+  isFlowMatchingDitModelName,
   isMoeModelName,
   isQwen35Gguf,
+  isQwenImage21TurboModelName,
   isSafeRelativePath,
   isTrustedDesktopDownloadUrl,
   isTrustedUpdateUrl,
@@ -11770,6 +11884,7 @@ export {
   normalizeFsPath,
   normalizeLoraApplyMode,
   normalizeMobileNodeUrl,
+  parseCustomSigmasList,
   parseDesktopSha256Sums,
   parseGitHubAssetSha256Digest,
   parseHelpFlags,
@@ -11804,6 +11919,7 @@ export {
   sanitizeDesktopSettings,
   sanitizeLlmPreset,
   sanitizeMobileNodeConfig,
+  sanitizeSdCppPromptAttention,
   sanitizeSdPreset,
   sanitizeSyncConfig,
   saveConfig,

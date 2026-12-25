@@ -232,6 +232,7 @@ function normalizeSdBody(body: Record<string, unknown>): SdGenerateRequest {
     scheduler: pickString(body, 'scheduler'),
     clip_skip: pickNumber(body, 'clip_skip', 'clipSkip'),
     flow_shift: pickNumber(body, 'flow_shift', 'flowShift'),
+    auto_flow_shift: pickBool(body, 'auto_flow_shift', 'autoFlowShift'),
     eta: pickNumber(body, 'eta'),
     timestep_shift: pickNumber(body, 'timestep_shift', 'timestepShift', 'shifted_timestep'),
     shifted_timestep: pickNumber(body, 'shifted_timestep', 'timestep_shift', 'timestepShift'),

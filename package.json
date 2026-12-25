@@ -1,6 +1,6 @@
 {
   "name": "rona-pc-server",
-  "version": "1.0.37",
+  "version": "1.0.38",
   "description": "RONA용 단독 실행 PC GPU 서버 — LLM과 이미지 생성을 온디맨드로 제공하고 VRAM을 상호배타로 관리합니다.",
   "private": true,
   "type": "module",

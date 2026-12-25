@@ -120,7 +120,20 @@ export {
   installState,
 } from './cudaRuntime';
 export { detectGpu, detectCpu, parseNvidiaSmiCsv, recommendedLlmPreset, recommendedSdPreset, recommendedLlmPreset8gb, recommendedSdPreset8gb } from './gpu';
-export { VramManager, HttpError, buildSdcppGuidance, resolveUniqueSdSeed, SD_SEED_MIN, SD_SEED_MAX } from './vramManager';
+export {
+  VramManager,
+  HttpError,
+  buildSdcppGuidance,
+  resolveUniqueSdSeed,
+  SD_SEED_MIN,
+  SD_SEED_MAX,
+  QWEN_IMAGE_2_1_TURBO_CUSTOM_SIGMAS,
+  sanitizeSdCppPromptAttention,
+  parseCustomSigmasList,
+  isQwenImage21TurboModelName,
+  isFlowMatchingDitModelName,
+  computeAdaptiveDitFlowShift,
+} from './vramManager';
 export {
   configFilePath,
   defaultAudioConfig,
