@@ -152,16 +152,27 @@
   // ───────── 폼 스키마 ─────────
   var KV_TYPES = ['f32', 'f16', 'bf16', 'q8_0', 'q4_0', 'q4_1', 'q5_0', 'q5_1', 'iq4_nl', 'f8_e4m3'].map(function (v) { return [v, v]; });
   var LLM_SECTIONS = [
+    { title: 'PC LLM 엔진 · BigMoeOnEdge', fields: [
+      { k: 'llm_engine', label: 'PC LLM 엔진', type: 'select', opts: [['auto', '자동 · MoE는 BigMoeOnEdge, 일반은 llama.cpp'], ['llama', 'llama.cpp · 표준 엔진'], ['bmoe', 'BigMoeOnEdge CUDA · 대용량 MoE']], hint: '자동 모드에서는 GGUF expert_count > 0 인 MoE 모델을 BigMoeOnEdge CUDA로, 일반 Dense 모델을 llama.cpp로 연결합니다.' },
+      { k: 'bmoe_auto_plan', label: 'BigMoeOnEdge 자동 하드웨어 플래닝 (--auto)', type: 'bool', hint: '실행 시 장치와 모델을 실측해 최적의 캐시·장치 배치를 자동 계산합니다.' },
+      { k: 'bmoe_cache_mb', label: '전문가 고정 캐시 · MiB (--cache-mb)', type: 'number', min: 0, max: 524288, chips: [['자동', 0], ['6 GB', 6144], ['8 GB', 8192], ['10 GB', 10240], ['12 GB', 12288], ['16 GB', 16384]], hint: '0이면 자동 플래닝을 사용하며 아래 자동 캐시 상한 보호가 함께 적용됩니다. 직접 지정하면 해당 크기만 RAM에 유지하고 나머지 전문가는 SSD에서 읽습니다.' },
+      { k: 'bmoe_cache_ceil_mb', label: '자동 캐시 상한 · MiB (--cache-ceil-mb)', type: 'number', min: -1, max: 524288, chips: [['자동 보호', 0], ['8 GB', 8192], ['10 GB', 10240], ['12 GB', 12288], ['16 GB', 16384], ['상한 해제', -1]], hint: '0이면 물리 RAM과 컨텍스트 길이에 맞춰 전문가 캐시 상한을 자동 제한해 Windows mmap 이중 점유와 장문 RAM 포화를 막습니다. -1이면 상한을 해제합니다.' },
+      { k: 'bmoe_prefill_device', label: '프리필 가속 장치 (--prefill-device)', type: 'select', opts: [['auto', '자동 · 메인 CUDA GPU 우선'], ['cpu', 'CPU / 기본 장치 고정']], hint: '프롬프트 프리필 연산을 수행할 장치를 지정합니다.' },
+      { k: 'bmoe_row_stream', label: '임베딩 테이블 SSD 직독 (--row-stream)', type: 'bool', hint: '토큰 임베딩 등 행 조회 테이블을 RAM에 상주시키지 않고 SSD에서 필요한 행만 직접 읽어 메모리를 절약합니다.' },
+      { k: 'bmoe_ctx_checkpoints', label: '장문 상태 체크포인트 (--ctx-checkpoints)', type: 'select', opts: [['16', '16 · 기본'], ['8', '8 · 64K 권장'], ['4', '4 · 128K 이상 권장'], ['32', '32'], ['0', '끄기']], num: true, hint: 'Gemma 4 등 SWA 장문 대화의 프롬프트 캐시 체크포인트 수입니다.' }
+    ] },
     { title: '오프로드 · 메모리 배치', fields: [
       { k: 'fit', label: '자동 적합 (--fit)', type: 'select', opts: [['on', '켬'], ['off', '끔']], hint: 'VRAM에 맞게 레이어와 컨텍스트를 자동 조정합니다.' },
       { k: 'fit_ctx', label: '최소 컨텍스트 하한 (--fitc)', type: 'number', min: 256, step: 256 },
       { k: 'n_gpu_layers', label: 'GPU 레이어 수 (-ngl)', type: 'ngl', hint: 'auto 또는 0~999' },
       { k: 'cpu_moe', label: 'MoE 전문가 전체를 CPU로 (--cpu-moe)', type: 'bool' },
       { k: 'n_cpu_moe', label: 'MoE 앞쪽 N개 레이어만 CPU로 (--n-cpu-moe)', type: 'number', min: 0, max: 999 },
+      { k: 'moe_cache_mb', label: 'GPU 전문가 캐시 · MiB (--moe-cache-mib)', type: 'number', min: 0, max: 524288, chips: [['끄기', 0], ['2 GB', 2048], ['3 GB', 3072], ['4 GB', 4096], ['6 GB', 6144]], hint: 'llama.cpp --moe-cache-mib 옵션입니다. 자주 호출되는 핫 전문가만 VRAM에 캐싱하고 나머지 전문가는 호스트와 SSD에 유지합니다.' },
       { k: 'override_tensor', label: '텐서 단위 배치 (--override-tensor)', type: 'lines', hint: '한 줄에 하나. 예: .ffn_.*_exps.=CPU',
-        chips: [['MoE 전문가 → CPU', '.ffn_.*_exps.=CPU'], ['FFN 전체 → CPU', '.ffn_.*=CPU'], ['어텐션 유지 · 전문가 일부 CPU', 'blk\\.(1[0-9]|2[0-9])\\.ffn_.*_exps.=CPU']] },
+        chips: [['MoE 전문가 → CPU', '.ffn_.*_exps.=CPU'], ['FFN 전체 → CPU', '.ffn_.*=CPU'], ['어텐션 유지 · 전문가 일부 CPU', 'blk\\.(1[0-9]|2[0-9])\\.ffn_.*_exps.=CPU'], ['Qwen4 Engram SSD·CPU 고정', 'per_layer_token_embd=CPU']] },
       { k: 'kv_offload', label: 'KV 캐시를 GPU에 배치', type: 'bool', hint: '끄면 KV 캐시가 시스템 메모리로 이동합니다.' },
       { k: 'load_mode', label: '로딩 방식', type: 'select', opts: [['mmap', 'mmap'], ['no-mmap', 'no-mmap'], ['mlock', 'mlock']] },
+      { k: 'lazy_mode', label: 'SSD 지연 로딩 (--lazy-mode)', type: 'select', opts: [['auto', '자동'], ['on', '켬 · SSD 온디맨드'], ['off', '끔']], hint: '켬으로 두면 대용량 Engram 및 전문가 텐서를 시작 시 RAM에 모두 올리지 않고 SSD에서 필요할 때만 읽습니다.' },
       { k: 'split_mode', label: '멀티 GPU 분할 (--split-mode)', type: 'select', opts: [['layer', 'layer'], ['row', 'row'], ['tensor', 'tensor'], ['none', 'none']] },
       { k: 'main_gpu', label: '주 GPU 번호 (--main-gpu)', type: 'number', min: 0, max: 63 }
     ] },
@@ -285,6 +296,11 @@
   // ───────── 가드 (서버와 동일 규칙) ─────────
   function applyGuards(p) {
     var notes = [];
+    if (p.bmoe_prefill_device === 'gpu' || !p.bmoe_prefill_device) p.bmoe_prefill_device = 'auto';
+    if (typeof p.bmoe_cache_ceil_mb !== 'number' || !isFinite(p.bmoe_cache_ceil_mb)) p.bmoe_cache_ceil_mb = 0;
+    p.bmoe_row_stream = !!p.bmoe_row_stream;
+    if (typeof p.moe_cache_mb !== 'number' || !isFinite(p.moe_cache_mb) || p.moe_cache_mb < 0) p.moe_cache_mb = 0;
+    if (['auto', 'on', 'off'].indexOf(p.lazy_mode) < 0) p.lazy_mode = 'auto';
     if (['f16', 'f32', 'bf16'].indexOf(p.cache_type_v) < 0 && p.flash_attn === 'off') {
       p.flash_attn = 'on'; notes.push('V 캐시 양자화는 Flash Attention이 필요해 Flash Attention을 자동으로 켰습니다.');
     }

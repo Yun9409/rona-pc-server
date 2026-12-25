@@ -17,6 +17,11 @@ usage: bmoe-server [options]
   -t, --threads N
   --threads-batch N
   --cache-mb N
+  --cache-ceil-mb N
+  --ubatch N
+  --row-stream
+  -ctk, --cache-type-k TYPE
+  -ctv, --cache-type-v TYPE
   --prefill-device MODE
   --devices LIST
   --parent-pid PID

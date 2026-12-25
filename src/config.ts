@@ -31,17 +31,21 @@ export function defaultLlmPreset(): LlmPreset {
   return {
     llm_engine: 'auto',
     bmoe_cache_mb: 0,
+    bmoe_cache_ceil_mb: 0,
     bmoe_prefill_device: 'auto',
     bmoe_auto_plan: true,
+    bmoe_row_stream: false,
     bmoe_ctx_checkpoints: 16,
     fit: 'on',
     fit_ctx: 4096,
     n_gpu_layers: 'auto',
     cpu_moe: false,
     n_cpu_moe: 0,
+    moe_cache_mb: 0,
     override_tensor: [],
     kv_offload: true,
     load_mode: 'mmap',
+    lazy_mode: 'auto',
     split_mode: 'layer',
     main_gpu: 0,
     flash_attn: 'auto',
@@ -364,17 +368,21 @@ export function sanitizeLlmPreset(input: unknown, base: LlmPreset = defaultLlmPr
   return {
     llm_engine: oneOf<LlmEngineKind>(src.llm_engine, ['auto', 'llama', 'bmoe'] as const, base.llm_engine ?? 'auto'),
     bmoe_cache_mb: Math.round(num(src.bmoe_cache_mb, base.bmoe_cache_mb ?? 0, 0, 524288)),
+    bmoe_cache_ceil_mb: Math.round(num(src.bmoe_cache_ceil_mb, base.bmoe_cache_ceil_mb ?? 0, -1, 524288)),
     bmoe_prefill_device: oneOf(src.bmoe_prefill_device, ['auto', 'cpu', 'gpu'] as const, base.bmoe_prefill_device ?? 'auto'),
     bmoe_auto_plan: bool(src.bmoe_auto_plan, base.bmoe_auto_plan ?? true),
+    bmoe_row_stream: bool(src.bmoe_row_stream, base.bmoe_row_stream ?? false),
     bmoe_ctx_checkpoints: Math.round(num(src.bmoe_ctx_checkpoints, base.bmoe_ctx_checkpoints ?? 16, 0, 64)),
     fit: oneOf(src.fit, ['on', 'off'] as const, base.fit),
     fit_ctx: Math.round(num(src.fit_ctx, base.fit_ctx, 256, 1048576)),
     n_gpu_layers,
     cpu_moe: bool(src.cpu_moe, base.cpu_moe),
     n_cpu_moe: Math.round(num(src.n_cpu_moe, base.n_cpu_moe, 0, 999)),
+    moe_cache_mb: Math.round(num(src.moe_cache_mb, base.moe_cache_mb ?? 0, 0, 524288)),
     override_tensor: strArray(src.override_tensor, base.override_tensor),
     kv_offload: bool(src.kv_offload, base.kv_offload),
     load_mode: oneOf(src.load_mode, ['mmap', 'no-mmap', 'mlock'] as const, base.load_mode),
+    lazy_mode: oneOf(src.lazy_mode, ['auto', 'on', 'off'] as const, base.lazy_mode ?? 'auto'),
     split_mode: oneOf(src.split_mode, ['none', 'layer', 'row', 'tensor'] as const, base.split_mode),
     main_gpu: Math.round(num(src.main_gpu, base.main_gpu, 0, 63)),
     flash_attn: oneOf(src.flash_attn, ['auto', 'on', 'off'] as const, base.flash_attn),
@@ -738,9 +746,21 @@ export function validateLlmPresetPatch(input: unknown): ValidationResult<Partial
   if (!bmoeCacheMb.ok) return bmoeCacheMb;
   if (bmoeCacheMb.value !== undefined) out.bmoe_cache_mb = bmoeCacheMb.value;
 
+  const bmoeCacheCeilMb = checkNumRange(input, 'bmoe_cache_ceil_mb', 'BigMoeOnEdge 자동 캐시 상한(MiB)', -1, 524288, true);
+  if (!bmoeCacheCeilMb.ok) return bmoeCacheCeilMb;
+  if (bmoeCacheCeilMb.value !== undefined) out.bmoe_cache_ceil_mb = bmoeCacheCeilMb.value;
+
+  const bmoeRowStream = checkBool(input, 'bmoe_row_stream', 'BigMoeOnEdge 임베딩 SSD 직독');
+  if (!bmoeRowStream.ok) return bmoeRowStream;
+  if (bmoeRowStream.value !== undefined) out.bmoe_row_stream = bmoeRowStream.value;
+
   const bmoeCtxCheckpoints = checkNumRange(input, 'bmoe_ctx_checkpoints', 'BigMoeOnEdge 컨텍스트 체크포인트', 0, 64, true);
   if (!bmoeCtxCheckpoints.ok) return bmoeCtxCheckpoints;
   if (bmoeCtxCheckpoints.value !== undefined) out.bmoe_ctx_checkpoints = bmoeCtxCheckpoints.value;
+
+  const moeCacheMb = checkNumRange(input, 'moe_cache_mb', 'GPU 전문가 캐시(MiB)', 0, 524288, true);
+  if (!moeCacheMb.ok) return moeCacheMb;
+  if (moeCacheMb.value !== undefined) out.moe_cache_mb = moeCacheMb.value;
 
   const fit = checkEnum(input, 'fit', '자동 메모리 맞춤', ['on', 'off'] as const);
   if (!fit.ok) return fit;
@@ -749,6 +769,10 @@ export function validateLlmPresetPatch(input: unknown): ValidationResult<Partial
   const loadMode = checkEnum(input, 'load_mode', '모델 로딩 방식', ['mmap', 'no-mmap', 'mlock'] as const);
   if (!loadMode.ok) return loadMode;
   if (loadMode.value !== undefined) out.load_mode = loadMode.value;
+
+  const lazyMode = checkEnum(input, 'lazy_mode', 'SSD 지연 로딩', ['auto', 'on', 'off'] as const);
+  if (!lazyMode.ok) return lazyMode;
+  if (lazyMode.value !== undefined) out.lazy_mode = lazyMode.value;
 
   const splitMode = checkEnum(input, 'split_mode', '멀티 GPU 분할', ['none', 'layer', 'row', 'tensor'] as const);
   if (!splitMode.ok) return splitMode;

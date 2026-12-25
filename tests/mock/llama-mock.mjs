@@ -15,10 +15,12 @@ usage: llama-server [options]
   -ngl,  --gpu-layers, --n-gpu-layers N
   --cpu-moe
   --n-cpu-moe N
+  --moe-cache-mib N
   -ot,   --override-tensor PATTERN
   --kv-offload, --no-kv-offload
   --mmap, --no-mmap
   --mlock
+  --lazy-mode [auto|on|off]
   -sm,   --split-mode MODE
   -mg,   --main-gpu N
   -fa,   --flash-attn [on|off|auto]

@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events';
 import { copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { bmoeDataDirFor, buildRuntimeEnv, clearBmoePlanCache, type RuntimeInfo } from './cudaRuntime';
 import { probeSupportedFlags, type HelpProbe } from './flagGuard';
@@ -1449,6 +1450,7 @@ export class VramManager extends EventEmitter {
       const dataDir = bmoeDataDirFor(cfg.runtime_dir);
       mkdirSync(dataDir, { recursive: true });
       const modelsDir = path.dirname(model.absolutePath);
+      const hostTotalRamMb = Math.round(os.totalmem() / (1024 * 1024));
       const probeArgs = buildBmoeArgs({
         modelPath: model.absolutePath,
         host: '127.0.0.1',
@@ -1457,6 +1459,8 @@ export class VramManager extends EventEmitter {
         modelsDir,
         preset,
         probe,
+        hostTotalRamMb,
+        modelSizeBytes: model.sizeBytes,
       });
       const key = createHash('sha1').update(`bmoe:${JSON.stringify(probeArgs.args)}`).digest('hex');
       const activeBackend = rt.bmoeCudaPackReady && rt.backend === 'cuda' ? 'BigMoeOnEdge CUDA' : 'BigMoeOnEdge';
@@ -1520,6 +1524,8 @@ export class VramManager extends EventEmitter {
         modelsDir,
         preset,
         probe,
+        hostTotalRamMb,
+        modelSizeBytes: model.sizeBytes,
       });
       const startMsg = `[rona] ${activeBackend} 시작 (port=${port}, model=${model.displayName}, ${decision.reason})`;
       this.log(`bmoe-server 실행 인자: ${built.args.join(' ')}`);

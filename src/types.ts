@@ -100,10 +100,14 @@ export interface LlmPreset {
   llm_engine?: LlmEngineMode;
   /** BigMoeOnEdge 전문가 LRU 캐시 크기(MiB, 0 = auto) */
   bmoe_cache_mb?: number;
+  /** BigMoeOnEdge 자동 전문가 캐시 상한(MiB, 0 = 자동 보호, -1 = 상한 해제) */
+  bmoe_cache_ceil_mb?: number;
   /** BigMoeOnEdge 프리필 가속 장치 (auto | cpu | gpu) */
   bmoe_prefill_device?: 'auto' | 'cpu' | 'gpu';
   /** BigMoeOnEdge 자동 하드웨어 플래닝 (--auto) */
   bmoe_auto_plan?: boolean;
+  /** BigMoeOnEdge 행 조회 테이블 SSD 직독 (--row-stream) */
+  bmoe_row_stream?: boolean;
   /** BigMoeOnEdge SWA 장문 컨텍스트 체크포인트 수 (0~64, 기본 16) */
   bmoe_ctx_checkpoints?: number;
   // 오프로드 / 메모리 배치
@@ -112,9 +116,13 @@ export interface LlmPreset {
   n_gpu_layers: 'auto' | number;
   cpu_moe: boolean;
   n_cpu_moe: number;
+  /** llama.cpp GPU 전문가 캐시 크기(MiB, 0 = 끄기) */
+  moe_cache_mb?: number;
   override_tensor: string[];
   kv_offload: boolean;
   load_mode: 'mmap' | 'no-mmap' | 'mlock';
+  /** llama.cpp SSD 지연 로딩 모드 (--lazy-mode) */
+  lazy_mode?: 'auto' | 'on' | 'off';
   split_mode: 'none' | 'layer' | 'row' | 'tensor';
   main_gpu: number;
   // 어텐션 / KV 캐시

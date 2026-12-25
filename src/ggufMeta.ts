@@ -189,7 +189,7 @@ const MOE_NAME_PATTERNS: readonly RegExp[] = [
   /\d+(?:\.\d+)?b[-_. ]?a\d+(?:\.\d+)?b/i,
   /(?:^|[-_. /\s])a\d+(?:\.\d+)?b(?:[-_. /\s]|$)/i,
   /(?:^|[-_. /\s])moe(?:[-_. /\s]|$)/i,
-  /qwen[23][._-]?moe/i,
+  /qwen[234][._-]?moe/i,
   /gemma[-_.]?4[-_.].*a\d+(?:\.\d+)?b/i,
   /mixtral/i,
   /(?:^|[-_. /\s])\d+x\d+(?:\.\d+)?b(?:[-_. /\s]|$)/i,

@@ -42,7 +42,21 @@ export interface BmoeArgsInput {
   modelsDir: string;
   preset: LlmPreset;
   probe: HelpProbe | null;
+  hostTotalRamMb?: number;
+  modelSizeBytes?: number;
 }
+
+const BMOE_SUPPORTED_KV_TYPES = new Set([
+  'f32',
+  'f16',
+  'bf16',
+  'q8_0',
+  'q4_0',
+  'q4_1',
+  'q5_0',
+  'q5_1',
+  'iq4_nl',
+]);
 
 /** BigMoeOnEdge (bmoe-server v0.59.0+) 실행 인자를 구성합니다. */
 export function buildBmoeArgs(input: BmoeArgsInput): LlamaArgsResult {
@@ -56,6 +70,12 @@ export function buildBmoeArgs(input: BmoeArgsInput): LlamaArgsResult {
     if (flag) g.push([flag, ...values.map(String)]);
     else unsupported.push(aliases[0]);
   };
+  const extraGroups = groupExtraArgs(p.extra_args);
+  const hasExtraBmoeFlag = (flags: string[]) =>
+    extraGroups.some((grp) => {
+      const f = (grp[0] || '').toLowerCase();
+      return flags.some((t) => f === t.toLowerCase() || f.startsWith(`${t.toLowerCase()}=`));
+    });
 
   if (p.bmoe_auto_plan !== false) add(['--auto']);
   else add(['--no-auto']);
@@ -70,9 +90,68 @@ export function buildBmoeArgs(input: BmoeArgsInput): LlamaArgsResult {
   if (p.threads > 0) add(['--threads', '-t'], p.threads);
   if (p.threads_batch > 0) add(['--threads-batch'], p.threads_batch);
 
-  if (typeof p.bmoe_cache_mb === 'number' && p.bmoe_cache_mb > 0) {
-    add(['--cache-mb'], Math.round(p.bmoe_cache_mb));
+  // KV 캐시 양자화 전달 복구 (미지원 타입은 q8_0으로 안전 폴백)
+  if (
+    (!probe || !probe.ok || probe.flags.has('--cache-type-k') || probe.flags.has('-ctk')) &&
+    !hasExtraBmoeFlag(['--cache-type-k', '-ctk'])
+  ) {
+    if (BMOE_SUPPORTED_KV_TYPES.has(p.cache_type_k)) {
+      add(['--cache-type-k', '-ctk'], p.cache_type_k);
+    } else {
+      add(['--cache-type-k', '-ctk'], 'q8_0');
+      warnings.push(
+        `BigMoeOnEdge가 K 캐시 양자화 '${p.cache_type_k}' 형식을 지원하지 않아 q8_0으로 대체했습니다.`
+      );
+    }
   }
+  if (
+    (!probe || !probe.ok || probe.flags.has('--cache-type-v') || probe.flags.has('-ctv')) &&
+    !hasExtraBmoeFlag(['--cache-type-v', '-ctv'])
+  ) {
+    if (BMOE_SUPPORTED_KV_TYPES.has(p.cache_type_v)) {
+      add(['--cache-type-v', '-ctv'], p.cache_type_v);
+    } else {
+      add(['--cache-type-v', '-ctv'], 'q8_0');
+      warnings.push(
+        `BigMoeOnEdge가 V 캐시 양자화 '${p.cache_type_v}' 형식을 지원하지 않아 q8_0으로 대체했습니다.`
+      );
+    }
+  }
+
+  // 전문가 고정 캐시 vs 자동 전문가 캐시 상한(--cache-ceil-mb) 보호
+  const fixedCacheMb = typeof p.bmoe_cache_mb === 'number' && p.bmoe_cache_mb > 0 ? Math.round(p.bmoe_cache_mb) : 0;
+  if (fixedCacheMb > 0) {
+    if (!hasExtraBmoeFlag(['--cache-mb'])) {
+      add(['--cache-mb'], fixedCacheMb);
+    }
+  } else if ((!probe || !probe.ok || probe.flags.has('--cache-ceil-mb')) && !hasExtraBmoeFlag(['--cache-ceil-mb'])) {
+    const rawCeil =
+      typeof p.bmoe_cache_ceil_mb === 'number' && Number.isFinite(p.bmoe_cache_ceil_mb)
+        ? Math.round(p.bmoe_cache_ceil_mb)
+        : 0;
+    if (rawCeil > 0) {
+      add(['--cache-ceil-mb'], rawCeil);
+    } else if (rawCeil === 0 && typeof input.hostTotalRamMb === 'number' && input.hostTotalRamMb > 0) {
+      const ratio = p.ctx_size >= 196608 ? 0.32 : p.ctx_size >= 65536 ? 0.40 : 0.50;
+      const autoCeilMb = Math.max(3072, Math.floor(input.hostTotalRamMb * ratio));
+      add(['--cache-ceil-mb'], autoCeilMb);
+    }
+  }
+
+  // 프리필 마이크로배치 폭(--ubatch) 전달
+  if (p.ubatch_size > 0 && (!probe || !probe.ok || probe.flags.has('--ubatch')) && !hasExtraBmoeFlag(['--ubatch'])) {
+    add(['--ubatch'], Math.round(p.ubatch_size));
+  }
+
+  // 행 조회 테이블 SSD 직독(--row-stream)
+  if (
+    p.bmoe_row_stream === true &&
+    (!probe || !probe.ok || probe.flags.has('--row-stream')) &&
+    !hasExtraBmoeFlag(['--row-stream'])
+  ) {
+    add(['--row-stream']);
+  }
+
   // bmoe_prefill_device === 'gpu' is treated as 'auto' (never pass unsupported '--prefill-device gpu')
   if (p.bmoe_prefill_device === 'cpu') {
     add(['--prefill-device'], 'cpu');
@@ -80,13 +159,6 @@ export function buildBmoeArgs(input: BmoeArgsInput): LlamaArgsResult {
   if (p.n_gpu_layers === 0) {
     add(['--devices'], 'cpu');
   }
-
-  const extraGroups = groupExtraArgs(p.extra_args);
-  const hasExtraBmoeFlag = (flags: string[]) =>
-    extraGroups.some((grp) => {
-      const f = (grp[0] || '').toLowerCase();
-      return flags.some((t) => f === t.toLowerCase() || f.startsWith(`${t.toLowerCase()}=`));
-    });
 
   if (probe?.ok && probe.flags.has('--parent-pid') && !hasExtraBmoeFlag(['--parent-pid'])) {
     add(['--parent-pid'], process.pid);
@@ -126,6 +198,12 @@ export function buildLlamaArgs(input: LlamaArgsInput): LlamaArgsResult {
     if (flag) g.push([flag, ...values.map(String)]);
     else unsupported.push(aliases[0]);
   };
+  const extraGroups = groupExtraArgs(p.extra_args);
+  const hasExtraFlag = (flags: string[]) =>
+    extraGroups.some((grp) => {
+      const f = (grp[0] || '').toLowerCase();
+      return flags.some((t) => f === t.toLowerCase() || f.startsWith(`${t.toLowerCase()}=`));
+    });
 
   g.push(['-m', input.modelPath]);
   g.push(['--host', input.host]);
@@ -138,6 +216,14 @@ export function buildLlamaArgs(input: LlamaArgsInput): LlamaArgsResult {
   if (typeof p.n_gpu_layers === 'number') add(['-ngl', '--gpu-layers', '--n-gpu-layers'], p.n_gpu_layers);
   if (p.cpu_moe) add(['--cpu-moe', '-cmoe']);
   else if (p.n_cpu_moe > 0) add(['--n-cpu-moe', '-ncmoe'], p.n_cpu_moe);
+  if (
+    typeof p.moe_cache_mb === 'number' &&
+    p.moe_cache_mb > 0 &&
+    (!probe || !probe.ok || probe.flags.has('--moe-cache-mib')) &&
+    !hasExtraFlag(['--moe-cache-mib'])
+  ) {
+    add(['--moe-cache-mib'], Math.round(p.moe_cache_mb));
+  }
   for (const ot of p.override_tensor) {
     if (ot.trim()) add(['--override-tensor', '-ot'], ot.trim());
   }
@@ -153,6 +239,19 @@ export function buildLlamaArgs(input: LlamaArgsInput): LlamaArgsResult {
     add(['--mlock']);
   } else {
     add(['--mmap']);
+  }
+  // SSD 지연 로딩(--lazy-mode): 명시 설정 또는 Qwen4 Engram(per_layer_token_embd) 자동 승격
+  const hasEngramCpuOverride =
+    Array.isArray(p.override_tensor) && p.override_tensor.some((s) => /per_layer_token_embd/i.test(s));
+  const explicitLazyMode = p.lazy_mode === 'on' || p.lazy_mode === 'off';
+  const effectiveLazyMode = explicitLazyMode ? p.lazy_mode : hasEngramCpuOverride ? 'on' : 'auto';
+  if ((effectiveLazyMode === 'on' || effectiveLazyMode === 'off') && !hasExtraFlag(['--lazy-mode'])) {
+    const canInjectLazyMode = explicitLazyMode
+      ? !probe || !probe.ok || probe.flags.has('--lazy-mode')
+      : Boolean(probe?.ok && probe.flags.has('--lazy-mode'));
+    if (canInjectLazyMode) {
+      add(['--lazy-mode'], effectiveLazyMode);
+    }
   }
   add(['--split-mode', '-sm'], p.split_mode);
   add(['--main-gpu', '-mg'], p.main_gpu);
@@ -176,23 +275,17 @@ export function buildLlamaArgs(input: LlamaArgsInput): LlamaArgsResult {
   if (p.threads_batch > 0) add(['--threads-batch', '-tb'], p.threads_batch);
   if (p.prio !== 0) add(['--prio'], p.prio);
 
-  const extraGroups = groupExtraArgs(p.extra_args);
-  const hasExtraFlag = (flags: string[]) =>
-    extraGroups.some((grp) => {
-      const f = (grp[0] || '').toLowerCase();
-      return flags.some((t) => f === t.toLowerCase() || f.startsWith(`${t.toLowerCase()}=`));
-    });
-
-  // 부팅 가속 · 장문 컨텍스트 체크포인트 · NVMe KV 슬롯 캐시
+  // 부팅 가속 · 장문 컨텍스트 체크포인트 자동 축소 · NVMe KV 슬롯 캐시
   if (probe?.ok && probe.flags.has('--no-warmup') && !hasExtraFlag(['--no-warmup'])) {
     add(['--no-warmup']);
   }
+  const autoLlamaCtxCp = p.ctx_size >= 262144 ? 4 : p.ctx_size >= 65536 ? 8 : 32;
   if (
     probe?.ok &&
     (probe.flags.has('--ctx-checkpoints') || probe.flags.has('-ctxcp')) &&
     !hasExtraFlag(['--ctx-checkpoints', '-ctxcp'])
   ) {
-    add(['--ctx-checkpoints', '-ctxcp'], 32);
+    add(['--ctx-checkpoints', '-ctxcp'], autoLlamaCtxCp);
   }
   if (
     input.slotSaveDir &&
