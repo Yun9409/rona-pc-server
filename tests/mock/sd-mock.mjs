@@ -11,6 +11,7 @@ usage: sd-server [options]
   --high-noise-diffusion-model PATH
   --vae PATH
   --tae PATH
+  --taesd-preview-only
   --clip_l PATH
   --clip_g PATH
   --t5xxl PATH

@@ -152,6 +152,7 @@ export interface LlmPreset {
 }
 
 export type SdLoraApplyMode = 'auto' | 'immediately' | 'at_runtime' | 'merge' | 'forward';
+export type SdTaeDecodeMode = 'preview_only' | 'fast_decode';
 
 export interface SdPreset {
   flash_attn: boolean | string;
@@ -171,6 +172,8 @@ export interface SdPreset {
   tensor_type_rules?: string;
   conditioning_cache_size?: number;
   batched_cfg?: 'on' | 'off';
+  tae?: string;
+  tae_decode_mode?: SdTaeDecodeMode;
   threads: number;
   extra_args: string;
 }
@@ -429,6 +432,9 @@ export interface SdGenerateRequest {
   distilled_guidance?: number;
   model?: string;
   vae?: string;
+  tae?: string;
+  tae_decode_mode?: SdTaeDecodeMode;
+  preview?: 'tae' | 'proj' | 'none';
   clip_l?: string;
   clip_g?: string;
   t5xxl?: string;

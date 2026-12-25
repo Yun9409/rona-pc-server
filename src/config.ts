@@ -17,6 +17,7 @@ import {
   type PresetStore,
   type SdLoraApplyMode,
   type SdPreset,
+  type SdTaeDecodeMode,
   type ServerConfig,
   type SyncConfig,
   type SyncNamespace,
@@ -93,6 +94,8 @@ export function defaultSdPreset(): SdPreset {
     tensor_type_rules: '',
     conditioning_cache_size: 8,
     batched_cfg: 'off',
+    tae: '',
+    tae_decode_mode: 'preview_only',
     threads: 0,
     extra_args: '',
   };
@@ -603,6 +606,20 @@ export function validateSdPresetPatch(input: unknown): ValidationResult<Partial<
   if (!batchedCfg.ok) return batchedCfg;
   if (batchedCfg.value !== undefined) out.batched_cfg = batchedCfg.value;
 
+  const taeMode = checkEnum<SdTaeDecodeMode>(
+    input,
+    'tae_decode_mode',
+    'TAE 디코드 모드',
+    ['preview_only', 'fast_decode'] as const,
+    true
+  );
+  if (!taeMode.ok) return taeMode;
+  if (taeMode.value !== undefined) out.tae_decode_mode = taeMode.value;
+
+  const taeRef = checkString(input, 'tae', 'TAE 경량 디코더', 512);
+  if (!taeRef.ok) return taeRef;
+  if (taeRef.value !== undefined) out.tae = taeRef.value.trim();
+
   if ('flash_attn' in input && input.flash_attn !== undefined) {
     const v = input.flash_attn;
     if (typeof v === 'boolean') {
@@ -856,6 +873,7 @@ export function sanitizeSdPreset(input: unknown, base: SdPreset = defaultSdPrese
   const baseOverlap = base.vae_tile_overlap ?? defaults.vae_tile_overlap ?? 0.125;
   const baseCache = base.conditioning_cache_size ?? defaults.conditioning_cache_size ?? 8;
   const baseBatchedCfg = base.batched_cfg ?? defaults.batched_cfg ?? 'off';
+  const baseTaeMode = base.tae_decode_mode ?? defaults.tae_decode_mode ?? 'preview_only';
   return {
     flash_attn: sanitizeSdFlashAttn(src.flash_attn, base.flash_attn),
     flash_attn_mode: str(src.flash_attn_mode, base.flash_attn_mode ?? '').trim(),
@@ -874,6 +892,8 @@ export function sanitizeSdPreset(input: unknown, base: SdPreset = defaultSdPrese
     tensor_type_rules: str(src.tensor_type_rules, base.tensor_type_rules ?? '').trim(),
     conditioning_cache_size: Math.round(num(src.conditioning_cache_size, baseCache, 0, 128)),
     batched_cfg: oneOf(src.batched_cfg, ['on', 'off'] as const, baseBatchedCfg),
+    tae: str(src.tae, base.tae ?? '').trim(),
+    tae_decode_mode: oneOf<SdTaeDecodeMode>(src.tae_decode_mode, ['preview_only', 'fast_decode'] as const, baseTaeMode),
     threads: Math.round(num(src.threads, base.threads, 0, 512)),
     extra_args: str(src.extra_args, base.extra_args),
   };

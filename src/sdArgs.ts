@@ -10,6 +10,7 @@ export interface SdArgsInput {
   highNoiseDiffusionModelPath?: string;
   vaePath?: string;
   taePath?: string;
+  taePreviewOnly?: boolean;
   clipLPath?: string;
   clipGPath?: string;
   t5xxlPath?: string;
@@ -157,6 +158,11 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
   addPath(['--high-noise-diffusion-model'], input.highNoiseDiffusionModelPath);
   addPath(['--vae'], input.vaePath);
   addPath(['--tae'], input.taePath);
+  const cleanVaePath = input.vaePath ? normalizeFsPath(input.vaePath) : '';
+  const cleanTaePath = input.taePath ? normalizeFsPath(input.taePath) : '';
+  if (cleanTaePath && cleanVaePath && input.taePreviewOnly !== false && !extraFlags.has('--taesd-preview-only')) {
+    addOptional(['--taesd-preview-only']);
+  }
   addPath(['--clip_l'], input.clipLPath);
   addPath(['--clip_g'], input.clipGPath);
   addPath(['--t5xxl'], input.t5xxlPath);

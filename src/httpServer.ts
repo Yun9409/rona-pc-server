@@ -241,6 +241,15 @@ function normalizeSdBody(body: Record<string, unknown>): SdGenerateRequest {
     distilled_guidance: pickNumber(body, 'distilled_guidance', 'distilledGuidance', 'imgDistilledCfg'),
     model: pickString(body, 'model', 'model_id', 'modelId'),
     vae: pickString(body, 'vae', 'vae_id', 'vaeId'),
+    tae: pickString(body, 'tae', 'tae_id', 'taeId', 'taePath', 'tae_path'),
+    tae_decode_mode: (() => {
+      const raw = pickString(body, 'tae_decode_mode', 'taeDecodeMode')?.trim().toLowerCase();
+      return raw === 'fast_decode' || raw === 'preview_only' ? raw : undefined;
+    })(),
+    preview: (() => {
+      const raw = pickString(body, 'preview', 'preview_mode', 'previewMode')?.trim().toLowerCase();
+      return raw === 'tae' || raw === 'proj' || raw === 'none' ? raw : undefined;
+    })(),
     clip_l: pickString(body, 'clip_l', 'clipL', 'clip_l_id'),
     clip_g: pickString(body, 'clip_g', 'clipG', 'clip_g_id'),
     t5xxl: pickString(body, 't5xxl', 't5xxl_id'),

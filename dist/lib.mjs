@@ -126,6 +126,8 @@ function defaultSdPreset() {
     tensor_type_rules: "",
     conditioning_cache_size: 8,
     batched_cfg: "off",
+    tae: "",
+    tae_decode_mode: "preview_only",
     threads: 0,
     extra_args: ""
   };
@@ -544,6 +546,18 @@ function validateSdPresetPatch(input) {
   const batchedCfg = checkEnum(input, "batched_cfg", "\uBC30\uCE58 CFG", ["on", "off"], true);
   if (!batchedCfg.ok) return batchedCfg;
   if (batchedCfg.value !== void 0) out.batched_cfg = batchedCfg.value;
+  const taeMode = checkEnum(
+    input,
+    "tae_decode_mode",
+    "TAE \uB514\uCF54\uB4DC \uBAA8\uB4DC",
+    ["preview_only", "fast_decode"],
+    true
+  );
+  if (!taeMode.ok) return taeMode;
+  if (taeMode.value !== void 0) out.tae_decode_mode = taeMode.value;
+  const taeRef = checkString(input, "tae", "TAE \uACBD\uB7C9 \uB514\uCF54\uB354", 512);
+  if (!taeRef.ok) return taeRef;
+  if (taeRef.value !== void 0) out.tae = taeRef.value.trim();
   if ("flash_attn" in input && input.flash_attn !== void 0) {
     const v = input.flash_attn;
     if (typeof v === "boolean") {
@@ -758,6 +772,7 @@ function sanitizeSdPreset(input, base = defaultSdPreset()) {
   const baseOverlap = base.vae_tile_overlap ?? defaults.vae_tile_overlap ?? 0.125;
   const baseCache = base.conditioning_cache_size ?? defaults.conditioning_cache_size ?? 8;
   const baseBatchedCfg = base.batched_cfg ?? defaults.batched_cfg ?? "off";
+  const baseTaeMode = base.tae_decode_mode ?? defaults.tae_decode_mode ?? "preview_only";
   return {
     flash_attn: sanitizeSdFlashAttn(src.flash_attn, base.flash_attn),
     flash_attn_mode: str(src.flash_attn_mode, base.flash_attn_mode ?? "").trim(),
@@ -776,6 +791,8 @@ function sanitizeSdPreset(input, base = defaultSdPreset()) {
     tensor_type_rules: str(src.tensor_type_rules, base.tensor_type_rules ?? "").trim(),
     conditioning_cache_size: Math.round(num(src.conditioning_cache_size, baseCache, 0, 128)),
     batched_cfg: oneOf(src.batched_cfg, ["on", "off"], baseBatchedCfg),
+    tae: str(src.tae, base.tae ?? "").trim(),
+    tae_decode_mode: oneOf(src.tae_decode_mode, ["preview_only", "fast_decode"], baseTaeMode),
     threads: Math.round(num(src.threads, base.threads, 0, 512)),
     extra_args: str(src.extra_args, base.extra_args)
   };
@@ -5582,6 +5599,11 @@ function buildSdArgs(input) {
   addPath(["--high-noise-diffusion-model"], input.highNoiseDiffusionModelPath);
   addPath(["--vae"], input.vaePath);
   addPath(["--tae"], input.taePath);
+  const cleanVaePath = input.vaePath ? normalizeFsPath(input.vaePath) : "";
+  const cleanTaePath = input.taePath ? normalizeFsPath(input.taePath) : "";
+  if (cleanTaePath && cleanVaePath && input.taePreviewOnly !== false && !extraFlags.has("--taesd-preview-only")) {
+    addOptional(["--taesd-preview-only"]);
+  }
   addPath(["--clip_l"], input.clipLPath);
   addPath(["--clip_g"], input.clipGPath);
   addPath(["--t5xxl"], input.t5xxlPath);
@@ -6139,6 +6161,69 @@ function extractInlinePromptLoraTags(prompt) {
   }
   const cleanedPrompt = raw.replace(new RegExp(INLINE_LORA_TAG_RE.source, "gi"), "").replace(/(?:\s*,\s*){2,}/g, ", ").replace(/\s{2,}/g, " ").replace(/^[,\s]+|[,\s]+$/g, "").trim();
   return { cleanedPrompt, tags };
+}
+function normalizePcTaeDecodeMode(raw) {
+  return typeof raw === "string" && raw.trim().toLowerCase() === "fast_decode" ? "fast_decode" : "preview_only";
+}
+function isPcTaeCandidate(entry) {
+  const text = `${entry.relativePath} ${entry.filename} ${entry.displayName}`.toLowerCase();
+  return /(?:^|[\s._\-/])(?:taesd|taef[12]|taew2(?:_1)?|taeqi2(?:_1)?|tiny_?klein\d*|tae)(?:$|[\s._\-/0-9])/i.test(text);
+}
+function resolveCatalogTaeRef(catalog, ref) {
+  const trimmed = ref.trim();
+  if (!trimmed) return null;
+  const direct = resolveModelRef(catalog, trimmed, ["vae"]);
+  if (direct) return direct;
+  const base = path9.basename(trimmed.replace(/\\/g, "/")).toLowerCase();
+  if (!base) return null;
+  const baseNoExt = base.replace(/\.[^.]+$/, "");
+  return catalog.models.find(
+    (m) => m.category === "vae" && (m.filename.toLowerCase() === base || m.displayName.toLowerCase() === baseNoExt)
+  ) ?? null;
+}
+function autoMatchFamilyTae(model, catalog, vae) {
+  const modelText = [
+    model.filename,
+    model.relativePath,
+    model.displayName,
+    model.ontology?.architecture || "",
+    model.ontology?.architectureLabel || ""
+  ].join(" ").toLowerCase();
+  const vaePool = catalog.models.filter(
+    (m) => m.category === "vae" && m.id !== vae?.id && isPcTaeCandidate(m)
+  );
+  if (vaePool.length === 0) return null;
+  const findByPatterns = (patterns) => {
+    for (const re of patterns) {
+      const hit = vaePool.find(
+        (m) => re.test(`${m.relativePath} ${m.filename} ${m.displayName}`.toLowerCase())
+      );
+      if (hit) return hit;
+    }
+    return null;
+  };
+  if (/qwen[-_.\s]*image|anima/.test(modelText)) {
+    return findByPatterns([/taeqi2[_.-]?1/, /taew2[_.-]?1/, /taeqi/]);
+  }
+  if (/\bwan\b|wan2|wan[-_.\s]?2/.test(modelText)) {
+    return findByPatterns([/taew2[_.-]?1/, /taeqi2[_.-]?1/, /taew2/]);
+  }
+  if (/klein/.test(modelText)) {
+    return findByPatterns([/tiny[_.-]?klein3/, /tiny[_.-]?klein/, /taef2/, /taef1/]);
+  }
+  if (/flux2|flux[-_.\s]?2|moss/.test(modelText)) {
+    return findByPatterns([/tiny[_.-]?klein3/, /taef2/, /taef1/]);
+  }
+  if (/flux|chroma|z[-_.\s]?image|lumina/.test(modelText)) {
+    return findByPatterns([/taef2/, /taef1/, /tiny[_.-]?klein3/]);
+  }
+  if (/sd3|stable[-_.\s]?diffusion[-_.\s]?3/.test(modelText)) {
+    return findByPatterns([/taesd3/]);
+  }
+  if (/sdxl|pony|illustrious|noobai/.test(modelText)) {
+    return findByPatterns([/taesdxl/]);
+  }
+  return null;
 }
 var SDCPP_SUPPORTED_CACHE_MODES = /* @__PURE__ */ new Set([
   "disabled",
@@ -7061,6 +7146,31 @@ ${this.tail(proc)}`);
       prompt: cleanedReqPrompt
     };
     const effectiveSdPreset = this.sdPresetFor(model, req.sd);
+    const sdcppExtInit = (req.sdcpp_ext && typeof req.sdcpp_ext === "object" ? req.sdcpp_ext : null) || (req.sdcppExt && typeof req.sdcppExt === "object" ? req.sdcppExt : null);
+    const sdcppLoadInit = sdcppExtInit && typeof sdcppExtInit.load === "object" && sdcppExtInit.load !== null ? sdcppExtInit.load : null;
+    const rawExplicitTae = typeof req.tae === "string" ? req.tae.trim() : "";
+    const taeDisabled = /^(none|off|disabled)$/i.test(rawExplicitTae);
+    let tae = null;
+    if (!taeDisabled) {
+      if (rawExplicitTae) {
+        tae = need(rawExplicitTae, ["vae"], "TAE");
+      } else {
+        const extTaeRef = typeof sdcppLoadInit?.taePath === "string" ? sdcppLoadInit.taePath.trim() : "";
+        const presetTaeRef = typeof effectiveSdPreset.tae === "string" ? effectiveSdPreset.tae.trim() : "";
+        if (extTaeRef && !/^(none|off|disabled)$/i.test(extTaeRef)) {
+          tae = resolveCatalogTaeRef(catalog, extTaeRef);
+        }
+        if (!tae && presetTaeRef && !/^(none|off|disabled)$/i.test(presetTaeRef)) {
+          tae = resolveCatalogTaeRef(catalog, presetTaeRef);
+        }
+        if (!tae) {
+          tae = autoMatchFamilyTae(model, catalog, vae);
+        }
+      }
+    }
+    const taeDecodeMode = normalizePcTaeDecodeMode(
+      req.tae_decode_mode ?? sdcppLoadInit?.taeDecodeMode ?? sdcppLoadInit?.tae_decode_mode ?? effectiveSdPreset.tae_decode_mode
+    );
     const ontologyAdviceEnabled = this.deps.getConfig().ontologyAdviceEnabled !== false;
     const ontologyEval = evaluateSdGenerationOntology({
       model,
@@ -7126,6 +7236,8 @@ ${this.tail(proc)}`);
       cancelled: false,
       model,
       vae,
+      tae,
+      taeDecodeMode,
       clipL,
       clipG,
       t5xxl,
@@ -7688,6 +7800,8 @@ ${this.tail(proc)}`);
         checkpointPath: isCheckpoint ? rec.model.absolutePath : void 0,
         diffusionModelPath: isCheckpoint ? void 0 : rec.model.absolutePath,
         vaePath: rec.vae?.absolutePath,
+        taePath: rec.tae?.absolutePath,
+        taePreviewOnly: rec.taeDecodeMode !== "fast_decode",
         clipLPath: rec.clipL?.absolutePath,
         clipGPath: rec.clipG?.absolutePath,
         t5xxlPath: rec.t5xxl?.absolutePath,
@@ -7885,6 +7999,9 @@ ${this.tail(proc)}`);
           sampleParamsObj.custom_sigmas = effCustomSigmas;
         }
         const batchCount = typeof rec.req.batch_count === "number" && Number.isFinite(rec.req.batch_count) ? Math.max(1, Math.min(8, Math.round(rec.req.batch_count))) : 1;
+        const previewExplicit = typeof rec.req.preview === "string" ? rec.req.preview.trim().toLowerCase() : "";
+        const previewDisabled = previewExplicit === "none" || sdcppGenExt?.showDiffusionProcess === false;
+        const effectivePreview = previewDisabled ? "none" : rec.tae?.absolutePath ? "tae" : previewExplicit === "tae" || previewExplicit === "proj" ? previewExplicit : "proj";
         const imgGenBody = {
           prompt,
           negative_prompt: rec.req.negative_prompt || "",
@@ -7895,7 +8012,7 @@ ${this.tail(proc)}`);
           embed_image_metadata: true,
           output_format: "png",
           output_compression: 100,
-          preview: "proj",
+          preview: effectivePreview,
           preview_interval: 2,
           sample_params: sampleParamsObj
         };
@@ -10171,6 +10288,15 @@ function normalizeSdBody(body) {
     distilled_guidance: pickNumber(body, "distilled_guidance", "distilledGuidance", "imgDistilledCfg"),
     model: pickString(body, "model", "model_id", "modelId"),
     vae: pickString(body, "vae", "vae_id", "vaeId"),
+    tae: pickString(body, "tae", "tae_id", "taeId", "taePath", "tae_path"),
+    tae_decode_mode: (() => {
+      const raw = pickString(body, "tae_decode_mode", "taeDecodeMode")?.trim().toLowerCase();
+      return raw === "fast_decode" || raw === "preview_only" ? raw : void 0;
+    })(),
+    preview: (() => {
+      const raw = pickString(body, "preview", "preview_mode", "previewMode")?.trim().toLowerCase();
+      return raw === "tae" || raw === "proj" || raw === "none" ? raw : void 0;
+    })(),
     clip_l: pickString(body, "clip_l", "clipL", "clip_l_id"),
     clip_g: pickString(body, "clip_g", "clipG", "clip_g_id"),
     t5xxl: pickString(body, "t5xxl", "t5xxl_id"),

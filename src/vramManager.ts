@@ -30,6 +30,7 @@ import {
   type SdJob,
   type SdJobStage,
   type SdPreset,
+  type SdTaeDecodeMode,
   type SdUpscaleRequest,
   type SdUpscaleResult,
   type ServerConfig,
@@ -158,6 +159,8 @@ interface JobRecord {
   cancelled: boolean;
   model: ModelEntry;
   vae: ModelEntry | null;
+  tae: ModelEntry | null;
+  taeDecodeMode: SdTaeDecodeMode;
   clipL: ModelEntry | null;
   clipG: ModelEntry | null;
   t5xxl: ModelEntry | null;
@@ -239,6 +242,84 @@ function extractInlinePromptLoraTags(prompt: string): {
     .replace(/^[,\s]+|[,\s]+$/g, '')
     .trim();
   return { cleanedPrompt, tags };
+}
+
+function normalizePcTaeDecodeMode(raw: unknown): SdTaeDecodeMode {
+  return typeof raw === 'string' && raw.trim().toLowerCase() === 'fast_decode'
+    ? 'fast_decode'
+    : 'preview_only';
+}
+
+function isPcTaeCandidate(entry: ModelEntry): boolean {
+  const text = `${entry.relativePath} ${entry.filename} ${entry.displayName}`.toLowerCase();
+  return /(?:^|[\s._\-/])(?:taesd|taef[12]|taew2(?:_1)?|taeqi2(?:_1)?|tiny_?klein\d*|tae)(?:$|[\s._\-/0-9])/i.test(text);
+}
+
+function resolveCatalogTaeRef(catalog: ModelCatalog, ref: string): ModelEntry | null {
+  const trimmed = ref.trim();
+  if (!trimmed) return null;
+  const direct = resolveModelRef(catalog, trimmed, ['vae']);
+  if (direct) return direct;
+  const base = path.basename(trimmed.replace(/\\/g, '/')).toLowerCase();
+  if (!base) return null;
+  const baseNoExt = base.replace(/\.[^.]+$/, '');
+  return (
+    catalog.models.find(
+      (m) =>
+        m.category === 'vae' &&
+        (m.filename.toLowerCase() === base || m.displayName.toLowerCase() === baseNoExt)
+    ) ?? null
+  );
+}
+
+function autoMatchFamilyTae(model: ModelEntry, catalog: ModelCatalog, vae: ModelEntry | null): ModelEntry | null {
+  const modelText = [
+    model.filename,
+    model.relativePath,
+    model.displayName,
+    model.ontology?.architecture || '',
+    model.ontology?.architectureLabel || '',
+  ]
+    .join(' ')
+    .toLowerCase();
+
+  const vaePool = catalog.models.filter(
+    (m) => m.category === 'vae' && m.id !== vae?.id && isPcTaeCandidate(m)
+  );
+  if (vaePool.length === 0) return null;
+
+  const findByPatterns = (patterns: RegExp[]): ModelEntry | null => {
+    for (const re of patterns) {
+      const hit = vaePool.find((m) =>
+        re.test(`${m.relativePath} ${m.filename} ${m.displayName}`.toLowerCase())
+      );
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  if (/qwen[-_.\s]*image|anima/.test(modelText)) {
+    return findByPatterns([/taeqi2[_.-]?1/, /taew2[_.-]?1/, /taeqi/]);
+  }
+  if (/\bwan\b|wan2|wan[-_.\s]?2/.test(modelText)) {
+    return findByPatterns([/taew2[_.-]?1/, /taeqi2[_.-]?1/, /taew2/]);
+  }
+  if (/klein/.test(modelText)) {
+    return findByPatterns([/tiny[_.-]?klein3/, /tiny[_.-]?klein/, /taef2/, /taef1/]);
+  }
+  if (/flux2|flux[-_.\s]?2|moss/.test(modelText)) {
+    return findByPatterns([/tiny[_.-]?klein3/, /taef2/, /taef1/]);
+  }
+  if (/flux|chroma|z[-_.\s]?image|lumina/.test(modelText)) {
+    return findByPatterns([/taef2/, /taef1/, /tiny[_.-]?klein3/]);
+  }
+  if (/sd3|stable[-_.\s]?diffusion[-_.\s]?3/.test(modelText)) {
+    return findByPatterns([/taesd3/]);
+  }
+  if (/sdxl|pony|illustrious|noobai/.test(modelText)) {
+    return findByPatterns([/taesdxl/]);
+  }
+  return null;
 }
 
 const SDCPP_SUPPORTED_CACHE_MODES = new Set([
@@ -1299,6 +1380,39 @@ export class VramManager extends EventEmitter {
     };
 
     const effectiveSdPreset = this.sdPresetFor(model, req.sd);
+    const sdcppExtInit =
+      (req.sdcpp_ext && typeof req.sdcpp_ext === 'object' ? req.sdcpp_ext : null) ||
+      (req.sdcppExt && typeof req.sdcppExt === 'object' ? req.sdcppExt : null);
+    const sdcppLoadInit =
+      sdcppExtInit && typeof sdcppExtInit.load === 'object' && sdcppExtInit.load !== null
+        ? (sdcppExtInit.load as Record<string, unknown>)
+        : null;
+    const rawExplicitTae = typeof req.tae === 'string' ? req.tae.trim() : '';
+    const taeDisabled = /^(none|off|disabled)$/i.test(rawExplicitTae);
+    let tae: ModelEntry | null = null;
+    if (!taeDisabled) {
+      if (rawExplicitTae) {
+        tae = need(rawExplicitTae, ['vae'], 'TAE');
+      } else {
+        const extTaeRef = typeof sdcppLoadInit?.taePath === 'string' ? sdcppLoadInit.taePath.trim() : '';
+        const presetTaeRef = typeof effectiveSdPreset.tae === 'string' ? effectiveSdPreset.tae.trim() : '';
+        if (extTaeRef && !/^(none|off|disabled)$/i.test(extTaeRef)) {
+          tae = resolveCatalogTaeRef(catalog, extTaeRef);
+        }
+        if (!tae && presetTaeRef && !/^(none|off|disabled)$/i.test(presetTaeRef)) {
+          tae = resolveCatalogTaeRef(catalog, presetTaeRef);
+        }
+        if (!tae) {
+          tae = autoMatchFamilyTae(model, catalog, vae);
+        }
+      }
+    }
+    const taeDecodeMode: SdTaeDecodeMode = normalizePcTaeDecodeMode(
+      req.tae_decode_mode ??
+        sdcppLoadInit?.taeDecodeMode ??
+        sdcppLoadInit?.tae_decode_mode ??
+        effectiveSdPreset.tae_decode_mode
+    );
     const ontologyAdviceEnabled = this.deps.getConfig().ontologyAdviceEnabled !== false;
     const ontologyEval = evaluateSdGenerationOntology({
       model,
@@ -1365,6 +1479,8 @@ export class VramManager extends EventEmitter {
       cancelled: false,
       model,
       vae,
+      tae,
+      taeDecodeMode,
       clipL,
       clipG,
       t5xxl,
@@ -2008,6 +2124,8 @@ export class VramManager extends EventEmitter {
         checkpointPath: isCheckpoint ? rec.model.absolutePath : undefined,
         diffusionModelPath: isCheckpoint ? undefined : rec.model.absolutePath,
         vaePath: rec.vae?.absolutePath,
+        taePath: rec.tae?.absolutePath,
+        taePreviewOnly: rec.taeDecodeMode !== 'fast_decode',
         clipLPath: rec.clipL?.absolutePath,
         clipGPath: rec.clipG?.absolutePath,
         t5xxlPath: rec.t5xxl?.absolutePath,
@@ -2239,6 +2357,16 @@ export class VramManager extends EventEmitter {
           typeof rec.req.batch_count === 'number' && Number.isFinite(rec.req.batch_count)
             ? Math.max(1, Math.min(8, Math.round(rec.req.batch_count)))
             : 1;
+        const previewExplicit = typeof rec.req.preview === 'string' ? rec.req.preview.trim().toLowerCase() : '';
+        const previewDisabled =
+          previewExplicit === 'none' || sdcppGenExt?.showDiffusionProcess === false;
+        const effectivePreview = previewDisabled
+          ? 'none'
+          : rec.tae?.absolutePath
+            ? 'tae'
+            : previewExplicit === 'tae' || previewExplicit === 'proj'
+              ? previewExplicit
+              : 'proj';
         const imgGenBody: Record<string, unknown> = {
           prompt,
           negative_prompt: rec.req.negative_prompt || '',
@@ -2249,7 +2377,7 @@ export class VramManager extends EventEmitter {
           embed_image_metadata: true,
           output_format: 'png',
           output_compression: 100,
-          preview: 'proj',
+          preview: effectivePreview,
           preview_interval: 2,
           sample_params: sampleParamsObj,
         };
