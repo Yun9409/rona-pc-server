@@ -64,17 +64,21 @@ function defaultLlmPreset() {
   return {
     llm_engine: "auto",
     bmoe_cache_mb: 0,
+    bmoe_cache_ceil_mb: 0,
     bmoe_prefill_device: "auto",
     bmoe_auto_plan: true,
+    bmoe_row_stream: false,
     bmoe_ctx_checkpoints: 16,
     fit: "on",
     fit_ctx: 4096,
     n_gpu_layers: "auto",
     cpu_moe: false,
     n_cpu_moe: 0,
+    moe_cache_mb: 0,
     override_tensor: [],
     kv_offload: true,
     load_mode: "mmap",
+    lazy_mode: "auto",
     split_mode: "layer",
     main_gpu: 0,
     flash_attn: "auto",
@@ -356,17 +360,21 @@ function sanitizeLlmPreset(input, base = defaultLlmPreset()) {
   return {
     llm_engine: oneOf(src.llm_engine, ["auto", "llama", "bmoe"], base.llm_engine ?? "auto"),
     bmoe_cache_mb: Math.round(num(src.bmoe_cache_mb, base.bmoe_cache_mb ?? 0, 0, 524288)),
+    bmoe_cache_ceil_mb: Math.round(num(src.bmoe_cache_ceil_mb, base.bmoe_cache_ceil_mb ?? 0, -1, 524288)),
     bmoe_prefill_device: oneOf(src.bmoe_prefill_device, ["auto", "cpu", "gpu"], base.bmoe_prefill_device ?? "auto"),
     bmoe_auto_plan: bool(src.bmoe_auto_plan, base.bmoe_auto_plan ?? true),
+    bmoe_row_stream: bool(src.bmoe_row_stream, base.bmoe_row_stream ?? false),
     bmoe_ctx_checkpoints: Math.round(num(src.bmoe_ctx_checkpoints, base.bmoe_ctx_checkpoints ?? 16, 0, 64)),
     fit: oneOf(src.fit, ["on", "off"], base.fit),
     fit_ctx: Math.round(num(src.fit_ctx, base.fit_ctx, 256, 1048576)),
     n_gpu_layers,
     cpu_moe: bool(src.cpu_moe, base.cpu_moe),
     n_cpu_moe: Math.round(num(src.n_cpu_moe, base.n_cpu_moe, 0, 999)),
+    moe_cache_mb: Math.round(num(src.moe_cache_mb, base.moe_cache_mb ?? 0, 0, 524288)),
     override_tensor: strArray(src.override_tensor, base.override_tensor),
     kv_offload: bool(src.kv_offload, base.kv_offload),
     load_mode: oneOf(src.load_mode, ["mmap", "no-mmap", "mlock"], base.load_mode),
+    lazy_mode: oneOf(src.lazy_mode, ["auto", "on", "off"], base.lazy_mode ?? "auto"),
     split_mode: oneOf(src.split_mode, ["none", "layer", "row", "tensor"], base.split_mode),
     main_gpu: Math.round(num(src.main_gpu, base.main_gpu, 0, 63)),
     flash_attn: oneOf(src.flash_attn, ["auto", "on", "off"], base.flash_attn),
@@ -662,15 +670,27 @@ function validateLlmPresetPatch(input) {
   const bmoeCacheMb = checkNumRange(input, "bmoe_cache_mb", "BigMoeOnEdge \uC804\uBB38\uAC00 \uCE90\uC2DC(MiB)", 0, 524288, true);
   if (!bmoeCacheMb.ok) return bmoeCacheMb;
   if (bmoeCacheMb.value !== void 0) out.bmoe_cache_mb = bmoeCacheMb.value;
+  const bmoeCacheCeilMb = checkNumRange(input, "bmoe_cache_ceil_mb", "BigMoeOnEdge \uC790\uB3D9 \uCE90\uC2DC \uC0C1\uD55C(MiB)", -1, 524288, true);
+  if (!bmoeCacheCeilMb.ok) return bmoeCacheCeilMb;
+  if (bmoeCacheCeilMb.value !== void 0) out.bmoe_cache_ceil_mb = bmoeCacheCeilMb.value;
+  const bmoeRowStream = checkBool(input, "bmoe_row_stream", "BigMoeOnEdge \uC784\uBCA0\uB529 SSD \uC9C1\uB3C5");
+  if (!bmoeRowStream.ok) return bmoeRowStream;
+  if (bmoeRowStream.value !== void 0) out.bmoe_row_stream = bmoeRowStream.value;
   const bmoeCtxCheckpoints = checkNumRange(input, "bmoe_ctx_checkpoints", "BigMoeOnEdge \uCEE8\uD14D\uC2A4\uD2B8 \uCCB4\uD06C\uD3EC\uC778\uD2B8", 0, 64, true);
   if (!bmoeCtxCheckpoints.ok) return bmoeCtxCheckpoints;
   if (bmoeCtxCheckpoints.value !== void 0) out.bmoe_ctx_checkpoints = bmoeCtxCheckpoints.value;
+  const moeCacheMb = checkNumRange(input, "moe_cache_mb", "GPU \uC804\uBB38\uAC00 \uCE90\uC2DC(MiB)", 0, 524288, true);
+  if (!moeCacheMb.ok) return moeCacheMb;
+  if (moeCacheMb.value !== void 0) out.moe_cache_mb = moeCacheMb.value;
   const fit = checkEnum(input, "fit", "\uC790\uB3D9 \uBA54\uBAA8\uB9AC \uB9DE\uCDA4", ["on", "off"]);
   if (!fit.ok) return fit;
   if (fit.value !== void 0) out.fit = fit.value;
   const loadMode = checkEnum(input, "load_mode", "\uBAA8\uB378 \uB85C\uB529 \uBC29\uC2DD", ["mmap", "no-mmap", "mlock"]);
   if (!loadMode.ok) return loadMode;
   if (loadMode.value !== void 0) out.load_mode = loadMode.value;
+  const lazyMode = checkEnum(input, "lazy_mode", "SSD \uC9C0\uC5F0 \uB85C\uB529", ["auto", "on", "off"]);
+  if (!lazyMode.ok) return lazyMode;
+  if (lazyMode.value !== void 0) out.lazy_mode = lazyMode.value;
   const splitMode = checkEnum(input, "split_mode", "\uBA40\uD2F0 GPU \uBD84\uD560", ["none", "layer", "row", "tensor"]);
   if (!splitMode.ok) return splitMode;
   if (splitMode.value !== void 0) out.split_mode = splitMode.value;
@@ -1936,7 +1956,7 @@ var MOE_NAME_PATTERNS = [
   /\d+(?:\.\d+)?b[-_. ]?a\d+(?:\.\d+)?b/i,
   /(?:^|[-_. /\s])a\d+(?:\.\d+)?b(?:[-_. /\s]|$)/i,
   /(?:^|[-_. /\s])moe(?:[-_. /\s]|$)/i,
-  /qwen[23][._-]?moe/i,
+  /qwen[234][._-]?moe/i,
   /gemma[-_.]?4[-_.].*a\d+(?:\.\d+)?b/i,
   /mixtral/i,
   /(?:^|[-_. /\s])\d+x\d+(?:\.\d+)?b(?:[-_. /\s]|$)/i,
@@ -5268,6 +5288,7 @@ import { EventEmitter } from "node:events";
 import { copyFileSync, existsSync as existsSync9, linkSync, mkdirSync as mkdirSync7, readdirSync as readdirSync4, rmSync as rmSync5, statSync as statSync8, writeFileSync as writeFileSync6 } from "node:fs";
 import http from "node:http";
 import net from "node:net";
+import os4 from "node:os";
 import path9 from "node:path";
 
 // src/flagGuard.ts
@@ -5437,6 +5458,17 @@ function flashAttnValueStyle(probe) {
   if (!probe || !probe.ok) return true;
   return /--flash-attn[^\n]*\[?\s*on\s*\|\s*off\s*\|\s*auto/i.test(probe.text) || /--flash-attn\s+\[on/i.test(probe.text);
 }
+var BMOE_SUPPORTED_KV_TYPES = /* @__PURE__ */ new Set([
+  "f32",
+  "f16",
+  "bf16",
+  "q8_0",
+  "q4_0",
+  "q4_1",
+  "q5_0",
+  "q5_1",
+  "iq4_nl"
+]);
 function buildBmoeArgs(input) {
   const p = input.preset;
   const probe = input.probe;
@@ -5448,6 +5480,11 @@ function buildBmoeArgs(input) {
     if (flag) g.push([flag, ...values.map(String)]);
     else unsupported.push(aliases[0]);
   };
+  const extraGroups = groupExtraArgs(p.extra_args);
+  const hasExtraBmoeFlag = (flags) => extraGroups.some((grp) => {
+    const f = (grp[0] || "").toLowerCase();
+    return flags.some((t) => f === t.toLowerCase() || f.startsWith(`${t.toLowerCase()}=`));
+  });
   if (p.bmoe_auto_plan !== false) add(["--auto"]);
   else add(["--no-auto"]);
   add(["--no-api-key"]);
@@ -5460,8 +5497,46 @@ function buildBmoeArgs(input) {
   if (probe?.ok && probe.flags.has("--chat-only")) add(["--chat-only"]);
   if (p.threads > 0) add(["--threads", "-t"], p.threads);
   if (p.threads_batch > 0) add(["--threads-batch"], p.threads_batch);
-  if (typeof p.bmoe_cache_mb === "number" && p.bmoe_cache_mb > 0) {
-    add(["--cache-mb"], Math.round(p.bmoe_cache_mb));
+  if ((!probe || !probe.ok || probe.flags.has("--cache-type-k") || probe.flags.has("-ctk")) && !hasExtraBmoeFlag(["--cache-type-k", "-ctk"])) {
+    if (BMOE_SUPPORTED_KV_TYPES.has(p.cache_type_k)) {
+      add(["--cache-type-k", "-ctk"], p.cache_type_k);
+    } else {
+      add(["--cache-type-k", "-ctk"], "q8_0");
+      warnings.push(
+        `BigMoeOnEdge\uAC00 K \uCE90\uC2DC \uC591\uC790\uD654 '${p.cache_type_k}' \uD615\uC2DD\uC744 \uC9C0\uC6D0\uD558\uC9C0 \uC54A\uC544 q8_0\uC73C\uB85C \uB300\uCCB4\uD588\uC2B5\uB2C8\uB2E4.`
+      );
+    }
+  }
+  if ((!probe || !probe.ok || probe.flags.has("--cache-type-v") || probe.flags.has("-ctv")) && !hasExtraBmoeFlag(["--cache-type-v", "-ctv"])) {
+    if (BMOE_SUPPORTED_KV_TYPES.has(p.cache_type_v)) {
+      add(["--cache-type-v", "-ctv"], p.cache_type_v);
+    } else {
+      add(["--cache-type-v", "-ctv"], "q8_0");
+      warnings.push(
+        `BigMoeOnEdge\uAC00 V \uCE90\uC2DC \uC591\uC790\uD654 '${p.cache_type_v}' \uD615\uC2DD\uC744 \uC9C0\uC6D0\uD558\uC9C0 \uC54A\uC544 q8_0\uC73C\uB85C \uB300\uCCB4\uD588\uC2B5\uB2C8\uB2E4.`
+      );
+    }
+  }
+  const fixedCacheMb = typeof p.bmoe_cache_mb === "number" && p.bmoe_cache_mb > 0 ? Math.round(p.bmoe_cache_mb) : 0;
+  if (fixedCacheMb > 0) {
+    if (!hasExtraBmoeFlag(["--cache-mb"])) {
+      add(["--cache-mb"], fixedCacheMb);
+    }
+  } else if ((!probe || !probe.ok || probe.flags.has("--cache-ceil-mb")) && !hasExtraBmoeFlag(["--cache-ceil-mb"])) {
+    const rawCeil = typeof p.bmoe_cache_ceil_mb === "number" && Number.isFinite(p.bmoe_cache_ceil_mb) ? Math.round(p.bmoe_cache_ceil_mb) : 0;
+    if (rawCeil > 0) {
+      add(["--cache-ceil-mb"], rawCeil);
+    } else if (rawCeil === 0 && typeof input.hostTotalRamMb === "number" && input.hostTotalRamMb > 0) {
+      const ratio = p.ctx_size >= 196608 ? 0.32 : p.ctx_size >= 65536 ? 0.4 : 0.5;
+      const autoCeilMb = Math.max(3072, Math.floor(input.hostTotalRamMb * ratio));
+      add(["--cache-ceil-mb"], autoCeilMb);
+    }
+  }
+  if (p.ubatch_size > 0 && (!probe || !probe.ok || probe.flags.has("--ubatch")) && !hasExtraBmoeFlag(["--ubatch"])) {
+    add(["--ubatch"], Math.round(p.ubatch_size));
+  }
+  if (p.bmoe_row_stream === true && (!probe || !probe.ok || probe.flags.has("--row-stream")) && !hasExtraBmoeFlag(["--row-stream"])) {
+    add(["--row-stream"]);
   }
   if (p.bmoe_prefill_device === "cpu") {
     add(["--prefill-device"], "cpu");
@@ -5469,11 +5544,6 @@ function buildBmoeArgs(input) {
   if (p.n_gpu_layers === 0) {
     add(["--devices"], "cpu");
   }
-  const extraGroups = groupExtraArgs(p.extra_args);
-  const hasExtraBmoeFlag = (flags) => extraGroups.some((grp) => {
-    const f = (grp[0] || "").toLowerCase();
-    return flags.some((t) => f === t.toLowerCase() || f.startsWith(`${t.toLowerCase()}=`));
-  });
   if (probe?.ok && probe.flags.has("--parent-pid") && !hasExtraBmoeFlag(["--parent-pid"])) {
     add(["--parent-pid"], process.pid);
   }
@@ -5505,6 +5575,11 @@ function buildLlamaArgs(input) {
     if (flag) g.push([flag, ...values.map(String)]);
     else unsupported.push(aliases[0]);
   };
+  const extraGroups = groupExtraArgs(p.extra_args);
+  const hasExtraFlag = (flags) => extraGroups.some((grp) => {
+    const f = (grp[0] || "").toLowerCase();
+    return flags.some((t) => f === t.toLowerCase() || f.startsWith(`${t.toLowerCase()}=`));
+  });
   g.push(["-m", input.modelPath]);
   g.push(["--host", input.host]);
   g.push(["--port", String(input.port)]);
@@ -5514,6 +5589,9 @@ function buildLlamaArgs(input) {
   if (typeof p.n_gpu_layers === "number") add(["-ngl", "--gpu-layers", "--n-gpu-layers"], p.n_gpu_layers);
   if (p.cpu_moe) add(["--cpu-moe", "-cmoe"]);
   else if (p.n_cpu_moe > 0) add(["--n-cpu-moe", "-ncmoe"], p.n_cpu_moe);
+  if (typeof p.moe_cache_mb === "number" && p.moe_cache_mb > 0 && (!probe || !probe.ok || probe.flags.has("--moe-cache-mib")) && !hasExtraFlag(["--moe-cache-mib"])) {
+    add(["--moe-cache-mib"], Math.round(p.moe_cache_mb));
+  }
   for (const ot of p.override_tensor) {
     if (ot.trim()) add(["--override-tensor", "-ot"], ot.trim());
   }
@@ -5528,6 +5606,15 @@ function buildLlamaArgs(input) {
     add(["--mlock"]);
   } else {
     add(["--mmap"]);
+  }
+  const hasEngramCpuOverride = Array.isArray(p.override_tensor) && p.override_tensor.some((s) => /per_layer_token_embd/i.test(s));
+  const explicitLazyMode = p.lazy_mode === "on" || p.lazy_mode === "off";
+  const effectiveLazyMode = explicitLazyMode ? p.lazy_mode : hasEngramCpuOverride ? "on" : "auto";
+  if ((effectiveLazyMode === "on" || effectiveLazyMode === "off") && !hasExtraFlag(["--lazy-mode"])) {
+    const canInjectLazyMode = explicitLazyMode ? !probe || !probe.ok || probe.flags.has("--lazy-mode") : Boolean(probe?.ok && probe.flags.has("--lazy-mode"));
+    if (canInjectLazyMode) {
+      add(["--lazy-mode"], effectiveLazyMode);
+    }
   }
   add(["--split-mode", "-sm"], p.split_mode);
   add(["--main-gpu", "-mg"], p.main_gpu);
@@ -5546,16 +5633,12 @@ function buildLlamaArgs(input) {
   if (p.threads > 0) add(["--threads", "-t"], p.threads);
   if (p.threads_batch > 0) add(["--threads-batch", "-tb"], p.threads_batch);
   if (p.prio !== 0) add(["--prio"], p.prio);
-  const extraGroups = groupExtraArgs(p.extra_args);
-  const hasExtraFlag = (flags) => extraGroups.some((grp) => {
-    const f = (grp[0] || "").toLowerCase();
-    return flags.some((t) => f === t.toLowerCase() || f.startsWith(`${t.toLowerCase()}=`));
-  });
   if (probe?.ok && probe.flags.has("--no-warmup") && !hasExtraFlag(["--no-warmup"])) {
     add(["--no-warmup"]);
   }
+  const autoLlamaCtxCp = p.ctx_size >= 262144 ? 4 : p.ctx_size >= 65536 ? 8 : 32;
   if (probe?.ok && (probe.flags.has("--ctx-checkpoints") || probe.flags.has("-ctxcp")) && !hasExtraFlag(["--ctx-checkpoints", "-ctxcp"])) {
-    add(["--ctx-checkpoints", "-ctxcp"], 32);
+    add(["--ctx-checkpoints", "-ctxcp"], autoLlamaCtxCp);
   }
   if (input.slotSaveDir && probe?.ok && probe.flags.has("--slot-save-path") && !hasExtraFlag(["--slot-save-path"])) {
     add(["--slot-save-path"], input.slotSaveDir);
@@ -7412,6 +7495,7 @@ ${this.tail(proc)}`);
       const dataDir = bmoeDataDirFor(cfg.runtime_dir);
       mkdirSync7(dataDir, { recursive: true });
       const modelsDir = path9.dirname(model.absolutePath);
+      const hostTotalRamMb = Math.round(os4.totalmem() / (1024 * 1024));
       const probeArgs2 = buildBmoeArgs({
         modelPath: model.absolutePath,
         host: "127.0.0.1",
@@ -7419,7 +7503,9 @@ ${this.tail(proc)}`);
         dataDir,
         modelsDir,
         preset,
-        probe: probe2
+        probe: probe2,
+        hostTotalRamMb,
+        modelSizeBytes: model.sizeBytes
       });
       const key2 = createHash6("sha1").update(`bmoe:${JSON.stringify(probeArgs2.args)}`).digest("hex");
       const activeBackend2 = rt.bmoeCudaPackReady && rt.backend === "cuda" ? "BigMoeOnEdge CUDA" : "BigMoeOnEdge";
@@ -7478,7 +7564,9 @@ ${this.tail(proc)}`);
         dataDir,
         modelsDir,
         preset,
-        probe: probe2
+        probe: probe2,
+        hostTotalRamMb,
+        modelSizeBytes: model.sizeBytes
       });
       const startMsg2 = `[rona] ${activeBackend2} \uC2DC\uC791 (port=${port2}, model=${model.displayName}, ${decision.reason})`;
       this.log(`bmoe-server \uC2E4\uD589 \uC778\uC790: ${built2.args.join(" ")}`);
@@ -10155,7 +10243,7 @@ import path12 from "node:path";
 // src/audioRuntime.ts
 import { execFile as execFile5 } from "node:child_process";
 import { existsSync as existsSync11, mkdtempSync, readFileSync as readFileSync6, rmSync as rmSync6, writeFileSync as writeFileSync7 } from "node:fs";
-import os4 from "node:os";
+import os5 from "node:os";
 import path11 from "node:path";
 import { promisify } from "node:util";
 var execFileAsync = promisify(execFile5);
@@ -10244,7 +10332,7 @@ async function runLocalStt(serverCfg, body) {
   }
   const commaIdx = rawAudio.indexOf(",");
   const b64 = commaIdx >= 0 ? rawAudio.slice(commaIdx + 1) : rawAudio;
-  const tmpDir = mkdtempSync(path11.join(os4.tmpdir(), "rona-stt-"));
+  const tmpDir = mkdtempSync(path11.join(os5.tmpdir(), "rona-stt-"));
   try {
     const ext = (body.mimeType || "").includes("wav") ? ".wav" : ".webm";
     const inFile = path11.join(tmpDir, `input${ext}`);
@@ -10296,7 +10384,7 @@ async function runLocalTts(serverCfg, body) {
       message: status.tts.message
     };
   }
-  const tmpDir = mkdtempSync(path11.join(os4.tmpdir(), "rona-tts-"));
+  const tmpDir = mkdtempSync(path11.join(os5.tmpdir(), "rona-tts-"));
   try {
     const outWav = path11.join(tmpDir, "speech.wav");
     if (status.tts.engine === "binary" && status.tts.binaryPath) {
