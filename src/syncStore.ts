@@ -70,6 +70,21 @@ function emptyRecordsMap(): Record<SyncNamespace, Record<string, SyncRecord>> {
   };
 }
 
+const LEGACY_MSG_ID_TS_RE = /^msg-(\d{13})(?:[-_].*)?$/;
+const MIN_LEGACY_TS_MS = 1_577_836_800_000; // 2020-01-01T00:00:00Z
+const MAX_LEGACY_TS_MS = 4_102_444_800_000; // 2100-01-01T00:00:00Z
+
+export function inferLegacyMessageIdTimestampMs(id: unknown): number {
+  if (typeof id !== 'string') return 0;
+  const m = LEGACY_MSG_ID_TS_RE.exec(id.trim());
+  if (!m) return 0;
+  const parsed = Number(m[1]);
+  if (!Number.isFinite(parsed) || parsed < MIN_LEGACY_TS_MS || parsed > MAX_LEGACY_TS_MS) {
+    return 0;
+  }
+  return parsed;
+}
+
 function messageTimestamp(m: Record<string, unknown>, fallbackIndex: number): number {
   for (const k of ['timestamp', 'createdAt', 'updatedAt']) {
     const v = m[k];
@@ -79,6 +94,8 @@ function messageTimestamp(m: Record<string, unknown>, fallbackIndex: number): nu
       if (Number.isFinite(parsed)) return parsed;
     }
   }
+  const inferred = inferLegacyMessageIdTimestampMs(m.id);
+  if (inferred > 0) return inferred;
   return fallbackIndex;
 }
 
@@ -91,7 +108,7 @@ function messageUpdatedAt(m: Record<string, unknown>): number {
       if (Number.isFinite(parsed)) return parsed;
     }
   }
-  return 0;
+  return inferLegacyMessageIdTimestampMs(m.id);
 }
 
 function isGreetingLikeMessage(m: Record<string, unknown>): boolean {
@@ -184,6 +201,40 @@ function trimDeletedMessagesMap(
   return Object.fromEntries(entries.slice(0, maxEntries));
 }
 
+function canChatPayloadsBeIdentical(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!isPlainObj(a) || !isPlainObj(b)) return false;
+  const aMsgs = Array.isArray(a.messages) ? a.messages : null;
+  const bMsgs = Array.isArray(b.messages) ? b.messages : null;
+  if (Boolean(aMsgs) !== Boolean(bMsgs)) return false;
+  if (aMsgs && bMsgs) {
+    if (aMsgs.length !== bMsgs.length) return false;
+    if (aMsgs.length > 0) {
+      const aFirst = aMsgs[0];
+      const bFirst = bMsgs[0];
+      const aLast = aMsgs[aMsgs.length - 1];
+      const bLast = bMsgs[bMsgs.length - 1];
+      if (isPlainObj(aFirst) && isPlainObj(bFirst)) {
+        if (aFirst.id !== bFirst.id || aFirst.updatedAt !== bFirst.updatedAt) return false;
+      }
+      if (isPlainObj(aLast) && isPlainObj(bLast)) {
+        if (
+          aLast.id !== bLast.id ||
+          aLast.updatedAt !== bLast.updatedAt ||
+          aLast.content !== bLast.content
+        ) {
+          return false;
+        }
+      }
+    }
+  }
+  if (readClearedBeforeTs(a) !== readClearedBeforeTs(b)) return false;
+  const aDel = isPlainObj(a.deletedMessages) ? Object.keys(a.deletedMessages).length : 0;
+  const bDel = isPlainObj(b.deletedMessages) ? Object.keys(b.deletedMessages).length : 0;
+  if (aDel !== bDel) return false;
+  return true;
+}
+
 /**
  * 채팅 세션 payload를 충돌 안전 병합합니다:
  * - 메시지 ID 단위 합집합 병합 + deletedMessages / clearedBeforeTs 기준 LWW 삭제 반영
@@ -196,6 +247,9 @@ export function mergeChatPayload(
   existingUpdatedAt: number,
   incomingUpdatedAt: number
 ): unknown {
+  if (existingPayload === incomingPayload) {
+    return existingPayload;
+  }
   if (!isPlainObj(existingPayload) || !isPlainObj(incomingPayload)) {
     return incomingUpdatedAt >= existingUpdatedAt ? incomingPayload : existingPayload;
   }
@@ -334,7 +388,7 @@ function isDefaultCharacterData(id: string, data: Record<string, unknown>): bool
     const desc = strField(data, 'description');
     const creator = strField(data, 'creator');
     const subtitle = strField(data, 'subtitle');
-    const looksDefaultName = name === '' || name === '아리아 (샘플 캐릭터)';
+    const looksDefaultName = name === '' || name === '아리아' || name === '아리아 (샘플 캐릭터)';
     const looksDefaultDesc =
       !desc || desc.startsWith('심야 도서관 열람실에서 이야기를 나누는 차분하고 재치 있는 대화 파트너');
     const looksDefaultMeta =
@@ -432,6 +486,28 @@ export class SyncStore {
   readonly blobsDir: string;
   private state: SyncDiskState;
   private readonly listeners = new Set<(event: SyncEventPayload) => void>();
+  private readonly payloadJsonCache = new Map<string, string>();
+
+  private cacheKey(ns: SyncNamespace, id: string): string {
+    return `${ns}:${id}`;
+  }
+
+  private getCachedPayloadJson(ns: SyncNamespace, id: string, payload: unknown): string {
+    const key = this.cacheKey(ns, id);
+    const cached = this.payloadJsonCache.get(key);
+    if (cached !== undefined) return cached;
+    const serialized = JSON.stringify(payload);
+    this.payloadJsonCache.set(key, serialized);
+    return serialized;
+  }
+
+  private setCachedPayloadJson(ns: SyncNamespace, id: string, serialized: string): void {
+    this.payloadJsonCache.set(this.cacheKey(ns, id), serialized);
+  }
+
+  private clearCachedPayloadJson(ns: SyncNamespace, id: string): void {
+    this.payloadJsonCache.delete(this.cacheKey(ns, id));
+  }
 
   constructor(syncDir: string) {
     this.syncDir = path.resolve(syncDir);
@@ -659,6 +735,7 @@ export class SyncStore {
             payload: null,
           };
           bucket[id] = tomb;
+          this.clearCachedPayloadJson(raw.namespace, id);
           touchedNamespaces.add(raw.namespace);
           deletionEvents.push({ namespace: raw.namespace, id, deletedAt: tombTs });
           outRecords.push(tomb);
@@ -714,6 +791,7 @@ export class SyncStore {
           payload: raw.payload,
         };
         bucket[id] = created;
+        this.clearCachedPayloadJson(raw.namespace, id);
         touchedNamespaces.add(raw.namespace);
         outRecords.push(created);
         applied += 1;
@@ -722,8 +800,39 @@ export class SyncStore {
 
       // chats 네임스페이스는 항상 메시지 ID 합집합 병합 (동시 채팅 유실 방지)
       if (raw.namespace === 'chats' && !existing.deletedAt) {
+        // O(1) 사전 체크: 참조 동일 또는 동일 구조·직렬화 페이로드는 병합 생략
+        if (existing.payload === raw.payload && incomingUpdatedAt <= existing.updatedAt) {
+          skipped += 1;
+          continue;
+        }
+        const existingJson = this.getCachedPayloadJson('chats', id, existing.payload);
+        if (canChatPayloadsBeIdentical(existing.payload, raw.payload)) {
+          const incomingJson = JSON.stringify(raw.payload);
+          if (incomingJson === existingJson) {
+            if (incomingUpdatedAt <= existing.updatedAt) {
+              skipped += 1;
+              continue;
+            }
+            this.state.cursor += 1;
+            const bumpedRec: SyncRecord = {
+              id,
+              namespace: 'chats',
+              updatedAt: incomingUpdatedAt,
+              deviceId: cleanDevice,
+              cursor: this.state.cursor,
+              payload: existing.payload,
+            };
+            bucket[id] = bumpedRec;
+            this.setCachedPayloadJson('chats', id, existingJson);
+            touchedNamespaces.add('chats');
+            outRecords.push(bumpedRec);
+            merged += 1;
+            continue;
+          }
+        }
         const mergedPayload = mergeChatPayload(existing.payload, raw.payload, existing.updatedAt, incomingUpdatedAt);
-        const changed = JSON.stringify(mergedPayload) !== JSON.stringify(existing.payload);
+        const mergedJson = JSON.stringify(mergedPayload);
+        const changed = mergedJson !== existingJson;
         if (!changed && incomingUpdatedAt <= existing.updatedAt) {
           skipped += 1;
           continue;
@@ -738,6 +847,7 @@ export class SyncStore {
           payload: mergedPayload,
         };
         bucket[id] = nextRec;
+        this.setCachedPayloadJson('chats', id, mergedJson);
         touchedNamespaces.add('chats');
         outRecords.push(nextRec);
         merged += 1;
@@ -749,12 +859,18 @@ export class SyncStore {
       const existingIsPlaceholder =
         !existing.deletedAt &&
         isUnmodifiedDefaultPlaceholderRecord(raw.namespace, id, existing.payload);
+      let incomingJsonCache: string | undefined;
+      const payloadDiffersAtSameTs = (): boolean => {
+        if (existing.payload === raw.payload) return false;
+        const exJson = this.getCachedPayloadJson(raw.namespace, id, existing.payload);
+        incomingJsonCache = JSON.stringify(raw.payload);
+        return exJson !== incomingJsonCache;
+      };
       const shouldWinLww =
         Boolean(existing.deletedAt) ||
         (existingIsPlaceholder && !incomingIsPlaceholder) ||
         incomingUpdatedAt > existing.updatedAt ||
-        (incomingUpdatedAt === existing.updatedAt &&
-          JSON.stringify(existing.payload) !== JSON.stringify(raw.payload));
+        (incomingUpdatedAt === existing.updatedAt && payloadDiffersAtSameTs());
 
       if (shouldWinLww) {
         this.state.cursor += 1;
@@ -770,6 +886,11 @@ export class SyncStore {
           payload: raw.payload,
         };
         bucket[id] = nextRec;
+        if (incomingJsonCache !== undefined) {
+          this.setCachedPayloadJson(raw.namespace, id, incomingJsonCache);
+        } else {
+          this.clearCachedPayloadJson(raw.namespace, id);
+        }
         touchedNamespaces.add(raw.namespace);
         outRecords.push(nextRec);
         applied += 1;

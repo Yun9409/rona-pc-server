@@ -34,6 +34,7 @@ import {
 } from './mobileNodeClient';
 import { publicCatalog, toPublic } from './modelScanner';
 import { getOntologyCatalog } from './ontology/matcher';
+import { describeHttpStatusKo } from './httpStatusMessage';
 import { isValidBlobHash, isValidSyncNamespace } from './syncStore';
 import {
   SD_STAGE_LABELS,
@@ -1386,7 +1387,15 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
               const rawText = Buffer.concat(chunks).toString('utf8');
               const code = upRes.statusCode || 502;
               if (code < 200 || code >= 300) {
-                reject(new HttpError(code, `보조 LLM 실행 오류 (HTTP ${code}): ${rawText.slice(0, 200)}`));
+                const detail = rawText.trim().slice(0, 200);
+                reject(
+                  new HttpError(
+                    code,
+                    detail
+                      ? `보조 LLM 실행 오류(${describeHttpStatusKo(code)}): ${detail}`
+                      : `보조 LLM 실행 오류: ${describeHttpStatusKo(code)}.`
+                  )
+                );
                 return;
               }
               try {

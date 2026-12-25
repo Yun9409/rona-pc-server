@@ -2685,14 +2685,14 @@ function evaluateSdGenerationOntology(input) {
         severity: "warn",
         relation: "recommendsPreset",
         title: `8GB \uC774\uD558 VRAM \uD658\uACBD\uC5D0\uC11C\uB294 VAE \uD0C0\uC77C\uB9C1(\uACB9\uCE68 ${overlap})\uC744 \uAD8C\uC7A5\uD569\uB2C8\uB2E4`,
-        message: `${encDesc}\uC640 ${vramGb}GB VRAM \uC870\uD569\uC5D0\uC11C\uB294 \uBA54\uBAA8\uB9AC \uBD80\uC871\uC744 \uB9C9\uAE30 \uC704\uD574 VAE \uD0C0\uC77C\uB9C1(\uD0C0\uC77C ${tileSize}, \uACB9\uCE68 ${overlap}) \uD65C\uC131\uD654\uB97C \uAD8C\uC7A5\uD569\uB2C8\uB2E4.${!currentClipCpu ? " \uD544\uC694 \uC2DC \uD14D\uC2A4\uD2B8 \uC778\uCF54\uB354 CPU \uC720\uC9C0(clip_on_cpu) \uB610\uB294 VAE CPU \uC720\uC9C0(vae_on_cpu)\uB3C4 \uD568\uAED8 \uACE0\uB824\uD574 \uC8FC\uC138\uC694." : ""}`
+        message: `${encDesc}\uC640 ${vramGb}GB VRAM \uC870\uD569\uC5D0\uC11C\uB294 \uBA54\uBAA8\uB9AC \uBD80\uC871\uC744 \uB9C9\uAE30 \uC704\uD574 VAE \uD0C0\uC77C\uB9C1(\uD0C0\uC77C ${tileSize}, \uACB9\uCE68 ${overlap}) \uD65C\uC131\uD654\uB97C \uAD8C\uC7A5\uD569\uB2C8\uB2E4.${!currentClipCpu ? " \uD544\uC694 \uC2DC \uD14D\uC2A4\uD2B8 \uC778\uCF54\uB354 CPU \uC720\uC9C0 \uB610\uB294 VAE CPU \uC720\uC9C0 \uC635\uC158\uB3C4 \uD568\uAED8 \uACE0\uB824\uD574 \uC8FC\uC138\uC694." : ""}`
       });
     } else if (!currentClipCpu && !currentVaeCpu) {
       pushAdvisory({
         code: "low_vram_cpu_offload",
         severity: "info",
         relation: "recommendsPreset",
-        title: "8GB \uC774\uD558 VRAM \uC5EC\uC720 \uD655\uBCF4 \uD301 (CPU \uC720\uC9C0 \uC635\uC158)",
+        title: "8GB \uC774\uD558 VRAM \uC5EC\uC720 \uD655\uBCF4: CPU \uC720\uC9C0 \uC635\uC158",
         message: `${encDesc}\uC640 ${vramGb}GB VRAM \uC870\uD569\uC5D0\uC11C \uBA54\uBAA8\uB9AC \uBD80\uC871\uC774 \uBC1C\uC0DD\uD558\uBA74 \uD14D\uC2A4\uD2B8 \uC778\uCF54\uB354 CPU \uC720\uC9C0 \uB610\uB294 VAE CPU \uC720\uC9C0 \uC635\uC158\uC744 \uC120\uD0DD\uC801\uC73C\uB85C \uCF1C \uBCF4\uC138\uC694.`
       });
     }
@@ -3078,6 +3078,19 @@ function emptyRecordsMap() {
     risuData: {}
   };
 }
+var LEGACY_MSG_ID_TS_RE = /^msg-(\d{13})(?:[-_].*)?$/;
+var MIN_LEGACY_TS_MS = 15778368e5;
+var MAX_LEGACY_TS_MS = 41024448e5;
+function inferLegacyMessageIdTimestampMs(id) {
+  if (typeof id !== "string") return 0;
+  const m = LEGACY_MSG_ID_TS_RE.exec(id.trim());
+  if (!m) return 0;
+  const parsed = Number(m[1]);
+  if (!Number.isFinite(parsed) || parsed < MIN_LEGACY_TS_MS || parsed > MAX_LEGACY_TS_MS) {
+    return 0;
+  }
+  return parsed;
+}
 function messageTimestamp(m, fallbackIndex) {
   for (const k of ["timestamp", "createdAt", "updatedAt"]) {
     const v = m[k];
@@ -3087,6 +3100,8 @@ function messageTimestamp(m, fallbackIndex) {
       if (Number.isFinite(parsed)) return parsed;
     }
   }
+  const inferred = inferLegacyMessageIdTimestampMs(m.id);
+  if (inferred > 0) return inferred;
   return fallbackIndex;
 }
 function messageUpdatedAt(m) {
@@ -3098,7 +3113,7 @@ function messageUpdatedAt(m) {
       if (Number.isFinite(parsed)) return parsed;
     }
   }
-  return 0;
+  return inferLegacyMessageIdTimestampMs(m.id);
 }
 function isGreetingLikeMessage(m) {
   const role = typeof m.role === "string" ? m.role : "";
@@ -3160,7 +3175,39 @@ function trimDeletedMessagesMap(map, maxEntries = MAX_DELETED_MESSAGES_PER_SESSI
   entries.sort((a, b) => b[1] - a[1]);
   return Object.fromEntries(entries.slice(0, maxEntries));
 }
+function canChatPayloadsBeIdentical(a, b) {
+  if (a === b) return true;
+  if (!isPlainObj(a) || !isPlainObj(b)) return false;
+  const aMsgs = Array.isArray(a.messages) ? a.messages : null;
+  const bMsgs = Array.isArray(b.messages) ? b.messages : null;
+  if (Boolean(aMsgs) !== Boolean(bMsgs)) return false;
+  if (aMsgs && bMsgs) {
+    if (aMsgs.length !== bMsgs.length) return false;
+    if (aMsgs.length > 0) {
+      const aFirst = aMsgs[0];
+      const bFirst = bMsgs[0];
+      const aLast = aMsgs[aMsgs.length - 1];
+      const bLast = bMsgs[bMsgs.length - 1];
+      if (isPlainObj(aFirst) && isPlainObj(bFirst)) {
+        if (aFirst.id !== bFirst.id || aFirst.updatedAt !== bFirst.updatedAt) return false;
+      }
+      if (isPlainObj(aLast) && isPlainObj(bLast)) {
+        if (aLast.id !== bLast.id || aLast.updatedAt !== bLast.updatedAt || aLast.content !== bLast.content) {
+          return false;
+        }
+      }
+    }
+  }
+  if (readClearedBeforeTs(a) !== readClearedBeforeTs(b)) return false;
+  const aDel = isPlainObj(a.deletedMessages) ? Object.keys(a.deletedMessages).length : 0;
+  const bDel = isPlainObj(b.deletedMessages) ? Object.keys(b.deletedMessages).length : 0;
+  if (aDel !== bDel) return false;
+  return true;
+}
 function mergeChatPayload(existingPayload, incomingPayload, existingUpdatedAt, incomingUpdatedAt) {
+  if (existingPayload === incomingPayload) {
+    return existingPayload;
+  }
   if (!isPlainObj(existingPayload) || !isPlainObj(incomingPayload)) {
     return incomingUpdatedAt >= existingUpdatedAt ? incomingPayload : existingPayload;
   }
@@ -3277,7 +3324,7 @@ function isDefaultCharacterData(id, data) {
     const desc = strField(data, "description");
     const creator = strField(data, "creator");
     const subtitle = strField(data, "subtitle");
-    const looksDefaultName = name === "" || name === "\uC544\uB9AC\uC544 (\uC0D8\uD50C \uCE90\uB9AD\uD130)";
+    const looksDefaultName = name === "" || name === "\uC544\uB9AC\uC544" || name === "\uC544\uB9AC\uC544 (\uC0D8\uD50C \uCE90\uB9AD\uD130)";
     const looksDefaultDesc = !desc || desc.startsWith("\uC2EC\uC57C \uB3C4\uC11C\uAD00 \uC5F4\uB78C\uC2E4\uC5D0\uC11C \uC774\uC57C\uAE30\uB97C \uB098\uB204\uB294 \uCC28\uBD84\uD558\uACE0 \uC7AC\uCE58 \uC788\uB294 \uB300\uD654 \uD30C\uD2B8\uB108");
     const looksDefaultMeta = (!creator || creator === "RONA") && (!subtitle || subtitle.includes("RisuAI \uCC44\uD305 \uD14C\uC2A4\uD2B8\uC6A9 \uAE30\uBCF8 \uCE74\uB4DC"));
     return looksDefaultName && looksDefaultDesc && looksDefaultMeta;
@@ -3353,6 +3400,24 @@ var SyncStore = class {
   blobsDir;
   state;
   listeners = /* @__PURE__ */ new Set();
+  payloadJsonCache = /* @__PURE__ */ new Map();
+  cacheKey(ns, id) {
+    return `${ns}:${id}`;
+  }
+  getCachedPayloadJson(ns, id, payload) {
+    const key = this.cacheKey(ns, id);
+    const cached = this.payloadJsonCache.get(key);
+    if (cached !== void 0) return cached;
+    const serialized = JSON.stringify(payload);
+    this.payloadJsonCache.set(key, serialized);
+    return serialized;
+  }
+  setCachedPayloadJson(ns, id, serialized) {
+    this.payloadJsonCache.set(this.cacheKey(ns, id), serialized);
+  }
+  clearCachedPayloadJson(ns, id) {
+    this.payloadJsonCache.delete(this.cacheKey(ns, id));
+  }
   constructor(syncDir) {
     this.syncDir = path5.resolve(syncDir);
     this.stateFile = path5.join(this.syncDir, "state.json");
@@ -3533,6 +3598,7 @@ var SyncStore = class {
             payload: null
           };
           bucket[id] = tomb;
+          this.clearCachedPayloadJson(raw.namespace, id);
           touchedNamespaces.add(raw.namespace);
           deletionEvents.push({ namespace: raw.namespace, id, deletedAt: tombTs });
           outRecords.push(tomb);
@@ -3574,14 +3640,45 @@ var SyncStore = class {
           payload: raw.payload
         };
         bucket[id] = created;
+        this.clearCachedPayloadJson(raw.namespace, id);
         touchedNamespaces.add(raw.namespace);
         outRecords.push(created);
         applied += 1;
         continue;
       }
       if (raw.namespace === "chats" && !existing.deletedAt) {
+        if (existing.payload === raw.payload && incomingUpdatedAt <= existing.updatedAt) {
+          skipped += 1;
+          continue;
+        }
+        const existingJson = this.getCachedPayloadJson("chats", id, existing.payload);
+        if (canChatPayloadsBeIdentical(existing.payload, raw.payload)) {
+          const incomingJson = JSON.stringify(raw.payload);
+          if (incomingJson === existingJson) {
+            if (incomingUpdatedAt <= existing.updatedAt) {
+              skipped += 1;
+              continue;
+            }
+            this.state.cursor += 1;
+            const bumpedRec = {
+              id,
+              namespace: "chats",
+              updatedAt: incomingUpdatedAt,
+              deviceId: cleanDevice,
+              cursor: this.state.cursor,
+              payload: existing.payload
+            };
+            bucket[id] = bumpedRec;
+            this.setCachedPayloadJson("chats", id, existingJson);
+            touchedNamespaces.add("chats");
+            outRecords.push(bumpedRec);
+            merged += 1;
+            continue;
+          }
+        }
         const mergedPayload = mergeChatPayload(existing.payload, raw.payload, existing.updatedAt, incomingUpdatedAt);
-        const changed = JSON.stringify(mergedPayload) !== JSON.stringify(existing.payload);
+        const mergedJson = JSON.stringify(mergedPayload);
+        const changed = mergedJson !== existingJson;
         if (!changed && incomingUpdatedAt <= existing.updatedAt) {
           skipped += 1;
           continue;
@@ -3596,13 +3693,21 @@ var SyncStore = class {
           payload: mergedPayload
         };
         bucket[id] = nextRec;
+        this.setCachedPayloadJson("chats", id, mergedJson);
         touchedNamespaces.add("chats");
         outRecords.push(nextRec);
         merged += 1;
         continue;
       }
       const existingIsPlaceholder = !existing.deletedAt && isUnmodifiedDefaultPlaceholderRecord(raw.namespace, id, existing.payload);
-      const shouldWinLww = Boolean(existing.deletedAt) || existingIsPlaceholder && !incomingIsPlaceholder || incomingUpdatedAt > existing.updatedAt || incomingUpdatedAt === existing.updatedAt && JSON.stringify(existing.payload) !== JSON.stringify(raw.payload);
+      let incomingJsonCache;
+      const payloadDiffersAtSameTs = () => {
+        if (existing.payload === raw.payload) return false;
+        const exJson = this.getCachedPayloadJson(raw.namespace, id, existing.payload);
+        incomingJsonCache = JSON.stringify(raw.payload);
+        return exJson !== incomingJsonCache;
+      };
+      const shouldWinLww = Boolean(existing.deletedAt) || existingIsPlaceholder && !incomingIsPlaceholder || incomingUpdatedAt > existing.updatedAt || incomingUpdatedAt === existing.updatedAt && payloadDiffersAtSameTs();
       if (shouldWinLww) {
         this.state.cursor += 1;
         const nextRec = {
@@ -3614,6 +3719,11 @@ var SyncStore = class {
           payload: raw.payload
         };
         bucket[id] = nextRec;
+        if (incomingJsonCache !== void 0) {
+          this.setCachedPayloadJson(raw.namespace, id, incomingJsonCache);
+        } else {
+          this.clearCachedPayloadJson(raw.namespace, id);
+        }
         touchedNamespaces.add(raw.namespace);
         outRecords.push(nextRec);
         applied += 1;
@@ -3788,6 +3898,34 @@ import { createHash as createHash5 } from "node:crypto";
 import { createWriteStream as createWriteStream4, existsSync as existsSync7, mkdirSync as mkdirSync5, readFileSync as readFileSync4, renameSync as renameSync3, rmSync as rmSync3 } from "node:fs";
 import os3 from "node:os";
 import path7 from "node:path";
+
+// src/httpStatusMessage.ts
+function describeHttpStatusKo(status) {
+  switch (status) {
+    case 400:
+      return "\uC694\uCCAD \uD615\uC2DD\uC774 \uC62C\uBC14\uB974\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4";
+    case 401:
+      return "\uC778\uC99D\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4";
+    case 403:
+      return "\uC811\uADFC \uAD8C\uD55C\uC774 \uC5C6\uC2B5\uB2C8\uB2E4";
+    case 404:
+      return "\uC694\uCCAD\uD55C \uACBD\uB85C \uB610\uB294 \uB9AC\uC18C\uC2A4\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4";
+    case 408:
+    case 504:
+      return "\uC751\uB2F5 \uC2DC\uAC04\uC774 \uCD08\uACFC\uB418\uC5C8\uC2B5\uB2C8\uB2E4";
+    case 413:
+      return "\uC694\uCCAD \uD06C\uAE30\uAC00 \uD5C8\uC6A9 \uD55C\uB3C4\uB97C \uCD08\uACFC\uD588\uC2B5\uB2C8\uB2E4";
+    case 429:
+      return "\uC694\uCCAD \uD55C\uB3C4\uB97C \uCD08\uACFC\uD588\uC2B5\uB2C8\uB2E4. \uC7A0\uC2DC \uD6C4 \uB2E4\uC2DC \uC2DC\uB3C4\uD574 \uC8FC\uC138\uC694";
+    case 502:
+    case 503:
+      return "\uC6D0\uACA9 \uC11C\uBC84\uC5D0 \uC77C\uC2DC\uC801\uC73C\uB85C \uC5F0\uACB0\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4";
+    default:
+      if (status >= 500) return "\uC11C\uBC84 \uB0B4\uBD80 \uC624\uB958\uAC00 \uBC1C\uC0DD\uD588\uC2B5\uB2C8\uB2E4";
+      if (status >= 400) return "\uC694\uCCAD\uC744 \uCC98\uB9AC\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4";
+      return "\uC751\uB2F5 \uC624\uB958\uAC00 \uBC1C\uC0DD\uD588\uC2B5\uB2C8\uB2E4";
+  }
+}
 
 // src/desktopUpdater.ts
 import { spawn } from "node:child_process";
@@ -4798,7 +4936,8 @@ var ServerUpdater = class {
         return this.getStatus();
       }
       if (!res.ok) {
-        const msg = `\uCD5C\uC2E0 \uB9B4\uB9AC\uC2A4 \uC870\uD68C\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4. (HTTP ${res.status})`;
+        this.logger(`\uCD5C\uC2E0 \uB9B4\uB9AC\uC2A4 \uC870\uD68C \uC2E4\uD328: status=${res.status}`);
+        const msg = `\uCD5C\uC2E0 \uB9B4\uB9AC\uC2A4 \uC870\uD68C\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4: ${describeHttpStatusKo(res.status)}.`;
         this.state = { ...this.state, status: "error", error: msg, message: msg, checkedAt: (/* @__PURE__ */ new Date()).toISOString() };
         return this.getStatus();
       }
@@ -4987,7 +5126,8 @@ var ServerUpdater = class {
       rmSync3(partFile, { force: true });
       const res = await this.fetchWithRedirect(downloadUrl, 10 * 60 * 1e3);
       if (!res.ok || !res.body) {
-        throw new Error(`\uC124\uCE58 \uD30C\uC77C\uC744 \uB0B4\uB824\uBC1B\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4. (HTTP ${res.status})`);
+        this.logger(`\uC124\uCE58 \uD30C\uC77C \uB2E4\uC6B4\uB85C\uB4DC \uC2E4\uD328: status=${res.status}`);
+        throw new Error(`\uC124\uCE58 \uD30C\uC77C\uC744 \uB0B4\uB824\uBC1B\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4: ${describeHttpStatusKo(res.status)}.`);
       }
       const headerTotal = Number(res.headers.get("content-length") || 0);
       const totalBytes = headerTotal > 0 ? headerTotal : this.state.assetSize || 0;
@@ -9681,7 +9821,11 @@ ${this.tail(proc)}`);
         timeoutMs: 3e5
       });
       if (upRes.status < 200 || upRes.status >= 300) {
-        throw new HttpError(upRes.status, `PC \uC5C5\uC2A4\uCF00\uC77C \uC694\uCCAD \uC2E4\uD328 (HTTP ${upRes.status}): ${upRes.text.slice(0, 240)}`);
+        const detail = upRes.text.trim().slice(0, 240);
+        throw new HttpError(
+          upRes.status,
+          detail ? `PC \uC5C5\uC2A4\uCF00\uC77C \uC694\uCCAD \uC2E4\uD328(${describeHttpStatusKo(upRes.status)}): ${detail}` : `PC \uC5C5\uC2A4\uCF00\uC77C \uC694\uCCAD \uC2E4\uD328: ${describeHttpStatusKo(upRes.status)}.`
+        );
       }
       let parsed = JSON.parse(upRes.text);
       const jobId = String(parsed.job_id || parsed.id || "").trim();
@@ -9691,7 +9835,7 @@ ${this.tail(proc)}`);
           if (ac.signal.aborted) throw new DOMException("Aborted", "AbortError");
           const pollRes = await httpRequest({ port: sdProc.port, method: "GET", path: pollPath, signal: ac.signal, timeoutMs: 15e3 });
           if (pollRes.status < 200 || pollRes.status >= 300) {
-            throw new HttpError(pollRes.status, `\uC5C5\uC2A4\uCF00\uC77C \uC0C1\uD0DC \uC870\uD68C \uC2E4\uD328 (HTTP ${pollRes.status})`);
+            throw new HttpError(pollRes.status, `\uC5C5\uC2A4\uCF00\uC77C \uC0C1\uD0DC \uC870\uD68C \uC2E4\uD328: ${describeHttpStatusKo(pollRes.status)}.`);
           }
           parsed = JSON.parse(pollRes.text);
           const st = String(parsed.status || "").toLowerCase();
@@ -10357,7 +10501,7 @@ function parseJsonOrThrow(status, buf, fallbackMsg) {
   }
   if (status < 200 || status >= 300) {
     const errObj = parsed?.error && typeof parsed.error === "object" ? parsed.error : null;
-    const msg = typeof errObj?.message === "string" && errObj.message || typeof parsed?.message === "string" && parsed.message || (status === 401 ? "\uBAA8\uBC14\uC77C \uB178\uB4DC \uC778\uC99D\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4. Bearer \uD1A0\uD070\uC744 \uD655\uC778\uD574 \uC8FC\uC138\uC694." : `${fallbackMsg} (HTTP ${status})`);
+    const msg = typeof errObj?.message === "string" && errObj.message || typeof parsed?.message === "string" && parsed.message || (status === 401 ? "\uBAA8\uBC14\uC77C \uB178\uB4DC \uC778\uC99D\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4. Bearer \uD1A0\uD070\uC744 \uD655\uC778\uD574 \uC8FC\uC138\uC694." : `${fallbackMsg}: ${describeHttpStatusKo(status)}.`);
     const code = typeof errObj?.code === "string" ? errObj.code : void 0;
     throw new HttpError(status, msg, code);
   }
@@ -12022,7 +12166,13 @@ async function route(ctx, req, res) {
               const rawText = Buffer.concat(chunks).toString("utf8");
               const code = upRes.statusCode || 502;
               if (code < 200 || code >= 300) {
-                reject(new HttpError(code, `\uBCF4\uC870 LLM \uC2E4\uD589 \uC624\uB958 (HTTP ${code}): ${rawText.slice(0, 200)}`));
+                const detail = rawText.trim().slice(0, 200);
+                reject(
+                  new HttpError(
+                    code,
+                    detail ? `\uBCF4\uC870 LLM \uC2E4\uD589 \uC624\uB958(${describeHttpStatusKo(code)}): ${detail}` : `\uBCF4\uC870 LLM \uC2E4\uD589 \uC624\uB958: ${describeHttpStatusKo(code)}.`
+                  )
+                );
                 return;
               }
               try {
@@ -12420,6 +12570,7 @@ export {
   defaultMobileNodeConfig,
   defaultSdPreset,
   defaultSyncConfig,
+  describeHttpStatusKo,
   detectCpu,
   detectGpu,
   downloadAndVerifyDesktopInstaller,
@@ -12441,6 +12592,7 @@ export {
   getOntologyCatalog,
   groupExtraArgs,
   hasBmoeCudaPack,
+  inferLegacyMessageIdTimestampMs,
   inferVariantTagFromName,
   inspectGgufMoeMetadata,
   installState,

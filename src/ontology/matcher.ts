@@ -1,55 +1,30 @@
 import catalogData from './catalog.json';
 import type { GpuInfo, ModelCategory, ModelEntry, SdGenerateRequest, SdPreset } from '../types';
+import type {
+  ModelOntologyMatch,
+  OntologyAdvisory,
+  OntologyDomain,
+  OntologyEntityClass,
+  OntologyRecommendedPreset,
+  OntologyRecommendedSdPreset,
+  OntologyRelationType,
+  OntologyStatus,
+  OntologyTier,
+  OntologyVariantTag,
+} from './types';
 
-export type OntologyDomain = 'image-generation' | 'rag-memory';
-export type OntologyTier = 'page' | 'snippet';
-export type OntologyStatus = 'published' | 'draft';
-export type OntologyEntityClass = 'Architecture' | 'Checkpoint' | 'TextEncoder' | 'Vae' | 'Lora';
-export type OntologyRelationType = 'compatibleWith' | 'requiresAsset' | 'conflictsWith' | 'recommendsPreset';
-export type OntologyVariantTag = 'base' | 'sft';
-
-export interface OntologyRecommendedPreset {
-  steps?: number;
-  cfg_scale?: number;
-  cfg_range?: [number, number];
-  sampler?: string;
-  scheduler?: string;
-  flow_shift?: number;
-  distilled_guidance?: number;
-  min_vram_gb?: number;
-}
-
-export interface OntologyRecommendedSdPreset {
-  vae_tiling?: boolean;
-  vae_tile_size?: number;
-  vae_tile_overlap?: number;
-  clip_on_cpu?: boolean;
-  vae_on_cpu?: boolean;
-}
-
-export interface OntologyAdvisory {
-  code: string;
-  severity: 'warn' | 'info';
-  relation?: OntologyRelationType;
-  title: string;
-  message: string;
-}
-
-export interface ModelOntologyMatch {
-  domain: OntologyDomain;
-  tier: OntologyTier;
-  status: OntologyStatus;
-  entityClass: OntologyEntityClass;
-  matched: boolean;
-  architecture?: string;
-  architectureLabel?: string;
-  variant?: OntologyVariantTag;
-  roleTags: string[];
-  requiredAssets?: OntologyEntityClass[];
-  recommendedPreset?: OntologyRecommendedPreset;
-  isLargeTextEncoder?: boolean;
-  notes?: string;
-}
+export type {
+  ModelOntologyMatch,
+  OntologyAdvisory,
+  OntologyDomain,
+  OntologyEntityClass,
+  OntologyRecommendedPreset,
+  OntologyRecommendedSdPreset,
+  OntologyRelationType,
+  OntologyStatus,
+  OntologyTier,
+  OntologyVariantTag,
+};
 
 export interface OntologyCatalogDocument {
   '@context': Record<string, string>;
@@ -500,14 +475,14 @@ export function evaluateSdGenerationOntology(input: OntologyEvaluationInput): On
         severity: 'warn',
         relation: 'recommendsPreset',
         title: `8GB 이하 VRAM 환경에서는 VAE 타일링(겹침 ${overlap})을 권장합니다`,
-        message: `${encDesc}와 ${vramGb}GB VRAM 조합에서는 메모리 부족을 막기 위해 VAE 타일링(타일 ${tileSize}, 겹침 ${overlap}) 활성화를 권장합니다.${!currentClipCpu ? ' 필요 시 텍스트 인코더 CPU 유지(clip_on_cpu) 또는 VAE CPU 유지(vae_on_cpu)도 함께 고려해 주세요.' : ''}`,
+        message: `${encDesc}와 ${vramGb}GB VRAM 조합에서는 메모리 부족을 막기 위해 VAE 타일링(타일 ${tileSize}, 겹침 ${overlap}) 활성화를 권장합니다.${!currentClipCpu ? ' 필요 시 텍스트 인코더 CPU 유지 또는 VAE CPU 유지 옵션도 함께 고려해 주세요.' : ''}`,
       });
     } else if (!currentClipCpu && !currentVaeCpu) {
       pushAdvisory({
         code: 'low_vram_cpu_offload',
         severity: 'info',
         relation: 'recommendsPreset',
-        title: '8GB 이하 VRAM 여유 확보 팁 (CPU 유지 옵션)',
+        title: '8GB 이하 VRAM 여유 확보: CPU 유지 옵션',
         message: `${encDesc}와 ${vramGb}GB VRAM 조합에서 메모리 부족이 발생하면 텍스트 인코더 CPU 유지 또는 VAE CPU 유지 옵션을 선택적으로 켜 보세요.`,
       });
     }

@@ -8,6 +8,7 @@ import path from 'node:path';
 import { bmoeDataDirFor, buildRuntimeEnv, clearBmoePlanCache, type RuntimeInfo } from './cudaRuntime';
 import { probeSupportedFlags, type HelpProbe } from './flagGuard';
 import { resolveLlmEngineForModel } from './ggufMeta';
+import { describeHttpStatusKo } from './httpStatusMessage';
 import { buildBmoeArgs, buildLlamaArgs } from './llmArgs';
 import { resolveModelRef, scanVideoModelBundles } from './modelScanner';
 import { evaluateSdGenerationOntology } from './ontology/matcher';
@@ -4249,7 +4250,13 @@ export class VramManager extends EventEmitter {
         timeoutMs: 300_000,
       });
       if (upRes.status < 200 || upRes.status >= 300) {
-        throw new HttpError(upRes.status, `PC 업스케일 요청 실패 (HTTP ${upRes.status}): ${upRes.text.slice(0, 240)}`);
+        const detail = upRes.text.trim().slice(0, 240);
+        throw new HttpError(
+          upRes.status,
+          detail
+            ? `PC 업스케일 요청 실패(${describeHttpStatusKo(upRes.status)}): ${detail}`
+            : `PC 업스케일 요청 실패: ${describeHttpStatusKo(upRes.status)}.`
+        );
       }
       let parsed = JSON.parse(upRes.text) as Record<string, unknown>;
       const jobId = String(parsed.job_id || parsed.id || '').trim();
@@ -4259,7 +4266,7 @@ export class VramManager extends EventEmitter {
           if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError');
           const pollRes = await httpRequest({ port: sdProc.port, method: 'GET', path: pollPath, signal: ac.signal, timeoutMs: 15_000 });
           if (pollRes.status < 200 || pollRes.status >= 300) {
-            throw new HttpError(pollRes.status, `업스케일 상태 조회 실패 (HTTP ${pollRes.status})`);
+            throw new HttpError(pollRes.status, `업스케일 상태 조회 실패: ${describeHttpStatusKo(pollRes.status)}.`);
           }
           parsed = JSON.parse(pollRes.text) as Record<string, unknown>;
           const st = String(parsed.status || '').toLowerCase();

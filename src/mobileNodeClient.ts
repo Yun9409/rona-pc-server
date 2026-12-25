@@ -1,6 +1,7 @@
 import http, { type ServerResponse } from 'node:http';
 import https from 'node:https';
 import type { MobileNodeConfig } from './types';
+import { describeHttpStatusKo } from './httpStatusMessage';
 import { HttpError } from './vramManager';
 
 export interface MobileNodePingInfo {
@@ -145,7 +146,7 @@ function parseJsonOrThrow(status: number, buf: Buffer, fallbackMsg: string): Rec
       (typeof parsed?.message === 'string' && parsed.message) ||
       (status === 401
         ? '모바일 노드 인증에 실패했습니다. Bearer 토큰을 확인해 주세요.'
-        : `${fallbackMsg} (HTTP ${status})`);
+        : `${fallbackMsg}: ${describeHttpStatusKo(status)}.`);
     const code = typeof errObj?.code === 'string' ? errObj.code : undefined;
     throw new HttpError(status, msg, code);
   }

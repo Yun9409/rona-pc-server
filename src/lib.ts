@@ -24,8 +24,10 @@ export type {
 export { inspectGgufMoeMetadata, isMoeModelName, resolveLlmEngineForModel } from './ggufMeta';
 export type { LlmEngineRoutingDecision } from './ggufMeta';
 export { createHttpServer } from './httpServer';
+export { describeHttpStatusKo } from './httpStatusMessage';
 export {
   SyncStore,
+  inferLegacyMessageIdTimestampMs,
   mergeChatPayload,
   isValidBlobHash,
   isValidSyncNamespace,

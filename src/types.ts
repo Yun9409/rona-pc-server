@@ -1,4 +1,4 @@
-import type { ModelOntologyMatch } from './ontology/matcher';
+import type { ModelOntologyMatch } from './ontology/types';
 
 export type EngineState =
   | 'IDLE'

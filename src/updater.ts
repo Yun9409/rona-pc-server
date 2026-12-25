@@ -4,6 +4,7 @@ import { createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmS
 import os from 'node:os';
 import path from 'node:path';
 import { appRoot } from './config';
+import { describeHttpStatusKo } from './httpStatusMessage';
 import {
   checkDesktopReleaseUpdate,
   downloadAndVerifyDesktopInstaller,
@@ -402,7 +403,8 @@ export class ServerUpdater {
         return this.getStatus();
       }
       if (!res.ok) {
-        const msg = `최신 릴리스 조회에 실패했습니다. (HTTP ${res.status})`;
+        this.logger(`최신 릴리스 조회 실패: status=${res.status}`);
+        const msg = `최신 릴리스 조회에 실패했습니다: ${describeHttpStatusKo(res.status)}.`;
         this.state = { ...this.state, status: 'error', error: msg, message: msg, checkedAt: new Date().toISOString() };
         return this.getStatus();
       }
@@ -603,7 +605,8 @@ export class ServerUpdater {
 
       const res = await this.fetchWithRedirect(downloadUrl, 10 * 60 * 1000);
       if (!res.ok || !res.body) {
-        throw new Error(`설치 파일을 내려받지 못했습니다. (HTTP ${res.status})`);
+        this.logger(`설치 파일 다운로드 실패: status=${res.status}`);
+        throw new Error(`설치 파일을 내려받지 못했습니다: ${describeHttpStatusKo(res.status)}.`);
       }
       const headerTotal = Number(res.headers.get('content-length') || 0);
       const totalBytes = headerTotal > 0 ? headerTotal : this.state.assetSize || 0;
