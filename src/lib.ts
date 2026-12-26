@@ -7,6 +7,7 @@ export type {
   AuxiliaryMode,
   DesktopSettings,
   DesktopWindowBounds,
+  ExternalCloneApiFormat,
   GgufMoeInfo,
   LlmEngineKind,
   LlmEngineMode,
@@ -14,12 +15,15 @@ export type {
   SdUpscaleRequest,
   SdUpscaleResult,
   ServerConfig,
+  SttProvider,
   SyncConfig,
   SyncDeletionEvent,
   SyncEventPayload,
   SyncNamespace,
   SyncPushChange,
   SyncRecord,
+  TtsProvider,
+  ZonosBackend,
 } from './types';
 export { inspectGgufMoeMetadata, isMoeModelName, resolveLlmEngineForModel } from './ggufMeta';
 export type { LlmEngineRoutingDecision } from './ggufMeta';
@@ -33,7 +37,36 @@ export {
   isValidSyncNamespace,
   isUnmodifiedDefaultPlaceholderRecord,
 } from './syncStore';
-export { getAudioStatus, runLocalStt, runLocalTts } from './audioRuntime';
+export {
+  KOREAN_AUDIO_ARTIFACTS,
+  cancelAudioInstall,
+  getAudioCatalog,
+  getAudioInstallStatus,
+  getAudioStatus,
+  importVoiceIntoBank,
+  isSafeArchiveEntryPath,
+  isZonosServerRunning,
+  pullElevenLabsToVoiceBank,
+  runLocalStt,
+  runLocalTts,
+  startAudioArtifactInstall,
+  stopZonosServer,
+  validateArchiveEntriesSafe,
+} from './audioRuntime';
+export { filterKoreanSttHallucinations, prepareKoreanTtsChunks } from './koreanSpeechNormalizer';
+export {
+  VoiceBankStore,
+  conditionReferenceAudioToWav,
+  encodeWav16BitMono,
+  ensurePromptTextTerminalPunctuation,
+  extractZonosSpeakerEmbeddingWithCli,
+  isValidVoiceId,
+  mergeWavBuffersWithSilence,
+  parseWavBuffer,
+  resampleFloat32,
+  voicesDir,
+} from './voiceBankStore';
+export type { ConditionReferenceAudioInput, ConditionReferenceAudioResult, VoiceBankEntry } from './voiceBankStore';
 export {
   cancelMobileNode,
   fetchMobileNodeModels,

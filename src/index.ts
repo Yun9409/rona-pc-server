@@ -1,4 +1,5 @@
 import { createContext, SERVER_VERSION } from './app';
+import { stopZonosServer } from './audioRuntime';
 import { ensureRuntimeBinaries, installState } from './cudaRuntime';
 import { createHttpServer } from './httpServer';
 
@@ -68,6 +69,7 @@ async function main() {
     closing = true;
     console.log(`\n${signal} 수신: 엔진을 종료하고 VRAM을 반환합니다.`);
     try {
+      await stopZonosServer();
       await ctx.manager.unloadAll();
     } catch {
       /* 종료 중 오류는 무시 */

@@ -108,6 +108,7 @@ interface ServerLibModule {
   defaultDesktopSettings: () => DesktopSettings;
   sanitizeDesktopSettings: (input: unknown, base?: DesktopSettings) => DesktopSettings;
   saveConfig: (cfg: ServerConfig) => void;
+  stopZonosServer?: () => Promise<void>;
 }
 
 protocol.registerSchemesAsPrivileged([
@@ -1199,6 +1200,7 @@ async function performFullQuit(): Promise<void> {
       /* 무시 */
     }
     try {
+      await serverLib?.stopZonosServer?.();
       if (serverCtx) {
         await serverCtx.manager.unloadAll();
       }

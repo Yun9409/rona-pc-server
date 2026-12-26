@@ -235,13 +235,44 @@ export interface AuxiliaryConfig {
   modelId: string;
 }
 
+export type SttProvider =
+  | 'qwen3_asr_local'
+  | 'zipformer_ko_local'
+  | 'whisper_local'
+  | 'sensevoice_ko_local'
+  | 'browser_fallback';
+
+export type TtsProvider =
+  | 'zonos3_clone'
+  | 'supertonic3_ko'
+  | 'external_clone_api'
+  | 'local_tts'
+  | 'browser_fallback';
+
+export type ZonosBackend = 'cpu' | 'vulkan' | 'cuda';
+export type ExternalCloneApiFormat = 'openai_speech' | 'gpt_sovits_v2' | 'cosyvoice';
+
 export interface AudioConfig {
-  sttProvider: 'whisper_local' | 'browser_fallback';
+  sttProvider: SttProvider;
   whisperBinaryPath: string;
   whisperModelPath: string;
-  ttsProvider: 'local_tts' | 'browser_fallback';
+  ttsProvider: TtsProvider;
   ttsBinaryPath: string;
   ttsVoice: string;
+  sherpaBinaryDir: string;
+  sttModelDir: string;
+  sileroVadModelPath: string;
+  zonosBinaryDir: string;
+  zonosModelDir: string;
+  zonosBackend: ZonosBackend;
+  zonosPort: number;
+  supertonicModelDir: string;
+  supertonicSpeakerId: number;
+  supertonicSteps: number;
+  externalCloneApiUrl: string;
+  externalCloneApiFormat: ExternalCloneApiFormat;
+  koreanTextNormalize: boolean;
+  readNarration: boolean;
 }
 
 export interface SdUpscaleRequest {

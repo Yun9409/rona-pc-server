@@ -10,6 +10,7 @@ import {
   type DesktopSettings,
   type DesktopWindowBounds,
   type EngineSettingsServerFields,
+  type ExternalCloneApiFormat,
   type KvCacheType,
   type LlmEngineKind,
   type LlmPreset,
@@ -19,8 +20,11 @@ import {
   type SdPreset,
   type SdTaeDecodeMode,
   type ServerConfig,
+  type SttProvider,
   type SyncConfig,
   type SyncNamespace,
+  type TtsProvider,
+  type ZonosBackend,
 } from './types';
 
 export function appRoot(): string {
@@ -191,14 +195,51 @@ export function sanitizeAuxiliaryConfig(
   };
 }
 
+export const STT_PROVIDERS: readonly SttProvider[] = [
+  'qwen3_asr_local',
+  'zipformer_ko_local',
+  'whisper_local',
+  'sensevoice_ko_local',
+  'browser_fallback',
+];
+
+export const TTS_PROVIDERS: readonly TtsProvider[] = [
+  'zonos3_clone',
+  'supertonic3_ko',
+  'external_clone_api',
+  'local_tts',
+  'browser_fallback',
+];
+
+export const ZONOS_BACKENDS: readonly ZonosBackend[] = ['cpu', 'vulkan', 'cuda'];
+export const EXTERNAL_CLONE_API_FORMATS: readonly ExternalCloneApiFormat[] = [
+  'openai_speech',
+  'gpt_sovits_v2',
+  'cosyvoice',
+];
+
 export function defaultAudioConfig(): AudioConfig {
   return {
-    sttProvider: 'browser_fallback',
+    sttProvider: 'qwen3_asr_local',
     whisperBinaryPath: '',
     whisperModelPath: '',
-    ttsProvider: 'browser_fallback',
+    ttsProvider: 'zonos3_clone',
     ttsBinaryPath: '',
     ttsVoice: '',
+    sherpaBinaryDir: '',
+    sttModelDir: '',
+    sileroVadModelPath: '',
+    zonosBinaryDir: '',
+    zonosModelDir: '',
+    zonosBackend: 'cpu',
+    zonosPort: 48731,
+    supertonicModelDir: '',
+    supertonicSpeakerId: 0,
+    supertonicSteps: 6,
+    externalCloneApiUrl: '',
+    externalCloneApiFormat: 'openai_speech',
+    koreanTextNormalize: true,
+    readNarration: false,
   };
 }
 
@@ -207,13 +248,38 @@ export function sanitizeAudioConfig(
   base: AudioConfig = defaultAudioConfig()
 ): AudioConfig {
   const src = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
+  const defaults = defaultAudioConfig();
   return {
-    sttProvider: oneOf(src.sttProvider, ['whisper_local', 'browser_fallback'] as const, base.sttProvider),
-    whisperBinaryPath: normPathStr(src.whisperBinaryPath, base.whisperBinaryPath),
-    whisperModelPath: normPathStr(src.whisperModelPath, base.whisperModelPath),
-    ttsProvider: oneOf(src.ttsProvider, ['local_tts', 'browser_fallback'] as const, base.ttsProvider),
-    ttsBinaryPath: normPathStr(src.ttsBinaryPath, base.ttsBinaryPath),
-    ttsVoice: str(src.ttsVoice, base.ttsVoice).trim(),
+    sttProvider: oneOf<SttProvider>(src.sttProvider, STT_PROVIDERS, base.sttProvider ?? defaults.sttProvider),
+    whisperBinaryPath: normPathStr(src.whisperBinaryPath, base.whisperBinaryPath ?? ''),
+    whisperModelPath: normPathStr(src.whisperModelPath, base.whisperModelPath ?? ''),
+    ttsProvider: oneOf<TtsProvider>(src.ttsProvider, TTS_PROVIDERS, base.ttsProvider ?? defaults.ttsProvider),
+    ttsBinaryPath: normPathStr(src.ttsBinaryPath, base.ttsBinaryPath ?? ''),
+    ttsVoice: str(src.ttsVoice, base.ttsVoice ?? '').trim(),
+    sherpaBinaryDir: normPathStr(src.sherpaBinaryDir, base.sherpaBinaryDir ?? defaults.sherpaBinaryDir),
+    sttModelDir: normPathStr(src.sttModelDir, base.sttModelDir ?? defaults.sttModelDir),
+    sileroVadModelPath: normPathStr(src.sileroVadModelPath, base.sileroVadModelPath ?? defaults.sileroVadModelPath),
+    zonosBinaryDir: normPathStr(src.zonosBinaryDir, base.zonosBinaryDir ?? defaults.zonosBinaryDir),
+    zonosModelDir: normPathStr(src.zonosModelDir, base.zonosModelDir ?? defaults.zonosModelDir),
+    zonosBackend: oneOf<ZonosBackend>(src.zonosBackend, ZONOS_BACKENDS, base.zonosBackend ?? defaults.zonosBackend),
+    zonosPort: Math.round(num(src.zonosPort, base.zonosPort ?? defaults.zonosPort, 1024, 65535)),
+    supertonicModelDir: normPathStr(src.supertonicModelDir, base.supertonicModelDir ?? defaults.supertonicModelDir),
+    supertonicSpeakerId: Math.round(
+      num(src.supertonicSpeakerId, base.supertonicSpeakerId ?? defaults.supertonicSpeakerId, 0, 9)
+    ),
+    supertonicSteps: Math.round(
+      num(src.supertonicSteps, base.supertonicSteps ?? defaults.supertonicSteps, 4, 12)
+    ),
+    externalCloneApiUrl: str(src.externalCloneApiUrl, base.externalCloneApiUrl ?? defaults.externalCloneApiUrl)
+      .trim()
+      .replace(/\/+$/, ''),
+    externalCloneApiFormat: oneOf<ExternalCloneApiFormat>(
+      src.externalCloneApiFormat,
+      EXTERNAL_CLONE_API_FORMATS,
+      base.externalCloneApiFormat ?? defaults.externalCloneApiFormat
+    ),
+    koreanTextNormalize: bool(src.koreanTextNormalize, base.koreanTextNormalize ?? defaults.koreanTextNormalize),
+    readNarration: bool(src.readNarration, base.readNarration ?? defaults.readNarration),
   };
 }
 

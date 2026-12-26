@@ -3,7 +3,18 @@ import { createReadStream, existsSync, readdirSync, readFileSync, statSync } fro
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
 import { SERVER_VERSION, type AppContext } from './app';
-import { getAudioStatus, runLocalStt, runLocalTts } from './audioRuntime';
+import {
+  cancelAudioInstall,
+  getAudioCatalog,
+  getAudioInstallStatus,
+  getAudioStatus,
+  importVoiceIntoBank,
+  pullElevenLabsToVoiceBank,
+  runLocalStt,
+  runLocalTts,
+  startAudioArtifactInstall,
+} from './audioRuntime';
+import { isValidVoiceId, VoiceBankStore } from './voiceBankStore';
 import {
   defaultAudioConfig,
   defaultAuxiliaryConfig,
@@ -1638,9 +1649,141 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
     }
   }
 
-  // ───────────── PC 음성 런타임 (STT / TTS · 브라우저 폴백) ─────────────
+  // ───────────── PC 음성 런타임 (한국어 멀티 STT·TTS · ZONOS3 클로닝 · 보이스 뱅크) ─────────────
   if (method === 'GET' && p === '/api/audio/status') {
     sendJson(res, 200, getAudioStatus(ctx.config));
+    return;
+  }
+  if (method === 'PUT' && p === '/api/audio/config') {
+    const body = await readJson(req);
+    const prevAudio = sanitizeAudioConfig(ctx.config.audio, defaultAudioConfig());
+    const nextAudio = sanitizeAudioConfig(body, prevAudio);
+    ctx.applyConfig({ audio: nextAudio });
+    sendJson(res, 200, { ok: true, audio: ctx.config.audio, status: getAudioStatus(ctx.config) });
+    return;
+  }
+  if (method === 'GET' && p === '/api/audio/catalog') {
+    sendJson(res, 200, getAudioCatalog(ctx.config));
+    return;
+  }
+  if (method === 'POST' && p === '/api/audio/install') {
+    const body = await readJson(req);
+    const idsRaw = Array.isArray(body.ids)
+      ? body.ids.filter((v): v is string => typeof v === 'string')
+      : typeof body.id === 'string'
+        ? [body.id]
+        : [];
+    const result = startAudioArtifactInstall(ctx.config, idsRaw);
+    sendJson(res, result.accepted ? 202 : 400, result);
+    return;
+  }
+  if (method === 'GET' && p === '/api/audio/install/status') {
+    sendJson(res, 200, { ok: true, ...getAudioInstallStatus() });
+    return;
+  }
+  if (method === 'POST' && p === '/api/audio/install/cancel') {
+    sendJson(res, 200, { ok: true, ...cancelAudioInstall() });
+    return;
+  }
+  if (method === 'GET' && p === '/api/audio/voices') {
+    const store = new VoiceBankStore();
+    sendJson(res, 200, { ok: true, voices: store.list() });
+    return;
+  }
+  if (method === 'POST' && p === '/api/audio/voices/import') {
+    const body = await readJson(req);
+    const audioBase64 = pickString(body, 'audioBase64', 'audio');
+    if (!audioBase64) {
+      sendError(res, 400, '등록할 음성 데이터(audioBase64)가 비어 있습니다.');
+      return;
+    }
+    try {
+      const imported = await importVoiceIntoBank(ctx.config, {
+        id: pickString(body, 'id'),
+        name: pickString(body, 'name') || pickString(body, 'fileName') || '한국어 보이스',
+        audioBase64,
+        mimeType: pickString(body, 'mimeType'),
+        fileName: pickString(body, 'fileName'),
+        pcmSampleRate: pickNumber(body, 'pcmSampleRate'),
+        trimStartSec: pickNumber(body, 'trimStartSec'),
+        trimEndSec: pickNumber(body, 'trimEndSec'),
+        characterId: pickString(body, 'characterId'),
+        promptText: pickString(body, 'promptText'),
+        language: pickString(body, 'language') || 'ko',
+        elevenLabsVoiceId: pickString(body, 'elevenLabsVoiceId'),
+        elevenLabsHistoryItemId: pickString(body, 'elevenLabsHistoryItemId'),
+      });
+      sendJson(res, 200, { ok: true, voice: imported.entry, conditioned: imported.conditioned });
+    } catch (err) {
+      sendError(res, 400, err instanceof Error ? err.message : String(err));
+    }
+    return;
+  }
+  const voiceRouteMatch = p.match(/^\/api\/audio\/voices\/([^/]+?)(?:\/(audio))?$/);
+  if (voiceRouteMatch) {
+    const voiceId = decodeURIComponent(voiceRouteMatch[1]);
+    const subAction = voiceRouteMatch[2];
+    if (!isValidVoiceId(voiceId)) {
+      sendError(res, 400, '올바르지 않은 보이스 ID입니다.');
+      return;
+    }
+    const store = new VoiceBankStore();
+    if (subAction === 'audio' && method === 'GET') {
+      const wavBuf = store.readAudioBuffer(voiceId);
+      if (!wavBuf) {
+        sendError(res, 404, '보이스 오디오 파일을 찾을 수 없습니다.');
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'audio/wav',
+        'Content-Length': wavBuf.length,
+        'Cache-Control': 'no-store',
+      });
+      res.end(wavBuf);
+      return;
+    }
+    if (!subAction && method === 'PATCH') {
+      const body = await readJson(req);
+      const updated = store.update(voiceId, {
+        ...(typeof body.name === 'string' ? { name: body.name } : {}),
+        ...(typeof body.promptText === 'string' ? { promptText: body.promptText } : {}),
+        ...(typeof body.characterId === 'string' ? { characterId: body.characterId } : {}),
+        ...(typeof body.language === 'string' ? { language: body.language } : {}),
+      });
+      if (!updated) {
+        sendError(res, 404, '해당 보이스를 찾을 수 없습니다.');
+        return;
+      }
+      sendJson(res, 200, { ok: true, voice: updated });
+      return;
+    }
+    if (!subAction && method === 'DELETE') {
+      const removed = store.remove(voiceId);
+      if (!removed) {
+        sendError(res, 404, '해당 보이스를 찾을 수 없습니다.');
+        return;
+      }
+      sendJson(res, 200, { ok: true, id: voiceId });
+      return;
+    }
+  }
+  if (method === 'POST' && p === '/api/audio/elevenlabs/pull') {
+    const body = await readJson(req);
+    try {
+      const imported = await pullElevenLabsToVoiceBank(ctx.config, {
+        apiKey: pickString(body, 'apiKey') || '',
+        historyItemId: pickString(body, 'historyItemId'),
+        voiceId: pickString(body, 'voiceId'),
+        name: pickString(body, 'name'),
+        characterId: pickString(body, 'characterId'),
+        trimStartSec: pickNumber(body, 'trimStartSec'),
+        trimEndSec: pickNumber(body, 'trimEndSec'),
+        language: pickString(body, 'language') || 'ko',
+      });
+      sendJson(res, 200, { ok: true, voice: imported.entry, conditioned: imported.conditioned });
+    } catch (err) {
+      sendError(res, 400, err instanceof Error ? err.message : String(err));
+    }
     return;
   }
   if (method === 'POST' && p === '/api/audio/stt') {
@@ -1648,7 +1791,8 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
     const out = await runLocalStt(ctx.config, {
       audioBase64: pickString(body, 'audioBase64', 'audio'),
       mimeType: pickString(body, 'mimeType'),
-      language: pickString(body, 'language'),
+      language: pickString(body, 'language') || 'ko',
+      provider: pickString(body, 'provider') as Parameters<typeof runLocalStt>[1]['provider'],
     });
     sendJson(res, out.ok ? 200 : 400, out);
     return;
@@ -1658,7 +1802,15 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
     const out = await runLocalTts(ctx.config, {
       text: pickString(body, 'text'),
       voice: pickString(body, 'voice'),
+      voiceId: pickString(body, 'voiceId'),
+      referenceAudioBase64: pickString(body, 'referenceAudioBase64'),
+      promptText: pickString(body, 'promptText'),
+      provider: pickString(body, 'provider') as Parameters<typeof runLocalTts>[1]['provider'],
       rate: pickNumber(body, 'rate'),
+      speakerId: pickNumber(body, 'speakerId'),
+      steps: pickNumber(body, 'steps'),
+      readNarration: pickBool(body, 'readNarration'),
+      language: pickString(body, 'language') || 'ko',
     });
     sendJson(res, out.ok ? 200 : 400, out);
     return;
