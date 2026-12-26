@@ -447,6 +447,7 @@ export interface SdGenerateRequest {
   tae?: string;
   tae_decode_mode?: SdTaeDecodeMode;
   preview?: 'tae' | 'proj' | 'none';
+  preview_interval?: number;
   clip_l?: string;
   clip_g?: string;
   t5xxl?: string;

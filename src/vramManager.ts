@@ -133,6 +133,8 @@ interface ManagedProc {
   stagedLoraDir?: string | null;
   hiresUpscalersDir?: string | null;
   stagedUpscalersDir?: string | null;
+  cachedServerLorasSig?: string;
+  cachedServerLoras?: Array<{ name?: string; path?: string; display_path?: string }>;
   startedAt: number;
   logs: string[];
   exited: boolean;
@@ -605,7 +607,6 @@ function parseNumberList(raw: unknown, integersOnly = false): number[] | undefin
 }
 
 const BUILTIN_HIRES_UPSCALERS: Record<string, string> = {
-  none: 'None',
   lanczos: 'Lanczos',
   nearest: 'Nearest',
   latent: 'Latent',
@@ -615,6 +616,17 @@ const BUILTIN_HIRES_UPSCALERS: Record<string, string> = {
   'latent (bicubic)': 'Latent (bicubic)',
   'latent (bicubic antialiased)': 'Latent (bicubic antialiased)',
 };
+
+const NON_MODEL_CAP_UPSCALER_RE =
+  /^(none|null|off|disabled|default|model|lanczos|nearest|bilinear|bicubic|latent(\s*\(.*\))?)$/i;
+
+function isNonModelCapabilityUpscalerName(raw: string): boolean {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return true;
+  if (NON_MODEL_CAP_UPSCALER_RE.test(trimmed)) return true;
+  const stem = stripFileExt(trimmed);
+  return !stem || NON_MODEL_CAP_UPSCALER_RE.test(stem);
+}
 
 function stripFileExt(nameOrPath: string): string {
   const base = nameOrPath.split(/[\\/]/).pop() || nameOrPath;
@@ -634,8 +646,11 @@ function resolveHiresUpscalerName(
   mountedEntries: Array<{ entry: ModelEntry; stem: string; fileName: string }>
 ): string {
   const clean = (raw || '').trim();
-  if (!clean || clean.toLowerCase() === 'default') return '';
-  const builtin = BUILTIN_HIRES_UPSCALERS[clean.toLowerCase()];
+  const cleanLow = clean.toLowerCase();
+  if (!clean || cleanLow === 'default' || cleanLow === 'none' || cleanLow === 'null' || cleanLow === 'off' || cleanLow === 'disabled') {
+    return '';
+  }
+  const builtin = BUILTIN_HIRES_UPSCALERS[cleanLow];
   if (builtin) return builtin;
   const wantStem = stripFileExt(clean).toLowerCase();
   const wantLow = clean.toLowerCase();
@@ -2380,10 +2395,12 @@ export class VramManager extends EventEmitter {
 
   private prepareLoraMount(rec: JobRecord, workDir: string, probe: HelpProbe | null): PreparedLoraMount {
     const warnings: string[] = [];
-    if (rec.loras.length === 0) {
-      return { loraDir: null, modelDirs: [], stagedDir: null, items: [], warnings };
-    }
-    const valid: Array<{ entry: ModelEntry; weight: number }> = [];
+    const normKey = (p: string) => {
+      const n = normalizeFsPath(p);
+      return process.platform === 'win32' ? n.toLowerCase() : n;
+    };
+
+    const validRequested: Array<{ entry: ModelEntry; weight: number }> = [];
     for (const item of rec.loras) {
       if (!existsSync(item.entry.absolutePath)) {
         const msg = `활성 LoRA 파일이 디스크에 없어 적용하지 못했습니다: ${item.entry.relativePath}`;
@@ -2391,19 +2408,34 @@ export class VramManager extends EventEmitter {
         warnings.push(msg);
         continue;
       }
-      valid.push(item);
+      validRequested.push(item);
     }
-    if (valid.length === 0) {
+
+    // 카탈로그의 전체 유효 LoRA 집합을 기준으로 마운트 디렉터리를 고정해
+    // LoRA를 0개 <-> 1개 <-> 여러 개로 토글해도 sdProc.key가 변하지 않도록 유지
+    const catalog = this.deps.getCatalog();
+    const mountEntries: ModelEntry[] = [];
+    const seenAbs = new Set<string>();
+    for (const m of catalog.models) {
+      if (m.category !== 'loras' || !m.absolutePath || !existsSync(m.absolutePath)) continue;
+      const k = normKey(m.absolutePath);
+      if (seenAbs.has(k)) continue;
+      seenAbs.add(k);
+      mountEntries.push(m);
+    }
+    for (const { entry } of validRequested) {
+      const k = normKey(entry.absolutePath);
+      if (seenAbs.has(k)) continue;
+      seenAbs.add(k);
+      mountEntries.push(entry);
+    }
+    if (mountEntries.length === 0) {
       return { loraDir: null, modelDirs: [], stagedDir: null, items: [], warnings };
     }
 
-    const normKey = (p: string) => {
-      const n = normalizeFsPath(p);
-      return process.platform === 'win32' ? n.toLowerCase() : n;
-    };
     const uniqueRoots: string[] = [];
     const seenRoots = new Set<string>();
-    for (const { entry } of valid) {
+    for (const entry of mountEntries) {
       const root = normalizeFsPath(entry.rootPath || path.dirname(entry.absolutePath));
       const key = normKey(root);
       if (!seenRoots.has(key)) {
@@ -2412,10 +2444,10 @@ export class VramManager extends EventEmitter {
       }
     }
 
-    // 1) 모든 활성 LoRA가 한 루트 폴더 아래(하위 폴더 포함)에 있으면 링크·복사 없이 --lora-model-dir 직접 지정
+    // 1) 모든 카탈로그 LoRA가 한 루트 폴더 아래(하위 폴더 포함)에 있으면 링크·복사 없이 --lora-model-dir 직접 지정
     if (uniqueRoots.length === 1) {
       const loraDir = uniqueRoots[0];
-      const items: PreparedLoraItem[] = valid.map(({ entry, weight }) => {
+      const items: PreparedLoraItem[] = validRequested.map(({ entry, weight }) => {
         const rel = normalizeSlashPath(path.relative(loraDir, normalizeFsPath(entry.absolutePath)));
         return { entry, weight, sdPath: rel, relativePath: rel };
       });
@@ -2442,7 +2474,7 @@ export class VramManager extends EventEmitter {
         }
       }
       const primaryParentKey = normKey(modelDirs[0]);
-      const items: PreparedLoraItem[] = valid.map(({ entry, weight }) => {
+      const items: PreparedLoraItem[] = validRequested.map(({ entry, weight }) => {
         const root = normalizeFsPath(entry.rootPath || path.dirname(entry.absolutePath));
         const rel = normalizeSlashPath(path.relative(root, normalizeFsPath(entry.absolutePath)));
         const isPrimary =
@@ -2453,11 +2485,11 @@ export class VramManager extends EventEmitter {
       return { loraDir: null, modelDirs, stagedDir: null, items, warnings };
     }
 
-    // 3) 그 외 다중 폴더: 선택된 LoRA 집합의 정렬된 (경로, 크기, mtime) SHA-1 해시로 스테이징 폴더 고정 재사용
-    const sortedValid = [...valid].sort((a, b) =>
-      normKey(a.entry.absolutePath).localeCompare(normKey(b.entry.absolutePath))
+    // 3) 그 외 다중 폴더: 카탈로그 전체 유효 LoRA 집합의 정렬된 (경로, 크기, mtime) SHA-1 해시로 스테이징 폴더 고정 재사용
+    const sortedMount = [...mountEntries].sort((a, b) =>
+      normKey(a.absolutePath).localeCompare(normKey(b.absolutePath))
     );
-    const sigItems = sortedValid.map(({ entry }) => {
+    const sigItems = sortedMount.map((entry) => {
       const absNorm = normKey(entry.absolutePath);
       let size = entry.sizeBytes || 0;
       let mtimeMs = entry.modifiedAt || 0;
@@ -2473,9 +2505,10 @@ export class VramManager extends EventEmitter {
     const setHash = createHash('sha1').update(JSON.stringify(sigItems)).digest('hex');
     const stagedDir = normalizeFsPath(path.join(workDir, 'lora-links', setHash.slice(0, 16)));
     mkdirSync(stagedDir, { recursive: true });
-    const items: PreparedLoraItem[] = [];
+    const stagedNameByAbs = new Map<string, string>();
     const usedNames = new Set<string>();
-    for (const { entry, weight } of sortedValid) {
+    let stagedCount = 0;
+    for (const entry of sortedMount) {
       const ext = path.extname(entry.filename);
       const baseStem = path.basename(entry.filename, ext);
       let stem = baseStem;
@@ -2517,10 +2550,18 @@ export class VramManager extends EventEmitter {
         }
       }
       if (ok) {
+        stagedCount += 1;
+        stagedNameByAbs.set(normKey(entry.absolutePath), fileName);
+      }
+    }
+    const items: PreparedLoraItem[] = [];
+    for (const { entry, weight } of validRequested) {
+      const fileName = stagedNameByAbs.get(normKey(entry.absolutePath));
+      if (fileName) {
         items.push({ entry, weight, sdPath: fileName, relativePath: entry.relativePath });
       }
     }
-    return { loraDir: items.length > 0 ? stagedDir : null, modelDirs: [], stagedDir, items, warnings };
+    return { loraDir: stagedCount > 0 ? stagedDir : null, modelDirs: [], stagedDir, items, warnings };
   }
 
   private prepareHiresUpscalersDir(
@@ -2672,17 +2713,34 @@ export class VramManager extends EventEmitter {
   ): Promise<{ items: PreparedLoraItem[]; warnings: string[] }> {
     const warnings: string[] = [];
     if (mount.items.length === 0) return { items: [], warnings };
+    const mountSig = JSON.stringify({
+      loraDir: mount.loraDir || '',
+      modelDirs: mount.modelDirs,
+      stagedDir: mount.stagedDir || '',
+    });
     let serverLoras: Array<{ name?: string; path?: string; display_path?: string }> | null = null;
-    try {
-      const res = await httpRequest({ port: sdProc.port, method: 'GET', path: '/sdapi/v1/loras', signal, timeoutMs: 5000 });
-      if (res.status >= 200 && res.status < 300) {
-        const parsed = JSON.parse(res.text) as unknown;
-        if (Array.isArray(parsed)) {
-          serverLoras = parsed.filter((x): x is { name?: string; path?: string; display_path?: string } => Boolean(x && typeof x === 'object'));
+    if (
+      !sdProc.exited &&
+      sdProc.cachedServerLorasSig === mountSig &&
+      Array.isArray(sdProc.cachedServerLoras)
+    ) {
+      serverLoras = sdProc.cachedServerLoras;
+    } else {
+      try {
+        const res = await httpRequest({ port: sdProc.port, method: 'GET', path: '/sdapi/v1/loras', signal, timeoutMs: 5000 });
+        if (res.status >= 200 && res.status < 300) {
+          const parsed = JSON.parse(res.text) as unknown;
+          if (Array.isArray(parsed)) {
+            serverLoras = parsed.filter((x): x is { name?: string; path?: string; display_path?: string } => Boolean(x && typeof x === 'object'));
+            if (!sdProc.exited) {
+              sdProc.cachedServerLorasSig = mountSig;
+              sdProc.cachedServerLoras = serverLoras;
+            }
+          }
         }
+      } catch {
+        serverLoras = null;
       }
-    } catch {
-      serverLoras = null;
     }
     if (!serverLoras) {
       return { items: mount.items, warnings };
@@ -3130,6 +3188,15 @@ export class VramManager extends EventEmitter {
             : previewExplicit === 'tae' || previewExplicit === 'proj'
               ? previewExplicit
               : 'proj';
+        const rawPreviewInterval = numVal(
+          rec.req.preview_interval ?? sdcppGenExt?.previewInterval ?? sdcppGenExt?.preview_interval
+        );
+        const effectivePreviewInterval =
+          rawPreviewInterval !== undefined && rawPreviewInterval >= 1
+            ? Math.round(rawPreviewInterval)
+            : job.totalSteps >= 16
+              ? 4
+              : 2;
         const imgGenBody: Record<string, unknown> = {
           prompt,
           negative_prompt: negativePrompt,
@@ -3141,7 +3208,7 @@ export class VramManager extends EventEmitter {
           output_format: 'png',
           output_compression: 100,
           preview: effectivePreview,
-          preview_interval: 2,
+          preview_interval: effectivePreviewInterval,
           sample_params: sampleParamsObj,
         };
         if (typeof body.clip_skip === 'number') {
@@ -3221,11 +3288,19 @@ export class VramManager extends EventEmitter {
         let hiresTargetLongEdge = 0;
         if (hiresEnabledFlag) {
           const hiresObj: Record<string, unknown> = { enabled: true };
-          const rawUp =
-            (typeof rawHires?.upscalerModel === 'string' && rawHires.upscalerModel.trim()) ||
-            (typeof rawHires?.upscaler === 'string' && rawHires.upscaler.trim()) ||
-            (typeof rec.req.hr_upscaler === 'string' && rec.req.hr_upscaler.trim()) ||
-            '';
+          const explicitMode = typeof rawHires?.upscaler === 'string' ? rawHires.upscaler.trim() : '';
+          const modelField = typeof rawHires?.upscalerModel === 'string' ? rawHires.upscalerModel.trim() : '';
+          const legacyHrUp = typeof rec.req.hr_upscaler === 'string' ? rec.req.hr_upscaler.trim() : '';
+          let rawUp = '';
+          if (explicitMode && !/^(default|none|null|off|disabled)$/i.test(explicitMode)) {
+            if (/^(esrgan|model)$/i.test(explicitMode)) {
+              rawUp = modelField || 'Latent (bicubic antialiased)';
+            } else {
+              rawUp = explicitMode;
+            }
+          } else if (!explicitMode || explicitMode.toLowerCase() === 'default') {
+            rawUp = modelField || legacyHrUp || 'Latent (bicubic antialiased)';
+          }
           const resolvedUp = resolveHiresUpscalerName(rawUp, this.deps.getCatalog(), upscalerMount.entries);
           if (resolvedUp) hiresObj.upscaler = resolvedUp;
           const hrScale = numVal(rawHires?.scale ?? rec.req.hr_scale);
@@ -3389,7 +3464,7 @@ export class VramManager extends EventEmitter {
               if (polled.status === 'failed') {
                 throw new Error(polled.error?.message || '이미지 생성에 실패했습니다.');
               }
-              await sleep(350);
+              await sleep(120);
             }
           }
         }
@@ -4198,15 +4273,16 @@ export class VramManager extends EventEmitter {
                 .map((item) => {
                   if (typeof item === 'string') return { name: item.trim(), model: true };
                   if (item && typeof item === 'object') {
-                    const obj = item as { name?: unknown; model?: unknown };
+                    const obj = item as { name?: unknown; model?: unknown; image_upscale?: unknown };
+                    const isRealModel = obj.model !== false && obj.image_upscale !== false;
                     return {
                       name: typeof obj.name === 'string' ? obj.name.trim() : '',
-                      model: typeof obj.model === 'boolean' ? obj.model : true,
+                      model: isRealModel,
                     };
                   }
                   return { name: '', model: false };
                 })
-                .filter((u) => Boolean(u.name));
+                .filter((u) => Boolean(u.name) && u.model !== false && !isNonModelCapabilityUpscalerName(u.name));
             }
           }
         } catch {

@@ -77,10 +77,15 @@
     prompt: '', negativePrompt: 'lowres, worst quality, low quality, bad anatomy, blurry, watermark',
     promptPrefixId: '', promptPrefixText: '', width: 1024, height: 1024, steps: 28, cfgScale: 6.5,
     sampler: 'euler_a', scheduler: 'karras', seed: -1, clipSkip: -1, vaeTileSize: 0, denoisingStrength: 0.65,
+    autoUpscale: false, autoUpscaleScale: 2,
+    hiresFixEnabled: false, hiresFixScale: 1.5, hiresFixDenoise: 0.35, hiresFixSteps: 0,
+    hiresUpscalerModel: '', hiresTileSize: 128,
+    stepCache: { mode: 'default' },
     activeLoras: [], selectedModelId: '',
     serverSelectedModelId: '', serverSelectedVaeId: '', serverSelectedClipLId: '', serverSelectedClipGId: '',
     serverSelectedT5xxlId: '', serverSelectedLlmEncoderId: ''
   }, loadJson(STUDIO_KEY, {}));
+  var lastGeneratedRandomSeed = 0;
   var catalog = { scannedAt: 0, counts: {}, warnings: [], models: [] };
   var serverStatus = null;
   var sdPreset = null;
@@ -133,7 +138,9 @@
     byCategory(['loras']).forEach(function (m) { vault.push({ path: m.id, name: m.relativePath || m.filename, sizeBytes: m.sizeBytes, category: 'loras', displayName: m.displayName }); });
     byCategory(['vae']).forEach(function (m) { vault.push({ path: m.id, name: m.filename, sizeBytes: m.sizeBytes, category: 'vae', displayName: m.displayName }); });
     byCategory(['text_encoders']).forEach(function (m) { vault.push({ path: m.id, name: m.filename, sizeBytes: m.sizeBytes, category: 'encoders', displayName: m.displayName }); });
+    byCategory(['upscalers']).forEach(function (m) { vault.push({ path: m.id, name: m.filename, sizeBytes: m.sizeBytes, category: 'upscalers', displayName: m.displayName }); });
     imageModels.forEach(function (m) { vault.push({ path: m.id, name: m.filename, sizeBytes: m.sizeBytes, category: 'checkpoints', displayName: m.displayName }); });
+    var remoteUpscalers = byCategory(['upscalers']).map(function (m) { return m.displayName || m.filename || m.id; }).filter(Boolean);
     var sp = sdPreset || {};
     return {
       imageBackend: 'server',
@@ -145,6 +152,16 @@
       width: studio.width, height: studio.height, steps: studio.steps, cfgScale: studio.cfgScale,
       sampler: studio.sampler, scheduler: studio.scheduler, seed: studio.seed,
       clipSkip: studio.clipSkip, vaeTileSize: studio.vaeTileSize,
+      autoUpscale: Boolean(studio.autoUpscale),
+      autoUpscaleScale: studio.autoUpscaleScale === 4 ? 4 : 2,
+      hiresFixEnabled: Boolean(studio.hiresFixEnabled),
+      hiresFixScale: studio.hiresFixScale === 2 ? 2 : 1.5,
+      hiresFixDenoise: typeof studio.hiresFixDenoise === 'number' && isFinite(studio.hiresFixDenoise) ? studio.hiresFixDenoise : 0.35,
+      hiresFixSteps: typeof studio.hiresFixSteps === 'number' && isFinite(studio.hiresFixSteps) ? Math.max(0, Math.round(studio.hiresFixSteps)) : 0,
+      hiresUpscalerModel: typeof studio.hiresUpscalerModel === 'string' ? studio.hiresUpscalerModel : '',
+      hiresTileSize: typeof studio.hiresTileSize === 'number' && isFinite(studio.hiresTileSize) && studio.hiresTileSize >= 32 ? Math.round(studio.hiresTileSize) : 128,
+      remoteUpscalers: remoteUpscalers.length > 0 ? remoteUpscalers : undefined,
+      stepCache: studio.stepCache && typeof studio.stepCache === 'object' ? Object.assign({}, studio.stepCache) : { mode: 'default' },
       negativePrompt: studio.negativePrompt, denoisingStrength: studio.denoisingStrength,
       activeLoras: studio.activeLoras,
       models: imageModels.map(function (m) {
@@ -206,6 +223,8 @@
     if (!patch || typeof patch !== 'object') return;
     ['prompt', 'negativePrompt', 'promptPrefixId', 'promptPrefixText', 'width', 'height', 'steps', 'cfgScale', 'sampler',
       'scheduler', 'seed', 'clipSkip', 'vaeTileSize', 'denoisingStrength', 'activeLoras',
+      'autoUpscale', 'autoUpscaleScale', 'hiresFixEnabled', 'hiresFixScale', 'hiresFixDenoise',
+      'hiresFixSteps', 'hiresUpscalerModel', 'hiresTileSize', 'stepCache',
       'serverSelectedModelId', 'serverSelectedVaeId', 'serverSelectedClipLId', 'serverSelectedClipGId',
       'serverSelectedT5xxlId', 'serverSelectedLlmEncoderId'].forEach(function (k) {
       if (patch[k] !== undefined) studio[k] = patch[k];
@@ -496,13 +515,82 @@
     var completedCount = 0;
     var lastResult = null;
     var baseSeed = typeof req.seed === 'number' && isFinite(req.seed) ? Math.floor(req.seed) : -1;
+    var explicitBatchSeeds = Array.isArray(req.batchSeeds) ? req.batchSeeds : null;
+    var usedBatchSeeds = {};
+
+    function pickUniqueRandomSeed(prevSeed) {
+      for (var tries = 0; tries < 32; tries++) {
+        var cand = Math.floor(Math.random() * 2147483647) + 1;
+        if (cand > 0 && cand !== prevSeed && !usedBatchSeeds[cand]) return cand;
+      }
+      var fallback = ((prevSeed || 0) % 2147483646) + 1;
+      while (usedBatchSeeds[fallback]) fallback = (fallback % 2147483646) + 1;
+      return fallback;
+    }
+
+    var effVaeTileSize =
+      typeof req.vaeTileSize === 'number' && isFinite(req.vaeTileSize) && req.vaeTileSize >= 64
+        ? Math.round(req.vaeTileSize)
+        : (typeof studio.vaeTileSize === 'number' && isFinite(studio.vaeTileSize) && studio.vaeTileSize >= 64
+            ? Math.round(studio.vaeTileSize)
+            : 0);
+    var effHiresFixEnabled =
+      typeof req.hiresFixEnabled === 'boolean' ? req.hiresFixEnabled : Boolean(studio.hiresFixEnabled);
+    var effHiresFixScale =
+      req.hiresFixScale === 2 ? 2 : (req.hiresFixScale === 1.5 ? 1.5 : (studio.hiresFixScale === 2 ? 2 : 1.5));
+    var effHiresFixDenoise =
+      typeof req.hiresFixDenoise === 'number' && isFinite(req.hiresFixDenoise)
+        ? req.hiresFixDenoise
+        : (typeof studio.hiresFixDenoise === 'number' && isFinite(studio.hiresFixDenoise) ? studio.hiresFixDenoise : 0.35);
+    var effHiresFixSteps =
+      typeof req.hiresFixSteps === 'number' && isFinite(req.hiresFixSteps) && req.hiresFixSteps > 0
+        ? Math.round(req.hiresFixSteps)
+        : (typeof studio.hiresFixSteps === 'number' && isFinite(studio.hiresFixSteps) && studio.hiresFixSteps > 0
+            ? Math.round(studio.hiresFixSteps)
+            : 0);
+    var effHiresUpscaler =
+      typeof req.hiresUpscalerModel === 'string'
+        ? req.hiresUpscalerModel.trim()
+        : (typeof studio.hiresUpscalerModel === 'string' ? studio.hiresUpscalerModel.trim() : '');
+    var effHiresTileSize =
+      typeof req.hiresTileSize === 'number' && isFinite(req.hiresTileSize) && req.hiresTileSize >= 32
+        ? Math.round(req.hiresTileSize)
+        : (typeof studio.hiresTileSize === 'number' && isFinite(studio.hiresTileSize) && studio.hiresTileSize >= 32
+            ? Math.round(studio.hiresTileSize)
+            : 128);
+    var effStepCache =
+      req.stepCache && typeof req.stepCache === 'object'
+        ? req.stepCache
+        : (studio.stepCache && typeof studio.stepCache === 'object' ? studio.stepCache : null);
+    var effAutoUpscale =
+      typeof req.autoUpscale === 'boolean' ? req.autoUpscale : Boolean(studio.autoUpscale);
+    var effAutoUpscaleScale =
+      req.autoUpscaleScale === 4 ? 4 : (req.autoUpscaleScale === 2 ? 2 : (studio.autoUpscaleScale === 4 ? 4 : 2));
 
     function runSingle(index) {
       if (aborted || activeBatchCancelled) {
         return Promise.resolve({ stopped: true });
       }
       var itemStartedAt = Date.now();
-      var itemSeed = baseSeed >= 0 ? baseSeed + index : -1;
+      var explicitSeed =
+        explicitBatchSeeds &&
+        typeof explicitBatchSeeds[index] === 'number' &&
+        isFinite(explicitBatchSeeds[index]) &&
+        explicitBatchSeeds[index] >= 1
+          ? Math.floor(explicitBatchSeeds[index])
+          : null;
+      var itemSeed;
+      if (explicitSeed !== null) {
+        itemSeed = explicitSeed;
+      } else if (baseSeed >= 0) {
+        itemSeed = baseSeed + index;
+      } else {
+        itemSeed = pickUniqueRandomSeed(lastGeneratedRandomSeed);
+      }
+      if (itemSeed > 0) {
+        usedBatchSeeds[itemSeed] = true;
+        lastGeneratedRandomSeed = itemSeed;
+      }
       if (activeImageGenState) {
         activeImageGenState.batchIndex = index + 1;
         activeImageGenState.label = batchTotal > 1 ? '이미지 생성 (' + (index + 1) + '/' + batchTotal + ')' : '이미지 생성';
@@ -527,6 +615,22 @@
         init_image: req.initImageDataUrl || undefined,
         denoising_strength: req.initImageDataUrl ? req.denoisingStrength : undefined
       };
+      if (effVaeTileSize >= 64) {
+        body.vaeTiling = { tileSizeX: effVaeTileSize, tileSizeY: effVaeTileSize };
+      }
+      if (effHiresFixEnabled) {
+        body.hiresFix = {
+          enabled: true,
+          scale: effHiresFixScale,
+          denoisingStrength: effHiresFixDenoise,
+          steps: effHiresFixSteps > 0 ? effHiresFixSteps : undefined,
+          upscalerModel: effHiresUpscaler && effHiresUpscaler.toLowerCase() !== 'default' ? effHiresUpscaler : undefined,
+          tileSize: effHiresTileSize
+        };
+      }
+      if (effStepCache && effStepCache.mode && effStepCache.mode !== 'default') {
+        body.stepCache = Object.assign({}, effStepCache);
+      }
       return json('/api/sd/generate', { method: 'POST', body: body }).then(function (started) {
         var id = started.id;
         activeJobId = id;
@@ -569,41 +673,91 @@
           return request('/api/sd/jobs/' + id + '/image').then(function (res) {
             if (!res.ok) throw new Error('생성된 이미지를 가져오지 못했습니다.');
             return res.blob();
-          }).then(blobToDataUrl).then(function (dataUrl) {
-            activeJobId = null;
-            lastGeneration = { id: id };
-            completedCount += 1;
-            var elapsedMs = job.elapsedMs || (Date.now() - itemStartedAt);
-            var timingSummary = '총 ' + (elapsedMs / 1000).toFixed(1) + '초';
-            var itemResult = {
-              dataUrl: dataUrl,
-              seed: job.seed,
-              model: job.model,
-              backend: 'server',
-              galleryItemId: job.outputFile || undefined,
-              elapsedMs: elapsedMs,
-              timingSummary: timingSummary
-            };
-            lastResult = itemResult;
-            if (activeImageGenState) {
-              activeImageGenState.batchCompleted = completedCount;
-              activeImageGenState.result = itemResult;
+          }).then(blobToDataUrl).then(function (rawDataUrl) {
+            var postProcessPromise = Promise.resolve({
+              dataUrl: rawDataUrl,
+              width: job.width,
+              height: job.height,
+              upscaleNote: ''
+            });
+            if (effAutoUpscale && !effHiresFixEnabled && !aborted && !activeBatchCancelled) {
+              if (onProgress) {
+                try {
+                  onProgress({
+                    phase: '자동 업스케일 (×' + effAutoUpscaleScale + ') 처리 중...',
+                    percent: 94,
+                    elapsedMs: Date.now() - itemStartedAt,
+                    alive: true,
+                    stage: 'upscale',
+                    batchIndex: index + 1,
+                    batchTotal: batchTotal
+                  });
+                } catch (e) {}
+              }
+              var upPayload = {
+                image: rawDataUrl,
+                upscaler_model: effHiresUpscaler && effHiresUpscaler.toLowerCase() !== 'default' ? effHiresUpscaler : undefined,
+                upscale_factor: effAutoUpscaleScale,
+                tile_size: effHiresTileSize
+              };
+              postProcessPromise = json('/api/sd/upscale', { method: 'POST', body: upPayload }).then(function (upRes) {
+                var upUrl = upRes && (upRes.dataUrl || (upRes.b64_json ? ('data:image/png;base64,' + upRes.b64_json) : ''));
+                if (upUrl) {
+                  return {
+                    dataUrl: upUrl,
+                    width: upRes.width || (job.width ? job.width * effAutoUpscaleScale : undefined),
+                    height: upRes.height || (job.height ? job.height * effAutoUpscaleScale : undefined),
+                    upscaleNote: '업스케일 ×' + effAutoUpscaleScale
+                  };
+                }
+                return { dataUrl: rawDataUrl, width: job.width, height: job.height, upscaleNote: '' };
+              }).catch(function (upErr) {
+                if (aborted || activeBatchCancelled || (upErr && upErr.name === 'AbortError')) throw upErr;
+                return { dataUrl: rawDataUrl, width: job.width, height: job.height, upscaleNote: '' };
+              });
             }
-            if (onProgress) {
-              try {
-                onProgress({
-                  phase: batchTotal > 1 ? '생성 완료 (' + completedCount + '/' + batchTotal + ')' : '생성 완료',
-                  percent: 100,
-                  elapsedMs: elapsedMs,
-                  alive: index + 1 < batchTotal,
-                  batchIndex: index + 1,
-                  batchTotal: batchTotal,
-                  timingSummary: timingSummary,
-                  completedImage: Object.assign({}, itemResult, { batchIndex: index + 1, batchTotal: batchTotal })
-                });
-              } catch (e) {}
-            }
-            return { stopped: false };
+            return postProcessPromise.then(function (out) {
+              activeJobId = null;
+              lastGeneration = { id: id };
+              completedCount += 1;
+              if (typeof job.seed === 'number' && isFinite(job.seed) && job.seed > 0) {
+                usedBatchSeeds[Math.floor(job.seed)] = true;
+                lastGeneratedRandomSeed = Math.floor(job.seed);
+              }
+              var elapsedMs = Math.max(job.elapsedMs || 0, Date.now() - itemStartedAt);
+              var timingSummary = '총 ' + (elapsedMs / 1000).toFixed(1) + '초' + (out.upscaleNote ? (' · ' + out.upscaleNote) : '');
+              var itemResult = {
+                dataUrl: out.dataUrl,
+                seed: job.seed,
+                model: job.model,
+                backend: 'server',
+                width: out.width,
+                height: out.height,
+                galleryItemId: job.outputFile || undefined,
+                elapsedMs: elapsedMs,
+                timingSummary: timingSummary
+              };
+              lastResult = itemResult;
+              if (activeImageGenState) {
+                activeImageGenState.batchCompleted = completedCount;
+                activeImageGenState.result = itemResult;
+              }
+              if (onProgress) {
+                try {
+                  onProgress({
+                    phase: batchTotal > 1 ? '생성 완료 (' + completedCount + '/' + batchTotal + ')' : '생성 완료',
+                    percent: 100,
+                    elapsedMs: elapsedMs,
+                    alive: index + 1 < batchTotal,
+                    batchIndex: index + 1,
+                    batchTotal: batchTotal,
+                    timingSummary: timingSummary,
+                    completedImage: Object.assign({}, itemResult, { batchIndex: index + 1, batchTotal: batchTotal })
+                  });
+                } catch (e) {}
+              }
+              return { stopped: false };
+            });
           });
         });
       });

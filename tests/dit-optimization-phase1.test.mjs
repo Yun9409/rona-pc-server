@@ -398,5 +398,71 @@ describe('RONA PC Server DiT optimization phase 1 regressions', () => {
     assert.equal('cache_mode' in imgGenBody2, false, 'steps <= 8 must auto-bypass cache_mode');
     assert.equal('cache_option' in imgGenBody2, false);
     assert.equal(imgGenBody2.vae_tiling_params.enabled, true, 'max(1280, 768) >= 1280 must auto-enable VAE tiling');
+
+    // Case C: explicit latent Hires.fix upscaler wins over residual ESRGAN upscalerModel
+    const gen3 = await httpReq(port, 'POST', '/api/sd/generate', {
+      headers: auth,
+      body: {
+        prompt: 'latent hires priority test',
+        steps: 12,
+        width: 832,
+        height: 1216,
+        cfg_scale: 4.5,
+        model: dit.id,
+        sdcpp_ext: {
+          generate: {
+            hiresFix: {
+              enabled: 'on',
+              upscaler: 'Latent (bicubic antialiased)',
+              upscalerModel: 'RealESRGAN_x4plus.pth',
+              scale: 1.5,
+              steps: 6,
+              denoisingStrength: 0.35,
+            },
+          },
+        },
+      },
+    });
+    assert.equal(gen3.status, 202);
+    const job3 = await waitFor(async () => {
+      const r = await httpReq(port, 'GET', `/api/sd/jobs/${gen3.json.id}`, { headers: auth });
+      return r.json.status === 'done' || r.json.status === 'error' ? r.json : null;
+    });
+    assert.equal(job3.status, 'done', job3.error || '');
+    const imgGenBody3 = JSON.parse(readFileSync(path.join(logDir, 'sd-last-img-gen-body.json'), 'utf8'));
+    assert.equal(imgGenBody3.hires.upscaler, 'Latent (bicubic antialiased)');
+
+    // Case D: upscaler: 'None' is stripped so sd-server never disables hires_enabled
+    const gen4 = await httpReq(port, 'POST', '/api/sd/generate', {
+      headers: auth,
+      body: {
+        prompt: 'none upscaler guard test',
+        steps: 12,
+        width: 832,
+        height: 1216,
+        cfg_scale: 4.5,
+        model: dit.id,
+        sdcpp_ext: {
+          generate: {
+            hiresFix: {
+              enabled: 'on',
+              upscaler: 'None',
+              scale: 1.5,
+              steps: 6,
+              denoisingStrength: 0.35,
+            },
+          },
+        },
+      },
+    });
+    assert.equal(gen4.status, 202);
+    const job4 = await waitFor(async () => {
+      const r = await httpReq(port, 'GET', `/api/sd/jobs/${gen4.json.id}`, { headers: auth });
+      return r.json.status === 'done' || r.json.status === 'error' ? r.json : null;
+    });
+    assert.equal(job4.status, 'done', job4.error || '');
+    const imgGenBody4 = JSON.parse(readFileSync(path.join(logDir, 'sd-last-img-gen-body.json'), 'utf8'));
+    assert.notEqual(imgGenBody4.hires.upscaler, 'None');
+    assert.equal(imgGenBody4.hires.upscaler, undefined);
   });
 });

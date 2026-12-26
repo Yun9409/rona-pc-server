@@ -4926,7 +4926,7 @@ var ServerUpdater = class {
             progressPercent: 0,
             downloadedBytes: 0,
             totalBytes: 0,
-            message: `\uD604\uC7AC \uCD5C\uC2E0 \uBC84\uC804(v${this.state.currentVersion})\uC744 \uC0AC\uC6A9 \uC911\uC785\uB2C8\uB2E4.`,
+            message: `\uD604\uC7AC \uCD5C\uC2E0 \uBC84\uC804 v${this.state.currentVersion}\uC744 \uC0AC\uC6A9 \uC911\uC785\uB2C8\uB2E4.`,
             error: null,
             checkedAt
           };
@@ -5031,7 +5031,7 @@ var ServerUpdater = class {
           progressPercent: 0,
           downloadedBytes: 0,
           totalBytes: 0,
-          message: `\uD604\uC7AC \uCD5C\uC2E0 \uBC84\uC804(v${this.state.currentVersion})\uC744 \uC0AC\uC6A9 \uC911\uC785\uB2C8\uB2E4.`,
+          message: `\uD604\uC7AC \uCD5C\uC2E0 \uBC84\uC804 v${this.state.currentVersion}\uC744 \uC0AC\uC6A9 \uC911\uC785\uB2C8\uB2E4.`,
           error: null,
           checkedAt
         };
@@ -6883,7 +6883,6 @@ function parseNumberList(raw, integersOnly = false) {
   return void 0;
 }
 var BUILTIN_HIRES_UPSCALERS = {
-  none: "None",
   lanczos: "Lanczos",
   nearest: "Nearest",
   latent: "Latent",
@@ -6893,6 +6892,14 @@ var BUILTIN_HIRES_UPSCALERS = {
   "latent (bicubic)": "Latent (bicubic)",
   "latent (bicubic antialiased)": "Latent (bicubic antialiased)"
 };
+var NON_MODEL_CAP_UPSCALER_RE = /^(none|null|off|disabled|default|model|lanczos|nearest|bilinear|bicubic|latent(\s*\(.*\))?)$/i;
+function isNonModelCapabilityUpscalerName(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return true;
+  if (NON_MODEL_CAP_UPSCALER_RE.test(trimmed)) return true;
+  const stem = stripFileExt(trimmed);
+  return !stem || NON_MODEL_CAP_UPSCALER_RE.test(stem);
+}
 function stripFileExt(nameOrPath) {
   const base = nameOrPath.split(/[\\/]/).pop() || nameOrPath;
   return base.replace(/\.(safetensors|gguf|ckpt|pt|pth|bin|sft)$/i, "").trim() || base;
@@ -6905,8 +6912,11 @@ function inferUpscalerNativeScale(nameOrPath) {
 }
 function resolveHiresUpscalerName(raw, catalog, mountedEntries) {
   const clean = (raw || "").trim();
-  if (!clean || clean.toLowerCase() === "default") return "";
-  const builtin = BUILTIN_HIRES_UPSCALERS[clean.toLowerCase()];
+  const cleanLow = clean.toLowerCase();
+  if (!clean || cleanLow === "default" || cleanLow === "none" || cleanLow === "null" || cleanLow === "off" || cleanLow === "disabled") {
+    return "";
+  }
+  const builtin = BUILTIN_HIRES_UPSCALERS[cleanLow];
   if (builtin) return builtin;
   const wantStem = stripFileExt(clean).toLowerCase();
   const wantLow = clean.toLowerCase();
@@ -8441,10 +8451,11 @@ ${this.tail(proc)}`);
   }
   prepareLoraMount(rec, workDir, probe) {
     const warnings = [];
-    if (rec.loras.length === 0) {
-      return { loraDir: null, modelDirs: [], stagedDir: null, items: [], warnings };
-    }
-    const valid = [];
+    const normKey = (p) => {
+      const n = normalizeFsPath(p);
+      return process.platform === "win32" ? n.toLowerCase() : n;
+    };
+    const validRequested = [];
     for (const item of rec.loras) {
       if (!existsSync9(item.entry.absolutePath)) {
         const msg = `\uD65C\uC131 LoRA \uD30C\uC77C\uC774 \uB514\uC2A4\uD06C\uC5D0 \uC5C6\uC5B4 \uC801\uC6A9\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4: ${item.entry.relativePath}`;
@@ -8452,18 +8463,30 @@ ${this.tail(proc)}`);
         warnings.push(msg);
         continue;
       }
-      valid.push(item);
+      validRequested.push(item);
     }
-    if (valid.length === 0) {
+    const catalog = this.deps.getCatalog();
+    const mountEntries = [];
+    const seenAbs = /* @__PURE__ */ new Set();
+    for (const m of catalog.models) {
+      if (m.category !== "loras" || !m.absolutePath || !existsSync9(m.absolutePath)) continue;
+      const k = normKey(m.absolutePath);
+      if (seenAbs.has(k)) continue;
+      seenAbs.add(k);
+      mountEntries.push(m);
+    }
+    for (const { entry } of validRequested) {
+      const k = normKey(entry.absolutePath);
+      if (seenAbs.has(k)) continue;
+      seenAbs.add(k);
+      mountEntries.push(entry);
+    }
+    if (mountEntries.length === 0) {
       return { loraDir: null, modelDirs: [], stagedDir: null, items: [], warnings };
     }
-    const normKey = (p) => {
-      const n = normalizeFsPath(p);
-      return process.platform === "win32" ? n.toLowerCase() : n;
-    };
     const uniqueRoots = [];
     const seenRoots = /* @__PURE__ */ new Set();
-    for (const { entry } of valid) {
+    for (const entry of mountEntries) {
       const root = normalizeFsPath(entry.rootPath || path9.dirname(entry.absolutePath));
       const key = normKey(root);
       if (!seenRoots.has(key)) {
@@ -8473,7 +8496,7 @@ ${this.tail(proc)}`);
     }
     if (uniqueRoots.length === 1) {
       const loraDir = uniqueRoots[0];
-      const items2 = valid.map(({ entry, weight }) => {
+      const items2 = validRequested.map(({ entry, weight }) => {
         const rel = normalizeSlashPath(path9.relative(loraDir, normalizeFsPath(entry.absolutePath)));
         return { entry, weight, sdPath: rel, relativePath: rel };
       });
@@ -8496,7 +8519,7 @@ ${this.tail(proc)}`);
         }
       }
       const primaryParentKey = normKey(modelDirs[0]);
-      const items2 = valid.map(({ entry, weight }) => {
+      const items2 = validRequested.map(({ entry, weight }) => {
         const root = normalizeFsPath(entry.rootPath || path9.dirname(entry.absolutePath));
         const rel = normalizeSlashPath(path9.relative(root, normalizeFsPath(entry.absolutePath)));
         const isPrimary = normKey(path9.dirname(root)) === primaryParentKey && path9.basename(root).toLowerCase() === "loras";
@@ -8505,10 +8528,10 @@ ${this.tail(proc)}`);
       });
       return { loraDir: null, modelDirs, stagedDir: null, items: items2, warnings };
     }
-    const sortedValid = [...valid].sort(
-      (a, b) => normKey(a.entry.absolutePath).localeCompare(normKey(b.entry.absolutePath))
+    const sortedMount = [...mountEntries].sort(
+      (a, b) => normKey(a.absolutePath).localeCompare(normKey(b.absolutePath))
     );
-    const sigItems = sortedValid.map(({ entry }) => {
+    const sigItems = sortedMount.map((entry) => {
       const absNorm = normKey(entry.absolutePath);
       let size = entry.sizeBytes || 0;
       let mtimeMs = entry.modifiedAt || 0;
@@ -8523,9 +8546,10 @@ ${this.tail(proc)}`);
     const setHash = createHash6("sha1").update(JSON.stringify(sigItems)).digest("hex");
     const stagedDir = normalizeFsPath(path9.join(workDir, "lora-links", setHash.slice(0, 16)));
     mkdirSync7(stagedDir, { recursive: true });
-    const items = [];
+    const stagedNameByAbs = /* @__PURE__ */ new Map();
     const usedNames = /* @__PURE__ */ new Set();
-    for (const { entry, weight } of sortedValid) {
+    let stagedCount = 0;
+    for (const entry of sortedMount) {
       const ext = path9.extname(entry.filename);
       const baseStem = path9.basename(entry.filename, ext);
       let stem = baseStem;
@@ -8566,10 +8590,18 @@ ${this.tail(proc)}`);
         }
       }
       if (ok) {
+        stagedCount += 1;
+        stagedNameByAbs.set(normKey(entry.absolutePath), fileName);
+      }
+    }
+    const items = [];
+    for (const { entry, weight } of validRequested) {
+      const fileName = stagedNameByAbs.get(normKey(entry.absolutePath));
+      if (fileName) {
         items.push({ entry, weight, sdPath: fileName, relativePath: entry.relativePath });
       }
     }
-    return { loraDir: items.length > 0 ? stagedDir : null, modelDirs: [], stagedDir, items, warnings };
+    return { loraDir: stagedCount > 0 ? stagedDir : null, modelDirs: [], stagedDir, items, warnings };
   }
   prepareHiresUpscalersDir(catalog, workDir) {
     const valid = catalog.models.filter(
@@ -8697,17 +8729,30 @@ ${this.tail(proc)}`);
   async verifyLorasWithSdServer(sdProc, mount, signal) {
     const warnings = [];
     if (mount.items.length === 0) return { items: [], warnings };
+    const mountSig = JSON.stringify({
+      loraDir: mount.loraDir || "",
+      modelDirs: mount.modelDirs,
+      stagedDir: mount.stagedDir || ""
+    });
     let serverLoras = null;
-    try {
-      const res = await httpRequest({ port: sdProc.port, method: "GET", path: "/sdapi/v1/loras", signal, timeoutMs: 5e3 });
-      if (res.status >= 200 && res.status < 300) {
-        const parsed = JSON.parse(res.text);
-        if (Array.isArray(parsed)) {
-          serverLoras = parsed.filter((x) => Boolean(x && typeof x === "object"));
+    if (!sdProc.exited && sdProc.cachedServerLorasSig === mountSig && Array.isArray(sdProc.cachedServerLoras)) {
+      serverLoras = sdProc.cachedServerLoras;
+    } else {
+      try {
+        const res = await httpRequest({ port: sdProc.port, method: "GET", path: "/sdapi/v1/loras", signal, timeoutMs: 5e3 });
+        if (res.status >= 200 && res.status < 300) {
+          const parsed = JSON.parse(res.text);
+          if (Array.isArray(parsed)) {
+            serverLoras = parsed.filter((x) => Boolean(x && typeof x === "object"));
+            if (!sdProc.exited) {
+              sdProc.cachedServerLorasSig = mountSig;
+              sdProc.cachedServerLoras = serverLoras;
+            }
+          }
         }
+      } catch {
+        serverLoras = null;
       }
-    } catch {
-      serverLoras = null;
     }
     if (!serverLoras) {
       return { items: mount.items, warnings };
@@ -9066,6 +9111,10 @@ ${this.tail(proc)}`);
         const previewExplicit = typeof rec.req.preview === "string" ? rec.req.preview.trim().toLowerCase() : "";
         const previewDisabled = previewExplicit === "none" || sdcppGenExt?.showDiffusionProcess === false;
         const effectivePreview = previewDisabled ? "none" : rec.tae?.absolutePath ? "tae" : previewExplicit === "tae" || previewExplicit === "proj" ? previewExplicit : "proj";
+        const rawPreviewInterval = numVal(
+          rec.req.preview_interval ?? sdcppGenExt?.previewInterval ?? sdcppGenExt?.preview_interval
+        );
+        const effectivePreviewInterval = rawPreviewInterval !== void 0 && rawPreviewInterval >= 1 ? Math.round(rawPreviewInterval) : job.totalSteps >= 16 ? 4 : 2;
         const imgGenBody = {
           prompt,
           negative_prompt: negativePrompt,
@@ -9077,7 +9126,7 @@ ${this.tail(proc)}`);
           output_format: "png",
           output_compression: 100,
           preview: effectivePreview,
-          preview_interval: 2,
+          preview_interval: effectivePreviewInterval,
           sample_params: sampleParamsObj
         };
         if (typeof body.clip_skip === "number") {
@@ -9127,7 +9176,19 @@ ${this.tail(proc)}`);
         let hiresTargetLongEdge = 0;
         if (hiresEnabledFlag) {
           const hiresObj = { enabled: true };
-          const rawUp = typeof rawHires?.upscalerModel === "string" && rawHires.upscalerModel.trim() || typeof rawHires?.upscaler === "string" && rawHires.upscaler.trim() || typeof rec.req.hr_upscaler === "string" && rec.req.hr_upscaler.trim() || "";
+          const explicitMode = typeof rawHires?.upscaler === "string" ? rawHires.upscaler.trim() : "";
+          const modelField = typeof rawHires?.upscalerModel === "string" ? rawHires.upscalerModel.trim() : "";
+          const legacyHrUp = typeof rec.req.hr_upscaler === "string" ? rec.req.hr_upscaler.trim() : "";
+          let rawUp = "";
+          if (explicitMode && !/^(default|none|null|off|disabled)$/i.test(explicitMode)) {
+            if (/^(esrgan|model)$/i.test(explicitMode)) {
+              rawUp = modelField || "Latent (bicubic antialiased)";
+            } else {
+              rawUp = explicitMode;
+            }
+          } else if (!explicitMode || explicitMode.toLowerCase() === "default") {
+            rawUp = modelField || legacyHrUp || "Latent (bicubic antialiased)";
+          }
           const resolvedUp = resolveHiresUpscalerName(rawUp, this.deps.getCatalog(), upscalerMount.entries);
           if (resolvedUp) hiresObj.upscaler = resolvedUp;
           const hrScale = numVal(rawHires?.scale ?? rec.req.hr_scale);
@@ -9249,7 +9310,7 @@ ${this.tail(sdProc)}`);
               if (polled.status === "failed") {
                 throw new Error(polled.error?.message || "\uC774\uBBF8\uC9C0 \uC0DD\uC131\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4.");
               }
-              await sleep(350);
+              await sleep(120);
             }
           }
         }
@@ -9966,13 +10027,14 @@ ${this.tail(proc)}`);
                 if (typeof item === "string") return { name: item.trim(), model: true };
                 if (item && typeof item === "object") {
                   const obj = item;
+                  const isRealModel = obj.model !== false && obj.image_upscale !== false;
                   return {
                     name: typeof obj.name === "string" ? obj.name.trim() : "",
-                    model: typeof obj.model === "boolean" ? obj.model : true
+                    model: isRealModel
                   };
                 }
                 return { name: "", model: false };
-              }).filter((u) => Boolean(u.name));
+              }).filter((u) => Boolean(u.name) && u.model !== false && !isNonModelCapabilityUpscalerName(u.name));
             }
           }
         } catch {

@@ -342,7 +342,7 @@ export class ServerUpdater {
             progressPercent: 0,
             downloadedBytes: 0,
             totalBytes: 0,
-            message: `현재 최신 버전(v${this.state.currentVersion})을 사용 중입니다.`,
+            message: `현재 최신 버전 v${this.state.currentVersion}을 사용 중입니다.`,
             error: null,
             checkedAt,
           };
@@ -453,7 +453,7 @@ export class ServerUpdater {
           progressPercent: 0,
           downloadedBytes: 0,
           totalBytes: 0,
-          message: `현재 최신 버전(v${this.state.currentVersion})을 사용 중입니다.`,
+          message: `현재 최신 버전 v${this.state.currentVersion}을 사용 중입니다.`,
           error: null,
           checkedAt,
         };
