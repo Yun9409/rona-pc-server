@@ -9,6 +9,8 @@ import {
   type AuxiliaryMode,
   type DesktopSettings,
   type DesktopWindowBounds,
+  type EmbeddingConfig,
+  type EmbeddingPooling,
   type EngineSettingsServerFields,
   type ExternalCloneApiFormat,
   type KvCacheType,
@@ -283,6 +285,41 @@ export function sanitizeAudioConfig(
   };
 }
 
+export const EMBEDDING_POOLINGS: readonly EmbeddingPooling[] = ['cls', 'mean', 'last'];
+
+export function defaultEmbeddingConfig(): EmbeddingConfig {
+  return {
+    enabled: true,
+    modelPath: '',
+    pooling: 'cls',
+    port: 48732,
+    threads: 4,
+    contextSize: 2048,
+    ubatchSize: 2048,
+    idleUnloadSec: 600,
+  };
+}
+
+export function sanitizeEmbeddingConfig(
+  input: unknown,
+  base: EmbeddingConfig = defaultEmbeddingConfig()
+): EmbeddingConfig {
+  const src = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
+  const defaults = defaultEmbeddingConfig();
+  const contextSize = Math.round(num(src.contextSize, base.contextSize ?? defaults.contextSize, 512, 8192));
+  const rawUbatch = Math.round(num(src.ubatchSize, base.ubatchSize ?? defaults.ubatchSize, 256, 8192));
+  return {
+    enabled: bool(src.enabled, base.enabled ?? defaults.enabled),
+    modelPath: normPathStr(src.modelPath, base.modelPath ?? defaults.modelPath),
+    pooling: oneOf<EmbeddingPooling>(src.pooling, EMBEDDING_POOLINGS, base.pooling ?? defaults.pooling),
+    port: Math.round(num(src.port, base.port ?? defaults.port, 1024, 65535)),
+    threads: Math.round(num(src.threads, base.threads ?? defaults.threads, 1, 32)),
+    contextSize,
+    ubatchSize: Math.min(contextSize, Math.max(256, rawUbatch)),
+    idleUnloadSec: Math.round(num(src.idleUnloadSec, base.idleUnloadSec ?? defaults.idleUnloadSec, 0, 86400)),
+  };
+}
+
 export function defaultSyncConfig(): SyncConfig {
   return {
     enabled: true,
@@ -344,6 +381,7 @@ export function defaultConfig(): ServerConfig {
     mobileNode: defaultMobileNodeConfig(),
     auxiliary: defaultAuxiliaryConfig(),
     audio: defaultAudioConfig(),
+    embedding: defaultEmbeddingConfig(),
     sync: defaultSyncConfig(),
   };
 }
@@ -1031,6 +1069,7 @@ export function sanitizeConfig(input: unknown, base: ServerConfig): ServerConfig
     mobileNode: sanitizeMobileNodeConfig(src.mobileNode, base.mobileNode ?? defaultMobileNodeConfig()),
     auxiliary: sanitizeAuxiliaryConfig(src.auxiliary, base.auxiliary ?? defaultAuxiliaryConfig()),
     audio: sanitizeAudioConfig(src.audio, base.audio ?? defaultAudioConfig()),
+    embedding: sanitizeEmbeddingConfig(src.embedding, base.embedding ?? defaultEmbeddingConfig()),
     sync: sanitizeSyncConfig(src.sync, base.sync ?? defaultSyncConfig()),
   };
 }

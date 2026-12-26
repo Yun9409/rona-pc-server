@@ -14,15 +14,30 @@ import {
   runLocalTts,
   startAudioArtifactInstall,
 } from './audioRuntime';
+import {
+  cancelEmbeddingInstall,
+  EmbeddingRuntimeError,
+  getEmbeddingCatalog,
+  getEmbeddingInstallStatus,
+  getEmbeddingStatus,
+  listInstalledEmbeddingModels,
+  runEmbeddings,
+  startEmbeddingArtifactInstall,
+  stopEmbeddingServer,
+  type EmbeddingInputRole,
+} from './embeddingRuntime';
+import { parseKoreanDocument } from './koreanDocumentParser';
 import { isValidVoiceId, VoiceBankStore } from './voiceBankStore';
 import {
   defaultAudioConfig,
   defaultAuxiliaryConfig,
+  defaultEmbeddingConfig,
   defaultMobileNodeConfig,
   defaultSyncConfig,
   mergePresetPayload,
   sanitizeAudioConfig,
   sanitizeAuxiliaryConfig,
+  sanitizeEmbeddingConfig,
   sanitizeLlmPreset,
   sanitizeMobileNodeConfig,
   sanitizeSdPreset,
@@ -1160,9 +1175,11 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
 
   if (method === 'GET' && p === '/v1/models') {
     const llms = ctx.getModelsCatalog(false).models.filter((m) => m.category === 'llm').map(toPublic);
-    sendJson(res, 200, {
-      object: 'list',
-      data: llms.map((m) => ({
+    const seenIds = new Set<string>();
+    const modelData: Array<Record<string, unknown>> = [];
+    for (const m of llms) {
+      seenIds.add(m.id);
+      modelData.push({
         id: m.id,
         object: 'model',
         created: Math.floor(m.modifiedAt / 1000),
@@ -1173,8 +1190,67 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
         is_moe: Boolean(m.gguf?.isMoe),
         expert_count: m.gguf?.expertCount ?? 0,
         architecture: m.gguf?.architecture ?? '',
-      })),
+      });
+    }
+    const embeddingModels = listInstalledEmbeddingModels(ctx.config);
+    for (const em of embeddingModels) {
+      if (seenIds.has(em.id)) continue;
+      seenIds.add(em.id);
+      modelData.push({
+        id: em.id,
+        object: 'model',
+        created: Math.floor(em.modifiedAt / 1000),
+        owned_by: 'rona-pc-server',
+        name: em.displayName,
+        filename: em.filename,
+        size: em.sizeBytes,
+        capability: 'embedding',
+        is_embedding: true,
+        pooling: em.pooling,
+        dimensions: em.dimensions,
+      });
+    }
+    sendJson(res, 200, {
+      object: 'list',
+      data: modelData,
     });
+    return;
+  }
+  if (method === 'POST' && p === '/v1/embeddings') {
+    const body = await readJson(req);
+    const rawInput = body.input;
+    const isValidInput =
+      typeof rawInput === 'string' ||
+      (Array.isArray(rawInput) && rawInput.length > 0 && rawInput.every((item) => typeof item === 'string'));
+    if (!isValidInput || (typeof rawInput === 'string' && rawInput.length === 0)) {
+      sendError(res, 400, '임베딩 요청의 input 필드는 비어 있지 않은 문자열 또는 문자열 배열이어야 합니다.', 'input');
+      return;
+    }
+    const rawRole = pickString(body, 'input_role', 'inputRole');
+    const inputRole: EmbeddingInputRole | undefined =
+      rawRole === 'query' || rawRole === 'document' ? rawRole : undefined;
+    const rawFormat = pickString(body, 'encoding_format', 'encodingFormat');
+    const encodingFormat = rawFormat === 'base64' ? 'base64' : rawFormat === 'float' ? 'float' : undefined;
+    try {
+      const result = await runEmbeddings(
+        ctx.config,
+        ctx.runtime,
+        {
+          model: pickString(body, 'model'),
+          input: rawInput as string | string[],
+          encodingFormat,
+          inputRole,
+        },
+        ctx.logger
+      );
+      sendJson(res, 200, result);
+    } catch (err) {
+      if (err instanceof EmbeddingRuntimeError) {
+        sendError(res, err.status, err.message, undefined, err.code);
+      } else {
+        sendError(res, 500, err instanceof Error ? err.message : String(err));
+      }
+    }
     return;
   }
   if (method === 'POST' && p === '/v1/chat/completions') {
@@ -1813,6 +1889,86 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
       language: pickString(body, 'language') || 'ko',
     });
     sendJson(res, out.ok ? 200 : 400, out);
+    return;
+  }
+
+  // ───────────── 제로 VRAM 한국어 임베딩 서브 서버 및 문서 파서 (/api/embeddings/*, /api/rag/*) ─────────────
+  if (method === 'GET' && p === '/api/embeddings/status') {
+    sendJson(res, 200, getEmbeddingStatus(ctx.config, ctx.runtime));
+    return;
+  }
+  if (method === 'PUT' && p === '/api/embeddings/config') {
+    const body = await readJson(req);
+    const prevEmb = sanitizeEmbeddingConfig(ctx.config.embedding, defaultEmbeddingConfig());
+    const nextEmb = sanitizeEmbeddingConfig(body, prevEmb);
+    ctx.applyConfig({ embedding: nextEmb });
+    sendJson(res, 200, { ok: true, embedding: ctx.config.embedding, status: getEmbeddingStatus(ctx.config, ctx.runtime) });
+    return;
+  }
+  if (method === 'GET' && p === '/api/embeddings/catalog') {
+    sendJson(res, 200, getEmbeddingCatalog(ctx.config));
+    return;
+  }
+  if (method === 'POST' && p === '/api/embeddings/install') {
+    const body = await readJson(req);
+    const idsRaw = Array.isArray(body.ids)
+      ? body.ids.filter((v): v is string => typeof v === 'string')
+      : typeof body.id === 'string'
+        ? [body.id]
+        : ['bge-m3-q8_0'];
+    const result = startEmbeddingArtifactInstall(idsRaw);
+    sendJson(res, result.accepted ? 202 : 400, result);
+    return;
+  }
+  if (method === 'GET' && p === '/api/embeddings/install/status') {
+    sendJson(res, 200, { ok: true, ...getEmbeddingInstallStatus() });
+    return;
+  }
+  if (method === 'POST' && p === '/api/embeddings/install/cancel') {
+    sendJson(res, 200, { ok: true, ...cancelEmbeddingInstall() });
+    return;
+  }
+  if (method === 'POST' && p === '/api/embeddings/unload') {
+    await stopEmbeddingServer();
+    sendJson(res, 200, { ok: true, running: false });
+    return;
+  }
+  if (method === 'POST' && p === '/api/rag/parse-document') {
+    const body = await readJson(req);
+    const fileName = pickString(body, 'fileName', 'filename', 'name');
+    const contentBase64 = pickString(body, 'contentBase64', 'base64', 'data');
+    const text = typeof body.text === 'string' ? body.text : undefined;
+    if (!fileName) {
+      sendError(res, 400, '문서 파일 이름(fileName)이 필요합니다.', 'fileName');
+      return;
+    }
+    if (!contentBase64 && !text) {
+      sendError(res, 400, '문서 데이터(contentBase64 또는 text)가 필요합니다.', 'contentBase64');
+      return;
+    }
+    try {
+      const parsed = parseKoreanDocument({
+        fileName,
+        mimeType: pickString(body, 'mimeType', 'mime_type'),
+        contentBase64,
+        text,
+        chunkChars: pickNumber(body, 'chunkChars', 'chunk_chars'),
+        overlapChars: pickNumber(body, 'overlapChars', 'overlap_chars'),
+      });
+      if (!parsed.ok) {
+        sendJson(res, 422, {
+          ...parsed,
+          error: {
+            message: parsed.warning || '문서에서 텍스트를 추출하지 못했습니다.',
+            type: 'unprocessable_document',
+          },
+        });
+        return;
+      }
+      sendJson(res, 200, parsed);
+    } catch (err) {
+      sendError(res, 400, err instanceof Error ? err.message : String(err));
+    }
     return;
   }
   const jobMatch = p.match(/^\/api\/sd\/jobs\/([\w-]+)(?:\/(image|cancel|events))?$/);

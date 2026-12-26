@@ -285,6 +285,35 @@ function sanitizeAudioConfig(input, base = defaultAudioConfig()) {
     readNarration: bool(src.readNarration, base.readNarration ?? defaults.readNarration)
   };
 }
+var EMBEDDING_POOLINGS = ["cls", "mean", "last"];
+function defaultEmbeddingConfig() {
+  return {
+    enabled: true,
+    modelPath: "",
+    pooling: "cls",
+    port: 48732,
+    threads: 4,
+    contextSize: 2048,
+    ubatchSize: 2048,
+    idleUnloadSec: 600
+  };
+}
+function sanitizeEmbeddingConfig(input, base = defaultEmbeddingConfig()) {
+  const src = input && typeof input === "object" ? input : {};
+  const defaults = defaultEmbeddingConfig();
+  const contextSize = Math.round(num(src.contextSize, base.contextSize ?? defaults.contextSize, 512, 8192));
+  const rawUbatch = Math.round(num(src.ubatchSize, base.ubatchSize ?? defaults.ubatchSize, 256, 8192));
+  return {
+    enabled: bool(src.enabled, base.enabled ?? defaults.enabled),
+    modelPath: normPathStr(src.modelPath, base.modelPath ?? defaults.modelPath),
+    pooling: oneOf(src.pooling, EMBEDDING_POOLINGS, base.pooling ?? defaults.pooling),
+    port: Math.round(num(src.port, base.port ?? defaults.port, 1024, 65535)),
+    threads: Math.round(num(src.threads, base.threads ?? defaults.threads, 1, 32)),
+    contextSize,
+    ubatchSize: Math.min(contextSize, Math.max(256, rawUbatch)),
+    idleUnloadSec: Math.round(num(src.idleUnloadSec, base.idleUnloadSec ?? defaults.idleUnloadSec, 0, 86400))
+  };
+}
 function defaultSyncConfig() {
   return {
     enabled: true,
@@ -340,6 +369,7 @@ function defaultConfig() {
     mobileNode: defaultMobileNodeConfig(),
     auxiliary: defaultAuxiliaryConfig(),
     audio: defaultAudioConfig(),
+    embedding: defaultEmbeddingConfig(),
     sync: defaultSyncConfig()
   };
 }
@@ -915,6 +945,7 @@ function sanitizeConfig(input, base) {
     mobileNode: sanitizeMobileNodeConfig(src.mobileNode, base.mobileNode ?? defaultMobileNodeConfig()),
     auxiliary: sanitizeAuxiliaryConfig(src.auxiliary, base.auxiliary ?? defaultAuxiliaryConfig()),
     audio: sanitizeAudioConfig(src.audio, base.audio ?? defaultAudioConfig()),
+    embedding: sanitizeEmbeddingConfig(src.embedding, base.embedding ?? defaultEmbeddingConfig()),
     sync: sanitizeSyncConfig(src.sync, base.sync ?? defaultSyncConfig())
   };
 }
@@ -13084,11 +13115,1749 @@ async function pullElevenLabsToVoiceBank(serverCfg, params, fetchFn = fetch) {
   });
 }
 
+// src/embeddingRuntime.ts
+import { spawn as spawn5 } from "node:child_process";
+import {
+  createWriteStream as createWriteStream6,
+  existsSync as existsSync13,
+  mkdirSync as mkdirSync11,
+  readdirSync as readdirSync7,
+  renameSync as renameSync7,
+  rmSync as rmSync8,
+  statSync as statSync10
+} from "node:fs";
+import path13 from "node:path";
+import { Readable as Readable3 } from "node:stream";
+import { pipeline as pipeline3 } from "node:stream/promises";
+var KOREAN_EMBEDDING_ARTIFACTS = [
+  {
+    id: "bge-m3-q8_0",
+    name: "BGE-M3 \uD55C\uAD6D\uC5B4 \uC2DC\uB9E8\uD2F1 \uC784\uBCA0\uB529 Q8_0",
+    recommended: true,
+    rank: 1,
+    dimensions: 1024,
+    contextLength: 8192,
+    license: "MIT",
+    queryPrefixRequired: false,
+    description: "1024\uCC28\uC6D0 \uB2E4\uAD6D\uC5B4\xB7\uD55C\uAD6D\uC5B4 1\uC21C\uC704 \uC784\uBCA0\uB529 \uBAA8\uB378. \uCFFC\uB9AC \uC811\uB450\uC0AC \uC5C6\uC774 RisuAI HypaMemory\uC640 \uC989\uC2DC \uD638\uD658\uB429\uB2C8\uB2E4.",
+    sizeHint: "\uC57D 635 MB",
+    fileName: "bge-m3-q8_0.gguf",
+    url: "https://huggingface.co/ggml-org/bge-m3-Q8_0-GGUF/resolve/main/bge-m3-q8_0.gguf"
+  },
+  {
+    id: "bge-m3-q4_k_m",
+    name: "BGE-M3 \uD55C\uAD6D\uC5B4 \uACBD\uB7C9 \uC784\uBCA0\uB529 Q4_K_M",
+    recommended: true,
+    rank: 2,
+    dimensions: 1024,
+    contextLength: 8192,
+    license: "MIT",
+    queryPrefixRequired: false,
+    description: "\uBA54\uBAA8\uB9AC \uC810\uC720\uB97C \uC904\uC778 1024\uCC28\uC6D0 \uD55C\uAD6D\uC5B4 \uACBD\uB7C9 BGE-M3 \uBAA8\uB378. CPU \uC804\uC6A9\uC73C\uB85C \uAC00\uBCCD\uAC8C \uB3D9\uC791\uD569\uB2C8\uB2E4.",
+    sizeHint: "\uC57D 435 MB",
+    fileName: "bge-m3-Q4_K_M.gguf",
+    url: "https://huggingface.co/gpustack/bge-m3-GGUF/resolve/main/bge-m3-Q4_K_M.gguf"
+  }
+];
+var EmbeddingRuntimeError = class extends Error {
+  status;
+  code;
+  constructor(status, message, code = "embedding_runtime_error") {
+    super(message);
+    this.name = "EmbeddingRuntimeError";
+    this.status = status;
+    this.code = code;
+  }
+};
+function primaryEmbeddingsDir() {
+  return path13.join(appRoot(), "models", "embeddings");
+}
+function resolveEmbeddingsDirs(serverCfg) {
+  const dirs = [primaryEmbeddingsDir()];
+  if (serverCfg.comfyui_models_root?.trim()) {
+    dirs.push(path13.join(serverCfg.comfyui_models_root.trim(), "embeddings"));
+  }
+  return [...new Set(dirs.map((d) => path13.resolve(d)))];
+}
+function getEffectiveEmbeddingConfig(serverCfg) {
+  return sanitizeEmbeddingConfig(serverCfg.embedding, defaultEmbeddingConfig());
+}
+function inferEmbeddingPooling(modelPathOrName, configuredPooling = "cls") {
+  const name = path13.basename(modelPathOrName || "").toLowerCase();
+  if (!name) return configuredPooling;
+  if (name.includes("qwen3-embedding")) return "last";
+  if (name.includes("nomic-embed") || name.includes("e5-") || name.includes("embeddinggemma")) return "mean";
+  if (name.includes("bge-m3") || name.includes("arctic-embed")) return "cls";
+  return configuredPooling;
+}
+function applyEmbeddingInputPrefix(rawText, modelPathOrName, inputRole) {
+  const nfc = String(rawText ?? "").normalize("NFC");
+  const name = path13.basename(modelPathOrName || "").toLowerCase();
+  if (!inputRole || !name || name.includes("bge-m3")) {
+    return nfc;
+  }
+  if (name.includes("arctic-embed")) {
+    if (inputRole === "query" && !/^query:\s*/i.test(nfc)) {
+      return `query: ${nfc}`;
+    }
+    return nfc;
+  }
+  if (name.includes("nomic-embed")) {
+    if (inputRole === "query" && !/^search_query:\s*/i.test(nfc)) {
+      return `search_query: ${nfc}`;
+    }
+    if (inputRole === "document" && !/^search_document:\s*/i.test(nfc)) {
+      return `search_document: ${nfc}`;
+    }
+    return nfc;
+  }
+  return nfc;
+}
+function estimateDimensionsFromName(fileName) {
+  const low = fileName.toLowerCase();
+  if (low.includes("bge-m3")) return 1024;
+  if (low.includes("embeddinggemma")) return 768;
+  if (low.includes("nomic-embed")) return 768;
+  if (low.includes("qwen3-embedding-0.6b")) return 1024;
+  if (low.includes("arctic-embed")) return 768;
+  return 1024;
+}
+function embeddingModelPriority(fileName) {
+  const low = fileName.toLowerCase();
+  if (low === "bge-m3-q8_0.gguf") return 0;
+  if (low === "bge-m3-q4_k_m.gguf") return 1;
+  if (low.includes("bge-m3")) return 2;
+  return 10;
+}
+function makeEmbeddingModelEntry(filePath, configuredPooling) {
+  if (!filePath || !existsSync13(filePath)) return null;
+  try {
+    const st = statSync10(filePath);
+    if (!st.isFile()) return null;
+    const filename = path13.basename(filePath);
+    const id = filename.replace(/\.gguf$/i, "");
+    return {
+      id,
+      filename,
+      displayName: id,
+      absolutePath: path13.resolve(filePath),
+      sizeBytes: st.size,
+      modifiedAt: Math.round(st.mtimeMs),
+      pooling: inferEmbeddingPooling(filename, configuredPooling),
+      dimensions: estimateDimensionsFromName(filename)
+    };
+  } catch {
+    return null;
+  }
+}
+function listInstalledEmbeddingModels(serverCfg) {
+  const emb = getEffectiveEmbeddingConfig(serverCfg);
+  const seen = /* @__PURE__ */ new Set();
+  const results = [];
+  const pushFile = (filePath) => {
+    const abs = path13.resolve(filePath);
+    const key = process.platform === "win32" ? abs.toLowerCase() : abs;
+    if (seen.has(key)) return;
+    const entry = makeEmbeddingModelEntry(abs, emb.pooling);
+    if (!entry) return;
+    seen.add(key);
+    results.push(entry);
+  };
+  if (emb.modelPath && existsSync13(emb.modelPath)) {
+    pushFile(emb.modelPath);
+  }
+  for (const dir of resolveEmbeddingsDirs(serverCfg)) {
+    if (!existsSync13(dir)) continue;
+    let entries;
+    try {
+      entries = readdirSync7(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      const full = path13.join(dir, ent.name);
+      if (ent.isFile() && /\.gguf$/i.test(ent.name)) {
+        pushFile(full);
+      } else if (ent.isDirectory()) {
+        try {
+          for (const sub of readdirSync7(full, { withFileTypes: true })) {
+            if (sub.isFile() && /\.gguf$/i.test(sub.name)) {
+              pushFile(path13.join(full, sub.name));
+            }
+          }
+        } catch {
+        }
+      }
+    }
+  }
+  results.sort((a, b) => {
+    const pa = embeddingModelPriority(a.filename);
+    const pb = embeddingModelPriority(b.filename);
+    if (pa !== pb) return pa - pb;
+    return a.filename.localeCompare(b.filename);
+  });
+  return results;
+}
+function resolveActiveEmbeddingModel(serverCfg, requestedModel) {
+  const emb = getEffectiveEmbeddingConfig(serverCfg);
+  const installed = listInstalledEmbeddingModels(serverCfg);
+  const req = (requestedModel || "").trim().toLowerCase();
+  if (req) {
+    const exact = installed.find(
+      (m) => m.id.toLowerCase() === req || m.filename.toLowerCase() === req || m.absolutePath.toLowerCase() === req
+    );
+    if (exact) return exact;
+  }
+  if (emb.modelPath && existsSync13(emb.modelPath)) {
+    const configured = makeEmbeddingModelEntry(emb.modelPath, emb.pooling);
+    if (configured) return configured;
+  }
+  return installed[0] ?? null;
+}
+function buildEmbeddingServerArgs(params) {
+  const safeCtx = Math.max(512, Math.min(8192, Math.round(params.contextSize)));
+  const safeUbatch = Math.max(256, Math.min(safeCtx, Math.round(params.ubatchSize)));
+  const safeThreads = Math.max(1, Math.min(32, Math.round(params.threads)));
+  const safePort = Math.max(1024, Math.min(65535, Math.round(params.port)));
+  return [
+    "-m",
+    params.modelPath,
+    "--embedding",
+    "--pooling",
+    params.pooling,
+    "-ngl",
+    "0",
+    "-c",
+    String(safeCtx),
+    "-b",
+    String(safeUbatch),
+    "-ub",
+    String(safeUbatch),
+    "-t",
+    String(safeThreads),
+    "--host",
+    "127.0.0.1",
+    "--port",
+    String(safePort)
+  ];
+}
+var activeEmbeddingServer = null;
+var embeddingStartPromise = null;
+var embeddingIdleTimer = null;
+var inFlightEmbeddingRequests = 0;
+function clearIdleTimer() {
+  if (embeddingIdleTimer) {
+    clearTimeout(embeddingIdleTimer);
+    embeddingIdleTimer = null;
+  }
+}
+function scheduleIdleUnload(idleUnloadSec, logger) {
+  clearIdleTimer();
+  if (!activeEmbeddingServer || idleUnloadSec <= 0 || inFlightEmbeddingRequests > 0) return;
+  embeddingIdleTimer = setTimeout(() => {
+    embeddingIdleTimer = null;
+    if (inFlightEmbeddingRequests > 0) return;
+    logger?.(`\uC784\uBCA0\uB529 \uC11C\uBE0C \uC11C\uBC84\uAC00 ${idleUnloadSec}\uCD08 \uC720\uD734 \uC0C1\uD0DC\uC5EC\uC11C \uC885\uB8CC\uD569\uB2C8\uB2E4.`);
+    void stopEmbeddingServer();
+  }, idleUnloadSec * 1e3);
+  embeddingIdleTimer.unref?.();
+}
+function isEmbeddingServerRunning() {
+  return Boolean(
+    activeEmbeddingServer && activeEmbeddingServer.child.exitCode === null && !activeEmbeddingServer.child.killed
+  );
+}
+async function stopEmbeddingServer() {
+  clearIdleTimer();
+  const current = activeEmbeddingServer;
+  activeEmbeddingServer = null;
+  if (!current) return;
+  const child = current.child;
+  if (child.exitCode !== null || child.killed) return;
+  await new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+      }
+      finish();
+    }, 2500);
+    timer.unref?.();
+    child.once("exit", () => {
+      clearTimeout(timer);
+      finish();
+    });
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      clearTimeout(timer);
+      finish();
+    }
+  });
+}
+function resolveLlamaBinary(serverCfg, runtime) {
+  if (serverCfg.llama_binary_path && existsSync13(serverCfg.llama_binary_path)) {
+    return serverCfg.llama_binary_path;
+  }
+  if (runtime?.llamaServerPath && existsSync13(runtime.llamaServerPath)) {
+    return runtime.llamaServerPath;
+  }
+  const probed = probeRuntime(serverCfg.runtime_dir, runtime?.backend ?? "cpu", {
+    llama: serverCfg.llama_binary_path
+  });
+  return probed.llamaServerPath;
+}
+async function waitForEmbeddingHealth(baseUrl, child, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) return false;
+    try {
+      const res = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(1500) });
+      if (res.ok) return true;
+    } catch {
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  return false;
+}
+async function ensureEmbeddingServer(serverCfg, runtime, model, logger) {
+  const emb = getEffectiveEmbeddingConfig(serverCfg);
+  const pooling = inferEmbeddingPooling(model.filename, emb.pooling);
+  const baseUrl = `http://127.0.0.1:${emb.port}`;
+  if (activeEmbeddingServer && activeEmbeddingServer.child.exitCode === null && !activeEmbeddingServer.child.killed && activeEmbeddingServer.modelPath === model.absolutePath && activeEmbeddingServer.pooling === pooling && activeEmbeddingServer.port === emb.port && activeEmbeddingServer.threads === emb.threads && activeEmbeddingServer.contextSize === emb.contextSize && activeEmbeddingServer.ubatchSize === emb.ubatchSize) {
+    clearIdleTimer();
+    return baseUrl;
+  }
+  if (embeddingStartPromise) {
+    return embeddingStartPromise;
+  }
+  const binary = resolveLlamaBinary(serverCfg, runtime);
+  if (!binary) {
+    throw new EmbeddingRuntimeError(
+      503,
+      "llama-server \uC2E4\uD589 \uD30C\uC77C\uC774 \uC900\uBE44\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4. PC \uC11C\uBC84 \uB7F0\uD0C0\uC784 \uC900\uBE44\uB97C \uBA3C\uC800 \uC644\uB8CC\uD574 \uC8FC\uC138\uC694.",
+      "llama_binary_missing"
+    );
+  }
+  const prefixArgs = Array.isArray(serverCfg.llama_binary_prefix_args) ? serverCfg.llama_binary_prefix_args : [];
+  const serverArgs = buildEmbeddingServerArgs({
+    modelPath: model.absolutePath,
+    pooling,
+    port: emb.port,
+    threads: emb.threads,
+    contextSize: emb.contextSize,
+    ubatchSize: emb.ubatchSize
+  });
+  embeddingStartPromise = (async () => {
+    await stopEmbeddingServer();
+    logger?.(
+      `CPU \uC804\uC6A9 \uC784\uBCA0\uB529 \uC11C\uBE0C \uC11C\uBC84 \uAE30\uB3D9: ${model.filename} (pooling=${pooling}, ngl=0, port=${emb.port}, threads=${emb.threads})`
+    );
+    const runtimeInfo = runtime ?? probeRuntime(serverCfg.runtime_dir, "cpu", {
+      llama: serverCfg.llama_binary_path
+    });
+    const env = buildRuntimeEnv(process.env, runtimeInfo, binary);
+    const child = spawn5(binary, [...prefixArgs, ...serverArgs], {
+      cwd: path13.dirname(binary),
+      env,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+    const stderrTail = [];
+    const collect = (chunk) => {
+      const text = chunk.toString("utf8").trim();
+      if (!text) return;
+      for (const line2 of text.split(/\r?\n/)) {
+        if (!line2.trim()) continue;
+        stderrTail.push(line2.trim());
+        if (stderrTail.length > 20) stderrTail.shift();
+      }
+    };
+    child.stdout?.on("data", collect);
+    child.stderr?.on("data", collect);
+    activeEmbeddingServer = {
+      child,
+      modelPath: model.absolutePath,
+      modelId: model.id,
+      pooling,
+      port: emb.port,
+      threads: emb.threads,
+      contextSize: emb.contextSize,
+      ubatchSize: emb.ubatchSize,
+      stderrTail
+    };
+    child.once("exit", () => {
+      if (activeEmbeddingServer?.child === child) {
+        activeEmbeddingServer = null;
+        clearIdleTimer();
+      }
+    });
+    const healthy = await waitForEmbeddingHealth(baseUrl, child, 45e3);
+    if (!healthy) {
+      const tail = stderrTail.slice(-4).join(" | ");
+      await stopEmbeddingServer();
+      throw new EmbeddingRuntimeError(
+        503,
+        `\uC784\uBCA0\uB529 \uC11C\uBE0C \uC11C\uBC84\uAC00 \uC900\uBE44 \uC2DC\uAC04 \uB0B4\uC5D0 \uC751\uB2F5\uD558\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4.${tail ? ` (${tail})` : ""}`,
+        "embedding_server_timeout"
+      );
+    }
+    return baseUrl;
+  })().finally(() => {
+    embeddingStartPromise = null;
+  });
+  return embeddingStartPromise;
+}
+function estimateTokenCount(texts) {
+  let total = 0;
+  for (const t of texts) {
+    total += Math.max(1, Math.ceil(t.length / 2.5));
+  }
+  return total;
+}
+function normalizeUpstreamVectors(payload, expectedCount) {
+  if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+    const rec = payload;
+    if (Array.isArray(rec.data)) {
+      const indexed = rec.data.map((item, idx) => {
+        const obj = item && typeof item === "object" ? item : {};
+        const rawEmb = obj.embedding;
+        const vec = Array.isArray(rawEmb) ? Array.isArray(rawEmb[0]) ? rawEmb[0].map(Number) : rawEmb.map(Number) : [];
+        const index = typeof obj.index === "number" && Number.isFinite(obj.index) ? obj.index : idx;
+        return { index, vec };
+      }).sort((a, b) => a.index - b.index);
+      const usage = rec.usage && typeof rec.usage === "object" ? rec.usage : void 0;
+      return {
+        vectors: indexed.map((i) => i.vec),
+        promptTokens: typeof usage?.prompt_tokens === "number" ? usage.prompt_tokens : void 0,
+        totalTokens: typeof usage?.total_tokens === "number" ? usage.total_tokens : void 0
+      };
+    }
+    if (Array.isArray(rec.embedding)) {
+      const raw = rec.embedding;
+      const vec = Array.isArray(raw[0]) ? raw[0].map(Number) : raw.map(Number);
+      return { vectors: [vec] };
+    }
+  }
+  if (Array.isArray(payload)) {
+    const indexed = payload.map((item, idx) => {
+      const obj = item && typeof item === "object" ? item : {};
+      const rawEmb = obj.embedding;
+      const vec = Array.isArray(rawEmb) ? Array.isArray(rawEmb[0]) ? rawEmb[0].map(Number) : rawEmb.map(Number) : [];
+      const index = typeof obj.index === "number" && Number.isFinite(obj.index) ? obj.index : idx;
+      return { index, vec };
+    }).sort((a, b) => a.index - b.index);
+    return { vectors: indexed.map((i) => i.vec) };
+  }
+  if (expectedCount > 0) {
+    throw new EmbeddingRuntimeError(502, "\uC784\uBCA0\uB529 \uC11C\uBE0C \uC11C\uBC84 \uC751\uB2F5 \uD615\uC2DD\uC744 \uD574\uC11D\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+  }
+  return { vectors: [] };
+}
+async function runEmbeddings(serverCfg, runtime, req, logger) {
+  const emb = getEffectiveEmbeddingConfig(serverCfg);
+  if (!emb.enabled) {
+    throw new EmbeddingRuntimeError(
+      503,
+      "PC \uC11C\uBC84 \uD55C\uAD6D\uC5B4 \uC784\uBCA0\uB529 \uAE30\uB2A5\uC774 \uBE44\uD65C\uC131\uD654\uB418\uC5B4 \uC788\uC2B5\uB2C8\uB2E4. \uC124\uC815\uC5D0\uC11C \uC784\uBCA0\uB529\uC744 \uCF1C \uC8FC\uC138\uC694.",
+      "embedding_disabled"
+    );
+  }
+  const rawInputs = Array.isArray(req.input) ? req.input : [req.input];
+  if (rawInputs.length === 0) {
+    throw new EmbeddingRuntimeError(400, "\uC784\uBCA0\uB529\uD560 \uC785\uB825 \uD14D\uC2A4\uD2B8(input)\uAC00 \uBE44\uC5B4 \uC788\uC2B5\uB2C8\uB2E4.", "empty_input");
+  }
+  const inputs = rawInputs.map((item) => {
+    if (typeof item !== "string") {
+      throw new EmbeddingRuntimeError(400, "\uC784\uBCA0\uB529 \uC785\uB825\uC740 \uBB38\uC790\uC5F4 \uB610\uB294 \uBB38\uC790\uC5F4 \uBC30\uC5F4\uC774\uC5B4\uC57C \uD569\uB2C8\uB2E4.", "invalid_input");
+    }
+    return item;
+  });
+  const model = resolveActiveEmbeddingModel(serverCfg, req.model);
+  if (!model) {
+    throw new EmbeddingRuntimeError(
+      503,
+      "\uC124\uCE58\uB41C \uD55C\uAD6D\uC5B4 \uC784\uBCA0\uB529 \uBAA8\uB378\uC774 \uC5C6\uC2B5\uB2C8\uB2E4. BGE-M3 GGUF \uBAA8\uB378\uC744 \uC124\uCE58\uD55C \uB4A4 \uB2E4\uC2DC \uC2DC\uB3C4\uD574 \uC8FC\uC138\uC694.",
+      "embedding_model_missing"
+    );
+  }
+  const preparedInputs = inputs.map(
+    (text) => applyEmbeddingInputPrefix(text, model.filename, req.inputRole)
+  );
+  inFlightEmbeddingRequests += 1;
+  clearIdleTimer();
+  try {
+    const baseUrl = await ensureEmbeddingServer(serverCfg, runtime, model, logger);
+    const bodyPayload = {
+      model: model.id,
+      input: preparedInputs.length === 1 ? preparedInputs[0] : preparedInputs
+    };
+    if (req.encodingFormat) {
+      bodyPayload.encoding_format = req.encodingFormat;
+    }
+    let upstreamRes = await fetch(`${baseUrl}/v1/embeddings`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(bodyPayload),
+      signal: AbortSignal.timeout(12e4)
+    });
+    if (upstreamRes.status === 404) {
+      upstreamRes = await fetch(`${baseUrl}/embedding`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: preparedInputs }),
+        signal: AbortSignal.timeout(12e4)
+      });
+    }
+    if (!upstreamRes.ok) {
+      const detail = await upstreamRes.text().catch(() => "");
+      throw new EmbeddingRuntimeError(
+        upstreamRes.status >= 500 ? 502 : upstreamRes.status,
+        `\uC784\uBCA0\uB529 \uC0DD\uC131\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4 (${upstreamRes.status})${detail ? `: ${detail.slice(0, 240)}` : ""}`,
+        "embedding_upstream_error"
+      );
+    }
+    const upstreamJson = await upstreamRes.json();
+    const normalized = normalizeUpstreamVectors(upstreamJson, preparedInputs.length);
+    if (normalized.vectors.length !== preparedInputs.length || normalized.vectors.some((v) => v.length === 0)) {
+      throw new EmbeddingRuntimeError(
+        502,
+        `\uC784\uBCA0\uB529 \uBCA1\uD130 \uAC1C\uC218\uAC00 \uC77C\uCE58\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4 (\uC694\uCCAD ${preparedInputs.length}\uAC74, \uC751\uB2F5 ${normalized.vectors.length}\uAC74).`,
+        "embedding_count_mismatch"
+      );
+    }
+    const estTokens = estimateTokenCount(preparedInputs);
+    const promptTokens = normalized.promptTokens ?? estTokens;
+    const totalTokens = normalized.totalTokens ?? promptTokens;
+    return {
+      object: "list",
+      data: normalized.vectors.map((embedding, index) => ({
+        object: "embedding",
+        index,
+        embedding
+      })),
+      model: model.id,
+      usage: {
+        prompt_tokens: promptTokens,
+        total_tokens: totalTokens
+      }
+    };
+  } finally {
+    inFlightEmbeddingRequests = Math.max(0, inFlightEmbeddingRequests - 1);
+    scheduleIdleUnload(emb.idleUnloadSec, logger);
+  }
+}
+var embeddingInstallState = {
+  running: false,
+  artifactId: "",
+  artifactName: "",
+  queue: [],
+  completed: [],
+  percent: 0,
+  message: "",
+  error: null,
+  cancelled: false,
+  finishedAt: null
+};
+var embeddingInstallAbort = null;
+function getEmbeddingInstallStatus() {
+  return {
+    ...embeddingInstallState,
+    queue: [...embeddingInstallState.queue],
+    completed: [...embeddingInstallState.completed]
+  };
+}
+function cancelEmbeddingInstall() {
+  if (embeddingInstallAbort) {
+    embeddingInstallState.cancelled = true;
+    embeddingInstallState.message = "\uC784\uBCA0\uB529 \uBAA8\uB378 \uB2E4\uC6B4\uB85C\uB4DC \uCDE8\uC18C \uC911...";
+    embeddingInstallAbort.abort();
+  }
+  return getEmbeddingInstallStatus();
+}
+function resolveEmbeddingArtifactPath(spec) {
+  return path13.join(primaryEmbeddingsDir(), spec.fileName);
+}
+function isEmbeddingArtifactInstalled(serverCfg, spec) {
+  const installed = listInstalledEmbeddingModels(serverCfg);
+  return installed.some((m) => m.filename.toLowerCase() === spec.fileName.toLowerCase());
+}
+function getEmbeddingCatalog(serverCfg) {
+  return {
+    ok: true,
+    artifacts: KOREAN_EMBEDDING_ARTIFACTS.map((spec) => ({
+      id: spec.id,
+      name: spec.name,
+      recommended: spec.recommended,
+      rank: spec.rank,
+      dimensions: spec.dimensions,
+      contextLength: spec.contextLength,
+      license: spec.license,
+      queryPrefixRequired: spec.queryPrefixRequired,
+      description: spec.description,
+      sizeHint: spec.sizeHint,
+      fileName: spec.fileName,
+      installed: isEmbeddingArtifactInstalled(serverCfg, spec),
+      targetPath: resolveEmbeddingArtifactPath(spec)
+    })),
+    installStatus: getEmbeddingInstallStatus(),
+    embeddingsDir: primaryEmbeddingsDir()
+  };
+}
+async function downloadEmbeddingFile(url, destPath, signal, onProgress) {
+  mkdirSync11(path13.dirname(destPath), { recursive: true });
+  const tmpPath = `${destPath}.part`;
+  const res = await fetch(url, {
+    headers: { "User-Agent": "rona-pc-server" },
+    redirect: "follow",
+    signal
+  });
+  if (!res.ok || !res.body) {
+    throw new Error(`\uC784\uBCA0\uB529 \uBAA8\uB378 \uB0B4\uB824\uBC1B\uAE30 \uC2E4\uD328 (${res.status}): ${path13.basename(destPath)}`);
+  }
+  const total = Number(res.headers.get("content-length") || 0);
+  let received = 0;
+  const out = createWriteStream6(tmpPath);
+  const nodeStream = Readable3.fromWeb(
+    res.body
+  );
+  nodeStream.on("data", (chunk) => {
+    received += chunk.length;
+    if (total > 0) onProgress(Math.min(1, received / total));
+  });
+  try {
+    await pipeline3(nodeStream, out);
+    renameSync7(tmpPath, destPath);
+  } catch (err) {
+    rmSync8(tmpPath, { force: true });
+    throw err;
+  }
+}
+function startEmbeddingArtifactInstall(artifactIds) {
+  if (embeddingInstallState.running) {
+    return {
+      accepted: false,
+      status: getEmbeddingInstallStatus(),
+      error: "\uC774\uBBF8 \uC784\uBCA0\uB529 \uBAA8\uB378\uC744 \uC124\uCE58\uD558\uACE0 \uC788\uC2B5\uB2C8\uB2E4."
+    };
+  }
+  const requested = artifactIds.length > 0 ? artifactIds : ["bge-m3-q8_0"];
+  const uniqueIds = [...new Set(requested.map((s) => s.trim()).filter(Boolean))];
+  const specs = uniqueIds.map((id) => KOREAN_EMBEDDING_ARTIFACTS.find((a) => a.id === id)).filter((a) => Boolean(a));
+  if (specs.length === 0) {
+    return {
+      accepted: false,
+      status: getEmbeddingInstallStatus(),
+      error: "\uC124\uCE58\uD560 \uC720\uD6A8\uD55C \uD55C\uAD6D\uC5B4 \uC784\uBCA0\uB529 \uBAA8\uB378\uC744 \uC120\uD0DD\uD574 \uC8FC\uC138\uC694."
+    };
+  }
+  embeddingInstallAbort = new AbortController();
+  Object.assign(embeddingInstallState, {
+    running: true,
+    artifactId: specs[0].id,
+    artifactName: specs[0].name,
+    queue: specs.map((s) => s.id),
+    completed: [],
+    percent: 0,
+    message: `${specs[0].name} \uB0B4\uB824\uBC1B\uAE30\uB97C \uC900\uBE44\uD558\uB294 \uC911...`,
+    error: null,
+    cancelled: false,
+    finishedAt: null
+  });
+  const signal = embeddingInstallAbort.signal;
+  void (async () => {
+    try {
+      for (let i = 0; i < specs.length; i++) {
+        if (signal.aborted) throw new Error("\uC0AC\uC6A9\uC790\uAC00 \uC124\uCE58\uB97C \uCDE8\uC18C\uD588\uC2B5\uB2C8\uB2E4.");
+        const spec = specs[i];
+        const dest = resolveEmbeddingArtifactPath(spec);
+        embeddingInstallState.artifactId = spec.id;
+        embeddingInstallState.artifactName = spec.name;
+        const basePct = i / specs.length * 100;
+        const slicePct = 100 / specs.length;
+        embeddingInstallState.message = `${spec.name} \uB0B4\uB824\uBC1B\uB294 \uC911...`;
+        await downloadEmbeddingFile(spec.url, dest, signal, (ratio) => {
+          embeddingInstallState.percent = Math.round(basePct + ratio * slicePct);
+        });
+        embeddingInstallState.completed.push(spec.id);
+        embeddingInstallState.percent = Math.round((i + 1) / specs.length * 100);
+      }
+      embeddingInstallState.percent = 100;
+      embeddingInstallState.message = "\uD55C\uAD6D\uC5B4 \uC784\uBCA0\uB529 \uBAA8\uB378 \uC124\uCE58\uAC00 \uC644\uB8CC\uB418\uC5C8\uC2B5\uB2C8\uB2E4.";
+      embeddingInstallState.finishedAt = Date.now();
+    } catch (err) {
+      const aborted = signal.aborted || embeddingInstallState.cancelled;
+      embeddingInstallState.error = aborted ? null : err instanceof Error ? err.message : String(err);
+      embeddingInstallState.message = aborted ? "\uC124\uCE58\uAC00 \uCDE8\uC18C\uB418\uC5C8\uC2B5\uB2C8\uB2E4." : `\uC124\uCE58 \uC2E4\uD328: ${embeddingInstallState.error}`;
+      embeddingInstallState.finishedAt = Date.now();
+    } finally {
+      embeddingInstallState.running = false;
+      embeddingInstallAbort = null;
+    }
+  })();
+  return { accepted: true, status: getEmbeddingInstallStatus() };
+}
+function getEmbeddingStatus(serverCfg, runtime) {
+  const emb = getEffectiveEmbeddingConfig(serverCfg);
+  const binaryPath = resolveLlamaBinary(serverCfg, runtime);
+  const installed = listInstalledEmbeddingModels(serverCfg);
+  const active = resolveActiveEmbeddingModel(serverCfg);
+  const resolvedPooling = active ? inferEmbeddingPooling(active.filename, emb.pooling) : emb.pooling;
+  const available = Boolean(emb.enabled && binaryPath && active);
+  let message = "\uC81C\uB85C VRAM CPU \uC784\uBCA0\uB529\uC774 \uC900\uBE44\uB418\uC5C8\uC2B5\uB2C8\uB2E4.";
+  if (!emb.enabled) {
+    message = "\uC784\uBCA0\uB529 \uAE30\uB2A5\uC774 \uBE44\uD65C\uC131\uD654\uB418\uC5B4 \uC788\uC2B5\uB2C8\uB2E4.";
+  } else if (!binaryPath) {
+    message = "llama-server \uB7F0\uD0C0\uC784\uC774 \uD544\uC694\uD569\uB2C8\uB2E4.";
+  } else if (!active) {
+    message = "BGE-M3 \uD55C\uAD6D\uC5B4 \uC784\uBCA0\uB529 \uBAA8\uB378\uC774 \uC124\uCE58\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4.";
+  } else if (isEmbeddingServerRunning()) {
+    message = `${active.id} \uBAA8\uB378\uC774 CPU \uC804\uC6A9\uC73C\uB85C \uC2E4\uD589 \uC911\uC785\uB2C8\uB2E4.`;
+  }
+  return {
+    ok: true,
+    enabled: emb.enabled,
+    available,
+    running: isEmbeddingServerRunning(),
+    zeroVramCpuOnly: true,
+    nGpuLayers: 0,
+    port: emb.port,
+    threads: emb.threads,
+    contextSize: emb.contextSize,
+    ubatchSize: emb.ubatchSize,
+    idleUnloadSec: emb.idleUnloadSec,
+    binaryPath,
+    activeModelId: active?.id ?? "",
+    activeModelPath: active?.absolutePath ?? "",
+    resolvedPooling,
+    installedModels: installed.map(({ absolutePath: _abs, ...pub }) => pub),
+    embeddingsDir: primaryEmbeddingsDir(),
+    message
+  };
+}
+
 // src/httpServer.ts
 import { timingSafeEqual } from "node:crypto";
-import { createReadStream as createReadStream4, existsSync as existsSync13, readdirSync as readdirSync7, readFileSync as readFileSync8, statSync as statSync10 } from "node:fs";
+import { createReadStream as createReadStream4, existsSync as existsSync14, readdirSync as readdirSync8, readFileSync as readFileSync8, statSync as statSync11 } from "node:fs";
 import http3 from "node:http";
-import path13 from "node:path";
+import path14 from "node:path";
+
+// src/koreanDocumentParser.ts
+import zlib from "node:zlib";
+var MAX_PDF_INFLATE_BYTES = 32 * 1024 * 1024;
+var DEFAULT_CHUNK_CHARS = 420;
+var DEFAULT_OVERLAP_CHARS = 60;
+function decodeKoreanTextBuffer(buf) {
+  if (buf.length === 0) return "";
+  if (buf.length >= 3 && buf[0] === 239 && buf[1] === 187 && buf[2] === 191) {
+    return normalizeDecodedText(buf.subarray(3).toString("utf8"));
+  }
+  if (buf.length >= 2 && buf[0] === 255 && buf[1] === 254) {
+    return normalizeDecodedText(buf.subarray(2).toString("utf16le"));
+  }
+  if (buf.length >= 2 && buf[0] === 254 && buf[1] === 255) {
+    const body = Buffer.from(buf.subarray(2));
+    if (body.length % 2 === 1) body.subarray(0, body.length - 1);
+    const even = body.length % 2 === 0 ? body : body.subarray(0, body.length - 1);
+    even.swap16();
+    return normalizeDecodedText(even.toString("utf16le"));
+  }
+  let decoded = "";
+  try {
+    decoded = new TextDecoder("utf-8", { fatal: true }).decode(buf);
+  } catch {
+    try {
+      decoded = new TextDecoder("euc-kr", { fatal: false }).decode(buf);
+    } catch {
+      decoded = new TextDecoder("utf-8", { fatal: false }).decode(buf);
+    }
+  }
+  return normalizeDecodedText(decoded);
+}
+function normalizeDecodedText(raw) {
+  return raw.replace(/\uFEFF/g, "").replace(/\u0000/g, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").normalize("NFC");
+}
+function createEmptyCMap() {
+  return { byLen: /* @__PURE__ */ new Map(), lengthsDesc: [] };
+}
+function addCMapEntry(cmap, srcHexRaw, unicodeStr) {
+  const srcHex = srcHexRaw.replace(/\s+/g, "").toUpperCase();
+  if (!srcHex || srcHex.length % 2 !== 0 || !unicodeStr) return;
+  let bucket = cmap.byLen.get(srcHex.length);
+  if (!bucket) {
+    bucket = /* @__PURE__ */ new Map();
+    cmap.byLen.set(srcHex.length, bucket);
+    cmap.lengthsDesc = [...cmap.byLen.keys()].sort((a, b) => b - a);
+  }
+  bucket.set(srcHex, unicodeStr);
+}
+function mergeCMaps(cmaps) {
+  const merged = createEmptyCMap();
+  for (const cm of cmaps) {
+    for (const [, bucket] of cm.byLen) {
+      for (const [k, v] of bucket) {
+        addCMapEntry(merged, k, v);
+      }
+    }
+  }
+  return merged;
+}
+function decodeUtf16BeHex(hexRaw) {
+  const clean = hexRaw.replace(/\s+/g, "");
+  if (!clean) return "";
+  const padded = clean.length % 2 === 0 ? clean : `${clean}0`;
+  const raw = Buffer.from(padded, "hex");
+  if (raw.length === 1) {
+    return String.fromCharCode(raw[0]);
+  }
+  const start = raw.length >= 2 && raw[0] === 254 && raw[1] === 255 ? 2 : 0;
+  const slice = Buffer.from(raw.subarray(start));
+  const evenLen = slice.length - slice.length % 2;
+  if (evenLen <= 0) return "";
+  const even = slice.subarray(0, evenLen);
+  even.swap16();
+  return even.toString("utf16le");
+}
+function incrementHexCode(baseHex, offset) {
+  const clean = baseHex.replace(/\s+/g, "").toUpperCase();
+  const val = parseInt(clean, 16) + offset;
+  return val.toString(16).toUpperCase().padStart(clean.length, "0");
+}
+function parseToUnicodeCMap(cmapText) {
+  const cmap = createEmptyCMap();
+  const bfCharRe = /beginbfchar([\s\S]*?)endbfchar/g;
+  let match;
+  while ((match = bfCharRe.exec(cmapText)) !== null) {
+    const body = match[1];
+    const pairRe = /<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>/g;
+    let p;
+    while ((p = pairRe.exec(body)) !== null) {
+      const dst = decodeUtf16BeHex(p[2]);
+      if (dst) addCMapEntry(cmap, p[1], dst);
+    }
+  }
+  const bfRangeRe = /beginbfrange([\s\S]*?)endbfrange/g;
+  while ((match = bfRangeRe.exec(cmapText)) !== null) {
+    const body = match[1];
+    const entryRe = /<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>\s*(?:\[([\s\S]*?)\]|<([0-9A-Fa-f\s]+)>)/g;
+    let r;
+    while ((r = entryRe.exec(body)) !== null) {
+      const startHex = r[1].replace(/\s+/g, "").toUpperCase();
+      const endHex = r[2].replace(/\s+/g, "").toUpperCase();
+      const startCode = parseInt(startHex, 16);
+      const endCode = parseInt(endHex, 16);
+      if (!Number.isFinite(startCode) || !Number.isFinite(endCode) || endCode < startCode) continue;
+      const count = Math.min(endCode - startCode + 1, 65536);
+      if (r[3] !== void 0) {
+        const arrItems = [...r[3].matchAll(/<([0-9A-Fa-f\s]+)>/g)];
+        for (let i = 0; i < Math.min(count, arrItems.length); i++) {
+          const srcKey = (startCode + i).toString(16).toUpperCase().padStart(startHex.length, "0");
+          const dst = decodeUtf16BeHex(arrItems[i][1]);
+          if (dst) addCMapEntry(cmap, srcKey, dst);
+        }
+      } else if (r[4] !== void 0) {
+        const dstBaseHex = r[4].replace(/\s+/g, "").toUpperCase();
+        for (let i = 0; i < count; i++) {
+          const srcKey = (startCode + i).toString(16).toUpperCase().padStart(startHex.length, "0");
+          const dstHex = incrementHexCode(dstBaseHex, i);
+          const dst = decodeUtf16BeHex(dstHex);
+          if (dst) addCMapEntry(cmap, srcKey, dst);
+        }
+      }
+    }
+  }
+  return cmap;
+}
+function decodeHexWithCMap(hexClean, cmap) {
+  if (!hexClean || cmap.lengthsDesc.length === 0) return { text: "", hitRatio: 0 };
+  const upper = hexClean.toUpperCase();
+  let pos = 0;
+  let hits = 0;
+  let total = 0;
+  let out = "";
+  while (pos < upper.length) {
+    let matched = false;
+    for (const len of cmap.lengthsDesc) {
+      if (pos + len > upper.length) continue;
+      const key = upper.slice(pos, pos + len);
+      const mapped = cmap.byLen.get(len)?.get(key);
+      if (mapped !== void 0) {
+        out += mapped;
+        pos += len;
+        hits += 1;
+        total += 1;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      const step = Math.min(2, upper.length - pos);
+      const byteVal = parseInt(upper.slice(pos, pos + step), 16);
+      if (Number.isFinite(byteVal) && byteVal >= 32 && byteVal <= 126) {
+        out += String.fromCharCode(byteVal);
+      }
+      pos += step;
+      total += 1;
+    }
+  }
+  return { text: out, hitRatio: total > 0 ? hits / total : 0 };
+}
+function looksLikeUtf16BeHex(hexClean) {
+  if (hexClean.length < 4 || hexClean.length % 4 !== 0) return false;
+  let unicodeLikeUnits = 0;
+  const totalUnits = hexClean.length / 4;
+  for (let i = 0; i < hexClean.length; i += 4) {
+    const code = parseInt(hexClean.slice(i, i + 4), 16);
+    const isAscii16 = code === 10 || code === 13 || code === 9 || code >= 32 && code <= 126;
+    const isHangul = code >= 44032 && code <= 55203 || code >= 4352 && code <= 4607 || code >= 12592 && code <= 12687;
+    const isCjkOrPunct = code >= 12288 && code <= 12351 || code >= 19968 && code <= 40959 || code >= 65280 && code <= 65519 || code >= 8192 && code <= 8303;
+    if (isAscii16 || isHangul || isCjkOrPunct) {
+      unicodeLikeUnits += 1;
+    }
+  }
+  return unicodeLikeUnits / totalUnits >= 0.7;
+}
+function decodePdfHexString(hexRaw, primaryCMap, fallbackCMap) {
+  const clean = hexRaw.replace(/\s+/g, "");
+  if (!clean) return "";
+  if (clean.toUpperCase().startsWith("FEFF")) {
+    return decodeUtf16BeHex(clean);
+  }
+  if (primaryCMap && primaryCMap.lengthsDesc.length > 0) {
+    const res = decodeHexWithCMap(clean, primaryCMap);
+    if (res.hitRatio >= 0.45) return res.text;
+  }
+  if (fallbackCMap && fallbackCMap.lengthsDesc.length > 0) {
+    const res = decodeHexWithCMap(clean, fallbackCMap);
+    if (res.hitRatio >= 0.45) return res.text;
+  }
+  if (looksLikeUtf16BeHex(clean)) {
+    return decodeUtf16BeHex(clean);
+  }
+  const padded = clean.length % 2 === 0 ? clean : `${clean}0`;
+  const bytes = Buffer.from(padded, "hex");
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return bytes.toString("latin1");
+  }
+}
+function unescapePdfLiteralBytes(rawLiteral) {
+  const out = [];
+  for (let i = 0; i < rawLiteral.length; i++) {
+    const ch = rawLiteral.charCodeAt(i);
+    if (ch !== 92) {
+      out.push(ch & 255);
+      continue;
+    }
+    i += 1;
+    if (i >= rawLiteral.length) break;
+    const next = rawLiteral[i];
+    if (next === "n") out.push(10);
+    else if (next === "r") out.push(13);
+    else if (next === "t") out.push(9);
+    else if (next === "b") out.push(8);
+    else if (next === "f") out.push(12);
+    else if (next === "(" || next === ")" || next === "\\") out.push(next.charCodeAt(0));
+    else if (next === "\r") {
+      if (rawLiteral[i + 1] === "\n") i += 1;
+    } else if (next === "\n") {
+    } else if (next >= "0" && next <= "7") {
+      let oct = next;
+      if (i + 1 < rawLiteral.length && rawLiteral[i + 1] >= "0" && rawLiteral[i + 1] <= "7") {
+        oct += rawLiteral[++i];
+      }
+      if (i + 1 < rawLiteral.length && rawLiteral[i + 1] >= "0" && rawLiteral[i + 1] <= "7") {
+        oct += rawLiteral[++i];
+      }
+      out.push(parseInt(oct, 8) & 255);
+    } else {
+      out.push(next.charCodeAt(0) & 255);
+    }
+  }
+  return Buffer.from(out);
+}
+function decodePdfLiteralString(rawLiteral, primaryCMap, fallbackCMap) {
+  const bytes = unescapePdfLiteralBytes(rawLiteral);
+  if (bytes.length === 0) return "";
+  if (bytes.length >= 2 && bytes[0] === 254 && bytes[1] === 255) {
+    return decodeUtf16BeHex(bytes.toString("hex"));
+  }
+  if (primaryCMap && primaryCMap.lengthsDesc.length > 0) {
+    const res = decodeHexWithCMap(bytes.toString("hex"), primaryCMap);
+    if (res.hitRatio >= 0.5) return res.text;
+  }
+  if (fallbackCMap && fallbackCMap.lengthsDesc.length > 0) {
+    const res = decodeHexWithCMap(bytes.toString("hex"), fallbackCMap);
+    if (res.hitRatio >= 0.5) return res.text;
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return bytes.toString("latin1");
+  }
+}
+function tokenizePdfContentStream(src) {
+  const tokens = [];
+  const len = src.length;
+  let i = 0;
+  const skipWsAndComments = () => {
+    while (i < len) {
+      const c = src[i];
+      if (c === "%") {
+        while (i < len && src[i] !== "\n" && src[i] !== "\r") i += 1;
+      } else if (c === " " || c === "	" || c === "\n" || c === "\r" || c === "\f" || c === "\0") {
+        i += 1;
+      } else {
+        break;
+      }
+    }
+  };
+  const readOne = () => {
+    skipWsAndComments();
+    if (i >= len) return null;
+    const c = src[i];
+    if (c === "(") {
+      i += 1;
+      let depth = 1;
+      let out = "";
+      while (i < len && depth > 0) {
+        const ch = src[i];
+        if (ch === "\\" && i + 1 < len) {
+          out += ch + src[i + 1];
+          i += 2;
+          continue;
+        }
+        if (ch === "(") depth += 1;
+        else if (ch === ")") {
+          depth -= 1;
+          if (depth === 0) {
+            i += 1;
+            break;
+          }
+        }
+        out += ch;
+        i += 1;
+      }
+      return { kind: "literal", value: out };
+    }
+    if (c === "<" && src[i + 1] === "<") {
+      i += 2;
+      let depth = 1;
+      while (i < len && depth > 0) {
+        if (src[i] === "<" && src[i + 1] === "<") {
+          depth += 1;
+          i += 2;
+        } else if (src[i] === ">" && src[i + 1] === ">") {
+          depth -= 1;
+          i += 2;
+        } else {
+          i += 1;
+        }
+      }
+      return { kind: "op", value: "<<>>" };
+    }
+    if (c === "<") {
+      i += 1;
+      const start2 = i;
+      while (i < len && src[i] !== ">") i += 1;
+      const hex = src.slice(start2, i);
+      if (i < len && src[i] === ">") i += 1;
+      return { kind: "hex", value: hex };
+    }
+    if (c === "[") {
+      i += 1;
+      const items = [];
+      while (i < len) {
+        skipWsAndComments();
+        if (i >= len) break;
+        if (src[i] === "]") {
+          i += 1;
+          break;
+        }
+        const item = readOne();
+        if (!item) break;
+        items.push(item);
+      }
+      return { kind: "array", items };
+    }
+    if (c === "/") {
+      i += 1;
+      const start2 = i;
+      while (i < len && !/[\s()<>[\]{}/%]/.test(src[i])) i += 1;
+      return { kind: "name", value: src.slice(start2, i) };
+    }
+    if (c === "'" || c === '"') {
+      i += 1;
+      return { kind: "op", value: c };
+    }
+    const start = i;
+    while (i < len && !/[\s()<>[\]{}/%"]/.test(src[i])) {
+      if (src[i] === "'") break;
+      i += 1;
+    }
+    const word = src.slice(start, i);
+    if (!word) {
+      i += 1;
+      return null;
+    }
+    if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(word)) {
+      return { kind: "number", value: Number(word) };
+    }
+    return { kind: "op", value: word };
+  };
+  while (i < len) {
+    const tok = readOne();
+    if (!tok) break;
+    tokens.push(tok);
+  }
+  return tokens;
+}
+function extractTextFromContentStream(streamText, fontCMapByName, globalCMap) {
+  if (!streamText.includes("BT") && !streamText.includes("Tj") && !streamText.includes("TJ")) {
+    return "";
+  }
+  const tokens = tokenizePdfContentStream(streamText);
+  const operands = [];
+  let inText = false;
+  let currentFont = "";
+  let lastY = null;
+  let out = "";
+  const appendText = (s) => {
+    if (!s) return;
+    out += s;
+  };
+  const appendNewline = () => {
+    if (out.length > 0 && !out.endsWith("\n")) {
+      out += "\n";
+    }
+  };
+  const decodeStringToken = (tok) => {
+    const fontCMap = currentFont ? fontCMapByName.get(currentFont) : void 0;
+    if (tok.kind === "hex") return decodePdfHexString(tok.value, fontCMap, globalCMap);
+    if (tok.kind === "literal") return decodePdfLiteralString(tok.value, fontCMap, globalCMap);
+    return "";
+  };
+  for (const tok of tokens) {
+    if (tok.kind !== "op") {
+      operands.push(tok);
+      continue;
+    }
+    const op = tok.value;
+    if (op === "BT") {
+      inText = true;
+      lastY = null;
+      operands.length = 0;
+      continue;
+    }
+    if (op === "ET") {
+      if (inText) appendNewline();
+      inText = false;
+      operands.length = 0;
+      continue;
+    }
+    if (op === "Tf") {
+      const fontTok = operands.length >= 2 ? operands[operands.length - 2] : void 0;
+      if (fontTok?.kind === "name") {
+        currentFont = fontTok.value;
+      }
+      operands.length = 0;
+      continue;
+    }
+    if (!inText) {
+      operands.length = 0;
+      continue;
+    }
+    if (op === "Td" || op === "TD") {
+      const tyTok = operands[operands.length - 1];
+      if (tyTok?.kind === "number" && Math.abs(tyTok.value) > 0.5) {
+        appendNewline();
+      }
+      operands.length = 0;
+      continue;
+    }
+    if (op === "Tm") {
+      const yTok = operands[operands.length - 1];
+      if (yTok?.kind === "number") {
+        if (lastY !== null && Math.abs(yTok.value - lastY) > 1.5) {
+          appendNewline();
+        }
+        lastY = yTok.value;
+      }
+      operands.length = 0;
+      continue;
+    }
+    if (op === "T*") {
+      appendNewline();
+      operands.length = 0;
+      continue;
+    }
+    if (op === "Tj") {
+      const strTok = operands[operands.length - 1];
+      if (strTok) appendText(decodeStringToken(strTok));
+      operands.length = 0;
+      continue;
+    }
+    if (op === "'" || op === '"') {
+      appendNewline();
+      const strTok = operands[operands.length - 1];
+      if (strTok) appendText(decodeStringToken(strTok));
+      operands.length = 0;
+      continue;
+    }
+    if (op === "TJ") {
+      const arrTok = operands[operands.length - 1];
+      if (arrTok?.kind === "array") {
+        for (const item of arrTok.items) {
+          if (item.kind === "hex" || item.kind === "literal") {
+            appendText(decodeStringToken(item));
+          } else if (item.kind === "number" && item.value < -180) {
+            if (out.length > 0 && !/\s$/.test(out)) out += " ";
+          }
+        }
+      }
+      operands.length = 0;
+      continue;
+    }
+    operands.length = 0;
+  }
+  return cleanExtractedPageText(out);
+}
+function cleanExtractedPageText(raw) {
+  return raw.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, "").replace(/[ \t]+\n/g, "\n").replace(/\n[ \t]+/g, "\n").replace(/[ \t]{2,}/g, " ").replace(/\n{3,}/g, "\n\n").normalize("NFC").trim();
+}
+function inflateFlateSafely(raw, maxBytes) {
+  const candidates = [raw];
+  let trimmedEnd = raw.length;
+  while (trimmedEnd > 0 && (raw[trimmedEnd - 1] === 10 || raw[trimmedEnd - 1] === 13)) {
+    trimmedEnd -= 1;
+  }
+  if (trimmedEnd !== raw.length) {
+    candidates.push(raw.subarray(0, trimmedEnd));
+  }
+  let lastErr = null;
+  for (const cand of candidates) {
+    try {
+      return zlib.inflateSync(cand, { maxOutputLength: maxBytes });
+    } catch (err) {
+      if (isInflateLimitError(err)) {
+        throw new Error(`PDF \uC555\uCD95 \uD574\uC81C \uD06C\uAE30\uAC00 \uC548\uC804 \uD55C\uB3C4(${Math.round(MAX_PDF_INFLATE_BYTES / (1024 * 1024))}MB)\uB97C \uCD08\uACFC\uD588\uC2B5\uB2C8\uB2E4.`);
+      }
+      lastErr = err;
+    }
+    try {
+      return zlib.inflateRawSync(cand, { maxOutputLength: maxBytes });
+    } catch (err) {
+      if (isInflateLimitError(err)) {
+        throw new Error(`PDF \uC555\uCD95 \uD574\uC81C \uD06C\uAE30\uAC00 \uC548\uC804 \uD55C\uB3C4(${Math.round(MAX_PDF_INFLATE_BYTES / (1024 * 1024))}MB)\uB97C \uCD08\uACFC\uD588\uC2B5\uB2C8\uB2E4.`);
+      }
+      lastErr = err;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error("FlateDecode \uC2A4\uD2B8\uB9BC \uD574\uC81C\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4.");
+}
+function isInflateLimitError(err) {
+  if (!err || typeof err !== "object") return false;
+  const e = err;
+  return e.code === "ERR_BUFFER_TOO_LARGE" || typeof e.message === "string" && /maxOutputLength|cannot create a buffer larger/i.test(e.message);
+}
+function extractOuterDict(text) {
+  const start = text.indexOf("<<");
+  if (start < 0) return "";
+  let depth = 0;
+  for (let i = start; i < text.length - 1; i++) {
+    if (text[i] === "<" && text[i + 1] === "<") {
+      depth += 1;
+      i += 1;
+    } else if (text[i] === ">" && text[i + 1] === ">") {
+      depth -= 1;
+      i += 1;
+      if (depth === 0) return text.slice(start, i + 1);
+    }
+  }
+  return text.slice(start);
+}
+function parsePdfObjects(pdfBuffer) {
+  const latin1 = pdfBuffer.toString("latin1");
+  const objects = /* @__PURE__ */ new Map();
+  const ordered = [];
+  let remainingBudget = MAX_PDF_INFLATE_BYTES;
+  const objHeaderRe = /(?:^|[\r\n\s])(\d+)\s+\d+\s+obj\b/g;
+  let match;
+  while ((match = objHeaderRe.exec(latin1)) !== null) {
+    const objId = Number(match[1]);
+    const bodyStart = match.index + match[0].length;
+    const endObjIdx = latin1.indexOf("endobj", bodyStart);
+    if (endObjIdx < 0) break;
+    const body = latin1.slice(bodyStart, endObjIdx);
+    const streamKwIdx = body.indexOf("stream");
+    let dict = "";
+    let streamRaw;
+    let streamDecoded;
+    let isFlate = false;
+    if (streamKwIdx >= 0) {
+      const beforeStream = body.slice(0, streamKwIdx);
+      dict = extractOuterDict(beforeStream);
+      let dataOffsetInBody = streamKwIdx + "stream".length;
+      if (body[dataOffsetInBody] === "\r" && body[dataOffsetInBody + 1] === "\n") {
+        dataOffsetInBody += 2;
+      } else if (body[dataOffsetInBody] === "\n" || body[dataOffsetInBody] === "\r") {
+        dataOffsetInBody += 1;
+      }
+      const endStreamIdx = body.lastIndexOf("endstream");
+      if (endStreamIdx > dataOffsetInBody) {
+        let absStart = bodyStart + dataOffsetInBody;
+        let absEnd = bodyStart + endStreamIdx;
+        if (absEnd > absStart && pdfBuffer[absEnd - 1] === 10) absEnd -= 1;
+        if (absEnd > absStart && pdfBuffer[absEnd - 1] === 13) absEnd -= 1;
+        streamRaw = pdfBuffer.subarray(absStart, absEnd);
+        const isImage = /\/Subtype\s*\/Image\b/i.test(dict);
+        const isFontStream = /\/Length1\b|\/Subtype\s*\/(?:Type1C|CIDFontType0C|OpenType)\b/i.test(dict);
+        const isMetadata = /\/Type\s*\/Metadata\b/i.test(dict);
+        isFlate = /\/FlateDecode\b|\/Fl\b/.test(dict);
+        if (!isImage && !isFontStream && !isMetadata) {
+          if (isFlate) {
+            if (remainingBudget <= 0) {
+              throw new Error(
+                `PDF \uC555\uCD95 \uD574\uC81C \uCD1D \uD06C\uAE30\uAC00 \uC548\uC804 \uD55C\uB3C4(${Math.round(MAX_PDF_INFLATE_BYTES / (1024 * 1024))}MB)\uB97C \uCD08\uACFC\uD588\uC2B5\uB2C8\uB2E4.`
+              );
+            }
+            try {
+              const inflated = inflateFlateSafely(streamRaw, remainingBudget);
+              remainingBudget -= inflated.length;
+              streamDecoded = inflated;
+            } catch (err) {
+              if (err instanceof Error && err.message.includes("\uC548\uC804 \uD55C\uB3C4")) {
+                throw err;
+              }
+              streamDecoded = void 0;
+            }
+          } else {
+            streamDecoded = streamRaw;
+          }
+        }
+      }
+    } else {
+      dict = extractOuterDict(body);
+    }
+    const obj = { id: objId, dict, body, streamRaw, streamDecoded, isFlate };
+    objects.set(objId, obj);
+    ordered.push(obj);
+    objHeaderRe.lastIndex = endObjIdx + "endobj".length;
+  }
+  return { objects, ordered };
+}
+function extractTextFromPdfBuffer(pdfBuffer) {
+  if (!pdfBuffer || pdfBuffer.length < 8) {
+    return {
+      ok: false,
+      pages: [],
+      text: "",
+      pageCount: 0,
+      scannedOrEmpty: true,
+      warning: "\uC720\uD6A8\uD558\uC9C0 \uC54A\uAC70\uB098 \uBE44\uC5B4 \uC788\uB294 PDF \uD30C\uC77C\uC785\uB2C8\uB2E4."
+    };
+  }
+  const { objects, ordered } = parsePdfObjects(pdfBuffer);
+  const cmapByObjId = /* @__PURE__ */ new Map();
+  const cmapStreamIds = /* @__PURE__ */ new Set();
+  for (const obj of ordered) {
+    if (!obj.streamDecoded) continue;
+    const asLatin1 = obj.streamDecoded.toString("latin1");
+    if (asLatin1.includes("begincmap") || asLatin1.includes("beginbfchar") || asLatin1.includes("beginbfrange")) {
+      const parsed = parseToUnicodeCMap(asLatin1);
+      if (parsed.lengthsDesc.length > 0) {
+        cmapByObjId.set(obj.id, parsed);
+        cmapStreamIds.add(obj.id);
+      }
+    }
+  }
+  const globalCMap = mergeCMaps([...cmapByObjId.values()]);
+  const fontObjToCMap = /* @__PURE__ */ new Map();
+  for (const obj of ordered) {
+    const m = obj.dict.match(/\/ToUnicode\s+(\d+)\s+\d+\s+R/);
+    if (m) {
+      const cmap = cmapByObjId.get(Number(m[1]));
+      if (cmap) fontObjToCMap.set(obj.id, cmap);
+    }
+  }
+  const fontCMapByName = /* @__PURE__ */ new Map();
+  for (const obj of ordered) {
+    const fontRefRe = /\/([A-Za-z0-9_+-]+)\s+(\d+)\s+\d+\s+R/g;
+    let fm;
+    while ((fm = fontRefRe.exec(obj.dict)) !== null) {
+      const cmap = fontObjToCMap.get(Number(fm[2]));
+      if (cmap) fontCMapByName.set(fm[1], cmap);
+    }
+  }
+  const pageTexts = [];
+  const usedContentStreamIds = /* @__PURE__ */ new Set();
+  for (const obj of ordered) {
+    if (!/\/Type\s*\/Page\b/.test(obj.dict) || /\/Type\s*\/Pages\b/.test(obj.dict)) continue;
+    const contentIds = [];
+    const single = obj.dict.match(/\/Contents\s+(\d+)\s+\d+\s+R/);
+    if (single) {
+      contentIds.push(Number(single[1]));
+    } else {
+      const arr = obj.dict.match(/\/Contents\s*\[([\s\S]*?)\]/);
+      if (arr) {
+        for (const ref of arr[1].matchAll(/(\d+)\s+\d+\s+R/g)) {
+          contentIds.push(Number(ref[1]));
+        }
+      }
+    }
+    if (contentIds.length === 0) continue;
+    const parts = [];
+    for (const cid of contentIds) {
+      usedContentStreamIds.add(cid);
+      const streamObj = objects.get(cid);
+      if (!streamObj?.streamDecoded || cmapStreamIds.has(cid)) continue;
+      const extracted = extractTextFromContentStream(
+        streamObj.streamDecoded.toString("latin1"),
+        fontCMapByName,
+        globalCMap
+      );
+      if (extracted) parts.push(extracted);
+    }
+    pageTexts.push(parts.join("\n").trim());
+  }
+  if (pageTexts.length === 0 || pageTexts.every((p) => p.length === 0)) {
+    pageTexts.length = 0;
+    for (const obj of ordered) {
+      if (!obj.streamDecoded || cmapStreamIds.has(obj.id)) continue;
+      const streamText = obj.streamDecoded.toString("latin1");
+      if (!streamText.includes("BT")) continue;
+      const extracted = extractTextFromContentStream(streamText, fontCMapByName, globalCMap);
+      if (extracted) pageTexts.push(extracted);
+    }
+  }
+  const nonEmptyPages = pageTexts.filter((p) => p.trim().length > 0);
+  const fullText = nonEmptyPages.join("\n\n").normalize("NFC").trim();
+  const meaningfulLen = fullText.replace(/\s+/g, "").length;
+  if (meaningfulLen < 4) {
+    return {
+      ok: false,
+      pages: [],
+      text: "",
+      pageCount: pageTexts.length,
+      scannedOrEmpty: true,
+      warning: "\uD14D\uC2A4\uD2B8 \uB808\uC774\uC5B4\uAC00 \uC5C6\uB294 \uC2A4\uCE94 \uC774\uBBF8\uC9C0 PDF\uC774\uAC70\uB098 \uD14D\uC2A4\uD2B8\uB97C \uCD94\uCD9C\uD560 \uC218 \uC5C6\uB294 \uD615\uC2DD\uC785\uB2C8\uB2E4. \uD14D\uC2A4\uD2B8\uAC00 \uD3EC\uD568\uB41C PDF, TXT \uB610\uB294 MD \uD30C\uC77C\uC744 \uC0AC\uC6A9\uD574 \uC8FC\uC138\uC694."
+    };
+  }
+  return {
+    ok: true,
+    pages: pageTexts.length > 0 ? pageTexts : [fullText],
+    text: fullText,
+    pageCount: pageTexts.length > 0 ? pageTexts.length : 1
+  };
+}
+function normalizeHeaderFooterSignature(line2) {
+  return line2.normalize("NFC").trim().replace(/\d+/g, "#").replace(/\s+/g, " ").toLowerCase();
+}
+function removeRepeatedHeadersAndFooters(pages) {
+  if (pages.length < 3) {
+    return { pages: pages.map((p) => p.normalize("NFC").trim()), removedCount: 0 };
+  }
+  const pageLines = pages.map(
+    (p) => p.normalize("NFC").split(/\r?\n/).map((l) => l.trim()).filter((l) => l.length > 0)
+  );
+  const nonEmptyPageCount = pageLines.filter((lines) => lines.length > 0).length;
+  if (nonEmptyPageCount < 3) {
+    return { pages: pages.map((p) => p.normalize("NFC").trim()), removedCount: 0 };
+  }
+  const topCounts = /* @__PURE__ */ new Map();
+  const bottomCounts = /* @__PURE__ */ new Map();
+  for (const lines of pageLines) {
+    if (lines.length === 0) continue;
+    const top = lines[0];
+    if (top.length <= 120) {
+      const sig = normalizeHeaderFooterSignature(top);
+      topCounts.set(sig, (topCounts.get(sig) ?? 0) + 1);
+    }
+    if (lines.length >= 2) {
+      const bottom = lines[lines.length - 1];
+      if (bottom.length <= 120) {
+        const sig = normalizeHeaderFooterSignature(bottom);
+        bottomCounts.set(sig, (bottomCounts.get(sig) ?? 0) + 1);
+      }
+    }
+  }
+  const threshold = Math.ceil(nonEmptyPageCount * 0.6);
+  const repeatedTop = /* @__PURE__ */ new Set();
+  for (const [sig, count] of topCounts) {
+    if (count >= threshold) repeatedTop.add(sig);
+  }
+  const repeatedBottom = /* @__PURE__ */ new Set();
+  for (const [sig, count] of bottomCounts) {
+    if (count >= threshold) repeatedBottom.add(sig);
+  }
+  let removedCount = 0;
+  const cleanedPages = pageLines.map((lines) => {
+    const next = [...lines];
+    if (next.length > 1 && next[0].length <= 120 && repeatedTop.has(normalizeHeaderFooterSignature(next[0]))) {
+      next.shift();
+      removedCount += 1;
+    }
+    if (next.length > 1 && next[next.length - 1].length <= 120 && repeatedBottom.has(normalizeHeaderFooterSignature(next[next.length - 1]))) {
+      next.pop();
+      removedCount += 1;
+    }
+    return next.join("\n").trim();
+  });
+  return { pages: cleanedPages, removedCount };
+}
+function splitKoreanSentences(text) {
+  const clean = text.normalize("NFC").trim();
+  if (!clean) return [];
+  const rawParts = clean.split(/(?<=[.!?。！？])\s+|\n+/).map((s) => s.trim()).filter(Boolean);
+  return rawParts.length > 0 ? rawParts : [clean];
+}
+function takeOverlapTail(text, overlapChars) {
+  if (overlapChars <= 0 || text.length <= overlapChars) return text;
+  const slice = text.slice(text.length - overlapChars);
+  const spaceIdx = slice.indexOf(" ");
+  if (spaceIdx > 0 && spaceIdx < Math.floor(overlapChars * 0.45)) {
+    return slice.slice(spaceIdx + 1).trim();
+  }
+  return slice.trim();
+}
+function splitOverlongSegment(text, maxChars, overlapChars) {
+  const out = [];
+  let cursor = 0;
+  while (cursor < text.length) {
+    let end = Math.min(text.length, cursor + maxChars);
+    if (end < text.length) {
+      const windowStr = text.slice(cursor, end);
+      const lastBoundary = Math.max(
+        windowStr.lastIndexOf(". "),
+        windowStr.lastIndexOf("! "),
+        windowStr.lastIndexOf("? "),
+        windowStr.lastIndexOf("\uB2E4."),
+        windowStr.lastIndexOf("\uC694."),
+        windowStr.lastIndexOf(" ")
+      );
+      if (lastBoundary > Math.floor(maxChars * 0.55)) {
+        end = cursor + lastBoundary + 1;
+      }
+    }
+    const piece = text.slice(cursor, end).trim();
+    if (piece) out.push(piece);
+    if (end >= text.length) break;
+    const nextCursor = Math.max(cursor + 1, end - overlapChars);
+    cursor = nextCursor;
+  }
+  return out;
+}
+function chunkKoreanDocument(input, opts) {
+  const chunkChars = Math.max(
+    120,
+    Math.min(2e3, Math.round(opts?.chunkChars ?? DEFAULT_CHUNK_CHARS))
+  );
+  const overlapChars = Math.max(
+    0,
+    Math.min(Math.floor(chunkChars / 2), Math.round(opts?.overlapChars ?? DEFAULT_OVERLAP_CHARS))
+  );
+  const rawPages = Array.isArray(input.pages) && input.pages.length > 0 ? input.pages : input.text ? [input.text] : [];
+  let currentTitle = (input.defaultTitle || "").normalize("NFC").trim();
+  const segments = [];
+  for (let pIdx = 0; pIdx < rawPages.length; pIdx++) {
+    const pageNum = pIdx + 1;
+    const pageText = rawPages[pIdx].normalize("NFC");
+    const lines = pageText.split(/\r?\n/);
+    let paragraphBuf = [];
+    const flushParagraph = (isHeadingStart = false) => {
+      const joined = paragraphBuf.join("\n").trim();
+      paragraphBuf = [];
+      if (!joined) return;
+      for (const sent of splitKoreanSentences(joined)) {
+        segments.push({ title: currentTitle, text: sent, page: pageNum, isHeadingStart });
+        isHeadingStart = false;
+      }
+    };
+    for (const rawLine of lines) {
+      const line2 = rawLine.trim();
+      const headingMatch = line2.match(/^(#{1,3})\s+(.+)$/);
+      if (headingMatch) {
+        flushParagraph();
+        currentTitle = headingMatch[2].trim();
+        segments.push({
+          title: currentTitle,
+          text: `${headingMatch[1]} ${currentTitle}`,
+          page: pageNum,
+          isHeadingStart: true
+        });
+        continue;
+      }
+      if (!line2) {
+        flushParagraph();
+        continue;
+      }
+      paragraphBuf.push(line2);
+    }
+    flushParagraph();
+  }
+  if (segments.length === 0) return [];
+  const chunks = [];
+  let bufText = "";
+  let bufTitle = segments[0].title;
+  let bufPageStart = segments[0].page;
+  let bufPageEnd = segments[0].page;
+  const pushChunk = () => {
+    const content = bufText.normalize("NFC").trim();
+    if (!content) return;
+    chunks.push({
+      index: chunks.length,
+      title: bufTitle,
+      content,
+      pageStart: bufPageStart,
+      pageEnd: bufPageEnd,
+      charCount: content.length
+    });
+  };
+  for (const seg of segments) {
+    if (seg.isHeadingStart && bufText.length >= Math.floor(chunkChars * 0.45)) {
+      pushChunk();
+      bufText = seg.text;
+      bufTitle = seg.title;
+      bufPageStart = seg.page;
+      bufPageEnd = seg.page;
+      continue;
+    }
+    if (seg.text.length > chunkChars) {
+      if (bufText.trim()) {
+        pushChunk();
+        bufText = "";
+      }
+      const pieces = splitOverlongSegment(seg.text, chunkChars, overlapChars);
+      for (const piece of pieces) {
+        chunks.push({
+          index: chunks.length,
+          title: seg.title,
+          content: piece.normalize("NFC"),
+          pageStart: seg.page,
+          pageEnd: seg.page,
+          charCount: piece.normalize("NFC").length
+        });
+      }
+      bufTitle = seg.title;
+      bufPageStart = seg.page;
+      bufPageEnd = seg.page;
+      continue;
+    }
+    const candidate = bufText ? `${bufText}
+${seg.text}` : seg.text;
+    if (candidate.length <= chunkChars) {
+      if (!bufText) {
+        bufTitle = seg.title;
+        bufPageStart = seg.page;
+      }
+      bufText = candidate;
+      bufPageEnd = seg.page;
+    } else {
+      const prevContent = bufText;
+      pushChunk();
+      const overlap = takeOverlapTail(prevContent, overlapChars);
+      bufTitle = seg.title || bufTitle;
+      bufPageStart = seg.page;
+      bufPageEnd = seg.page;
+      bufText = overlap && overlap.length + seg.text.length + 1 <= chunkChars ? `${overlap}
+${seg.text}` : seg.text;
+    }
+  }
+  if (bufText.trim()) {
+    pushChunk();
+  }
+  return chunks;
+}
+function detectDocumentFormat(fileName, mimeType) {
+  const lowerName = (fileName || "").toLowerCase();
+  const lowerMime = (mimeType || "").toLowerCase();
+  if (lowerName.endsWith(".pdf") || lowerMime.includes("pdf")) return "pdf";
+  if (lowerName.endsWith(".md") || lowerName.endsWith(".markdown") || lowerMime.includes("markdown")) return "md";
+  return "txt";
+}
+function parseKoreanDocument(input) {
+  const fileName = (input.fileName || "document.txt").trim();
+  const format = detectDocumentFormat(fileName, input.mimeType);
+  const defaultTitle = fileName.replace(/\.(pdf|txt|md|markdown)$/i, "").normalize("NFC");
+  let rawPages = [];
+  if (format === "pdf") {
+    if (!input.contentBase64) {
+      return {
+        ok: false,
+        fileName,
+        format,
+        pageCount: 0,
+        totalChars: 0,
+        removedRepeatedLines: 0,
+        scannedOrEmpty: true,
+        warning: "PDF \uD30C\uC77C \uB370\uC774\uD130(contentBase64)\uAC00 \uBE44\uC5B4 \uC788\uC2B5\uB2C8\uB2E4.",
+        chunks: []
+      };
+    }
+    const cleanB64 = input.contentBase64.replace(/^data:[^;]+;base64,/i, "").trim();
+    const buf = Buffer.from(cleanB64, "base64");
+    const extracted = extractTextFromPdfBuffer(buf);
+    if (!extracted.ok) {
+      return {
+        ok: false,
+        fileName,
+        format,
+        pageCount: extracted.pageCount,
+        totalChars: 0,
+        removedRepeatedLines: 0,
+        scannedOrEmpty: extracted.scannedOrEmpty,
+        warning: extracted.warning,
+        chunks: []
+      };
+    }
+    rawPages = extracted.pages;
+  } else {
+    let text = "";
+    if (typeof input.contentBase64 === "string" && input.contentBase64.trim()) {
+      const cleanB64 = input.contentBase64.replace(/^data:[^;]+;base64,/i, "").trim();
+      text = decodeKoreanTextBuffer(Buffer.from(cleanB64, "base64"));
+    } else if (typeof input.text === "string") {
+      text = normalizeDecodedText(input.text);
+    }
+    if (!text.trim()) {
+      return {
+        ok: false,
+        fileName,
+        format,
+        pageCount: 0,
+        totalChars: 0,
+        removedRepeatedLines: 0,
+        scannedOrEmpty: true,
+        warning: "\uBB38\uC11C \uBCF8\uBB38\uC774 \uBE44\uC5B4 \uC788\uC2B5\uB2C8\uB2E4.",
+        chunks: []
+      };
+    }
+    rawPages = text.includes("\f") ? text.split("\f") : [text];
+  }
+  const { pages: cleanedPages, removedCount } = removeRepeatedHeadersAndFooters(rawPages);
+  const chunks = chunkKoreanDocument(
+    { pages: cleanedPages, defaultTitle },
+    { chunkChars: input.chunkChars, overlapChars: input.overlapChars }
+  );
+  const totalChars = cleanedPages.reduce((sum, p) => sum + p.length, 0);
+  return {
+    ok: chunks.length > 0,
+    fileName,
+    format,
+    pageCount: cleanedPages.length,
+    totalChars,
+    removedRepeatedLines: removedCount,
+    chunks,
+    ...chunks.length === 0 ? { scannedOrEmpty: true, warning: "\uCD94\uCD9C \uAC00\uB2A5\uD55C \uBB38\uC11C \uD14D\uC2A4\uD2B8\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4." } : {}
+  };
+}
 
 // src/mobileNodeClient.ts
 import http2 from "node:http";
@@ -14722,14 +16491,14 @@ function safeJoin(root, rel) {
     return null;
   }
   if (decoded.includes("\0")) return null;
-  const target = path13.resolve(root, `.${decoded.startsWith("/") ? decoded : `/${decoded}`}`);
-  const base = path13.resolve(root);
-  if (target !== base && !target.startsWith(base + path13.sep)) return null;
+  const target = path14.resolve(root, `.${decoded.startsWith("/") ? decoded : `/${decoded}`}`);
+  const base = path14.resolve(root);
+  if (target !== base && !target.startsWith(base + path14.sep)) return null;
   return target;
 }
 function serveFile(res, file, extraHeaders = {}, req) {
-  const ext = path13.extname(file).toLowerCase();
-  const st = statSync10(file);
+  const ext = path14.extname(file).toLowerCase();
+  const st = statSync11(file);
   const contentType = MIME[ext] || "application/octet-stream";
   const rangeHeader = req?.headers.range;
   if (typeof rangeHeader === "string" && rangeHeader.startsWith("bytes=")) {
@@ -14776,51 +16545,51 @@ ${html}`;
 function serveStatic(ctx, url, res) {
   const pathname = url.pathname;
   if (pathname === "/settings" || pathname === "/settings/") {
-    const f2 = path13.join(ctx.publicDir, "settings", "index.html");
-    if (existsSync13(f2)) {
+    const f2 = path14.join(ctx.publicDir, "settings", "index.html");
+    if (existsSync14(f2)) {
       serveFile(res, f2);
       return true;
     }
     return false;
   }
   if (pathname === "/desktop" || pathname === "/desktop/" || pathname.startsWith("/desktop/")) {
-    const desktopRoot = path13.join(ctx.publicDir, "desktop");
+    const desktopRoot = path14.join(ctx.publicDir, "desktop");
     const rel = pathname === "/desktop" || pathname === "/desktop/" ? "/index.html" : pathname.slice("/desktop".length);
     let f2 = safeJoin(desktopRoot, rel);
-    if (f2 && existsSync13(f2) && statSync10(f2).isDirectory()) {
-      f2 = path13.join(f2, "index.html");
+    if (f2 && existsSync14(f2) && statSync11(f2).isDirectory()) {
+      f2 = path14.join(f2, "index.html");
     }
-    if (f2 && existsSync13(f2) && statSync10(f2).isFile()) {
+    if (f2 && existsSync14(f2) && statSync11(f2).isFile()) {
       serveFile(res, f2);
       return true;
     }
     return false;
   }
   if (pathname === "/risu" || pathname === "/risu/" || pathname.startsWith("/risu/")) {
-    const risuRoot = path13.join(ctx.publicDir, "desktop", "risu");
+    const risuRoot = path14.join(ctx.publicDir, "desktop", "risu");
     const rel = pathname === "/risu" || pathname === "/risu/" ? "/index.html" : pathname.slice("/risu".length);
     let f2 = safeJoin(risuRoot, rel);
-    if (f2 && existsSync13(f2) && statSync10(f2).isDirectory()) {
-      f2 = path13.join(f2, "index.html");
+    if (f2 && existsSync14(f2) && statSync11(f2).isDirectory()) {
+      f2 = path14.join(f2, "index.html");
     }
-    if (f2 && existsSync13(f2) && statSync10(f2).isFile()) {
+    if (f2 && existsSync14(f2) && statSync11(f2).isFile()) {
       serveFile(res, f2);
       return true;
     }
     return false;
   }
   if (pathname.startsWith("/bridge/")) {
-    const f2 = safeJoin(path13.join(ctx.publicDir, "bridge"), pathname.slice("/bridge".length));
-    if (f2 && existsSync13(f2) && statSync10(f2).isFile()) {
+    const f2 = safeJoin(path14.join(ctx.publicDir, "bridge"), pathname.slice("/bridge".length));
+    if (f2 && existsSync14(f2) && statSync11(f2).isFile()) {
       serveFile(res, f2, { "Cache-Control": "no-store" });
       return true;
     }
     return false;
   }
-  const lanaRoot = path13.join(ctx.publicDir, "lana");
+  const lanaRoot = path14.join(ctx.publicDir, "lana");
   if (pathname === "/" || pathname === "/index.html") {
-    const f2 = path13.join(lanaRoot, "index.html");
-    if (existsSync13(f2)) {
+    const f2 = path14.join(lanaRoot, "index.html");
+    if (existsSync14(f2)) {
       serveLanaIndex(res, f2);
       return true;
     }
@@ -14833,7 +16602,7 @@ function serveStatic(ctx, url, res) {
     return true;
   }
   const f = safeJoin(lanaRoot, pathname);
-  if (f && existsSync13(f) && statSync10(f).isFile()) {
+  if (f && existsSync14(f) && statSync11(f).isFile()) {
     serveFile(res, f);
     return true;
   }
@@ -14842,15 +16611,15 @@ function serveStatic(ctx, url, res) {
 var OUTPUT_NAME = /^[A-Za-z0-9._ \-()\uAC00-\uD7A3]+\.(png|jpg|jpeg|webp|webm|mp4|avi)$/i;
 function listOutputs(ctx, limit, offset) {
   const dir = ctx.config.outputs_dir;
-  if (!existsSync13(dir)) return { total: 0, items: [] };
-  const files = readdirSync7(dir).filter((n) => OUTPUT_NAME.test(n)).map((n) => {
-    const st = statSync10(path13.join(dir, n));
+  if (!existsSync14(dir)) return { total: 0, items: [] };
+  const files = readdirSync8(dir).filter((n) => OUTPUT_NAME.test(n)).map((n) => {
+    const st = statSync11(path14.join(dir, n));
     return { name: n, mtime: st.mtimeMs, size: st.size };
   }).sort((a, b) => b.mtime - a.mtime);
   const items = files.slice(offset, offset + limit).map((f) => {
     let meta = {};
     try {
-      meta = JSON.parse(readFileSync8(path13.join(dir, `${f.name}.json`), "utf8"));
+      meta = JSON.parse(readFileSync8(path14.join(dir, `${f.name}.json`), "utf8"));
     } catch {
     }
     return { file: f.name, url: `/outputs/${encodeURIComponent(f.name)}`, sizeBytes: f.size, createdAt: new Date(f.mtime).toISOString(), ...meta };
@@ -15268,9 +17037,11 @@ async function route(ctx, req, res) {
   }
   if (method === "GET" && p === "/v1/models") {
     const llms = ctx.getModelsCatalog(false).models.filter((m) => m.category === "llm").map(toPublic);
-    sendJson(res, 200, {
-      object: "list",
-      data: llms.map((m) => ({
+    const seenIds = /* @__PURE__ */ new Set();
+    const modelData = [];
+    for (const m of llms) {
+      seenIds.add(m.id);
+      modelData.push({
         id: m.id,
         object: "model",
         created: Math.floor(m.modifiedAt / 1e3),
@@ -15281,8 +17052,64 @@ async function route(ctx, req, res) {
         is_moe: Boolean(m.gguf?.isMoe),
         expert_count: m.gguf?.expertCount ?? 0,
         architecture: m.gguf?.architecture ?? ""
-      }))
+      });
+    }
+    const embeddingModels = listInstalledEmbeddingModels(ctx.config);
+    for (const em of embeddingModels) {
+      if (seenIds.has(em.id)) continue;
+      seenIds.add(em.id);
+      modelData.push({
+        id: em.id,
+        object: "model",
+        created: Math.floor(em.modifiedAt / 1e3),
+        owned_by: "rona-pc-server",
+        name: em.displayName,
+        filename: em.filename,
+        size: em.sizeBytes,
+        capability: "embedding",
+        is_embedding: true,
+        pooling: em.pooling,
+        dimensions: em.dimensions
+      });
+    }
+    sendJson(res, 200, {
+      object: "list",
+      data: modelData
     });
+    return;
+  }
+  if (method === "POST" && p === "/v1/embeddings") {
+    const body = await readJson(req);
+    const rawInput = body.input;
+    const isValidInput = typeof rawInput === "string" || Array.isArray(rawInput) && rawInput.length > 0 && rawInput.every((item) => typeof item === "string");
+    if (!isValidInput || typeof rawInput === "string" && rawInput.length === 0) {
+      sendError(res, 400, "\uC784\uBCA0\uB529 \uC694\uCCAD\uC758 input \uD544\uB4DC\uB294 \uBE44\uC5B4 \uC788\uC9C0 \uC54A\uC740 \uBB38\uC790\uC5F4 \uB610\uB294 \uBB38\uC790\uC5F4 \uBC30\uC5F4\uC774\uC5B4\uC57C \uD569\uB2C8\uB2E4.", "input");
+      return;
+    }
+    const rawRole = pickString(body, "input_role", "inputRole");
+    const inputRole = rawRole === "query" || rawRole === "document" ? rawRole : void 0;
+    const rawFormat = pickString(body, "encoding_format", "encodingFormat");
+    const encodingFormat = rawFormat === "base64" ? "base64" : rawFormat === "float" ? "float" : void 0;
+    try {
+      const result = await runEmbeddings(
+        ctx.config,
+        ctx.runtime,
+        {
+          model: pickString(body, "model"),
+          input: rawInput,
+          encodingFormat,
+          inputRole
+        },
+        ctx.logger
+      );
+      sendJson(res, 200, result);
+    } catch (err) {
+      if (err instanceof EmbeddingRuntimeError) {
+        sendError(res, err.status, err.message, void 0, err.code);
+      } else {
+        sendError(res, 500, err instanceof Error ? err.message : String(err));
+      }
+    }
     return;
   }
   if (method === "POST" && p === "/v1/chat/completions") {
@@ -15885,6 +17712,80 @@ data: ${JSON.stringify(ev)}
     sendJson(res, out.ok ? 200 : 400, out);
     return;
   }
+  if (method === "GET" && p === "/api/embeddings/status") {
+    sendJson(res, 200, getEmbeddingStatus(ctx.config, ctx.runtime));
+    return;
+  }
+  if (method === "PUT" && p === "/api/embeddings/config") {
+    const body = await readJson(req);
+    const prevEmb = sanitizeEmbeddingConfig(ctx.config.embedding, defaultEmbeddingConfig());
+    const nextEmb = sanitizeEmbeddingConfig(body, prevEmb);
+    ctx.applyConfig({ embedding: nextEmb });
+    sendJson(res, 200, { ok: true, embedding: ctx.config.embedding, status: getEmbeddingStatus(ctx.config, ctx.runtime) });
+    return;
+  }
+  if (method === "GET" && p === "/api/embeddings/catalog") {
+    sendJson(res, 200, getEmbeddingCatalog(ctx.config));
+    return;
+  }
+  if (method === "POST" && p === "/api/embeddings/install") {
+    const body = await readJson(req);
+    const idsRaw = Array.isArray(body.ids) ? body.ids.filter((v) => typeof v === "string") : typeof body.id === "string" ? [body.id] : ["bge-m3-q8_0"];
+    const result = startEmbeddingArtifactInstall(idsRaw);
+    sendJson(res, result.accepted ? 202 : 400, result);
+    return;
+  }
+  if (method === "GET" && p === "/api/embeddings/install/status") {
+    sendJson(res, 200, { ok: true, ...getEmbeddingInstallStatus() });
+    return;
+  }
+  if (method === "POST" && p === "/api/embeddings/install/cancel") {
+    sendJson(res, 200, { ok: true, ...cancelEmbeddingInstall() });
+    return;
+  }
+  if (method === "POST" && p === "/api/embeddings/unload") {
+    await stopEmbeddingServer();
+    sendJson(res, 200, { ok: true, running: false });
+    return;
+  }
+  if (method === "POST" && p === "/api/rag/parse-document") {
+    const body = await readJson(req);
+    const fileName = pickString(body, "fileName", "filename", "name");
+    const contentBase64 = pickString(body, "contentBase64", "base64", "data");
+    const text = typeof body.text === "string" ? body.text : void 0;
+    if (!fileName) {
+      sendError(res, 400, "\uBB38\uC11C \uD30C\uC77C \uC774\uB984(fileName)\uC774 \uD544\uC694\uD569\uB2C8\uB2E4.", "fileName");
+      return;
+    }
+    if (!contentBase64 && !text) {
+      sendError(res, 400, "\uBB38\uC11C \uB370\uC774\uD130(contentBase64 \uB610\uB294 text)\uAC00 \uD544\uC694\uD569\uB2C8\uB2E4.", "contentBase64");
+      return;
+    }
+    try {
+      const parsed = parseKoreanDocument({
+        fileName,
+        mimeType: pickString(body, "mimeType", "mime_type"),
+        contentBase64,
+        text,
+        chunkChars: pickNumber(body, "chunkChars", "chunk_chars"),
+        overlapChars: pickNumber(body, "overlapChars", "overlap_chars")
+      });
+      if (!parsed.ok) {
+        sendJson(res, 422, {
+          ...parsed,
+          error: {
+            message: parsed.warning || "\uBB38\uC11C\uC5D0\uC11C \uD14D\uC2A4\uD2B8\uB97C \uCD94\uCD9C\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.",
+            type: "unprocessable_document"
+          }
+        });
+        return;
+      }
+      sendJson(res, 200, parsed);
+    } catch (err) {
+      sendError(res, 400, err instanceof Error ? err.message : String(err));
+    }
+    return;
+  }
   const jobMatch = p.match(/^\/api\/sd\/jobs\/([\w-]+)(?:\/(image|cancel|events))?$/);
   if (jobMatch) {
     const rec = ctx.manager.getJob(jobMatch[1]);
@@ -15945,7 +17846,7 @@ data: ${JSON.stringify({
       return;
     }
     if (action === "image" && method === "GET") {
-      if (rec.job.status !== "done" || !rec.imagePath || !existsSync13(rec.imagePath)) {
+      if (rec.job.status !== "done" || !rec.imagePath || !existsSync14(rec.imagePath)) {
         sendError(res, 404, "\uC544\uC9C1 \uC0DD\uC131\uB41C \uC774\uBBF8\uC9C0\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4.");
         return;
       }
@@ -15986,7 +17887,7 @@ data: ${JSON.stringify({
       return;
     }
     if (action === "file" && method === "GET") {
-      if (rec.job.status !== "done" || !rec.filePath || !existsSync13(rec.filePath)) {
+      if (rec.job.status !== "done" || !rec.filePath || !existsSync14(rec.filePath)) {
         sendError(res, 404, "\uC544\uC9C1 \uC0DD\uC131\uB41C \uC601\uC0C1 \uD30C\uC77C\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.");
         return;
       }
@@ -16013,8 +17914,8 @@ data: ${JSON.stringify({
     } catch {
       name = "";
     }
-    const full = path13.join(ctx.config.outputs_dir, name);
-    if (!OUTPUT_NAME.test(name) || !existsSync13(full)) {
+    const full = path14.join(ctx.config.outputs_dir, name);
+    if (!OUTPUT_NAME.test(name) || !existsSync14(full)) {
       sendError(res, 404, "\uD30C\uC77C\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
       return;
     }
@@ -16096,6 +17997,7 @@ async function main() {
     console.log(`
 ${signal} \uC218\uC2E0: \uC5D4\uC9C4\uC744 \uC885\uB8CC\uD558\uACE0 VRAM\uC744 \uBC18\uD658\uD569\uB2C8\uB2E4.`);
     try {
+      await stopEmbeddingServer();
       await stopZonosServer();
       await ctx.manager.unloadAll();
     } catch {

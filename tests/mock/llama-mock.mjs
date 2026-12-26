@@ -45,6 +45,8 @@ usage: llama-server [options]
   --no-warmup
   --ctx-checkpoints N
   --slot-save-path DIR
+  --embedding
+  --pooling [none|mean|cls|last|rank]
 `;
 
 if (argv.includes('--help')) {
@@ -64,13 +66,14 @@ if (specDraftModel && specDraftModel.toLowerCase().includes('fail-mtp')) {
 const port = Number(get('--port'));
 const slotSavePath = get('--slot-save-path') || '';
 const logDir = process.env.MOCK_LOG_DIR;
+const isEmbeddingMode = argv.includes('--embedding');
 if (logDir) {
-  writeFileSync(`${logDir}/llama-args.json`, JSON.stringify(argv));
-  writeFileSync(`${logDir}/llama-pid.txt`, String(process.pid));
-  appendFileSync(`${logDir}/events.log`, `llama-start ${Date.now()}\n`);
+  writeFileSync(`${logDir}/${isEmbeddingMode ? 'llama-embedding-args.json' : 'llama-args.json'}`, JSON.stringify(argv));
+  writeFileSync(`${logDir}/${isEmbeddingMode ? 'llama-embedding-pid.txt' : 'llama-pid.txt'}`, String(process.pid));
+  appendFileSync(`${logDir}/events.log`, `${isEmbeddingMode ? 'llama-embedding-start' : 'llama-start'} ${Date.now()}\n`);
   process.on('exit', () => {
     try {
-      appendFileSync(`${logDir}/events.log`, `llama-exit ${Date.now()}\n`);
+      appendFileSync(`${logDir}/events.log`, `${isEmbeddingMode ? 'llama-embedding-exit' : 'llama-exit'} ${Date.now()}\n`);
     } catch {}
   });
 }
@@ -116,6 +119,43 @@ const server = http.createServer((req, res) => {
         res.writeHead(404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'slot file not found' }));
       }
+    });
+    return;
+  }
+  if (req.method === 'POST' && req.url === '/v1/embeddings') {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      if (logDir) writeFileSync(`${logDir}/llama-embedding-last-body.json`, JSON.stringify(body));
+      const inputs = Array.isArray(body.input) ? body.input : [String(body.input ?? '')];
+      const data = inputs.map((text, index) => {
+        const vec = new Array(8).fill(0);
+        const s = String(text);
+        for (let i = 0; i < s.length; i++) {
+          const code = s.charCodeAt(i);
+          vec[i % 8] += (code % 97) / 97;
+          vec[(code + i) % 8] += 0.25;
+        }
+        const norm = Math.hypot(...vec) || 1;
+        return {
+          object: 'embedding',
+          index,
+          embedding: vec.map((v) => Number((v / norm).toFixed(6))),
+        };
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          object: 'list',
+          data,
+          model: body.model || 'bge-m3-q8_0',
+          usage: {
+            prompt_tokens: inputs.reduce((acc, s) => acc + Math.max(1, Math.ceil(String(s).length / 3)), 0),
+            total_tokens: inputs.reduce((acc, s) => acc + Math.max(1, Math.ceil(String(s).length / 3)), 0),
+          },
+        })
+      );
     });
     return;
   }

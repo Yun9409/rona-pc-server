@@ -7,6 +7,8 @@ export type {
   AuxiliaryMode,
   DesktopSettings,
   DesktopWindowBounds,
+  EmbeddingConfig,
+  EmbeddingPooling,
   ExternalCloneApiFormat,
   GgufMoeInfo,
   LlmEngineKind,
@@ -53,6 +55,52 @@ export {
   stopZonosServer,
   validateArchiveEntriesSafe,
 } from './audioRuntime';
+export {
+  KOREAN_EMBEDDING_ARTIFACTS,
+  EmbeddingRuntimeError,
+  applyEmbeddingInputPrefix,
+  buildEmbeddingServerArgs,
+  cancelEmbeddingInstall,
+  getEffectiveEmbeddingConfig,
+  getEmbeddingCatalog,
+  getEmbeddingInstallStatus,
+  getEmbeddingStatus,
+  inferEmbeddingPooling,
+  isEmbeddingServerRunning,
+  listInstalledEmbeddingModels,
+  primaryEmbeddingsDir,
+  resolveActiveEmbeddingModel,
+  resolveEmbeddingsDirs,
+  runEmbeddings,
+  startEmbeddingArtifactInstall,
+  stopEmbeddingServer,
+} from './embeddingRuntime';
+export type {
+  EmbeddingCatalogEntry,
+  EmbeddingInputRole,
+  EmbeddingInstallStatus,
+  EmbeddingRuntimeStatus,
+  InstalledEmbeddingModel,
+  KoreanEmbeddingArtifactSpec,
+  OpenAiEmbeddingRequest,
+  OpenAiEmbeddingResponse,
+} from './embeddingRuntime';
+export {
+  DEFAULT_CHUNK_CHARS,
+  DEFAULT_OVERLAP_CHARS,
+  MAX_PDF_INFLATE_BYTES,
+  chunkKoreanDocument,
+  decodeKoreanTextBuffer,
+  extractTextFromPdfBuffer,
+  parseKoreanDocument,
+  removeRepeatedHeadersAndFooters,
+} from './koreanDocumentParser';
+export type {
+  KoreanDocumentChunk,
+  ParseKoreanDocumentInput,
+  ParsedKoreanDocumentResult,
+  PdfExtractionResult,
+} from './koreanDocumentParser';
 export { filterKoreanSttHallucinations, prepareKoreanTtsChunks } from './koreanSpeechNormalizer';
 export {
   VoiceBankStore,
@@ -190,11 +238,13 @@ export {
   pruneSlotCacheDir,
 } from './vramManager';
 export {
+  EMBEDDING_POOLINGS,
   configFilePath,
   defaultAudioConfig,
   defaultAuxiliaryConfig,
   defaultConfig,
   defaultDesktopSettings,
+  defaultEmbeddingConfig,
   defaultLlmPreset,
   defaultMobileNodeConfig,
   defaultSdPreset,
@@ -209,6 +259,7 @@ export {
   sanitizeAuxiliaryConfig,
   sanitizeConfig,
   sanitizeDesktopSettings,
+  sanitizeEmbeddingConfig,
   sanitizeLlmPreset,
   sanitizeMobileNodeConfig,
   sanitizeSdPreset,

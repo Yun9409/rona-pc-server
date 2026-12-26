@@ -252,6 +252,19 @@ export type TtsProvider =
 export type ZonosBackend = 'cpu' | 'vulkan' | 'cuda';
 export type ExternalCloneApiFormat = 'openai_speech' | 'gpt_sovits_v2' | 'cosyvoice';
 
+export type EmbeddingPooling = 'cls' | 'mean' | 'last';
+
+export interface EmbeddingConfig {
+  enabled: boolean;
+  modelPath: string;
+  pooling: EmbeddingPooling;
+  port: number;
+  threads: number;
+  contextSize: number;
+  ubatchSize: number;
+  idleUnloadSec: number;
+}
+
 export interface AudioConfig {
   sttProvider: SttProvider;
   whisperBinaryPath: string;
@@ -382,6 +395,7 @@ export interface ServerConfig {
   mobileNode?: MobileNodeConfig;
   auxiliary?: AuxiliaryConfig;
   audio?: AudioConfig;
+  embedding?: EmbeddingConfig;
   sync?: SyncConfig;
 }
 
