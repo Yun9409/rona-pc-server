@@ -50,6 +50,7 @@ import {
   type ExternalHttpFetchRequest,
   type ImageProxyRequestBody,
 } from './externalHttpProxy';
+import { executeWebRead, executeWebSearch, WebSearchToolError } from './webSearchTool';
 import { UPDATE_PRESERVED_PATHS } from './updater';
 import { HttpError, STATE_LABELS } from './vramManager';
 
@@ -411,88 +412,107 @@ async function handleChat(ctx: AppContext, req: IncomingMessage, res: ServerResp
   try {
     await ctx.manager.withLlm({ modelRef, signal: clientAbort.signal }, async ({ port, preset, model, signal, engineKind }) => {
       const payload = mergeSamplingBody({ ...body, model: model.displayName }, preset, { engineKind });
-      const data = Buffer.from(JSON.stringify(payload));
-      await new Promise<void>((resolve, reject) => {
-        const up = http.request(
-          {
-            host: '127.0.0.1',
-            port,
-            method: 'POST',
-            path: '/v1/chat/completions',
-            agent: false,
-            headers: { 'Content-Type': 'application/json', 'Content-Length': data.length },
-          },
-          (upRes) => {
-            const upStatus = upRes.statusCode || 200;
-            const upOk = upStatus >= 200 && upStatus < 300;
-            if (!upOk) {
-              const errChunks: Buffer[] = [];
-              upRes.on('data', (c: Buffer) => errChunks.push(c));
-              upRes.on('end', () => {
-                const rawBuf = Buffer.concat(errChunks);
-                const buf =
-                  rawBuf.length > 0
-                    ? rawBuf
-                    : Buffer.from(
-                        JSON.stringify({
-                          error: {
-                            message: 'LLM 서버 오류',
-                            type: upStatus >= 500 ? 'server_error' : 'invalid_request_error',
-                            code: upStatus,
-                          },
-                        }),
-                        'utf8'
-                      );
-                if (!res.headersSent) {
-                  res.writeHead(upStatus, {
-                    'Content-Type': String(upRes.headers['content-type'] || 'application/json; charset=utf-8'),
-                    'Content-Length': buf.length,
-                    'Cache-Control': 'no-store',
-                  });
-                }
-                if (!res.writableEnded) res.end(buf);
-                resolve();
-              });
-              upRes.on('error', reject);
-              return;
-            }
-            if (stream) {
-              if (!res.headersSent) writeSseHeaders(res);
-              upRes.on('data', (c: Buffer) => {
-                if (!res.writableEnded) res.write(c);
-              });
-              upRes.on('end', () => {
-                if (!res.writableEnded) res.end();
-                resolve();
-              });
-              upRes.on('error', reject);
-            } else {
-              const chunks: Buffer[] = [];
-              upRes.on('data', (c: Buffer) => chunks.push(c));
-              upRes.on('end', () => {
-                const buf = Buffer.concat(chunks);
-                res.writeHead(upStatus, {
-                  'Content-Type': String(upRes.headers['content-type'] || 'application/json'),
-                  'Content-Length': buf.length,
+      const hasLlamaTools =
+        engineKind === 'llama' && Array.isArray(payload.tools) && payload.tools.length > 0;
+
+      const forwardOnce = (reqPayload: Record<string, unknown>, allowRetryWithoutTools: boolean) =>
+        new Promise<'retry_without_tools' | 'done'>((resolve, reject) => {
+          const data = Buffer.from(JSON.stringify(reqPayload));
+          const up = http.request(
+            {
+              host: '127.0.0.1',
+              port,
+              method: 'POST',
+              path: '/v1/chat/completions',
+              agent: false,
+              headers: { 'Content-Type': 'application/json', 'Content-Length': data.length },
+            },
+            (upRes) => {
+              const upStatus = upRes.statusCode || 200;
+              const upOk = upStatus >= 200 && upStatus < 300;
+              if (!upOk) {
+                const errChunks: Buffer[] = [];
+                upRes.on('data', (c: Buffer) => errChunks.push(c));
+                upRes.on('end', () => {
+                  if (allowRetryWithoutTools && (upStatus === 400 || upStatus === 422)) {
+                    ctx.logger(
+                      `llama-server가 tools 포함 요청에 HTTP ${upStatus}을 반환해 tools/tool_choice를 제거하고 1회 자동 재시도합니다.`
+                    );
+                    resolve('retry_without_tools');
+                    return;
+                  }
+                  const rawBuf = Buffer.concat(errChunks);
+                  const buf =
+                    rawBuf.length > 0
+                      ? rawBuf
+                      : Buffer.from(
+                          JSON.stringify({
+                            error: {
+                              message: 'LLM 서버 오류',
+                              type: upStatus >= 500 ? 'server_error' : 'invalid_request_error',
+                              code: upStatus,
+                            },
+                          }),
+                          'utf8'
+                        );
+                  if (!res.headersSent) {
+                    res.writeHead(upStatus, {
+                      'Content-Type': String(upRes.headers['content-type'] || 'application/json; charset=utf-8'),
+                      'Content-Length': buf.length,
+                      'Cache-Control': 'no-store',
+                    });
+                  }
+                  if (!res.writableEnded) res.end(buf);
+                  resolve('done');
                 });
-                res.end(buf);
-                resolve();
-              });
-              upRes.on('error', reject);
+                upRes.on('error', reject);
+                return;
+              }
+              if (stream) {
+                if (!res.headersSent) writeSseHeaders(res);
+                upRes.on('data', (c: Buffer) => {
+                  if (!res.writableEnded) res.write(c);
+                });
+                upRes.on('end', () => {
+                  if (!res.writableEnded) res.end();
+                  resolve('done');
+                });
+                upRes.on('error', reject);
+              } else {
+                const chunks: Buffer[] = [];
+                upRes.on('data', (c: Buffer) => chunks.push(c));
+                upRes.on('end', () => {
+                  const buf = Buffer.concat(chunks);
+                  res.writeHead(upStatus, {
+                    'Content-Type': String(upRes.headers['content-type'] || 'application/json'),
+                    'Content-Length': buf.length,
+                  });
+                  res.end(buf);
+                  resolve('done');
+                });
+                upRes.on('error', reject);
+              }
             }
-          }
-        );
-        const onAbort = () => up.destroy(new DOMException('Aborted', 'AbortError'));
-        signal.addEventListener('abort', onAbort, { once: true });
-        up.on('error', (e) => {
-          signal.removeEventListener('abort', onAbort);
-          reject(e);
+          );
+          const onAbort = () => up.destroy(new DOMException('Aborted', 'AbortError'));
+          signal.addEventListener('abort', onAbort, { once: true });
+          up.on('error', (e) => {
+            signal.removeEventListener('abort', onAbort);
+            reject(e);
+          });
+          up.setTimeout(0);
+          up.on('close', () => signal.removeEventListener('abort', onAbort));
+          up.write(data);
+          up.end();
         });
-        up.setTimeout(0);
-        up.on('close', () => signal.removeEventListener('abort', onAbort));
-        up.write(data);
-        up.end();
-      });
+
+      const firstOutcome = await forwardOnce(payload, hasLlamaTools);
+      if (firstOutcome === 'retry_without_tools') {
+        const retryPayload: Record<string, unknown> = { ...payload };
+        delete retryPayload.tools;
+        delete retryPayload.tool_choice;
+        await forwardOnce(retryPayload, false);
+      }
     });
     if (stream && res.headersSent && !res.writableEnded) res.end();
   } catch (err) {
@@ -1446,6 +1466,48 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
     const body = (await readJson(req)) as unknown as ExternalHttpFetchRequest;
     const proxied = await executeExternalHttpFetch(body);
     sendJson(res, proxied.status || 200, proxied);
+    return;
+  }
+
+  // ───────────── 자율 웹 검색 · 웹페이지 본문 열람 도구 (/api/tools/web-*) ─────────────
+  if (method === 'POST' && p === '/api/tools/web-search') {
+    const body = await readJson(req);
+    const query = typeof body.query === 'string' ? body.query : '';
+    const maxResults = pickNumber(body, 'maxResults', 'max_results');
+    const abortCtrl = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abortCtrl.abort();
+    });
+    try {
+      const result = await executeWebSearch({ query, maxResults, signal: abortCtrl.signal });
+      sendJson(res, 200, result);
+    } catch (err) {
+      if (err instanceof WebSearchToolError) {
+        sendError(res, err.status, err.message, undefined, err.code);
+      } else {
+        sendError(res, 502, err instanceof Error ? err.message : String(err));
+      }
+    }
+    return;
+  }
+  if (method === 'POST' && p === '/api/tools/web-read') {
+    const body = await readJson(req);
+    const targetUrl = typeof body.url === 'string' ? body.url : '';
+    const maxChars = pickNumber(body, 'maxChars', 'max_chars');
+    const abortCtrl = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abortCtrl.abort();
+    });
+    try {
+      const result = await executeWebRead({ url: targetUrl, maxChars, signal: abortCtrl.signal });
+      sendJson(res, 200, result);
+    } catch (err) {
+      if (err instanceof WebSearchToolError) {
+        sendError(res, err.status, err.message, undefined, err.code);
+      } else {
+        sendError(res, 400, err instanceof Error ? err.message : String(err));
+      }
+    }
     return;
   }
 

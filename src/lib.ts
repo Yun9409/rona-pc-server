@@ -85,6 +85,24 @@ export type {
   ExternalHttpFetchResponse,
   ImageProxyRequestBody,
 } from './externalHttpProxy';
+export {
+  WebSearchToolError,
+  assertSafePublicHttpUrl,
+  decodeHtmlEntities,
+  executeWebRead,
+  executeWebSearch,
+  isBlockedIpAddress,
+  parseDuckDuckGoHtmlResults,
+} from './webSearchTool';
+export type {
+  DnsLookupEntry,
+  DnsLookupFn,
+  WebReadInput,
+  WebReadOutput,
+  WebSearchInput,
+  WebSearchOutput,
+  WebSearchResultItem,
+} from './webSearchTool';
 export { extractQwen35TokenizerFromGguf, isQwen35Gguf, needsQwen35Tokenizer, resolveAutoSdTokenizer } from './sdTokenizer';
 export {
   MODEL_SCAN_CACHE_TTL_MS,

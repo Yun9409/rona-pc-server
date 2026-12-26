@@ -609,5 +609,14 @@ export function mergeSamplingBody(
   if (opts?.engineKind === 'llama' && out.cache_prompt === undefined) {
     out.cache_prompt = true;
   }
+  if (opts?.engineKind === 'bmoe') {
+    delete out.tools;
+    delete out.tool_choice;
+  } else if (opts?.engineKind === 'llama') {
+    if (!Array.isArray(out.tools) || out.tools.length === 0) {
+      delete out.tools;
+      delete out.tool_choice;
+    }
+  }
   return sanitizeChatCompletionBody(out, preset);
 }
