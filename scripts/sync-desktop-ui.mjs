@@ -284,66 +284,31 @@ if (useLocalDist) {
 
 syncAppIcons();
 
-// ───────────── 1.5. RisuAI /risu/ 동일 origin 번들 동기화 ─────────────
+// ───────────── 1.5. RisuAI /risu/ 선택적 동기화 (온디맨드 OTA 분리 대응) ─────────────
 
-async function fetchRisuReleaseDigests() {
-  const digests = new Map();
-  try {
-    const raw = await fetchBuffer(DEFAULT_RISU_RELEASE_API);
-    const parsed = JSON.parse(raw.toString('utf8'));
-    if (Array.isArray(parsed?.assets)) {
-      for (const a of parsed.assets) {
-        if (a && typeof a.name === 'string' && typeof a.digest === 'string') {
-          const m = a.digest.trim().match(/^sha256:([0-9a-f]{64})$/i);
-          if (m) digests.set(a.name, m[1].toLowerCase());
-        }
-      }
-    }
-  } catch (err) {
-    console.warn(
-      `[sync-desktop-ui] RisuAI 릴리스 API 다이제스트 조회 생략: ${err instanceof Error ? err.message : String(err)}`
-    );
-  }
-  return digests;
-}
-
-function assertRisuBundleComplete(baseDir) {
+function verifyOptionalRisuBundleIfPresent(baseDir) {
   const risuDir = path.join(baseDir, 'risu');
   const risuIndexPath = path.join(risuDir, 'index.html');
-  const risuBridgePath = path.join(risuDir, 'kora-risu-bridge.js');
   if (!existsSync(risuIndexPath)) {
-    throw new Error(`필수 RisuAI 번들이 누락되었습니다: ${risuIndexPath}`);
+    console.log('[sync-desktop-ui] RisuAI는 온디맨드 OTA로 분리되어 기본 번들에서 생략되었습니다.');
+    return;
   }
+  const risuBridgePath = path.join(risuDir, 'kora-risu-bridge.js');
   if (!existsSync(risuBridgePath)) {
-    throw new Error(`필수 RisuAI 브릿지 스크립트가 누락되었습니다: ${risuBridgePath}`);
+    throw new Error(`RisuAI 번들이 존재하지만 kora-risu-bridge.js가 누락되었습니다: ${risuBridgePath}`);
   }
   const indexHtml = readFileSync(risuIndexPath, 'utf8');
   if (!indexHtml.includes('kora-risu-bridge.js')) {
     throw new Error(`RisuAI index.html에 kora-risu-bridge.js 주입이 확인되지 않습니다: ${risuIndexPath}`);
-  }
-  if (!indexHtml.includes('Loading Risuai') && !indexHtml.includes('/risu/assets/')) {
-    throw new Error(`RisuAI index.html 마커가 유효하지 않습니다: ${risuIndexPath}`);
-  }
-  const bridgeJs = readFileSync(risuBridgePath, 'utf8');
-  if (!bridgeJs.includes('__KORA_RISU_BRIDGE_INSTALLED__')) {
-    throw new Error(`RisuAI 브릿지 스크립트가 유효하지 않습니다: ${risuBridgePath}`);
   }
 }
 
 const risuDest = path.join(dest, 'risu');
 const risuDestIndex = path.join(risuDest, 'index.html');
 
-if (!existsSync(risuDestIndex)) {
-  const localLockFetcher = path.join(ronaAiRoot, 'scripts', 'fetch-lockfile-artifacts.mjs');
+if (!existsSync(risuDestIndex) && useLocalDist) {
   const localRisuDist = path.join(localRonaAiDist, 'risu');
-  if (useLocalDist && !existsSync(path.join(localRisuDist, 'index.html')) && existsSync(localLockFetcher)) {
-    console.log('[sync-desktop-ui] 로컬 RONA-AI dist/risu/ 스테이징 실행 중 (fetch-lockfile-artifacts --stage-dist)...');
-    execFileSync(process.execPath, [localLockFetcher, '--stage-dist'], {
-      cwd: ronaAiRoot,
-      stdio: 'inherit',
-    });
-  }
-  if (useLocalDist && existsSync(path.join(localRisuDist, 'index.html'))) {
+  if (existsSync(path.join(localRisuDist, 'index.html'))) {
     rmSync(risuDest, { recursive: true, force: true });
     cpSync(localRisuDist, risuDest, { recursive: true });
     const localRootBridge = path.join(localRonaAiDist, 'kora-risu-bridge.js');
@@ -351,59 +316,46 @@ if (!existsSync(risuDestIndex)) {
       cpSync(localRootBridge, path.join(dest, 'kora-risu-bridge.js'));
     }
     console.log(`[sync-desktop-ui] 로컬 RONA-AI dist/risu/ 복사 완료: ${localRisuDist}`);
-  } else {
-    console.log(`[sync-desktop-ui] GitHub 릴리스에서 RisuAI /risu/ 번들 다운로드 중: ${risuBundleUrl}`);
-    const digests = await fetchRisuReleaseDigests();
-    const verifyDigest = (assetName, buf) => {
-      const expected = digests.get(assetName);
-      if (!expected) return;
-      const actual = sha256Hex(buf);
-      if (actual !== expected) {
-        throw new Error(`RisuAI 에셋 SHA-256 검증 실패 (${assetName}): 기대=${expected}, 실제=${actual}`);
-      }
-    };
-    const [risuZipBuf, risuVersionBuf, risuBridgeBuf] = await Promise.all([
-      fetchBuffer(risuBundleUrl),
-      fetchBuffer(risuVersionUrl),
-      fetchBuffer(risuBridgeUrl),
-    ]);
-    verifyDigest('risu-bundle.zip', risuZipBuf);
-    verifyDigest('risu-version.json', risuVersionBuf);
-    verifyDigest('kora-risu-bridge.js', risuBridgeBuf);
-
-    rmSync(risuDest, { recursive: true, force: true });
-    mkdirSync(risuDest, { recursive: true });
-    extractZipToDir(risuZipBuf, risuDest);
-    writeFileSync(path.join(risuDest, 'kora-risu-meta.json'), risuVersionBuf);
-    writeFileSync(path.join(risuDest, 'kora-risu-bridge.js'), risuBridgeBuf);
-    writeFileSync(path.join(dest, 'kora-risu-bridge.js'), risuBridgeBuf);
-    console.log(
-      `[sync-desktop-ui] GitHub RisuAI /risu/ 번들 해제 및 검증 완료 (${risuZipBuf.length} bytes, sha256=${sha256Hex(risuZipBuf).slice(0, 12)}...)`
-    );
   }
 }
 
-assertRisuBundleComplete(dest);
+verifyOptionalRisuBundleIfPresent(dest);
 
-// ───────────── 2. 4대 미니앱 번들 동기화 ─────────────
+// ───────────── 2. RONA-SDK ota-modules.json 전체 미니앱 번들 동기화 ─────────────
 
-const MINI_APPS = [
+const FALLBACK_MINI_APPS = [
   { repo: 'rona-mod-lana', id: 'rona-mod-lana', slot: 'lana' },
   { repo: 'rona-mod-media', id: 'rona-mod-media', slot: 'media-player' },
   { repo: 'rona-mod-game', id: 'rona-mod-game', slot: 'game-player' },
   { repo: 'rona-mod-encoding', id: 'rona-mod-encoding', slot: 'encoding-fix' },
+  { repo: 'rona-mod-voice-studio', id: 'rona-mod-voice-studio', slot: 'voice-studio' },
+  { repo: 'rona-mod-group-chat', id: 'rona-mod-group-chat', slot: 'group_chat' },
+  { repo: 'rona-mod-memory-docs', id: 'rona-mod-memory-docs', slot: 'memory_docs' },
+  { repo: 'rona-mod-presets', id: 'rona-mod-presets', slot: 'presets' },
+  { repo: 'rona-mod-device-sync', id: 'rona-mod-device-sync', slot: 'device_sync' },
 ];
 
 mkdirSync(modulesDest, { recursive: true });
 const catalogModules = [];
 
-const hasLocalMiniApps =
-  !fromGithub && MINI_APPS.every((m) => existsSync(path.join(workspace, m.repo, 'dist', 'index.html')));
+const localSdkCatalogPath = path.join(workspace, 'RONA-SDK', 'ota-modules.json');
+let otaCatalogRaw = '';
+if (fromGithub || !existsSync(localSdkCatalogPath)) {
+  console.log(`[sync-desktop-ui] RONA-SDK ota-modules.json 조회 중: ${otaCatalogUrl}`);
+  otaCatalogRaw = (await fetchBuffer(otaCatalogUrl)).toString('utf8');
+} else {
+  otaCatalogRaw = readFileSync(localSdkCatalogPath, 'utf8');
+  console.log(`[sync-desktop-ui] 로컬 RONA-SDK ota-modules.json 로드 완료: ${localSdkCatalogPath}`);
+}
+writeFileSync(path.join(modulesDest, 'ota-modules.json'), otaCatalogRaw, 'utf8');
+const otaCatalog = JSON.parse(otaCatalogRaw);
+const remoteMods = Array.isArray(otaCatalog.modules) ? otaCatalog.modules : [];
 
-if (hasLocalMiniApps) {
-  for (const mod of MINI_APPS) {
+if (!fromGithub && remoteMods.length === 0) {
+  for (const mod of FALLBACK_MINI_APPS) {
     const modRoot = path.join(workspace, mod.repo);
     const modDist = path.join(modRoot, 'dist');
+    if (!existsSync(path.join(modDist, 'index.html'))) continue;
     const manifestPath = path.join(modRoot, 'manifest.json');
     const entries = collectFilesRecursively(modDist);
     let manifest = {
@@ -439,29 +391,54 @@ if (hasLocalMiniApps) {
     });
   }
 } else {
-  console.log(`[sync-desktop-ui] RONA-SDK ota-modules.json 조회 중: ${otaCatalogUrl}`);
-  const rawCat = await fetchBuffer(otaCatalogUrl);
-  const otaCatalog = JSON.parse(rawCat.toString('utf8'));
-  const remoteMods = Array.isArray(otaCatalog.modules) ? otaCatalog.modules : [];
-  for (const target of MINI_APPS) {
-    const item = remoteMods.find((m) => m && m.id === target.id);
-    if (!item || !item.downloadUrl) {
-      throw new Error(`ota-modules.json에서 모듈을 찾지 못했습니다: ${target.id}`);
+  for (const item of remoteMods) {
+    if (!item || !item.id || !item.downloadUrl) continue;
+    const localModRoot = path.join(workspace, item.id);
+    const localModDist = path.join(localModRoot, 'dist');
+    if (!fromGithub && existsSync(path.join(localModDist, 'index.html'))) {
+      const manifestPath = path.join(localModRoot, 'manifest.json');
+      const entries = collectFilesRecursively(localModDist);
+      let manifest = { ...item, version: item.latestVersion || '1.0.0' };
+      if (existsSync(manifestPath)) {
+        const rawManifest = readFileSync(manifestPath);
+        try {
+          manifest = JSON.parse(rawManifest.toString('utf8'));
+        } catch {}
+        if (!entries.some((e) => e.name.toLowerCase() === 'manifest.json')) {
+          entries.unshift({ name: 'manifest.json', data: rawManifest });
+        }
+      }
+      const zipBuf = buildZipBuffer(entries);
+      const zipFileName = `${item.id}.zip`;
+      writeFileSync(path.join(modulesDest, zipFileName), zipBuf);
+      catalogModules.push({
+        id: item.id,
+        name: manifest.name || item.name || item.id,
+        version: manifest.version || item.latestVersion || '1.0.0',
+        slot: manifest.slot || item.slot || '',
+        mode: manifest.mode || item.mode || 'slot-override',
+        zipPath: `/desktop-modules/${zipFileName}`,
+        sizeBytes: zipBuf.length,
+        sha256: sha256Hex(zipBuf),
+        manifest: item,
+      });
+      continue;
     }
+
     const zipBuf = await fetchBuffer(item.downloadUrl);
     const actualSha = sha256Hex(zipBuf);
     if (item.sha256 && actualSha.toLowerCase() !== String(item.sha256).trim().toLowerCase()) {
       throw new Error(
-        `모듈 SHA-256 검증 실패 (${target.id}): 기대=${item.sha256}, 실제=${actualSha}`
+        `모듈 SHA-256 검증 실패 (${item.id}): 기대=${item.sha256}, 실제=${actualSha}`
       );
     }
-    const zipFileName = `${target.id}.zip`;
+    const zipFileName = `${item.id}.zip`;
     writeFileSync(path.join(modulesDest, zipFileName), zipBuf);
     catalogModules.push({
       id: item.id,
-      name: item.name || target.id,
+      name: item.name || item.id,
       version: item.latestVersion || '1.0.0',
-      slot: item.slot || target.slot,
+      slot: item.slot || '',
       mode: item.mode || 'slot-override',
       zipPath: `/desktop-modules/${zipFileName}`,
       sizeBytes: zipBuf.length,
@@ -469,7 +446,7 @@ if (hasLocalMiniApps) {
       manifest: item,
     });
     console.log(
-      `[sync-desktop-ui] OTA 모듈 검증 완료: ${item.name} v${item.latestVersion} (${actualSha.slice(0, 12)}...)`
+      `[sync-desktop-ui] OTA 모듈 검증 완료: ${item.name || item.id} v${item.latestVersion} (${actualSha.slice(0, 12)}...)`
     );
   }
 }

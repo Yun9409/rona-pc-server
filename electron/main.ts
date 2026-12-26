@@ -13,11 +13,12 @@ import {
   shell,
   Tray,
 } from 'electron';
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import type http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { inflateRawSync } from 'node:zlib';
 import type { AppContext } from '../src/app';
 import {
   checkDesktopReleaseUpdate,
@@ -89,6 +90,7 @@ interface ServerLibModule {
     configOverride?: Partial<ServerConfig>;
     updaterOptions?: Partial<UpdaterOptions>;
     requestShutdown?: () => Promise<void>;
+    openFolder?: (dirPath: string) => Promise<{ ok: boolean; error?: string }>;
     appVersion?: string;
   }) => Promise<AppContext>;
   createHttpServer: (ctx: AppContext) => http.Server;
@@ -108,6 +110,7 @@ interface ServerLibModule {
   defaultDesktopSettings: () => DesktopSettings;
   sanitizeDesktopSettings: (input: unknown, base?: DesktopSettings) => DesktopSettings;
   saveConfig: (cfg: ServerConfig) => void;
+  voicesDir?: (customRoot?: string) => string;
   stopZonosServer?: () => Promise<void>;
   stopEmbeddingServer?: () => Promise<void>;
 }
@@ -141,6 +144,241 @@ let desktopSettings: DesktopSettings = {
 let isQuitting = false;
 let shutdownPromise: Promise<void> | null = null;
 let boundsSaveTimer: NodeJS.Timeout | null = null;
+let activeWebOtaDir: string | null = null;
+let webOtaCheckTimer: NodeJS.Timeout | null = null;
+let webOtaCheckInFlight = false;
+
+const WEB_OTA_COMPONENTS_URL =
+  'https://github.com/Yun9409/RONA-AI/releases/download/kora-latest/kora-components.json';
+const WEB_OTA_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
+
+interface WebOtaState {
+  sha: string;
+  shortSha: string;
+  appVersion: string;
+  builtAt: string;
+  bundledBuiltAt: string;
+  appliedAt: string;
+}
+
+function resolveWebOtaRoot(): string {
+  const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+  return path.join(localAppData, 'rona-pc-server', 'web_ota');
+}
+
+function readWebOtaState(rootDir = resolveWebOtaRoot()): WebOtaState | null {
+  const statePath = path.join(rootDir, 'state.json');
+  if (!existsSync(statePath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(statePath, 'utf8')) as Partial<WebOtaState>;
+    if (parsed && typeof parsed.sha === 'string' && parsed.sha.trim()) {
+      return {
+        sha: parsed.sha.trim(),
+        shortSha: typeof parsed.shortSha === 'string' ? parsed.shortSha.trim() : parsed.sha.trim().slice(0, 7),
+        appVersion: typeof parsed.appVersion === 'string' ? parsed.appVersion : '',
+        builtAt: typeof parsed.builtAt === 'string' ? parsed.builtAt : '',
+        bundledBuiltAt: typeof parsed.bundledBuiltAt === 'string' ? parsed.bundledBuiltAt : '',
+        appliedAt: typeof parsed.appliedAt === 'string' ? parsed.appliedAt : '',
+      };
+    }
+  } catch {
+    /* 손상된 상태 무시 */
+  }
+  return null;
+}
+
+function resolveActiveWebOtaDir(bundledMeta: DesktopBuildMeta): string | null {
+  if (IS_SMOKE_TEST) return null;
+  const rootDir = resolveWebOtaRoot();
+  const currentDir = path.join(rootDir, 'current');
+  const currentIndex = path.join(currentDir, 'index.html');
+  if (!existsSync(currentIndex)) return null;
+  const state = readWebOtaState(rootDir);
+  if (!state) return null;
+  // 새 .exe가 설치되어 내장 웹 번들이 기존 OTA보다 더 최신이면 이전 OTA 캐시를 무시합니다.
+  const bundledMs = Date.parse(bundledMeta.builtAt || '');
+  const otaMs = Date.parse(state.builtAt || '');
+  if (Number.isFinite(bundledMs) && Number.isFinite(otaMs) && otaMs < bundledMs - 60_000) {
+    return null;
+  }
+  return currentDir;
+}
+
+function isTrustedWebOtaBundleUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'https:') return false;
+    const host = u.hostname.toLowerCase();
+    if (host === 'github.com') {
+      return /^\/Yun9409\/RONA-AI\/releases\/download\//i.test(u.pathname);
+    }
+    return (
+      host === 'objects.githubusercontent.com' ||
+      host === 'release-assets.githubusercontent.com' ||
+      host === 'github-releases.githubusercontent.com'
+    );
+  } catch {
+    return false;
+  }
+}
+
+function extractWebOtaZipToDir(zipBuf: Buffer, outDir: string): void {
+  let eocdPos = -1;
+  const minPos = Math.max(0, zipBuf.length - 65557);
+  for (let i = zipBuf.length - 22; i >= minPos; i--) {
+    if (zipBuf.readUInt32LE(i) === 0x06054b50) {
+      eocdPos = i;
+      break;
+    }
+  }
+  if (eocdPos < 0) throw new Error('유효한 웹 OTA ZIP 아카이브가 아닙니다.');
+
+  const totalEntries = zipBuf.readUInt16LE(eocdPos + 10);
+  let pos = zipBuf.readUInt32LE(eocdPos + 16);
+  const baseOut = path.resolve(outDir);
+
+  for (let idx = 0; idx < totalEntries; idx++) {
+    if (zipBuf.readUInt32LE(pos) !== 0x02014b50) {
+      throw new Error('ZIP 중앙 디렉터리 시그니처 오류');
+    }
+    const method = zipBuf.readUInt16LE(pos + 10);
+    const compSize = zipBuf.readUInt32LE(pos + 20);
+    const nameLen = zipBuf.readUInt16LE(pos + 28);
+    const extraLen = zipBuf.readUInt16LE(pos + 30);
+    const commentLen = zipBuf.readUInt16LE(pos + 32);
+    const localHeaderOffset = zipBuf.readUInt32LE(pos + 42);
+    const rawName = zipBuf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8').replace(/\\/g, '/');
+    pos += 46 + nameLen + extraLen + commentLen;
+
+    if (!rawName || rawName.endsWith('/')) continue;
+    const cleanRel = rawName.replace(/^\/+/, '');
+    if (cleanRel.includes('\0') || cleanRel.split('/').some((seg) => seg === '..')) continue;
+
+    const target = path.resolve(baseOut, cleanRel);
+    if (target !== baseOut && !target.startsWith(baseOut + path.sep)) continue;
+
+    const lNameLen = zipBuf.readUInt16LE(localHeaderOffset + 26);
+    const lExtraLen = zipBuf.readUInt16LE(localHeaderOffset + 28);
+    const dataStart = localHeaderOffset + 30 + lNameLen + lExtraLen;
+    const compSlice = zipBuf.subarray(dataStart, dataStart + compSize);
+    const data = method === 0 ? compSlice : method === 8 ? inflateRawSync(compSlice) : null;
+    if (!data) throw new Error(`지원하지 않는 ZIP 압축 방식(${method}): ${rawName}`);
+
+    mkdirSync(path.dirname(target), { recursive: true });
+    writeFileSync(target, data);
+  }
+}
+
+async function checkAndApplyWebOtaInBackground(bundledMeta: DesktopBuildMeta): Promise<void> {
+  if (IS_SMOKE_TEST || webOtaCheckInFlight || isQuitting) return;
+  webOtaCheckInFlight = true;
+  try {
+    const manifestUrl = `${WEB_OTA_COMPONENTS_URL}?t=${Date.now()}`;
+    const res = await fetch(manifestUrl, {
+      headers: {
+        Accept: 'application/json',
+        'Cache-Control': 'no-cache',
+        Pragma: 'no-cache',
+        'User-Agent': `RONA-Desktop/${bundledMeta.appVersion || '1.0'}`,
+      },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) return;
+    const manifest = (await res.json()) as {
+      appVersion?: string;
+      builtAt?: string;
+      webBundle?: { sha?: string; shortSha?: string; builtAt?: string; bundleUrl?: string };
+    };
+    const remoteSha = String(manifest?.webBundle?.sha || '').trim();
+    const remoteBuiltAt = String(manifest?.webBundle?.builtAt || manifest?.builtAt || '').trim();
+    const bundleUrl = String(manifest?.webBundle?.bundleUrl || '').trim();
+    if (!remoteSha || !bundleUrl || !isTrustedWebOtaBundleUrl(bundleUrl)) return;
+
+    const rootDir = resolveWebOtaRoot();
+    const existingState = readWebOtaState(rootDir);
+    if (existingState && existingState.sha === remoteSha && existsSync(path.join(rootDir, 'current', 'index.html'))) {
+      return;
+    }
+
+    // 내장 번들이 이미 원격 웹 번들보다 최신이면 불필요한 다운로드를 건너뜁니다.
+    const bundledMs = Date.parse(bundledMeta.builtAt || '');
+    const remoteMs = Date.parse(remoteBuiltAt || '');
+    if (Number.isFinite(bundledMs) && Number.isFinite(remoteMs) && remoteMs <= bundledMs + 60_000) {
+      return;
+    }
+
+    const zipRes = await fetch(`${bundleUrl}${bundleUrl.includes('?') ? '&' : '?'}t=${Date.now()}`, {
+      headers: {
+        'Cache-Control': 'no-cache',
+        'User-Agent': `RONA-Desktop/${bundledMeta.appVersion || '1.0'}`,
+      },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(60_000),
+    });
+    if (!zipRes.ok) return;
+    const zipBuf = Buffer.from(await zipRes.arrayBuffer());
+
+    mkdirSync(rootDir, { recursive: true });
+    const stagingDir = path.join(rootDir, `staging-${Date.now()}`);
+    const currentDir = path.join(rootDir, 'current');
+    const prevDir = path.join(rootDir, `prev-${Date.now()}`);
+    try {
+      mkdirSync(stagingDir, { recursive: true });
+      extractWebOtaZipToDir(zipBuf, stagingDir);
+      if (!existsSync(path.join(stagingDir, 'index.html'))) {
+        throw new Error('웹 OTA 번들에 index.html이 없습니다.');
+      }
+      if (existsSync(currentDir)) {
+        renameSync(currentDir, prevDir);
+      }
+      renameSync(stagingDir, currentDir);
+      if (existsSync(prevDir)) {
+        rmSync(prevDir, { recursive: true, force: true });
+      }
+      const nextState: WebOtaState = {
+        sha: remoteSha,
+        shortSha: String(manifest?.webBundle?.shortSha || remoteSha.slice(0, 7)),
+        appVersion: String(manifest?.appVersion || ''),
+        builtAt: remoteBuiltAt,
+        bundledBuiltAt: bundledMeta.builtAt || '',
+        appliedAt: new Date().toISOString(),
+      };
+      writeFileSync(path.join(rootDir, 'state.json'), JSON.stringify(nextState, null, 2), 'utf8');
+      activeWebOtaDir = currentDir;
+      console.log(`[RONA Desktop] 백그라운드 웹 UI OTA 핫업데이트 완료: v${nextState.appVersion} (${nextState.shortSha})`);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('desktop:web-ota-updated', nextState);
+      }
+    } catch (swapErr) {
+      rmSync(stagingDir, { recursive: true, force: true });
+      if (!existsSync(currentDir) && existsSync(prevDir)) {
+        try {
+          renameSync(prevDir, currentDir);
+        } catch {
+          /* 롤백 실패 무시 */
+        }
+      }
+      throw swapErr;
+    }
+  } catch (err) {
+    console.warn('[RONA Desktop] 백그라운드 웹 UI OTA 확인 건너뜀:', err instanceof Error ? err.message : err);
+  } finally {
+    webOtaCheckInFlight = false;
+  }
+}
+
+function startBackgroundWebOtaSync(bundledMeta: DesktopBuildMeta): void {
+  if (IS_SMOKE_TEST) return;
+  setTimeout(() => {
+    void checkAndApplyWebOtaInBackground(bundledMeta);
+  }, 5_000).unref();
+  if (webOtaCheckTimer) clearInterval(webOtaCheckTimer);
+  webOtaCheckTimer = setInterval(() => {
+    void checkAndApplyWebOtaInBackground(bundledMeta);
+  }, WEB_OTA_CHECK_INTERVAL_MS);
+  webOtaCheckTimer.unref();
+}
 
 function resolveRepoRoot(): string {
   return path.resolve(__dirname, '..');
@@ -710,6 +948,24 @@ function registerDesktopCorsHeaders(): void {
 
 function registerDesktopProtocol(publicDir: string): void {
   const desktopRoot = path.resolve(publicDir, 'desktop');
+  const resolveStaticCandidate = (baseDir: string, relPath: string): string | null => {
+    const resolvedBase = path.resolve(baseDir);
+    const target = path.resolve(resolvedBase, `.${relPath.startsWith('/') ? relPath : `/${relPath}`}`);
+    const inside = target === resolvedBase || target.startsWith(resolvedBase + path.sep);
+    if (!inside) return null;
+    let candidate = target;
+    if (existsSync(candidate) && statSync(candidate).isDirectory()) {
+      const dirIndex = path.join(candidate, 'index.html');
+      if (existsSync(dirIndex) && statSync(dirIndex).isFile()) {
+        candidate = dirIndex;
+      }
+    }
+    if (existsSync(candidate) && statSync(candidate).isFile()) {
+      return candidate;
+    }
+    return null;
+  };
+
   protocol.handle(APP_SCHEME, async (request) => {
     try {
       const parsed = new URL(request.url);
@@ -759,25 +1015,29 @@ function registerDesktopProtocol(publicDir: string): void {
       if (decodedPath === '/' || decodedPath === '') {
         decodedPath = '/index.html';
       }
-      const target = path.resolve(desktopRoot, `.${decodedPath.startsWith('/') ? decodedPath : `/${decodedPath}`}`);
-      const inside = target === desktopRoot || target.startsWith(desktopRoot + path.sep);
-      if (!inside) {
-        return new Response('Forbidden', { status: 403 });
+
+      // 백그라운드 웹 UI OTA(%LOCALAPPDATA%\rona-pc-server\web_ota\current) 우선 제공, 미포함 내장 자산(/desktop-modules/* 등)은 public/desktop 폴백
+      let finalFile: string | null = null;
+      const otaDir = activeWebOtaDir;
+      if (otaDir && existsSync(otaDir)) {
+        finalFile = resolveStaticCandidate(otaDir, decodedPath);
       }
-      let finalFile = target;
-      if (existsSync(finalFile) && statSync(finalFile).isDirectory()) {
-        const dirIndex = path.join(finalFile, 'index.html');
-        if (existsSync(dirIndex) && statSync(dirIndex).isFile()) {
-          finalFile = dirIndex;
-        }
+      if (!finalFile) {
+        finalFile = resolveStaticCandidate(desktopRoot, decodedPath);
       }
-      if (!existsSync(finalFile) || !statSync(finalFile).isFile()) {
-        const fallbackIndex = path.join(desktopRoot, 'index.html');
-        if (!path.extname(decodedPath) && existsSync(fallbackIndex)) {
-          finalFile = fallbackIndex;
+      if (!finalFile && !path.extname(decodedPath)) {
+        const otaIndex = otaDir ? path.join(otaDir, 'index.html') : '';
+        if (otaIndex && existsSync(otaIndex)) {
+          finalFile = otaIndex;
         } else {
-          return new Response('Not Found', { status: 404 });
+          const bundledIndex = path.join(desktopRoot, 'index.html');
+          if (existsSync(bundledIndex)) {
+            finalFile = bundledIndex;
+          }
         }
+      }
+      if (!finalFile) {
+        return new Response('Not Found', { status: 404 });
       }
       const ext = path.extname(finalFile).toLowerCase();
       const body = readFileSync(finalFile);
@@ -974,6 +1234,19 @@ function registerIpcHandlers(): void {
     return { ok: true, url };
   });
 
+  ipcMain.handle('desktop:open-voices-folder', async () => {
+    try {
+      const dir = serverLib?.voicesDir
+        ? serverLib.voicesDir()
+        : path.join(process.env.RONA_PC_SERVER_HOME || app.getPath('userData'), 'voices');
+      mkdirSync(dir, { recursive: true });
+      const errMsg = await shell.openPath(dir);
+      return { ok: !errMsg, folderPath: dir, ...(errMsg ? { error: errMsg } : {}) };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
   ipcMain.handle('desktop:open-external', async (_event, rawUrl: string) => {
     if (typeof rawUrl !== 'string') return { ok: false };
     try {
@@ -1141,6 +1414,11 @@ async function startEmbeddedPcServer(publicDir: string): Promise<void> {
       desktopLaunchArgs: () => (desktopSettings.startMinimizedToTray ? ['--minimized'] : []),
     },
     requestShutdown: () => performFullQuit(),
+    openFolder: async (dirPath: string) => {
+      mkdirSync(dirPath, { recursive: true });
+      const errMsg = await shell.openPath(dirPath);
+      return { ok: !errMsg, ...(errMsg ? { error: errMsg } : {}) };
+    },
   });
 
   desktopSettings = serverLib.sanitizeDesktopSettings(
@@ -1194,6 +1472,10 @@ async function performFullQuit(): Promise<void> {
     if (boundsSaveTimer) {
       clearTimeout(boundsSaveTimer);
       boundsSaveTimer = null;
+    }
+    if (webOtaCheckTimer) {
+      clearInterval(webOtaCheckTimer);
+      webOtaCheckTimer = null;
     }
     try {
       captureAndSaveWindowBounds();
@@ -1546,12 +1828,15 @@ if (!gotSingleInstanceLock) {
     .whenReady()
     .then(async () => {
       const publicDir = resolvePublicDirForDesktop();
+      const bundledMeta = readDesktopBuildMeta();
+      activeWebOtaDir = resolveActiveWebOtaDir(bundledMeta);
       registerDesktopCorsHeaders();
       registerDesktopProtocol(publicDir);
       await startEmbeddedPcServer(publicDir);
       registerIpcHandlers();
       applyLoginItemSettings(desktopSettings);
       setupTray();
+      startBackgroundWebOtaSync(bundledMeta);
       const startMinimized =
         !IS_SMOKE_TEST &&
         desktopSettings.closeToTray &&

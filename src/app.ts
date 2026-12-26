@@ -10,7 +10,7 @@ import type { CpuInfo, GpuInfo, ModelCatalog, PresetStore, ServerConfig } from '
 import { ServerUpdater, type UpdaterOptions } from './updater';
 import { VramManager } from './vramManager';
 
-export const SERVER_VERSION = '1.0.10';
+export const SERVER_VERSION = '1.0.51';
 
 export interface AppContext {
   appVersion: string;
@@ -24,6 +24,7 @@ export interface AppContext {
   syncStore: SyncStore;
   updater: ServerUpdater;
   requestShutdown?: () => Promise<void>;
+  openFolder?: (dirPath: string) => Promise<{ ok: boolean; error?: string }>;
   startedAt: number;
   publicDir: string;
   logger: (msg: string) => void;
@@ -50,6 +51,7 @@ export async function createContext(
     configOverride?: Partial<ServerConfig>;
     updaterOptions?: Partial<UpdaterOptions>;
     requestShutdown?: () => Promise<void>;
+    openFolder?: (dirPath: string) => Promise<{ ok: boolean; error?: string }>;
     appVersion?: string;
   } = {}
 ): Promise<AppContext> {
@@ -85,6 +87,7 @@ export async function createContext(
       ...(opts.updaterOptions || {}),
     }),
     requestShutdown: opts.requestShutdown,
+    openFolder: opts.openFolder,
     startedAt: Date.now(),
     publicDir: resolvePublicDir(),
     logger,

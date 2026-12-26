@@ -129,9 +129,15 @@ export { buildBmoeArgs, buildLlamaArgs, mergeSamplingBody, sanitizeChatCompletio
 export { buildSdArgs, normalizeLoraApplyMode, resolveEffectiveLoraApplyMode } from './sdArgs';
 export { ServerUpdater, UPDATE_PRESERVED_PATHS, compareVersions, parseSha256Text, isTrustedUpdateUrl } from './updater';
 export {
+  DESKTOP_LATEST_EXE_URL,
+  DESKTOP_LATEST_SHA256_URL,
+  DESKTOP_LATEST_SHASUMS_URL,
   DESKTOP_RELEASE_API_URL,
+  DESKTOP_RELEASE_EXPANDED_ASSETS_URL,
   DESKTOP_RELEASE_FALLBACK_URL,
+  DESKTOP_RELEASE_LATEST_WEB_URL,
   DESKTOP_UPDATE_SKEW_MS,
+  DESKTOP_VERSION_JSON_URL,
   buildSilentNsisUpdateScript,
   checkDesktopReleaseUpdate,
   defaultDesktopUpdateLogPath,
@@ -153,6 +159,7 @@ export type {
   DesktopReleasePayload,
   DesktopUpdateCheckResult,
   DesktopUpdateProgress,
+  DesktopVersionManifest,
   SilentNsisLaunchOptions,
 } from './desktopUpdater';
 export {

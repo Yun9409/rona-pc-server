@@ -30,17 +30,28 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Inject auto-incrementing Desktop version into package.json
+      - name: Resolve Desktop version into package.json
         shell: pwsh
         run: |
           $pkgPath = "package.json"
           $pkg = Get-Content -Raw $pkgPath | ConvertFrom-Json
-          $basePatch = 12
-          $runNum = [int]"${{ github.run_number }}"
-          $nextVersion = "1.0.$($basePatch + $runNum)"
+          $refName = "${{ github.ref_name }}"
+          $nextVersion = [string]$pkg.version
+          if ($refName -match '^desktop-v([0-9]+\.[0-9]+\.[0-9]+)$') {
+            $nextVersion = $Matches[1]
+          } else {
+            $basePatch = 12
+            $runNum = [int]"${{ github.run_number }}"
+            $autoPatch = $basePatch + $runNum
+            $curParts = $nextVersion.Split('.')
+            $curPatch = if ($curParts.Length -ge 3) { [int]$curParts[2] } else { 0 }
+            if ($autoPatch -gt $curPatch) {
+              $nextVersion = "1.0.$autoPatch"
+            }
+          }
           $pkg.version = $nextVersion
           $pkg | ConvertTo-Json -Depth 16 | Set-Content -Path $pkgPath -Encoding utf8
-          Write-Host "Injected Desktop version: $nextVersion (run_number=$runNum)"
+          Write-Host "Resolved Desktop version: $nextVersion (ref=$refName)"
           "DESKTOP_VERSION=$nextVersion" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Ensure Electron runtime binary
@@ -50,31 +61,34 @@ jobs:
             node node_modules/electron/install.js
           }
 
-      - name: Sync latest RONA-AI web bundle, RisuAI /risu/ & 4 OTA mini-apps (SHA-256 verified)
+      - name: Sync latest RONA-AI web bundle & OTA mini-apps catalog (SHA-256 verified)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/sync-desktop-ui.mjs --from-github
 
-      - name: Assert RisuAI /risu/ bundle & assets before packaging
+      - name: Verify desktop web bundle & OTA catalog before packaging
         shell: pwsh
         run: |
           $required = @(
             "public\desktop\index.html",
-            "public\desktop\risu\index.html",
-            "public\desktop\risu\kora-risu-bridge.js",
-            "public\desktop\risu\kora-risu-meta.json",
-            "public\desktop\icons\risuai-logo.png"
+            "public\desktop\desktop-modules\catalog.json",
+            "public\desktop\desktop-modules\ota-modules.json"
           )
           foreach ($f in $required) {
             if (-not (Test-Path -LiteralPath $f)) {
               throw "Missing required desktop bundle file before packaging: $f"
             }
           }
-          $risuHtml = Get-Content -Raw -LiteralPath "public\desktop\risu\index.html"
-          if (-not $risuHtml.Contains("kora-risu-bridge.js")) {
-            throw "public\desktop\risu\index.html is missing kora-risu-bridge.js injection"
+          if (Test-Path -LiteralPath "public\desktop\risu\index.html") {
+            $risuHtml = Get-Content -Raw -LiteralPath "public\desktop\risu\index.html"
+            if (-not $risuHtml.Contains("kora-risu-bridge.js")) {
+              throw "public\desktop\risu\index.html is missing kora-risu-bridge.js injection"
+            }
+            Write-Host "Verified optional RisuAI /risu/ bundle."
+          } else {
+            Write-Host "RisuAI /risu/ is on-demand OTA (not required in base desktop bundle)."
           }
-          Write-Host "Verified RisuAI /risu/ bundle & icons ready for packaging."
+          Write-Host "Verified RONA Desktop web bundle & OTA catalog ready for packaging."
 
       - name: Typecheck, build & test server
         run: |
@@ -88,45 +102,113 @@ jobs:
       - name: Package Windows NSIS installer (RONA-Desktop-Setup.exe)
         run: npx electron-builder --win nsis --publish never
 
-      - name: Generate SHA256SUMS.txt
+      - name: Generate latest installer copy, SHA256 files & desktop-version.json
         shell: pwsh
         run: |
           $dir = "release\desktop"
-          $exes = Get-ChildItem -Path $dir -Filter "RONA-Desktop-Setup-*.exe"
-          if (-not $exes) {
-            throw "RONA-Desktop-Setup-*.exe not found in $dir"
+          $version = $env:DESKTOP_VERSION
+          $versionedName = "RONA-Desktop-Setup-$version.exe"
+          $versionedPath = Join-Path $dir $versionedName
+          if (-not (Test-Path -LiteralPath $versionedPath)) {
+            $found = Get-ChildItem -Path $dir -Filter "RONA-Desktop-Setup-*.exe" | Select-Object -First 1
+            if (-not $found) {
+              throw "RONA-Desktop-Setup-*.exe not found in $dir"
+            }
+            $versionedPath = $found.FullName
+            $versionedName = $found.Name
           }
-          $lines = foreach ($f in $exes) {
-            $h = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            "$h  $($f.Name)"
-          }
-          $lines | Set-Content -Path (Join-Path $dir "SHA256SUMS.txt") -Encoding ascii
-          Get-Content (Join-Path $dir "SHA256SUMS.txt")
+          $latestName = "RONA-Desktop-Setup-latest.exe"
+          $latestPath = Join-Path $dir $latestName
+          Copy-Item -LiteralPath $versionedPath -Destination $latestPath -Force
 
-      - name: Prune older RONA-Desktop-Setup-*.exe assets from target release
+          $hash = (Get-FileHash -Path $versionedPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $size = (Get-Item -LiteralPath $versionedPath).Length
+          "$hash  $latestName" | Set-Content -Path (Join-Path $dir "$latestName.sha256") -Encoding ascii
+          @(
+            "$hash  $versionedName",
+            "$hash  $latestName"
+          ) | Set-Content -Path (Join-Path $dir "SHA256SUMS.txt") -Encoding ascii
+
+          $webBundleSha256 = ""
+          $metaPath = "public\desktop\desktop-build-meta.json"
+          if (Test-Path -LiteralPath $metaPath) {
+            try {
+              $meta = Get-Content -Raw -LiteralPath $metaPath | ConvertFrom-Json
+              if ($meta.webBundleSha256) { $webBundleSha256 = [string]$meta.webBundleSha256 }
+            } catch {}
+          }
+
+          $builtAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $versionJson = [ordered]@{
+            version              = $version
+            tagName              = "desktop-latest"
+            builtAt              = $builtAt
+            assetName            = $versionedName
+            assetSize            = $size
+            downloadUrl          = "https://github.com/Yun9409/rona-pc-server/releases/download/desktop-latest/$latestName"
+            versionedDownloadUrl = "https://github.com/Yun9409/rona-pc-server/releases/download/desktop-latest/$versionedName"
+            sha256               = $hash
+            webBundleSha256      = $webBundleSha256
+          }
+          $versionJson | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $dir "desktop-version.json") -Encoding utf8
+          Write-Host "Generated SHA256SUMS.txt and desktop-version.json:"
+          Get-Content (Join-Path $dir "SHA256SUMS.txt")
+          Get-Content (Join-Path $dir "desktop-version.json")
+
+      - name: Publish tagged release (when triggered by desktop-v* tag)
+        if: startsWith(github.ref, 'refs/tags/desktop-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: RONA Desktop (${{ github.ref_name }})
+          generate_release_notes: true
+          files: |
+            release/desktop/RONA-Desktop-Setup-*.exe
+            release/desktop/RONA-Desktop-Setup-latest.exe.sha256
+            release/desktop/SHA256SUMS.txt
+            release/desktop/desktop-version.json
+
+      - name: Publish & update rolling desktop-latest release (binaries first, desktop-version.json last)
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $tag = "${{ github.event.inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'desktop-latest' }}"
+          $tag = "${{ github.event.inputs.tag || 'desktop-latest' }}"
+          $dir = "release\desktop"
           $newExe = "RONA-Desktop-Setup-$($env:DESKTOP_VERSION).exe"
+          $latestExe = "RONA-Desktop-Setup-latest.exe"
+
+          $exists = $false
           $assetsJson = gh release view $tag --json assets 2>$null
           if ($LASTEXITCODE -eq 0 -and $assetsJson) {
+            $exists = $true
             $parsed = $assetsJson | ConvertFrom-Json
             foreach ($a in $parsed.assets) {
-              if ($a.name -like "RONA-Desktop-Setup-*.exe" -and $a.name -ne $newExe) {
-                Write-Host "Deleting outdated release asset: $($a.name)"
+              if ($a.name -like "RONA-Desktop-Setup-*.exe" -and $a.name -ne $newExe -and $a.name -ne $latestExe) {
+                Write-Host "Deleting outdated release asset from ${tag}: $($a.name)"
                 gh release delete-asset $tag $a.name --yes
               }
             }
           }
 
-      - name: Publish RONA Desktop Setup.exe to GitHub Releases
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.event.inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'desktop-latest' }}
-          name: RONA Desktop (${{ github.event.inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'desktop-latest' }})
-          generate_release_notes: true
-          files: |
-            release/desktop/RONA-Desktop-Setup-*.exe
-            release/desktop/SHA256SUMS.txt
+          $binaryAssets = @(
+            (Join-Path $dir $newExe),
+            (Join-Path $dir $latestExe),
+            (Join-Path $dir "$latestExe.sha256"),
+            (Join-Path $dir "SHA256SUMS.txt")
+          )
+          $manifestAsset = Join-Path $dir "desktop-version.json"
+
+          if (-not $exists) {
+            gh release create $tag @binaryAssets `
+              --title "RONA Desktop ($tag)" `
+              --notes "RONA Desktop Windows NSIS installer (v$($env:DESKTOP_VERSION))."
+            if ($LASTEXITCODE -ne 0) { throw "Failed to create release $tag" }
+          } else {
+            gh release upload $tag @binaryAssets --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Failed to upload binary assets to $tag" }
+          }
+
+          gh release upload $tag $manifestAsset --clobber
+          if ($LASTEXITCODE -ne 0) { throw "Failed to upload desktop-version.json to $tag" }
+          Write-Host "Published $tag successfully (binaries + desktop-version.json)."

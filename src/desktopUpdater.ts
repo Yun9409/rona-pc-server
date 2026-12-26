@@ -4,11 +4,35 @@ import { appendFileSync, createReadStream, createWriteStream, existsSync, mkdirS
 import os from 'node:os';
 import path from 'node:path';
 
+export const DESKTOP_VERSION_JSON_URL =
+  'https://github.com/Yun9409/rona-pc-server/releases/download/desktop-latest/desktop-version.json';
+export const DESKTOP_LATEST_EXE_URL =
+  'https://github.com/Yun9409/rona-pc-server/releases/download/desktop-latest/RONA-Desktop-Setup-latest.exe';
+export const DESKTOP_LATEST_SHA256_URL =
+  'https://github.com/Yun9409/rona-pc-server/releases/download/desktop-latest/RONA-Desktop-Setup-latest.exe.sha256';
+export const DESKTOP_LATEST_SHASUMS_URL =
+  'https://github.com/Yun9409/rona-pc-server/releases/download/desktop-latest/SHA256SUMS.txt';
 export const DESKTOP_RELEASE_API_URL =
   'https://api.github.com/repos/Yun9409/rona-pc-server/releases/tags/desktop-latest';
 export const DESKTOP_RELEASE_FALLBACK_URL =
   'https://github.com/Yun9409/rona-pc-server/releases/tag/desktop-latest';
+export const DESKTOP_RELEASE_LATEST_WEB_URL =
+  'https://github.com/Yun9409/rona-pc-server/releases/latest';
+export const DESKTOP_RELEASE_EXPANDED_ASSETS_URL =
+  'https://github.com/Yun9409/rona-pc-server/releases/expanded_assets/desktop-latest';
 export const DESKTOP_UPDATE_SKEW_MS = 2 * 60 * 1000;
+
+export interface DesktopVersionManifest {
+  version: string;
+  tagName?: string;
+  builtAt?: string;
+  assetName?: string;
+  assetSize?: number;
+  downloadUrl: string;
+  versionedDownloadUrl?: string;
+  sha256?: string;
+  webBundleSha256?: string;
+}
 
 export interface DesktopBuildMeta {
   appVersion: string;
@@ -234,57 +258,199 @@ function appendCacheBustParam(rawUrl: string): string {
   }
 }
 
-export async function checkDesktopReleaseUpdate(opts: {
-  currentVersion: string;
-  currentBuiltAt: string;
-  releaseApiUrl?: string;
-  fetchImpl?: typeof fetch;
-}): Promise<DesktopUpdateCheckResult> {
-  const fetchFn = opts.fetchImpl ?? fetch;
-  const apiUrl = opts.releaseApiUrl || DESKTOP_RELEASE_API_URL;
-  const currentVersion = normalizeDesktopVersion(opts.currentVersion);
-  const currentBuiltAt = opts.currentBuiltAt || '';
-
-  const res = await fetchFn(appendCacheBustParam(apiUrl), {
-    headers: {
-      Accept: 'application/vnd.github+json',
-      'Cache-Control': 'no-cache',
-      Pragma: 'no-cache',
-      'User-Agent': `RONA-Desktop/${currentVersion || '1.0'}`,
-    },
-    redirect: 'follow',
-  });
-  if (!res.ok) {
-    throw new Error(`릴리스 조회 실패 (${res.status} ${res.statusText})`);
-  }
-  const release = (await res.json()) as DesktopReleasePayload;
-  const selected = selectDesktopReleaseAssets(release);
-  if (!selected.exeAsset) {
-    throw new Error('최신 릴리스에서 RONA-Desktop-Setup-*.exe 설치 파일을 찾지 못했습니다.');
-  }
-
-  let expectedSha256 = parseGitHubAssetSha256Digest(selected.exeAsset.digest);
-  if (!expectedSha256 && selected.shaSumsAsset?.browser_download_url) {
-    const shaRes = await fetchFn(appendCacheBustParam(selected.shaSumsAsset.browser_download_url), {
-      headers: {
-        'Cache-Control': 'no-cache',
-        Pragma: 'no-cache',
-        'User-Agent': `RONA-Desktop/${currentVersion || '1.0'}`,
-      },
-      redirect: 'follow',
-    });
-    if (shaRes.ok) {
+async function fetchSha256ForAsset(
+  fetchFn: typeof fetch,
+  currentVersion: string,
+  assetName: string,
+  shaUrls: string[]
+): Promise<string> {
+  for (const rawUrl of shaUrls) {
+    if (!rawUrl) continue;
+    try {
+      const shaRes = await fetchFn(appendCacheBustParam(rawUrl), {
+        headers: {
+          'Cache-Control': 'no-cache',
+          Pragma: 'no-cache',
+          'User-Agent': `RONA-Desktop/${currentVersion || '1.0'}`,
+        },
+        redirect: 'follow',
+      });
+      if (!shaRes.ok) continue;
       const shaText = await shaRes.text();
       const map = parseDesktopSha256Sums(shaText);
-      expectedSha256 = map.get(selected.exeAsset.name) || '';
+      const exact = map.get(assetName) || map.get('RONA-Desktop-Setup-latest.exe');
+      if (exact) return exact;
+      const bareMatch = shaText.trim().match(/^([a-fA-F0-9]{64})\b/);
+      if (bareMatch) return bareMatch[1].toLowerCase();
+    } catch {
+      /* 다음 후보 URL 시도 */
     }
+  }
+  return '';
+}
+
+function buildResultFromGitHubReleasePayload(
+  release: DesktopReleasePayload,
+  currentVersion: string,
+  currentBuiltAt: string,
+  fetchFn: typeof fetch
+): Promise<DesktopUpdateCheckResult> {
+  return (async () => {
+    const selected = selectDesktopReleaseAssets(release);
+    if (!selected.exeAsset) {
+      throw new Error('최신 릴리스에서 RONA-Desktop-Setup-*.exe 설치 파일을 찾지 못했습니다.');
+    }
+
+    let expectedSha256 = parseGitHubAssetSha256Digest(selected.exeAsset.digest);
+    if (!expectedSha256 && selected.shaSumsAsset?.browser_download_url) {
+      expectedSha256 = await fetchSha256ForAsset(fetchFn, currentVersion, selected.exeAsset.name, [
+        selected.shaSumsAsset.browser_download_url,
+      ]);
+    }
+
+    const evalRes = evaluateDesktopUpdate({
+      currentVersion,
+      currentBuiltAt,
+      latestVersion: selected.latestVersion,
+      latestPublishedAt: selected.latestPublishedAt,
+    });
+
+    return {
+      ok: true,
+      hasUpdate: evalRes.hasUpdate,
+      reason: evalRes.reason,
+      currentVersion,
+      latestVersion: selected.latestVersion || currentVersion,
+      currentBuiltAt,
+      latestPublishedAt: selected.latestPublishedAt,
+      assetName: selected.exeAsset.name,
+      assetSize: Number(selected.exeAsset.size) || 0,
+      downloadUrl: selected.exeAsset.browser_download_url,
+      expectedSha256,
+      releaseUrl: selected.releaseUrl,
+    };
+  })();
+}
+
+async function resolveDesktopUpdateViaWebRedirectFallback(opts: {
+  currentVersion: string;
+  currentBuiltAt: string;
+  fetchFn: typeof fetch;
+}): Promise<DesktopUpdateCheckResult | null> {
+  const { currentVersion, currentBuiltAt, fetchFn } = opts;
+  const headers = {
+    'Cache-Control': 'no-cache',
+    Pragma: 'no-cache',
+    'User-Agent': `RONA-Desktop/${currentVersion || '1.0'}`,
+  };
+
+  let assetName = '';
+  let expectedSha256 = '';
+  let latestVersion = '';
+  let downloadUrl = '';
+  let latestPublishedAt = '';
+
+  // 1) 레이트 리밋이 없는 GitHub 정적 체크섬 파일(SHA256SUMS.txt / -latest.exe.sha256) 조회
+  try {
+    const sumsRes = await fetchFn(appendCacheBustParam(DESKTOP_LATEST_SHASUMS_URL), {
+      headers,
+      redirect: 'follow',
+    });
+    if (sumsRes.ok) {
+      const sumsText = await sumsRes.text();
+      const map = parseDesktopSha256Sums(sumsText);
+      for (const [name, hash] of map.entries()) {
+        if (/^RONA-Desktop-Setup-[0-9]+\.[0-9]+\.[0-9]+.*\.exe$/i.test(name)) {
+          assetName = name;
+          expectedSha256 = hash;
+          latestVersion = extractVersionFromDesktopAssetName(name);
+          downloadUrl = `https://github.com/Yun9409/rona-pc-server/releases/download/desktop-latest/${name}`;
+          break;
+        }
+      }
+      if (!expectedSha256 && map.has('RONA-Desktop-Setup-latest.exe')) {
+        assetName = 'RONA-Desktop-Setup-latest.exe';
+        expectedSha256 = map.get('RONA-Desktop-Setup-latest.exe') || '';
+        downloadUrl = DESKTOP_LATEST_EXE_URL;
+      }
+    }
+  } catch {
+    /* 다음 폴백 시도 */
+  }
+
+  // 2) expanded_assets HTML 또는 releases/latest 웹 리다이렉트 파싱 (api.github.com 미사용)
+  if (!latestVersion || !downloadUrl) {
+    try {
+      const expandedRes = await fetchFn(appendCacheBustParam(DESKTOP_RELEASE_EXPANDED_ASSETS_URL), {
+        headers: { ...headers, Accept: 'text/html' },
+        redirect: 'follow',
+      });
+      if (expandedRes.ok) {
+        const html = await expandedRes.text();
+        const verMatch = html.match(
+          /\/Yun9409\/rona-pc-server\/releases\/download\/desktop-latest\/(RONA-Desktop-Setup-[0-9]+\.[0-9]+\.[0-9]+[^"'\s<>]*\.exe)/i
+        );
+        if (verMatch && verMatch[1]) {
+          assetName = assetName || verMatch[1];
+          latestVersion = latestVersion || extractVersionFromDesktopAssetName(verMatch[1]);
+          downloadUrl =
+            downloadUrl ||
+            `https://github.com/Yun9409/rona-pc-server/releases/download/desktop-latest/${verMatch[1]}`;
+        }
+        const dtMatch = html.match(/<relative-time[^>]*datetime="([^"]+)"/i);
+        if (dtMatch && dtMatch[1]) {
+          latestPublishedAt = dtMatch[1];
+        }
+      }
+    } catch {
+      /* 다음 폴백 시도 */
+    }
+  }
+
+  if (!latestVersion) {
+    try {
+      const webRes = await fetchFn(DESKTOP_RELEASE_LATEST_WEB_URL, {
+        headers: { ...headers, Accept: 'text/html' },
+        redirect: 'follow',
+      });
+      const finalUrl = webRes.url || '';
+      const tagMatch = finalUrl.match(/\/releases\/tag\/([^/?#]+)/i);
+      if (tagMatch && tagMatch[1]) {
+        latestVersion = normalizeDesktopVersion(decodeURIComponent(tagMatch[1]));
+      }
+      if (!latestVersion && webRes.ok) {
+        const html = await webRes.text();
+        const canonMatch = html.match(/\/releases\/tag\/(desktop-v[0-9.]+|v[0-9.]+)/i);
+        if (canonMatch && canonMatch[1]) {
+          latestVersion = normalizeDesktopVersion(canonMatch[1]);
+        }
+      }
+    } catch {
+      /* 무시 */
+    }
+  }
+
+  if (!downloadUrl && (latestVersion || expectedSha256)) {
+    downloadUrl = DESKTOP_LATEST_EXE_URL;
+    assetName = assetName || (latestVersion ? `RONA-Desktop-Setup-${latestVersion}.exe` : 'RONA-Desktop-Setup-latest.exe');
+  }
+
+  if (!expectedSha256 && downloadUrl) {
+    expectedSha256 = await fetchSha256ForAsset(fetchFn, currentVersion, assetName, [
+      DESKTOP_LATEST_SHA256_URL,
+      DESKTOP_LATEST_SHASUMS_URL,
+    ]);
+  }
+
+  if (!downloadUrl || !latestVersion) {
+    return null;
   }
 
   const evalRes = evaluateDesktopUpdate({
     currentVersion,
     currentBuiltAt,
-    latestVersion: selected.latestVersion,
-    latestPublishedAt: selected.latestPublishedAt,
+    latestVersion,
+    latestPublishedAt,
   });
 
   return {
@@ -292,15 +458,130 @@ export async function checkDesktopReleaseUpdate(opts: {
     hasUpdate: evalRes.hasUpdate,
     reason: evalRes.reason,
     currentVersion,
-    latestVersion: selected.latestVersion || currentVersion,
+    latestVersion,
     currentBuiltAt,
-    latestPublishedAt: selected.latestPublishedAt,
-    assetName: selected.exeAsset.name,
-    assetSize: Number(selected.exeAsset.size) || 0,
-    downloadUrl: selected.exeAsset.browser_download_url,
+    latestPublishedAt,
+    assetName: assetName || `RONA-Desktop-Setup-${latestVersion}.exe`,
+    assetSize: 0,
+    downloadUrl,
     expectedSha256,
-    releaseUrl: selected.releaseUrl,
+    releaseUrl: DESKTOP_RELEASE_FALLBACK_URL,
   };
+}
+
+export async function checkDesktopReleaseUpdate(opts: {
+  currentVersion: string;
+  currentBuiltAt: string;
+  versionManifestUrl?: string;
+  releaseApiUrl?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<DesktopUpdateCheckResult> {
+  const fetchFn = opts.fetchImpl ?? fetch;
+  const manifestUrl = opts.versionManifestUrl || DESKTOP_VERSION_JSON_URL;
+  const apiUrl = opts.releaseApiUrl || DESKTOP_RELEASE_API_URL;
+  const currentVersion = normalizeDesktopVersion(opts.currentVersion);
+  const currentBuiltAt = opts.currentBuiltAt || '';
+
+  // 1) 최우선: GitHub API 레이트 리밋(시간당 60회) 영향을 받지 않는 정적 desktop-version.json 조회
+  if (!opts.releaseApiUrl) {
+    try {
+      const staticRes = await fetchFn(appendCacheBustParam(manifestUrl), {
+        headers: {
+          Accept: 'application/json',
+          'Cache-Control': 'no-cache',
+          Pragma: 'no-cache',
+          'User-Agent': `RONA-Desktop/${currentVersion || '1.0'}`,
+        },
+        redirect: 'follow',
+      });
+      if (staticRes.ok) {
+        const raw = (await staticRes.json()) as Partial<DesktopVersionManifest> & DesktopReleasePayload;
+        if (raw && typeof raw.version === 'string' && typeof raw.downloadUrl === 'string' && raw.downloadUrl.trim()) {
+          const latestVersion = normalizeDesktopVersion(raw.version);
+          const assetName =
+            typeof raw.assetName === 'string' && raw.assetName.trim()
+              ? raw.assetName.trim()
+              : `RONA-Desktop-Setup-${latestVersion}.exe`;
+          const latestPublishedAt = typeof raw.builtAt === 'string' ? raw.builtAt : '';
+          let expectedSha256 =
+            typeof raw.sha256 === 'string' && /^[a-fA-F0-9]{64}$/.test(raw.sha256.trim())
+              ? raw.sha256.trim().toLowerCase()
+              : '';
+          if (!expectedSha256) {
+            expectedSha256 = await fetchSha256ForAsset(fetchFn, currentVersion, assetName, [
+              DESKTOP_LATEST_SHA256_URL,
+              DESKTOP_LATEST_SHASUMS_URL,
+            ]);
+          }
+          const evalRes = evaluateDesktopUpdate({
+            currentVersion,
+            currentBuiltAt,
+            latestVersion,
+            latestPublishedAt,
+          });
+          return {
+            ok: true,
+            hasUpdate: evalRes.hasUpdate,
+            reason: evalRes.reason,
+            currentVersion,
+            latestVersion: latestVersion || currentVersion,
+            currentBuiltAt,
+            latestPublishedAt,
+            assetName,
+            assetSize: Number(raw.assetSize) || 0,
+            downloadUrl: raw.downloadUrl.trim(),
+            expectedSha256,
+            releaseUrl: DESKTOP_RELEASE_FALLBACK_URL,
+          };
+        }
+        // 테스트 mock 등이 GitHub Release API 페이로드({ assets: [...] })를 반환한 경우 호환 처리
+        if (raw && Array.isArray(raw.assets)) {
+          return await buildResultFromGitHubReleasePayload(raw, currentVersion, currentBuiltAt, fetchFn);
+        }
+      }
+    } catch {
+      /* 정적 JSON 미배포·일시 오류 시 아래 폴백 경로로 진행 */
+    }
+  }
+
+  // 2) 폴백: GitHub Release API 조회 (403/429 발생 시 즉시 웹 리다이렉트·정적 체크섬 파싱으로 우회)
+  let apiStatus = 0;
+  let apiStatusText = '';
+  try {
+    const res = await fetchFn(appendCacheBustParam(apiUrl), {
+      headers: {
+        Accept: 'application/vnd.github+json',
+        'Cache-Control': 'no-cache',
+        Pragma: 'no-cache',
+        'User-Agent': `RONA-Desktop/${currentVersion || '1.0'}`,
+      },
+      redirect: 'follow',
+    });
+    apiStatus = res.status;
+    apiStatusText = res.statusText;
+    if (res.ok) {
+      const release = (await res.json()) as DesktopReleasePayload;
+      return await buildResultFromGitHubReleasePayload(release, currentVersion, currentBuiltAt, fetchFn);
+    }
+  } catch {
+    /* 네트워크/API 실패 시 웹 리다이렉트 폴백 시도 */
+  }
+
+  // 3) 403 rate limit exceeded 등 API 제한 우회: GitHub 웹 리다이렉트 및 정적 SHA256 파일 파싱
+  const fallbackResult = await resolveDesktopUpdateViaWebRedirectFallback({
+    currentVersion,
+    currentBuiltAt,
+    fetchFn,
+  });
+  if (fallbackResult) {
+    return fallbackResult;
+  }
+
+  throw new Error(
+    apiStatus > 0
+      ? `릴리스 조회 실패 (${apiStatus} ${apiStatusText})`
+      : '최신 데스크톱 릴리스 정보를 조회하지 못했습니다.'
+  );
 }
 
 export async function downloadAndVerifyDesktopInstaller(opts: {

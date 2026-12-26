@@ -1,5 +1,6 @@
+import { spawn } from 'node:child_process';
 import { timingSafeEqual } from 'node:crypto';
-import { createReadStream, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
 import { SERVER_VERSION, type AppContext } from './app';
@@ -27,7 +28,7 @@ import {
   type EmbeddingInputRole,
 } from './embeddingRuntime';
 import { parseKoreanDocument } from './koreanDocumentParser';
-import { isValidVoiceId, VoiceBankStore } from './voiceBankStore';
+import { isValidVoiceId, VoiceBankStore, voicesDir } from './voiceBankStore';
 import {
   defaultAudioConfig,
   defaultAuxiliaryConfig,
@@ -1726,11 +1727,12 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
   }
 
   // ───────────── PC 음성 런타임 (한국어 멀티 STT·TTS · ZONOS3 클로닝 · 보이스 뱅크) ─────────────
-  if (method === 'GET' && p === '/api/audio/status') {
+  const audioPath = p.startsWith('/v1/audio/') ? `/api/audio/${p.slice('/v1/audio/'.length)}` : p;
+  if (method === 'GET' && audioPath === '/api/audio/status') {
     sendJson(res, 200, getAudioStatus(ctx.config));
     return;
   }
-  if (method === 'PUT' && p === '/api/audio/config') {
+  if (method === 'PUT' && audioPath === '/api/audio/config') {
     const body = await readJson(req);
     const prevAudio = sanitizeAudioConfig(ctx.config.audio, defaultAudioConfig());
     const nextAudio = sanitizeAudioConfig(body, prevAudio);
@@ -1738,11 +1740,11 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
     sendJson(res, 200, { ok: true, audio: ctx.config.audio, status: getAudioStatus(ctx.config) });
     return;
   }
-  if (method === 'GET' && p === '/api/audio/catalog') {
+  if (method === 'GET' && audioPath === '/api/audio/catalog') {
     sendJson(res, 200, getAudioCatalog(ctx.config));
     return;
   }
-  if (method === 'POST' && p === '/api/audio/install') {
+  if (method === 'POST' && audioPath === '/api/audio/install') {
     const body = await readJson(req);
     const idsRaw = Array.isArray(body.ids)
       ? body.ids.filter((v): v is string => typeof v === 'string')
@@ -1753,20 +1755,46 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
     sendJson(res, result.accepted ? 202 : 400, result);
     return;
   }
-  if (method === 'GET' && p === '/api/audio/install/status') {
+  if (method === 'GET' && audioPath === '/api/audio/install/status') {
     sendJson(res, 200, { ok: true, ...getAudioInstallStatus() });
     return;
   }
-  if (method === 'POST' && p === '/api/audio/install/cancel') {
+  if (method === 'POST' && audioPath === '/api/audio/install/cancel') {
     sendJson(res, 200, { ok: true, ...cancelAudioInstall() });
     return;
   }
-  if (method === 'GET' && p === '/api/audio/voices') {
+  if (method === 'GET' && audioPath === '/api/audio/voices') {
     const store = new VoiceBankStore();
-    sendJson(res, 200, { ok: true, voices: store.list() });
+    sendJson(res, 200, { ok: true, folderPath: store.dir, voices: store.list() });
     return;
   }
-  if (method === 'POST' && p === '/api/audio/voices/import') {
+  if (method === 'POST' && audioPath === '/api/audio/voices/open-folder') {
+    const dir = voicesDir();
+    mkdirSync(dir, { recursive: true });
+    if (process.env.RONA_NO_OPEN_FOLDER === '1') {
+      sendJson(res, 200, { ok: true, folderPath: dir });
+      return;
+    }
+    try {
+      if (ctx.openFolder) {
+        const opened = await ctx.openFolder(dir);
+        if (!opened.ok) {
+          sendError(res, 500, opened.error || '보이스 저장 폴더를 열지 못했습니다.');
+          return;
+        }
+        sendJson(res, 200, { ok: true, folderPath: dir });
+        return;
+      }
+      const cmd = process.platform === 'win32' ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open';
+      const child = spawn(cmd, [dir], { detached: true, stdio: 'ignore' });
+      child.unref();
+      sendJson(res, 200, { ok: true, folderPath: dir });
+    } catch (err) {
+      sendError(res, 500, err instanceof Error ? err.message : String(err));
+    }
+    return;
+  }
+  if (method === 'POST' && audioPath === '/api/audio/voices/import') {
     const body = await readJson(req);
     const audioBase64 = pickString(body, 'audioBase64', 'audio');
     if (!audioBase64) {
@@ -1789,13 +1817,18 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
         elevenLabsVoiceId: pickString(body, 'elevenLabsVoiceId'),
         elevenLabsHistoryItemId: pickString(body, 'elevenLabsHistoryItemId'),
       });
-      sendJson(res, 200, { ok: true, voice: imported.entry, conditioned: imported.conditioned });
+      sendJson(res, 200, {
+        ok: true,
+        voice: imported.entry,
+        savedFilePath: imported.entry.savedFilePath,
+        conditioned: imported.conditioned,
+      });
     } catch (err) {
       sendError(res, 400, err instanceof Error ? err.message : String(err));
     }
     return;
   }
-  const voiceRouteMatch = p.match(/^\/api\/audio\/voices\/([^/]+?)(?:\/(audio))?$/);
+  const voiceRouteMatch = audioPath.match(/^\/api\/audio\/voices\/([^/]+?)(?:\/(audio))?$/);
   if (voiceRouteMatch) {
     const voiceId = decodeURIComponent(voiceRouteMatch[1]);
     const subAction = voiceRouteMatch[2];
@@ -1843,7 +1876,7 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
       return;
     }
   }
-  if (method === 'POST' && p === '/api/audio/elevenlabs/pull') {
+  if (method === 'POST' && audioPath === '/api/audio/elevenlabs/pull') {
     const body = await readJson(req);
     try {
       const imported = await pullElevenLabsToVoiceBank(ctx.config, {
@@ -1856,13 +1889,18 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
         trimEndSec: pickNumber(body, 'trimEndSec'),
         language: pickString(body, 'language') || 'ko',
       });
-      sendJson(res, 200, { ok: true, voice: imported.entry, conditioned: imported.conditioned });
+      sendJson(res, 200, {
+        ok: true,
+        voice: imported.entry,
+        savedFilePath: imported.entry.savedFilePath,
+        conditioned: imported.conditioned,
+      });
     } catch (err) {
       sendError(res, 400, err instanceof Error ? err.message : String(err));
     }
     return;
   }
-  if (method === 'POST' && p === '/api/audio/stt') {
+  if (method === 'POST' && audioPath === '/api/audio/stt') {
     const body = await readJson(req);
     const out = await runLocalStt(ctx.config, {
       audioBase64: pickString(body, 'audioBase64', 'audio'),
@@ -1873,7 +1911,7 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
     sendJson(res, out.ok ? 200 : 400, out);
     return;
   }
-  if (method === 'POST' && p === '/api/audio/tts') {
+  if (method === 'POST' && audioPath === '/api/audio/tts') {
     const body = await readJson(req);
     const out = await runLocalTts(ctx.config, {
       text: pickString(body, 'text'),

@@ -9,16 +9,13 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const outDir = path.join(root, 'dist-electron');
 mkdirSync(outDir, { recursive: true });
 
-// ../RONA-AI/dist 가 존재하고 public/desktop (또는 /risu/) 이 없거나 오래되었으면 자동 동기화합니다.
+// ../RONA-AI/dist 가 존재하고 public/desktop 이 없거나 오래되었으면 자동 동기화합니다.
 const ronaAiIndex = path.join(root, '..', 'RONA-AI', 'dist', 'index.html');
 const desktopDir = path.join(root, 'public', 'desktop');
 const desktopIndex = path.join(desktopDir, 'index.html');
-const desktopRisuIndex = path.join(desktopDir, 'risu', 'index.html');
-const desktopRisuBridge = path.join(desktopDir, 'risu', 'kora-risu-bridge.js');
 const shouldSyncUi =
   existsSync(ronaAiIndex) &&
   (!existsSync(desktopIndex) ||
-    !existsSync(desktopRisuIndex) ||
     statSync(ronaAiIndex).mtimeMs > statSync(desktopIndex).mtimeMs);
 
 if (shouldSyncUi) {
@@ -28,12 +25,13 @@ if (shouldSyncUi) {
   });
 }
 
-if (existsSync(desktopIndex)) {
-  if (!existsSync(desktopRisuIndex) || !existsSync(desktopRisuBridge)) {
-    throw new Error(
-      `RONA Desktop 웹 번들에 RisuAI(/risu/)가 누락되었습니다: ${desktopRisuIndex} (npm run sync:desktop-ui 를 실행해 주세요)`
-    );
-  }
+// RisuAI(/risu/)는 온디맨드 OTA 분리로 인해 기본 웹 번들에 없을 수 있으므로 존재 시에만 브릿지 주입을 확인합니다.
+const desktopRisuIndex = path.join(desktopDir, 'risu', 'index.html');
+const desktopRisuBridge = path.join(desktopDir, 'risu', 'kora-risu-bridge.js');
+if (existsSync(desktopRisuIndex) && !existsSync(desktopRisuBridge)) {
+  throw new Error(
+    `RONA Desktop /risu/ 번들에 kora-risu-bridge.js가 누락되었습니다: ${desktopRisuBridge}`
+  );
 }
 
 function hashDesktopBundle(baseDir) {

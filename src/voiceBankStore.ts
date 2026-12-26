@@ -44,6 +44,7 @@ export interface VoiceBankEntry {
   sampleRate: number;
   durationSec: number;
   wavFile: string;
+  savedFilePath?: string;
   wav16kFile?: string;
   embeddingFile?: string;
   hasEmbedding: boolean;
@@ -584,8 +585,11 @@ export class VoiceBankStore {
         .filter((item): item is VoiceBankEntry => Boolean(item && typeof item === 'object' && typeof (item as VoiceBankEntry).id === 'string'))
         .map((entry) => {
           const embPath = path.join(this.dir, `${entry.id}.embedding.npy`);
+          const wavFile = entry.wavFile || `${entry.id}.wav`;
           return {
             ...entry,
+            wavFile,
+            savedFilePath: path.join(this.dir, wavFile),
             hasEmbedding: existsSync(embPath),
             embeddingFile: existsSync(embPath) ? `${entry.id}.embedding.npy` : entry.embeddingFile,
           };
@@ -719,6 +723,7 @@ export class VoiceBankStore {
       sampleRate: conditioned.sampleRate,
       durationSec: conditioned.durationSec,
       wavFile: wav44kFile,
+      savedFilePath: wav44kFull,
       wav16kFile,
       ...(hasEmbedding ? { embeddingFile: `${voiceId}.embedding.npy` } : {}),
       hasEmbedding,

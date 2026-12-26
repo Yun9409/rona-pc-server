@@ -4044,8 +4044,14 @@ import { createHash as createHash4 } from "node:crypto";
 import { appendFileSync, createReadStream as createReadStream3, createWriteStream as createWriteStream3, existsSync as existsSync6, mkdirSync as mkdirSync4, rmSync as rmSync2, writeFileSync as writeFileSync4 } from "node:fs";
 import os2 from "node:os";
 import path6 from "node:path";
+var DESKTOP_VERSION_JSON_URL = "https://github.com/Yun9409/rona-pc-server/releases/download/desktop-latest/desktop-version.json";
+var DESKTOP_LATEST_EXE_URL = "https://github.com/Yun9409/rona-pc-server/releases/download/desktop-latest/RONA-Desktop-Setup-latest.exe";
+var DESKTOP_LATEST_SHA256_URL = "https://github.com/Yun9409/rona-pc-server/releases/download/desktop-latest/RONA-Desktop-Setup-latest.exe.sha256";
+var DESKTOP_LATEST_SHASUMS_URL = "https://github.com/Yun9409/rona-pc-server/releases/download/desktop-latest/SHA256SUMS.txt";
 var DESKTOP_RELEASE_API_URL = "https://api.github.com/repos/Yun9409/rona-pc-server/releases/tags/desktop-latest";
 var DESKTOP_RELEASE_FALLBACK_URL = "https://github.com/Yun9409/rona-pc-server/releases/tag/desktop-latest";
+var DESKTOP_RELEASE_LATEST_WEB_URL = "https://github.com/Yun9409/rona-pc-server/releases/latest";
+var DESKTOP_RELEASE_EXPANDED_ASSETS_URL = "https://github.com/Yun9409/rona-pc-server/releases/expanded_assets/desktop-latest";
 var DESKTOP_UPDATE_SKEW_MS = 2 * 60 * 1e3;
 function normalizeDesktopVersion(raw) {
   return String(raw || "").trim().replace(/^desktop-v/i, "").replace(/^v/i, "");
@@ -4168,64 +4174,269 @@ function appendCacheBustParam(rawUrl) {
     return `${rawUrl}${sep}t=${Date.now()}`;
   }
 }
-async function checkDesktopReleaseUpdate(opts) {
-  const fetchFn = opts.fetchImpl ?? fetch;
-  const apiUrl = opts.releaseApiUrl || DESKTOP_RELEASE_API_URL;
-  const currentVersion = normalizeDesktopVersion(opts.currentVersion);
-  const currentBuiltAt = opts.currentBuiltAt || "";
-  const res = await fetchFn(appendCacheBustParam(apiUrl), {
-    headers: {
-      Accept: "application/vnd.github+json",
-      "Cache-Control": "no-cache",
-      Pragma: "no-cache",
-      "User-Agent": `RONA-Desktop/${currentVersion || "1.0"}`
-    },
-    redirect: "follow"
-  });
-  if (!res.ok) {
-    throw new Error(`\uB9B4\uB9AC\uC2A4 \uC870\uD68C \uC2E4\uD328 (${res.status} ${res.statusText})`);
-  }
-  const release = await res.json();
-  const selected = selectDesktopReleaseAssets(release);
-  if (!selected.exeAsset) {
-    throw new Error("\uCD5C\uC2E0 \uB9B4\uB9AC\uC2A4\uC5D0\uC11C RONA-Desktop-Setup-*.exe \uC124\uCE58 \uD30C\uC77C\uC744 \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.");
-  }
-  let expectedSha256 = parseGitHubAssetSha256Digest(selected.exeAsset.digest);
-  if (!expectedSha256 && selected.shaSumsAsset?.browser_download_url) {
-    const shaRes = await fetchFn(appendCacheBustParam(selected.shaSumsAsset.browser_download_url), {
-      headers: {
-        "Cache-Control": "no-cache",
-        Pragma: "no-cache",
-        "User-Agent": `RONA-Desktop/${currentVersion || "1.0"}`
-      },
-      redirect: "follow"
-    });
-    if (shaRes.ok) {
+async function fetchSha256ForAsset(fetchFn, currentVersion, assetName, shaUrls) {
+  for (const rawUrl of shaUrls) {
+    if (!rawUrl) continue;
+    try {
+      const shaRes = await fetchFn(appendCacheBustParam(rawUrl), {
+        headers: {
+          "Cache-Control": "no-cache",
+          Pragma: "no-cache",
+          "User-Agent": `RONA-Desktop/${currentVersion || "1.0"}`
+        },
+        redirect: "follow"
+      });
+      if (!shaRes.ok) continue;
       const shaText = await shaRes.text();
       const map = parseDesktopSha256Sums(shaText);
-      expectedSha256 = map.get(selected.exeAsset.name) || "";
+      const exact = map.get(assetName) || map.get("RONA-Desktop-Setup-latest.exe");
+      if (exact) return exact;
+      const bareMatch = shaText.trim().match(/^([a-fA-F0-9]{64})\b/);
+      if (bareMatch) return bareMatch[1].toLowerCase();
+    } catch {
     }
+  }
+  return "";
+}
+function buildResultFromGitHubReleasePayload(release, currentVersion, currentBuiltAt, fetchFn) {
+  return (async () => {
+    const selected = selectDesktopReleaseAssets(release);
+    if (!selected.exeAsset) {
+      throw new Error("\uCD5C\uC2E0 \uB9B4\uB9AC\uC2A4\uC5D0\uC11C RONA-Desktop-Setup-*.exe \uC124\uCE58 \uD30C\uC77C\uC744 \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.");
+    }
+    let expectedSha256 = parseGitHubAssetSha256Digest(selected.exeAsset.digest);
+    if (!expectedSha256 && selected.shaSumsAsset?.browser_download_url) {
+      expectedSha256 = await fetchSha256ForAsset(fetchFn, currentVersion, selected.exeAsset.name, [
+        selected.shaSumsAsset.browser_download_url
+      ]);
+    }
+    const evalRes = evaluateDesktopUpdate({
+      currentVersion,
+      currentBuiltAt,
+      latestVersion: selected.latestVersion,
+      latestPublishedAt: selected.latestPublishedAt
+    });
+    return {
+      ok: true,
+      hasUpdate: evalRes.hasUpdate,
+      reason: evalRes.reason,
+      currentVersion,
+      latestVersion: selected.latestVersion || currentVersion,
+      currentBuiltAt,
+      latestPublishedAt: selected.latestPublishedAt,
+      assetName: selected.exeAsset.name,
+      assetSize: Number(selected.exeAsset.size) || 0,
+      downloadUrl: selected.exeAsset.browser_download_url,
+      expectedSha256,
+      releaseUrl: selected.releaseUrl
+    };
+  })();
+}
+async function resolveDesktopUpdateViaWebRedirectFallback(opts) {
+  const { currentVersion, currentBuiltAt, fetchFn } = opts;
+  const headers = {
+    "Cache-Control": "no-cache",
+    Pragma: "no-cache",
+    "User-Agent": `RONA-Desktop/${currentVersion || "1.0"}`
+  };
+  let assetName = "";
+  let expectedSha256 = "";
+  let latestVersion = "";
+  let downloadUrl = "";
+  let latestPublishedAt = "";
+  try {
+    const sumsRes = await fetchFn(appendCacheBustParam(DESKTOP_LATEST_SHASUMS_URL), {
+      headers,
+      redirect: "follow"
+    });
+    if (sumsRes.ok) {
+      const sumsText = await sumsRes.text();
+      const map = parseDesktopSha256Sums(sumsText);
+      for (const [name, hash] of map.entries()) {
+        if (/^RONA-Desktop-Setup-[0-9]+\.[0-9]+\.[0-9]+.*\.exe$/i.test(name)) {
+          assetName = name;
+          expectedSha256 = hash;
+          latestVersion = extractVersionFromDesktopAssetName(name);
+          downloadUrl = `https://github.com/Yun9409/rona-pc-server/releases/download/desktop-latest/${name}`;
+          break;
+        }
+      }
+      if (!expectedSha256 && map.has("RONA-Desktop-Setup-latest.exe")) {
+        assetName = "RONA-Desktop-Setup-latest.exe";
+        expectedSha256 = map.get("RONA-Desktop-Setup-latest.exe") || "";
+        downloadUrl = DESKTOP_LATEST_EXE_URL;
+      }
+    }
+  } catch {
+  }
+  if (!latestVersion || !downloadUrl) {
+    try {
+      const expandedRes = await fetchFn(appendCacheBustParam(DESKTOP_RELEASE_EXPANDED_ASSETS_URL), {
+        headers: { ...headers, Accept: "text/html" },
+        redirect: "follow"
+      });
+      if (expandedRes.ok) {
+        const html = await expandedRes.text();
+        const verMatch = html.match(
+          /\/Yun9409\/rona-pc-server\/releases\/download\/desktop-latest\/(RONA-Desktop-Setup-[0-9]+\.[0-9]+\.[0-9]+[^"'\s<>]*\.exe)/i
+        );
+        if (verMatch && verMatch[1]) {
+          assetName = assetName || verMatch[1];
+          latestVersion = latestVersion || extractVersionFromDesktopAssetName(verMatch[1]);
+          downloadUrl = downloadUrl || `https://github.com/Yun9409/rona-pc-server/releases/download/desktop-latest/${verMatch[1]}`;
+        }
+        const dtMatch = html.match(/<relative-time[^>]*datetime="([^"]+)"/i);
+        if (dtMatch && dtMatch[1]) {
+          latestPublishedAt = dtMatch[1];
+        }
+      }
+    } catch {
+    }
+  }
+  if (!latestVersion) {
+    try {
+      const webRes = await fetchFn(DESKTOP_RELEASE_LATEST_WEB_URL, {
+        headers: { ...headers, Accept: "text/html" },
+        redirect: "follow"
+      });
+      const finalUrl = webRes.url || "";
+      const tagMatch = finalUrl.match(/\/releases\/tag\/([^/?#]+)/i);
+      if (tagMatch && tagMatch[1]) {
+        latestVersion = normalizeDesktopVersion(decodeURIComponent(tagMatch[1]));
+      }
+      if (!latestVersion && webRes.ok) {
+        const html = await webRes.text();
+        const canonMatch = html.match(/\/releases\/tag\/(desktop-v[0-9.]+|v[0-9.]+)/i);
+        if (canonMatch && canonMatch[1]) {
+          latestVersion = normalizeDesktopVersion(canonMatch[1]);
+        }
+      }
+    } catch {
+    }
+  }
+  if (!downloadUrl && (latestVersion || expectedSha256)) {
+    downloadUrl = DESKTOP_LATEST_EXE_URL;
+    assetName = assetName || (latestVersion ? `RONA-Desktop-Setup-${latestVersion}.exe` : "RONA-Desktop-Setup-latest.exe");
+  }
+  if (!expectedSha256 && downloadUrl) {
+    expectedSha256 = await fetchSha256ForAsset(fetchFn, currentVersion, assetName, [
+      DESKTOP_LATEST_SHA256_URL,
+      DESKTOP_LATEST_SHASUMS_URL
+    ]);
+  }
+  if (!downloadUrl || !latestVersion) {
+    return null;
   }
   const evalRes = evaluateDesktopUpdate({
     currentVersion,
     currentBuiltAt,
-    latestVersion: selected.latestVersion,
-    latestPublishedAt: selected.latestPublishedAt
+    latestVersion,
+    latestPublishedAt
   });
   return {
     ok: true,
     hasUpdate: evalRes.hasUpdate,
     reason: evalRes.reason,
     currentVersion,
-    latestVersion: selected.latestVersion || currentVersion,
+    latestVersion,
     currentBuiltAt,
-    latestPublishedAt: selected.latestPublishedAt,
-    assetName: selected.exeAsset.name,
-    assetSize: Number(selected.exeAsset.size) || 0,
-    downloadUrl: selected.exeAsset.browser_download_url,
+    latestPublishedAt,
+    assetName: assetName || `RONA-Desktop-Setup-${latestVersion}.exe`,
+    assetSize: 0,
+    downloadUrl,
     expectedSha256,
-    releaseUrl: selected.releaseUrl
+    releaseUrl: DESKTOP_RELEASE_FALLBACK_URL
   };
+}
+async function checkDesktopReleaseUpdate(opts) {
+  const fetchFn = opts.fetchImpl ?? fetch;
+  const manifestUrl = opts.versionManifestUrl || DESKTOP_VERSION_JSON_URL;
+  const apiUrl = opts.releaseApiUrl || DESKTOP_RELEASE_API_URL;
+  const currentVersion = normalizeDesktopVersion(opts.currentVersion);
+  const currentBuiltAt = opts.currentBuiltAt || "";
+  if (!opts.releaseApiUrl) {
+    try {
+      const staticRes = await fetchFn(appendCacheBustParam(manifestUrl), {
+        headers: {
+          Accept: "application/json",
+          "Cache-Control": "no-cache",
+          Pragma: "no-cache",
+          "User-Agent": `RONA-Desktop/${currentVersion || "1.0"}`
+        },
+        redirect: "follow"
+      });
+      if (staticRes.ok) {
+        const raw = await staticRes.json();
+        if (raw && typeof raw.version === "string" && typeof raw.downloadUrl === "string" && raw.downloadUrl.trim()) {
+          const latestVersion = normalizeDesktopVersion(raw.version);
+          const assetName = typeof raw.assetName === "string" && raw.assetName.trim() ? raw.assetName.trim() : `RONA-Desktop-Setup-${latestVersion}.exe`;
+          const latestPublishedAt = typeof raw.builtAt === "string" ? raw.builtAt : "";
+          let expectedSha256 = typeof raw.sha256 === "string" && /^[a-fA-F0-9]{64}$/.test(raw.sha256.trim()) ? raw.sha256.trim().toLowerCase() : "";
+          if (!expectedSha256) {
+            expectedSha256 = await fetchSha256ForAsset(fetchFn, currentVersion, assetName, [
+              DESKTOP_LATEST_SHA256_URL,
+              DESKTOP_LATEST_SHASUMS_URL
+            ]);
+          }
+          const evalRes = evaluateDesktopUpdate({
+            currentVersion,
+            currentBuiltAt,
+            latestVersion,
+            latestPublishedAt
+          });
+          return {
+            ok: true,
+            hasUpdate: evalRes.hasUpdate,
+            reason: evalRes.reason,
+            currentVersion,
+            latestVersion: latestVersion || currentVersion,
+            currentBuiltAt,
+            latestPublishedAt,
+            assetName,
+            assetSize: Number(raw.assetSize) || 0,
+            downloadUrl: raw.downloadUrl.trim(),
+            expectedSha256,
+            releaseUrl: DESKTOP_RELEASE_FALLBACK_URL
+          };
+        }
+        if (raw && Array.isArray(raw.assets)) {
+          return await buildResultFromGitHubReleasePayload(raw, currentVersion, currentBuiltAt, fetchFn);
+        }
+      }
+    } catch {
+    }
+  }
+  let apiStatus = 0;
+  let apiStatusText = "";
+  try {
+    const res = await fetchFn(appendCacheBustParam(apiUrl), {
+      headers: {
+        Accept: "application/vnd.github+json",
+        "Cache-Control": "no-cache",
+        Pragma: "no-cache",
+        "User-Agent": `RONA-Desktop/${currentVersion || "1.0"}`
+      },
+      redirect: "follow"
+    });
+    apiStatus = res.status;
+    apiStatusText = res.statusText;
+    if (res.ok) {
+      const release = await res.json();
+      return await buildResultFromGitHubReleasePayload(release, currentVersion, currentBuiltAt, fetchFn);
+    }
+  } catch {
+  }
+  const fallbackResult = await resolveDesktopUpdateViaWebRedirectFallback({
+    currentVersion,
+    currentBuiltAt,
+    fetchFn
+  });
+  if (fallbackResult) {
+    return fallbackResult;
+  }
+  throw new Error(
+    apiStatus > 0 ? `\uB9B4\uB9AC\uC2A4 \uC870\uD68C \uC2E4\uD328 (${apiStatus} ${apiStatusText})` : "\uCD5C\uC2E0 \uB370\uC2A4\uD06C\uD1B1 \uB9B4\uB9AC\uC2A4 \uC815\uBCF4\uB97C \uC870\uD68C\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4."
+  );
 }
 async function downloadAndVerifyDesktopInstaller(opts) {
   const fetchFn = opts.fetchImpl ?? fetch;
@@ -5036,6 +5247,59 @@ var ServerUpdater = class {
     try {
       const res = await this.fetchWithRedirect(url, 15e3);
       if (res.status === 403 || res.status === 429) {
+        if (!this.allowLoopback && this.apiBaseUrl === "https://api.github.com") {
+          try {
+            const webRes = await fetch(`https://github.com/${this.repo}/releases/latest`, {
+              headers: {
+                Accept: "text/html",
+                "User-Agent": `rona-pc-server/${this.state.currentVersion}`
+              },
+              redirect: "follow",
+              signal: AbortSignal.timeout(15e3)
+            });
+            const tagMatch = (webRes.url || "").match(/\/releases\/tag\/([^/?#]+)/i);
+            const tagName2 = tagMatch?.[1] ? decodeURIComponent(tagMatch[1]) : "";
+            if (tagName2) {
+              const latestVersion2 = tagName2.replace(/^v/i, "");
+              const updateAvailable2 = compareVersions(latestVersion2, this.state.currentVersion) > 0;
+              const assetName = `RONA-PC-Server-Setup-${latestVersion2}.exe`;
+              const downloadUrl = `https://github.com/${this.repo}/releases/download/${encodeURIComponent(tagName2)}/${assetName}`;
+              let expectedSha2562 = null;
+              try {
+                const shaRes = await this.fetchWithRedirect(`${downloadUrl}.sha256`, 15e3);
+                if (shaRes.ok) {
+                  expectedSha2562 = parseSha256Text(await shaRes.text(), assetName);
+                }
+              } catch {
+              }
+              const checkedAt2 = (/* @__PURE__ */ new Date()).toISOString();
+              this.state = {
+                ...this.state,
+                status: updateAvailable2 ? "available" : "up_to_date",
+                latestVersion: latestVersion2,
+                tagName: tagName2,
+                updateAvailable: updateAvailable2,
+                releaseUrl: `https://github.com/${this.repo}/releases/tag/${encodeURIComponent(tagName2)}`,
+                publishedAt: null,
+                releaseNotes: "",
+                assetName,
+                assetSize: 0,
+                downloadUrl,
+                expectedSha256: expectedSha2562,
+                actualSha256: null,
+                downloadedReady: false,
+                progressPercent: 0,
+                downloadedBytes: 0,
+                totalBytes: 0,
+                message: updateAvailable2 ? `\uC0C8 \uBC84\uC804 v${latestVersion2}\uC744 \uC124\uCE58\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4.` : `\uD604\uC7AC \uCD5C\uC2E0 \uBC84\uC804 v${this.state.currentVersion}\uC744 \uC0AC\uC6A9 \uC911\uC785\uB2C8\uB2E4.`,
+                error: null,
+                checkedAt: checkedAt2
+              };
+              return this.getStatus();
+            }
+          } catch {
+          }
+        }
         const remaining = res.headers.get("x-ratelimit-remaining");
         const msg = remaining === "0" || res.status === 429 ? "GitHub \uC5C5\uB370\uC774\uD2B8 \uC870\uD68C \uD69F\uC218 \uC81C\uD55C\uC5D0 \uB3C4\uB2EC\uD588\uC2B5\uB2C8\uB2E4. \uC7A0\uC2DC \uD6C4 \uB2E4\uC2DC \uC2DC\uB3C4\uD574 \uC8FC\uC138\uC694." : "GitHub \uB9B4\uB9AC\uC2A4 \uC815\uBCF4\uB97C \uC870\uD68C\uD560 \uAD8C\uD55C\uC774 \uC5C6\uAC70\uB098 \uC77C\uC2DC\uC801\uC73C\uB85C \uCC28\uB2E8\uB418\uC5C8\uC2B5\uB2C8\uB2E4.";
         this.state = { ...this.state, status: "error", error: msg, message: msg, checkedAt: (/* @__PURE__ */ new Date()).toISOString() };
@@ -10465,7 +10729,7 @@ ${this.tail(proc)}`);
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.10";
+var SERVER_VERSION = "1.0.51";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path10.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path10.dirname(fileURLToPath(import.meta.url));
@@ -10503,6 +10767,7 @@ async function createContext(opts = {}) {
       ...opts.updaterOptions || {}
     }),
     requestShutdown: opts.requestShutdown,
+    openFolder: opts.openFolder,
     startedAt: Date.now(),
     publicDir: resolvePublicDir(),
     logger,
@@ -11234,8 +11499,11 @@ var VoiceBankStore = class {
       if (!Array.isArray(parsed)) return [];
       return parsed.filter((item) => Boolean(item && typeof item === "object" && typeof item.id === "string")).map((entry) => {
         const embPath = path11.join(this.dir, `${entry.id}.embedding.npy`);
+        const wavFile = entry.wavFile || `${entry.id}.wav`;
         return {
           ...entry,
+          wavFile,
+          savedFilePath: path11.join(this.dir, wavFile),
           hasEmbedding: existsSync11(embPath),
           embeddingFile: existsSync11(embPath) ? `${entry.id}.embedding.npy` : entry.embeddingFile
         };
@@ -11336,6 +11604,7 @@ var VoiceBankStore = class {
       sampleRate: conditioned.sampleRate,
       durationSec: conditioned.durationSec,
       wavFile: wav44kFile,
+      savedFilePath: wav44kFull,
       wav16kFile,
       ...hasEmbedding ? { embeddingFile: `${voiceId}.embedding.npy` } : {},
       hasEmbedding,
@@ -13843,8 +14112,9 @@ function getEmbeddingStatus(serverCfg, runtime) {
 }
 
 // src/httpServer.ts
+import { spawn as spawn6 } from "node:child_process";
 import { timingSafeEqual } from "node:crypto";
-import { createReadStream as createReadStream4, existsSync as existsSync14, readdirSync as readdirSync8, readFileSync as readFileSync8, statSync as statSync11 } from "node:fs";
+import { createReadStream as createReadStream4, existsSync as existsSync14, mkdirSync as mkdirSync12, readdirSync as readdirSync8, readFileSync as readFileSync8, statSync as statSync11 } from "node:fs";
 import http3 from "node:http";
 import path14 from "node:path";
 
@@ -17551,11 +17821,12 @@ data: ${JSON.stringify(ev)}
       return;
     }
   }
-  if (method === "GET" && p === "/api/audio/status") {
+  const audioPath = p.startsWith("/v1/audio/") ? `/api/audio/${p.slice("/v1/audio/".length)}` : p;
+  if (method === "GET" && audioPath === "/api/audio/status") {
     sendJson(res, 200, getAudioStatus(ctx.config));
     return;
   }
-  if (method === "PUT" && p === "/api/audio/config") {
+  if (method === "PUT" && audioPath === "/api/audio/config") {
     const body = await readJson(req);
     const prevAudio = sanitizeAudioConfig(ctx.config.audio, defaultAudioConfig());
     const nextAudio = sanitizeAudioConfig(body, prevAudio);
@@ -17563,31 +17834,57 @@ data: ${JSON.stringify(ev)}
     sendJson(res, 200, { ok: true, audio: ctx.config.audio, status: getAudioStatus(ctx.config) });
     return;
   }
-  if (method === "GET" && p === "/api/audio/catalog") {
+  if (method === "GET" && audioPath === "/api/audio/catalog") {
     sendJson(res, 200, getAudioCatalog(ctx.config));
     return;
   }
-  if (method === "POST" && p === "/api/audio/install") {
+  if (method === "POST" && audioPath === "/api/audio/install") {
     const body = await readJson(req);
     const idsRaw = Array.isArray(body.ids) ? body.ids.filter((v) => typeof v === "string") : typeof body.id === "string" ? [body.id] : [];
     const result = startAudioArtifactInstall(ctx.config, idsRaw);
     sendJson(res, result.accepted ? 202 : 400, result);
     return;
   }
-  if (method === "GET" && p === "/api/audio/install/status") {
+  if (method === "GET" && audioPath === "/api/audio/install/status") {
     sendJson(res, 200, { ok: true, ...getAudioInstallStatus() });
     return;
   }
-  if (method === "POST" && p === "/api/audio/install/cancel") {
+  if (method === "POST" && audioPath === "/api/audio/install/cancel") {
     sendJson(res, 200, { ok: true, ...cancelAudioInstall() });
     return;
   }
-  if (method === "GET" && p === "/api/audio/voices") {
+  if (method === "GET" && audioPath === "/api/audio/voices") {
     const store = new VoiceBankStore();
-    sendJson(res, 200, { ok: true, voices: store.list() });
+    sendJson(res, 200, { ok: true, folderPath: store.dir, voices: store.list() });
     return;
   }
-  if (method === "POST" && p === "/api/audio/voices/import") {
+  if (method === "POST" && audioPath === "/api/audio/voices/open-folder") {
+    const dir = voicesDir();
+    mkdirSync12(dir, { recursive: true });
+    if (process.env.RONA_NO_OPEN_FOLDER === "1") {
+      sendJson(res, 200, { ok: true, folderPath: dir });
+      return;
+    }
+    try {
+      if (ctx.openFolder) {
+        const opened = await ctx.openFolder(dir);
+        if (!opened.ok) {
+          sendError(res, 500, opened.error || "\uBCF4\uC774\uC2A4 \uC800\uC7A5 \uD3F4\uB354\uB97C \uC5F4\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.");
+          return;
+        }
+        sendJson(res, 200, { ok: true, folderPath: dir });
+        return;
+      }
+      const cmd = process.platform === "win32" ? "explorer.exe" : process.platform === "darwin" ? "open" : "xdg-open";
+      const child = spawn6(cmd, [dir], { detached: true, stdio: "ignore" });
+      child.unref();
+      sendJson(res, 200, { ok: true, folderPath: dir });
+    } catch (err) {
+      sendError(res, 500, err instanceof Error ? err.message : String(err));
+    }
+    return;
+  }
+  if (method === "POST" && audioPath === "/api/audio/voices/import") {
     const body = await readJson(req);
     const audioBase64 = pickString(body, "audioBase64", "audio");
     if (!audioBase64) {
@@ -17610,13 +17907,18 @@ data: ${JSON.stringify(ev)}
         elevenLabsVoiceId: pickString(body, "elevenLabsVoiceId"),
         elevenLabsHistoryItemId: pickString(body, "elevenLabsHistoryItemId")
       });
-      sendJson(res, 200, { ok: true, voice: imported.entry, conditioned: imported.conditioned });
+      sendJson(res, 200, {
+        ok: true,
+        voice: imported.entry,
+        savedFilePath: imported.entry.savedFilePath,
+        conditioned: imported.conditioned
+      });
     } catch (err) {
       sendError(res, 400, err instanceof Error ? err.message : String(err));
     }
     return;
   }
-  const voiceRouteMatch = p.match(/^\/api\/audio\/voices\/([^/]+?)(?:\/(audio))?$/);
+  const voiceRouteMatch = audioPath.match(/^\/api\/audio\/voices\/([^/]+?)(?:\/(audio))?$/);
   if (voiceRouteMatch) {
     const voiceId = decodeURIComponent(voiceRouteMatch[1]);
     const subAction = voiceRouteMatch[2];
@@ -17664,7 +17966,7 @@ data: ${JSON.stringify(ev)}
       return;
     }
   }
-  if (method === "POST" && p === "/api/audio/elevenlabs/pull") {
+  if (method === "POST" && audioPath === "/api/audio/elevenlabs/pull") {
     const body = await readJson(req);
     try {
       const imported = await pullElevenLabsToVoiceBank(ctx.config, {
@@ -17677,13 +17979,18 @@ data: ${JSON.stringify(ev)}
         trimEndSec: pickNumber(body, "trimEndSec"),
         language: pickString(body, "language") || "ko"
       });
-      sendJson(res, 200, { ok: true, voice: imported.entry, conditioned: imported.conditioned });
+      sendJson(res, 200, {
+        ok: true,
+        voice: imported.entry,
+        savedFilePath: imported.entry.savedFilePath,
+        conditioned: imported.conditioned
+      });
     } catch (err) {
       sendError(res, 400, err instanceof Error ? err.message : String(err));
     }
     return;
   }
-  if (method === "POST" && p === "/api/audio/stt") {
+  if (method === "POST" && audioPath === "/api/audio/stt") {
     const body = await readJson(req);
     const out = await runLocalStt(ctx.config, {
       audioBase64: pickString(body, "audioBase64", "audio"),
@@ -17694,7 +18001,7 @@ data: ${JSON.stringify(ev)}
     sendJson(res, out.ok ? 200 : 400, out);
     return;
   }
-  if (method === "POST" && p === "/api/audio/tts") {
+  if (method === "POST" && audioPath === "/api/audio/tts") {
     const body = await readJson(req);
     const out = await runLocalTts(ctx.config, {
       text: pickString(body, "text"),

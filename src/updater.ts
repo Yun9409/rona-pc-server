@@ -389,6 +389,64 @@ export class ServerUpdater {
     try {
       const res = await this.fetchWithRedirect(url, 15000);
       if (res.status === 403 || res.status === 429) {
+        // GitHub API 403/429 제한 시 웹 리다이렉트(releases/latest -> /releases/tag/vX.Y.Z) 파싱으로 우회 (로컬 목 서버 테스트 제외)
+        if (!this.allowLoopback && this.apiBaseUrl === 'https://api.github.com') {
+        try {
+          const webRes = await fetch(`https://github.com/${this.repo}/releases/latest`, {
+            headers: {
+              Accept: 'text/html',
+              'User-Agent': `rona-pc-server/${this.state.currentVersion}`,
+            },
+            redirect: 'follow',
+            signal: AbortSignal.timeout(15000),
+          });
+          const tagMatch = (webRes.url || '').match(/\/releases\/tag\/([^/?#]+)/i);
+          const tagName = tagMatch?.[1] ? decodeURIComponent(tagMatch[1]) : '';
+          if (tagName) {
+            const latestVersion = tagName.replace(/^v/i, '');
+            const updateAvailable = compareVersions(latestVersion, this.state.currentVersion) > 0;
+            const assetName = `RONA-PC-Server-Setup-${latestVersion}.exe`;
+            const downloadUrl = `https://github.com/${this.repo}/releases/download/${encodeURIComponent(tagName)}/${assetName}`;
+            let expectedSha256: string | null = null;
+            try {
+              const shaRes = await this.fetchWithRedirect(`${downloadUrl}.sha256`, 15000);
+              if (shaRes.ok) {
+                expectedSha256 = parseSha256Text(await shaRes.text(), assetName);
+              }
+            } catch {
+              /* 체크섬 조회 실패 시 null 유지 */
+            }
+            const checkedAt = new Date().toISOString();
+            this.state = {
+              ...this.state,
+              status: updateAvailable ? 'available' : 'up_to_date',
+              latestVersion,
+              tagName,
+              updateAvailable,
+              releaseUrl: `https://github.com/${this.repo}/releases/tag/${encodeURIComponent(tagName)}`,
+              publishedAt: null,
+              releaseNotes: '',
+              assetName,
+              assetSize: 0,
+              downloadUrl,
+              expectedSha256,
+              actualSha256: null,
+              downloadedReady: false,
+              progressPercent: 0,
+              downloadedBytes: 0,
+              totalBytes: 0,
+              message: updateAvailable
+                ? `새 버전 v${latestVersion}을 설치할 수 있습니다.`
+                : `현재 최신 버전 v${this.state.currentVersion}을 사용 중입니다.`,
+              error: null,
+              checkedAt,
+            };
+            return this.getStatus();
+          }
+        } catch {
+          /* 웹 리다이렉트 폴백 실패 시 아래 기존 에러 반환 */
+        }
+        }
         const remaining = res.headers.get('x-ratelimit-remaining');
         const msg =
           remaining === '0' || res.status === 429

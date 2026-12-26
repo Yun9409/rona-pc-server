@@ -413,16 +413,22 @@ describe('RONA Desktop 원클릭 .exe 업데이트 판별 및 SHA-256 검증', (
     assert.equal(lib.getModelScanCacheStats().scanCount, beforeCount + 3);
   });
 
-  it('afterPack 훅은 패키징된 데스크톱 앱에 resources/public/desktop/risu/index.html이 누락되면 실패하고 존재 시 통과한다', async () => {
+  it('afterPack 훅은 RisuAI 온디맨드 분리로 /risu/가 없어도 통과하고, 존재 시 kora-risu-bridge.js 주입을 검증한다', async () => {
     const { createRequire } = await import('node:module');
     const req = createRequire(import.meta.url);
     const afterPack = req(path.join(repo, 'scripts', 'afterPack.cjs'));
     const { mkdirSync } = await import('node:fs');
 
-    const badOut = path.join(tmpHome, 'fake-electron-missing-risu');
-    mkdirSync(path.join(badOut, 'resources', 'public', 'desktop'), { recursive: true });
-    writeFileSync(path.join(badOut, 'resources', 'public', 'desktop', 'index.html'), '<html></html>');
-    await assert.rejects(() => afterPack({ appOutDir: badOut }), /missing \/risu\/ bundle/);
+    const otaOnlyOut = path.join(tmpHome, 'fake-electron-missing-risu');
+    mkdirSync(path.join(otaOnlyOut, 'resources', 'public', 'desktop'), { recursive: true });
+    writeFileSync(path.join(otaOnlyOut, 'resources', 'public', 'desktop', 'index.html'), '<html></html>');
+    await afterPack({ appOutDir: otaOnlyOut });
+
+    const brokenRisuOut = path.join(tmpHome, 'fake-electron-broken-risu');
+    mkdirSync(path.join(brokenRisuOut, 'resources', 'public', 'desktop', 'risu'), { recursive: true });
+    writeFileSync(path.join(brokenRisuOut, 'resources', 'public', 'desktop', 'index.html'), '<html></html>');
+    writeFileSync(path.join(brokenRisuOut, 'resources', 'public', 'desktop', 'risu', 'index.html'), '<html></html>');
+    await assert.rejects(() => afterPack({ appOutDir: brokenRisuOut }), /kora-risu-bridge\.js/);
 
     const goodOut = path.join(tmpHome, 'fake-electron-with-risu');
     mkdirSync(path.join(goodOut, 'resources', 'public', 'desktop', 'risu'), { recursive: true });
@@ -438,16 +444,124 @@ describe('RONA Desktop 원클릭 .exe 업데이트 판별 및 SHA-256 검증', (
     await afterPack({ appOutDir: goodOut });
   });
 
-  it('release-desktop.yml, sync-desktop-ui.mjs, build-electron.mjs에 /risu/ 번들 편입 및 누락 방지 assert가 포함된다', () => {
+  it('checkDesktopReleaseUpdate는 api.github.com 대신 정적 desktop-version.json을 최우선 조회한다', async () => {
+    const sha = 'e'.repeat(64);
+    const requestedUrls = [];
+    const res = await lib.checkDesktopReleaseUpdate({
+      currentVersion: '1.0.47',
+      currentBuiltAt: '2026-12-26T08:00:00Z',
+      fetchImpl: async (url) => {
+        requestedUrls.push(String(url));
+        if (String(url).includes('api.github.com')) {
+          throw new Error('api.github.com should not be called when desktop-version.json succeeds');
+        }
+        return new Response(
+          JSON.stringify({
+            version: '1.0.51',
+            tagName: 'desktop-latest',
+            builtAt: '2026-12-26T19:45:00Z',
+            assetName: 'RONA-Desktop-Setup-1.0.51.exe',
+            assetSize: 165000000,
+            downloadUrl: 'https://github.com/Yun9409/rona-pc-server/releases/download/desktop-latest/RONA-Desktop-Setup-latest.exe',
+            sha256: sha,
+            webBundleSha256: '1'.repeat(64),
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.hasUpdate, true);
+    assert.equal(res.latestVersion, '1.0.51');
+    assert.equal(res.expectedSha256, sha);
+    assert.ok(requestedUrls.some((u) => u.includes('desktop-version.json')));
+    assert.equal(requestedUrls.some((u) => u.includes('api.github.com')), false);
+  });
+
+  it('checkDesktopReleaseUpdate는 api.github.com 403 rate limit 시 웹 리다이렉트·정적 체크섬으로 우회 성공한다', async () => {
+    const sha = 'f'.repeat(64);
+    const res = await lib.checkDesktopReleaseUpdate({
+      currentVersion: '1.0.47',
+      currentBuiltAt: '2026-12-26T08:00:00Z',
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.includes('desktop-version.json')) {
+          return new Response('Not Found', { status: 404 });
+        }
+        if (u.includes('api.github.com')) {
+          return new Response('API rate limit exceeded', { status: 403, statusText: 'rate limit exceeded' });
+        }
+        if (u.includes('SHA256SUMS.txt')) {
+          return new Response(`${sha}  RONA-Desktop-Setup-1.0.51.exe\n${sha}  RONA-Desktop-Setup-latest.exe\n`, {
+            status: 200,
+          });
+        }
+        return new Response('Not Found', { status: 404 });
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.hasUpdate, true);
+    assert.equal(res.latestVersion, '1.0.51');
+    assert.equal(res.expectedSha256, sha);
+  });
+
+  it('release-desktop.yml에 고정 최신 exe, desktop-version.json 업로드 및 RisuAI 온디맨드 허용이 구성된다', () => {
     const workflow = readFileSync(path.join(repo, '.github', 'workflows', 'release-desktop.yml'), 'utf8');
-    const syncScript = readFileSync(path.join(repo, 'scripts', 'sync-desktop-ui.mjs'), 'utf8');
     const buildElectron = readFileSync(path.join(repo, 'scripts', 'build-electron.mjs'), 'utf8');
 
-    assert.ok(workflow.includes('public\\desktop\\risu\\index.html'));
-    assert.ok(workflow.includes('kora-risu-bridge.js'));
-    assert.ok(workflow.includes('risuai-logo.png'));
-    assert.ok(syncScript.includes('assertRisuBundleComplete'));
-    assert.ok(syncScript.includes('risu-bundle.zip'));
-    assert.ok(buildElectron.includes("path.join(desktopDir, 'risu', 'index.html')"));
+    assert.ok(workflow.includes('RONA-Desktop-Setup-latest.exe'));
+    assert.ok(workflow.includes('RONA-Desktop-Setup-latest.exe.sha256'));
+    assert.ok(workflow.includes('desktop-version.json'));
+    assert.ok(workflow.includes('public\\desktop\\desktop-modules\\ota-modules.json'));
+    assert.ok(!buildElectron.includes('RONA Desktop 웹 번들에 RisuAI(/risu/)가 누락되었습니다'));
+  });
+
+  it('VoiceBankStore가 savedFilePath를 반환하고 /v1/audio/voices/open-folder 라우트가 폴더 경로를 반환한다', async () => {
+    const store = new lib.VoiceBankStore(tmpHome);
+    const samples = new Float32Array(44100).fill(0.2);
+    for (let i = 0; i < samples.length; i++) samples[i] = Math.sin((2 * Math.PI * 440 * i) / 44100) * 0.25;
+    const wav = lib.encodeWav16BitMono(samples, 44100);
+    const imported = await store.importVoice({
+      id: 'v_path_test',
+      name: '경로 테스트 보이스',
+      audioBuffer: wav,
+      fileName: 'test.wav',
+    });
+    assert.ok(imported.entry.savedFilePath?.endsWith('v_path_test.wav'));
+    assert.ok(existsSync(imported.entry.savedFilePath));
+    const listed = store.list().find((v) => v.id === 'v_path_test');
+    assert.equal(listed?.savedFilePath, imported.entry.savedFilePath);
+
+    let openedDir = '';
+    const ctx = await lib.createContext({
+      logger: () => {},
+      configOverride: { port: 0, auth_enabled: false },
+      openFolder: async (dir) => {
+        openedDir = dir;
+        return { ok: true };
+      },
+    });
+    const srv = lib.createHttpServer(ctx);
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const prevNoOpen = process.env.RONA_NO_OPEN_FOLDER;
+    delete process.env.RONA_NO_OPEN_FOLDER;
+    try {
+      const port = srv.address().port;
+      const res = await fetch(`http://127.0.0.1:${port}/v1/audio/voices/open-folder`, { method: 'POST' });
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.ok, true);
+      assert.ok(body.folderPath.endsWith('voices'));
+      assert.equal(openedDir, body.folderPath);
+
+      const listRes = await fetch(`http://127.0.0.1:${port}/v1/audio/voices`);
+      assert.equal(listRes.status, 200);
+      const listBody = await listRes.json();
+      assert.equal(listBody.ok, true);
+      assert.ok(listBody.folderPath.endsWith('voices'));
+    } finally {
+      if (prevNoOpen !== undefined) process.env.RONA_NO_OPEN_FOLDER = prevNoOpen;
+      await new Promise((resolve) => srv.close(resolve));
+    }
   });
 });

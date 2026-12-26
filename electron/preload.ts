@@ -104,6 +104,7 @@ export interface RonaDesktopApi {
   getServerInfo: () => Promise<DesktopServerInfo>;
   rescanModels: () => Promise<DesktopServerInfo['models']>;
   copyServerAddress: () => Promise<{ ok: boolean; url: string }>;
+  openVoicesFolder: () => Promise<{ ok: boolean; folderPath?: string; error?: string }>;
   openExternal: (url: string) => Promise<{ ok: boolean }>;
   httpFetch: (req: ExternalHttpFetchRequest) => Promise<ExternalHttpFetchResponse>;
   checkDesktopUpdate: () => Promise<DesktopUpdateCheckResult>;
@@ -143,6 +144,7 @@ const desktopApi: RonaDesktopApi = {
   getServerInfo: () => ipcRenderer.invoke('desktop:get-server-info'),
   rescanModels: () => ipcRenderer.invoke('desktop:rescan-models'),
   copyServerAddress: () => ipcRenderer.invoke('desktop:copy-server-address'),
+  openVoicesFolder: () => ipcRenderer.invoke('desktop:open-voices-folder'),
   openExternal: (url) => ipcRenderer.invoke('desktop:open-external', url),
   httpFetch: (req) => ipcRenderer.invoke('desktop:http-fetch', req),
   checkDesktopUpdate: () => ipcRenderer.invoke('desktop:check-update'),
