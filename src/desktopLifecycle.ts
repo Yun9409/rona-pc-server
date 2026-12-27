@@ -51,7 +51,6 @@ export async function runWithTimeout<T>(
         timer = setTimeout(() => {
           if (!settled) resolve({ timedOut: true });
         }, safeTimeout);
-        timer.unref?.();
       }),
     ]);
     return outcome;

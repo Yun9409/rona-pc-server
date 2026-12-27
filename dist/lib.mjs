@@ -13550,7 +13550,6 @@ async function runWithTimeout(task, timeoutMs, label) {
         timer = setTimeout(() => {
           if (!settled) resolve({ timedOut: true });
         }, safeTimeout);
-        timer.unref?.();
       })
     ]);
     return outcome;
