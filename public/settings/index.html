@@ -22,7 +22,7 @@
   .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(240px, 1fr)); gap:10px; }
   .field { display:flex; flex-direction:column; gap:4px; min-width:0; }
   .field > label { font-weight:600; font-size:12px; }
-  .field .hint { color:var(--muted); font-size:11px; }
+  .field .hint { color:var(--muted); font-size:12px; }
   input[type=text], input[type=number], input[type=password], select, textarea { width:100%; min-width:0; height:38px; padding:0 10px; border-radius:10px; border:1px solid var(--line); background:var(--input); color:var(--text); font:inherit; }
   textarea { height:auto; min-height:76px; padding:8px 10px; font-family:ui-monospace, Consolas, monospace; font-size:12px; resize:vertical; }
   .check { display:flex; align-items:center; gap:8px; min-height:38px; }
@@ -34,7 +34,7 @@
   .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; min-width:0; }
   .notes-box { margin:8px 0; padding:10px 12px; border-radius:10px; border:1px solid var(--line); background:var(--input); font-size:12px; line-height:1.5; white-space:pre-wrap; word-break:break-word; max-height:180px; overflow:auto; }
   .chips { display:flex; flex-wrap:wrap; gap:6px; margin-top:4px; }
-  .chip { height:28px; padding:0 10px; border-radius:999px; border:1px solid var(--line); background:transparent; color:var(--muted); font:600 11px inherit; cursor:pointer; }
+  .chip { min-height:32px; padding:0 10px; border-radius:999px; border:1px solid var(--line); background:transparent; color:var(--muted); font:600 12px inherit; cursor:pointer; }
   .chip:hover { border-color:var(--accent); color:var(--accent-text); }
   .banner { border-radius:12px; padding:9px 12px; font-size:12px; margin:6px 0; border:1px solid; }
   .banner.info { color:var(--accent-text); border-color:rgba(41,182,246,.35); background:rgba(41,182,246,.08); }
@@ -55,7 +55,7 @@
   td.col-name, td.col-path { word-break:break-word; overflow-wrap:anywhere; }
   .hidden { display:none !important; }
   .sec-title { margin:14px 0 6px; font-size:13px; font-weight:700; color:var(--accent-text); }
-  @media (max-width:560px) { nav button { font-size:11.5px; } }
+  @media (max-width:560px) { nav button { font-size:12px; } }
 </style>
 </head>
 <body>
@@ -186,14 +186,14 @@
       { k: 'ctx_size', label: '컨텍스트 길이 (--ctx-size)', type: 'number', min: 256, step: 256, chips: [['2K', 2048], ['4K', 4096], ['8K', 8192], ['16K', 16384], ['32K', 32768], ['64K', 65536], ['128K', 131072], ['256K', 262144]] },
       { k: 'batch_size', label: '배치 크기 (--batch-size)', type: 'number', min: 1 },
       { k: 'ubatch_size', label: '마이크로배치 (--ubatch-size)', type: 'number', min: 1, chips: [['256 (8GB 권장)', 256], ['512', 512]] },
-      { k: 'parallel', label: '병렬 슬롯 (--parallel)', type: 'number', min: 1, max: 64 },
+      { k: 'parallel', label: '병렬 처리 칸 (--parallel)', type: 'number', min: 1, max: 64 },
       { k: 'threads', label: 'CPU 스레드 (--threads)', type: 'number', min: 0, hint: '0이면 자동', recKey: 'threads' },
       { k: 'threads_batch', label: '배치 스레드 (--threads-batch)', type: 'number', min: 0, hint: '0이면 자동', recKey: 'threads_batch' },
       { k: 'prio', label: '프로세스 우선순위 (--prio)', type: 'select', opts: [['-1', '낮음'], ['0', '보통'], ['1', '중간'], ['2', '높음'], ['3', '실시간']], num: true }
     ] },
     { title: 'MTP · 투기적 디코딩', fields: [
-      { k: 'speculative_mode', label: '방식', type: 'select', opts: [['none', '사용 안 함'], ['draft-mtp', 'MTP 추측 디코딩 (내장 / 외부 MTP)'], ['draft-model', '드래프트 모델']], hint: '추가 메모리(약 2~2.5 GB) 필요 · 부팅 실패 시 메인 모델 단독 실행으로 자동 폴백합니다.' },
-      { k: 'draft_model_id', label: '외부 MTP 어시스턴트 · 드래프트 모델', type: 'model', cats: ['draft_mtp', 'llm'], hint: '비우면 내장 MTP 사용(Qwen 등), Gemma 4 외부 MTP(.gguf) 선택 시 어시스턴트 모드로 실행합니다.' },
+      { k: 'speculative_mode', label: '방식', type: 'select', opts: [['none', '사용 안 함'], ['draft-mtp', 'MTP 추측 디코딩 (기본 / 외부 MTP)'], ['draft-model', '드래프트 모델']], hint: '추가 메모리(약 2~2.5 GB) 필요 · 부팅 실패 시 메인 모델 단독 실행으로 자동 폴백합니다.' },
+      { k: 'draft_model_id', label: '외부 MTP 어시스턴트 · 드래프트 모델', type: 'model', cats: ['draft_mtp', 'llm'], hint: '비우면 기본 MTP 사용(Qwen 등), Gemma 4 외부 MTP(.gguf) 선택 시 어시스턴트 모드로 실행합니다.' },
       { k: 'specMtpModelPath', label: '외부 MTP 모델 직접 경로 (.gguf, 선택)', type: 'text', hint: '모델 폴더 외부의 Gemma 4 MTP 어시스턴트 GGUF 경로를 직접 입력할 수 있습니다.' },
       { k: 'spec_draft_n_max', label: '최대 초안 토큰 (--spec-draft-n-max)', type: 'number', min: 1, max: 256 },
       { k: 'spec_draft_p_min', label: '최소 확률 (--spec-draft-p-min)', type: 'number', min: 0, max: 1, step: 0.05 }
@@ -305,7 +305,7 @@
       p.flash_attn = 'on'; notes.push('V 캐시 양자화는 Flash Attention이 필요해 Flash Attention을 자동으로 켰습니다.');
     }
     if (p.speculative_mode === 'draft-mtp' || p.specMtpEnabled) {
-      if (p.parallel !== 1) { p.parallel = 1; notes.push('MTP 투기적 디코딩 사용 시 병렬 슬롯을 1로 고정합니다.'); }
+      if (p.parallel !== 1) { p.parallel = 1; notes.push('MTP 투기적 디코딩 사용 시 병렬 처리 칸을 1로 고정합니다.'); }
       notes.push('MTP 투기적 디코딩을 켜면 추가 VRAM/메모리(약 2~2.5 GB)가 필요합니다.');
     }
     return notes;
@@ -320,7 +320,7 @@
       el('h2', { text: 'GPU · VRAM' }),
       el('dl', { class: 'kv' }, [
         el('dt', { text: '장치' }), el('dd', { text: g.deviceName }),
-        el('dt', { text: '백엔드' }), el('dd', { text: g.backend.toUpperCase() + (g.smArch ? ' · ' + g.smArch : '') + (g.driverVersion ? ' · 드라이버 ' + g.driverVersion : '') }),
+        el('dt', { text: '연산 엔진' }), el('dd', { text: g.backend.toUpperCase() + (g.smArch ? ' · ' + g.smArch : '') + (g.driverVersion ? ' · 드라이버 ' + g.driverVersion : '') }),
         el('dt', { text: 'VRAM' }), el('dd', { text: g.vramTotalMb ? '전체 ' + fmtMb(g.vramTotalMb) + ' · 사용 가능 ' + fmtMb(g.vramFreeMb) : '정보 없음' }),
         el('dt', { text: 'CPU' }), el('dd', { text: s.cpu.model + ' · 권장 스레드 ' + s.cpu.recommendedThreads + '/' + s.cpu.recommendedThreadsBatch })
       ]),
@@ -371,7 +371,7 @@
       el('h2', { text: '인식한 모델' }),
       el('dl', { class: 'kv' }, [
         el('dt', { text: 'LLM' }), el('dd', { text: (counts.llm || 0) + '개' }),
-        el('dt', { text: '이미지 본체' }), el('dd', { text: ((counts.checkpoints || 0) + (counts.diffusion_models || 0)) + '개' }),
+        el('dt', { text: '이미지 기본 모델' }), el('dd', { text: ((counts.checkpoints || 0) + (counts.diffusion_models || 0)) + '개' }),
         el('dt', { text: 'LoRA · VAE' }), el('dd', { text: (counts.loras || 0) + '개 · ' + (counts.vae || 0) + '개' }),
         el('dt', { text: '텍스트 인코더' }), el('dd', { text: (counts.text_encoders || 0) + '개' }),
         el('dt', { text: '드래프트 · MTP' }), el('dd', { text: (counts.draft_mtp || 0) + '개' })

@@ -781,7 +781,7 @@ function createMainWindow(forceShow = false): BrowserWindow {
         persistDesktopSettings({ trayNoticeShown: true });
         showTrayBalloonOrNotice(
           'RONA Desktop이 시스템 트레이에서 실행 중입니다',
-          '내장 CUDA 서버와 모바일 연동이 유지됩니다. 종료하려면 트레이 아이콘 우클릭 메뉴에서 앱 종료를 선택하세요.'
+          '로컬 CUDA 서버와 모바일 연동이 유지됩니다. 종료하려면 트레이 아이콘 우클릭 메뉴에서 앱 종료를 선택하세요.'
         );
       }
       minimizeMainWindowToTray(win);
