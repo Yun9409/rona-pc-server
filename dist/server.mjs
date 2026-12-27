@@ -8784,9 +8784,11 @@ function buildSdArgs(input) {
     if (explicitAttnType) {
       const guardedAttn = sanitizeAttnTypeExpr(explicitAttnType, input.gpu, attnWarnings);
       if (input.gpu?.backend === "cpu" && ADVANCED_ATTN_TOKEN_RE.test(guardedAttn)) {
-        attnWarnings.push(
-          `CPU \uD658\uACBD\uC5D0\uC11C\uB294 ${guardedAttn} \uC5B4\uD150\uC158\uC744 \uC0AC\uC6A9\uD560 \uC218 \uC5C6\uC5B4 \uAE30\uBCF8 \uC5B4\uD150\uC158\uC73C\uB85C \uD3F4\uBC31\uD588\uC2B5\uB2C8\uB2E4.`
-        );
+        if (guardedAttn.toLowerCase() !== "sage") {
+          attnWarnings.push(
+            `CPU \uD658\uACBD\uC5D0\uC11C\uB294 ${guardedAttn} \uC5B4\uD150\uC158\uC744 \uC0AC\uC6A9\uD560 \uC218 \uC5C6\uC5B4 \uAE30\uBCF8 \uC5B4\uD150\uC158\uC73C\uB85C \uD3F4\uBC31\uD588\uC2B5\uB2C8\uB2E4.`
+          );
+        }
       } else {
         const attnTypeFlag = probe && probe.ok ? pickFlag(probe, ["--attn-type"]) : "--attn-type";
         if (attnTypeFlag) {
@@ -8810,9 +8812,11 @@ function buildSdArgs(input) {
       if (ADVANCED_ATTN_TOKEN_RE.test(flashAttnVal)) {
         const guardedAttn = sanitizeAttnTypeExpr(flashAttnVal, input.gpu, attnWarnings);
         if (input.gpu?.backend === "cpu" && ADVANCED_ATTN_TOKEN_RE.test(guardedAttn)) {
-          attnWarnings.push(
-            `CPU \uD658\uACBD\uC5D0\uC11C\uB294 ${guardedAttn} \uC5B4\uD150\uC158\uC744 \uC0AC\uC6A9\uD560 \uC218 \uC5C6\uC5B4 \uAE30\uBCF8 \uC5B4\uD150\uC158\uC73C\uB85C \uD3F4\uBC31\uD588\uC2B5\uB2C8\uB2E4.`
-          );
+          if (guardedAttn.toLowerCase() !== "sage") {
+            attnWarnings.push(
+              `CPU \uD658\uACBD\uC5D0\uC11C\uB294 ${guardedAttn} \uC5B4\uD150\uC158\uC744 \uC0AC\uC6A9\uD560 \uC218 \uC5C6\uC5B4 \uAE30\uBCF8 \uC5B4\uD150\uC158\uC73C\uB85C \uD3F4\uBC31\uD588\uC2B5\uB2C8\uB2E4.`
+            );
+          }
         } else {
           const attnTypeFlag = pickFlag(probe, ["--attn-type"]);
           if (attnTypeFlag) {

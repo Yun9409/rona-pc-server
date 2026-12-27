@@ -197,9 +197,11 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
     if (explicitAttnType) {
       const guardedAttn = sanitizeAttnTypeExpr(explicitAttnType, input.gpu, attnWarnings);
       if (input.gpu?.backend === 'cpu' && ADVANCED_ATTN_TOKEN_RE.test(guardedAttn)) {
-        attnWarnings.push(
-          `CPU 환경에서는 ${guardedAttn} 어텐션을 사용할 수 없어 기본 어텐션으로 폴백했습니다.`
-        );
+        if (guardedAttn.toLowerCase() !== 'sage') {
+          attnWarnings.push(
+            `CPU 환경에서는 ${guardedAttn} 어텐션을 사용할 수 없어 기본 어텐션으로 폴백했습니다.`
+          );
+        }
       } else {
         const attnTypeFlag = probe && probe.ok ? pickFlag(probe, ['--attn-type']) : '--attn-type';
         if (attnTypeFlag) {
@@ -223,9 +225,11 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
       if (ADVANCED_ATTN_TOKEN_RE.test(flashAttnVal)) {
         const guardedAttn = sanitizeAttnTypeExpr(flashAttnVal, input.gpu, attnWarnings);
         if (input.gpu?.backend === 'cpu' && ADVANCED_ATTN_TOKEN_RE.test(guardedAttn)) {
-          attnWarnings.push(
-            `CPU 환경에서는 ${guardedAttn} 어텐션을 사용할 수 없어 기본 어텐션으로 폴백했습니다.`
-          );
+          if (guardedAttn.toLowerCase() !== 'sage') {
+            attnWarnings.push(
+              `CPU 환경에서는 ${guardedAttn} 어텐션을 사용할 수 없어 기본 어텐션으로 폴백했습니다.`
+            );
+          }
         } else {
           const attnTypeFlag = pickFlag(probe, ['--attn-type']);
           if (attnTypeFlag) {

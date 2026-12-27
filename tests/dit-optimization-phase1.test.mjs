@@ -166,7 +166,7 @@ describe('RONA PC Server DiT optimization phase 1 regressions', () => {
       assert.deepEqual(sageDefault.warnings, []);
     }
 
-    // CPU-only environment falls back safely without --attn-type sage
+    // CPU-only environment falls back silently for default sage, and warns for explicit GPU kernel
     const cpuFallback = lib.buildSdArgs({
       host: '127.0.0.1',
       port: 8088,
@@ -175,7 +175,17 @@ describe('RONA PC Server DiT optimization phase 1 regressions', () => {
       probe: modernProbe,
     });
     assert.equal(cpuFallback.args.includes('--attn-type'), false);
-    assert.ok(cpuFallback.warnings.some((w) => w.includes('CPU') && w.includes('sage')));
+    assert.deepEqual(cpuFallback.warnings, []);
+
+    const cpuForcedFallback = lib.buildSdArgs({
+      host: '127.0.0.1',
+      port: 8088,
+      gpu: { backend: 'cpu', deviceName: 'CPU', computeCap: '', smArch: '' },
+      preset: { ...defaultPreset, attn_type: 'sage2' },
+      probe: modernProbe,
+    });
+    assert.equal(cpuForcedFallback.args.includes('--attn-type'), false);
+    assert.ok(cpuForcedFallback.warnings.some((w) => w.includes('CPU') && w.includes('sage2')));
 
     // Legacy sd-server without --attn-type falls back to --flash-attn with warning
     const legacyProbe = {
