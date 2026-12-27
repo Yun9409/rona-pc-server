@@ -29,7 +29,8 @@ var SYNC_NAMESPACES = [
   "ltm",
   "presets",
   "galleryMeta",
-  "risuData"
+  "risuData",
+  "secrets"
 ];
 var SD_STAGE_LABELS = {
   queued: "\uB300\uAE30 \uC911",
@@ -5468,8 +5469,68 @@ function emptyRecordsMap() {
     ltm: {},
     presets: {},
     galleryMeta: {},
-    risuData: {}
+    risuData: {},
+    secrets: {}
   };
+}
+function mergeSecretsPayload(existingPayload, incomingPayload, existingUpdatedAt, incomingUpdatedAt) {
+  const readEntries = (raw, fallbackTs) => {
+    const out = {};
+    if (!isPlainObj(raw)) return out;
+    const src = isPlainObj(raw.entries) ? raw.entries : raw;
+    for (const [key, item] of Object.entries(src)) {
+      const k = key.trim();
+      if (!k || k === "kind" || k === "entries") continue;
+      if (typeof item === "string") {
+        const val2 = item.trim();
+        if (val2) out[k] = { value: val2, updatedAt: fallbackTs };
+        continue;
+      }
+      if (!isPlainObj(item)) continue;
+      const val = typeof item.value === "string" ? item.value.trim() : "";
+      const ts = typeof item.updatedAt === "number" && Number.isFinite(item.updatedAt) && item.updatedAt > 0 ? Math.round(item.updatedAt) : fallbackTs;
+      const clearedAt = typeof item.clearedAt === "number" && Number.isFinite(item.clearedAt) && item.clearedAt > 0 ? Math.round(item.clearedAt) : void 0;
+      out[k] = clearedAt ? { value: val, updatedAt: ts, clearedAt } : { value: val, updatedAt: ts };
+    }
+    return out;
+  };
+  const ex = readEntries(existingPayload, existingUpdatedAt);
+  const inc = readEntries(incomingPayload, incomingUpdatedAt);
+  const keys = /* @__PURE__ */ new Set([...Object.keys(ex), ...Object.keys(inc)]);
+  const merged = {};
+  for (const k of keys) {
+    const a = ex[k];
+    const b = inc[k];
+    if (a && !b) {
+      merged[k] = a;
+      continue;
+    }
+    if (!a && b) {
+      if (b.value || b.clearedAt) merged[k] = b;
+      continue;
+    }
+    if (!a || !b) continue;
+    const aCleared = Boolean(a.clearedAt && !a.value);
+    const bCleared = Boolean(b.clearedAt && !b.value);
+    if (bCleared && !aCleared) {
+      merged[k] = (b.clearedAt || 0) >= a.updatedAt ? b : a;
+      continue;
+    }
+    if (aCleared && !bCleared) {
+      merged[k] = b.value && b.updatedAt > (a.clearedAt || 0) ? b : a;
+      continue;
+    }
+    if (a.value && !b.value) {
+      merged[k] = a;
+      continue;
+    }
+    if (!a.value && b.value) {
+      merged[k] = b;
+      continue;
+    }
+    merged[k] = b.updatedAt >= a.updatedAt ? b : a;
+  }
+  return { kind: "api_secrets_v1", entries: merged };
 }
 var LEGACY_MSG_ID_TS_RE = /^msg-(\d{13})(?:[-_].*)?$/;
 var MIN_LEGACY_TS_MS = 15778368e5;
@@ -5869,7 +5930,7 @@ var SyncStore = class {
   persist() {
     mkdirSync4(this.syncDir, { recursive: true });
     const tmp = `${this.stateFile}.tmp`;
-    writeFileSync3(tmp, JSON.stringify(this.state, null, 2), "utf8");
+    writeFileSync3(tmp, JSON.stringify(this.state, null, 2), { encoding: "utf8", mode: 384 });
     renameSync4(tmp, this.stateFile);
   }
   subscribe(listener) {
@@ -5894,6 +5955,7 @@ var SyncStore = class {
       presets: 0,
       galleryMeta: 0,
       risuData: 0,
+      secrets: 0,
       blobs: 0
     };
     for (const ns of SYNC_NAMESPACES) {
@@ -6088,6 +6150,35 @@ var SyncStore = class {
         bucket[id] = nextRec;
         this.setCachedPayloadJson("chats", id, mergedJson);
         touchedNamespaces.add("chats");
+        outRecords.push(nextRec);
+        merged += 1;
+        continue;
+      }
+      if (raw.namespace === "secrets" && !existing.deletedAt) {
+        const existingJson = this.getCachedPayloadJson("secrets", id, existing.payload);
+        const mergedPayload = mergeSecretsPayload(
+          existing.payload,
+          raw.payload,
+          existing.updatedAt,
+          incomingUpdatedAt
+        );
+        const mergedJson = JSON.stringify(mergedPayload);
+        if (mergedJson === existingJson && incomingUpdatedAt <= existing.updatedAt) {
+          skipped += 1;
+          continue;
+        }
+        this.state.cursor += 1;
+        const nextRec = {
+          id,
+          namespace: "secrets",
+          updatedAt: Math.max(existing.updatedAt, incomingUpdatedAt),
+          deviceId: cleanDevice,
+          cursor: this.state.cursor,
+          payload: mergedPayload
+        };
+        bucket[id] = nextRec;
+        this.setCachedPayloadJson("secrets", id, mergedJson);
+        touchedNamespaces.add("secrets");
         outRecords.push(nextRec);
         merged += 1;
         continue;
@@ -18464,7 +18555,8 @@ var ALLOWED_EXTERNAL_PROXY_DOMAINS = [
   "openai.com",
   "googleapis.com",
   "anthropic.com",
-  "novelai.net"
+  "novelai.net",
+  "elevenlabs.io"
 ];
 function isPrivateOrBlockedIp(hostname) {
   const clean = hostname.replace(/^\[|\]$/g, "").toLowerCase();

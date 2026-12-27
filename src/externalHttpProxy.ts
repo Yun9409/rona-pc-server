@@ -11,6 +11,7 @@ export const ALLOWED_EXTERNAL_PROXY_DOMAINS = [
   'googleapis.com',
   'anthropic.com',
   'novelai.net',
+  'elevenlabs.io',
 ] as const;
 
 export interface ExternalHttpFetchRequest {

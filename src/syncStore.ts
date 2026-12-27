@@ -67,7 +67,102 @@ function emptyRecordsMap(): Record<SyncNamespace, Record<string, SyncRecord>> {
     presets: {},
     galleryMeta: {},
     risuData: {},
+    secrets: {},
   };
+}
+
+export interface SecretSyncEntry {
+  value: string;
+  updatedAt: number;
+  clearedAt?: number;
+}
+
+export interface SecretsSyncPayload {
+  kind: 'api_secrets_v1';
+  entries: Record<string, SecretSyncEntry>;
+}
+
+/**
+ * Non-Empty LWW (Last-Write-Wins) secret entry merge:
+ * - An empty incoming value without an explicit `clearedAt` NEVER overwrites a non-empty value.
+ * - A non-empty incoming value always fills an empty slot.
+ * - Between two non-empty values, the higher `updatedAt` wins.
+ * - An explicit `clearedAt` greater than the other entry's `updatedAt` clears the entry.
+ */
+export function mergeSecretsPayload(
+  existingPayload: unknown,
+  incomingPayload: unknown,
+  existingUpdatedAt: number,
+  incomingUpdatedAt: number
+): SecretsSyncPayload {
+  const readEntries = (raw: unknown, fallbackTs: number): Record<string, SecretSyncEntry> => {
+    const out: Record<string, SecretSyncEntry> = {};
+    if (!isPlainObj(raw)) return out;
+    const src = isPlainObj(raw.entries) ? raw.entries : raw;
+    for (const [key, item] of Object.entries(src)) {
+      const k = key.trim();
+      if (!k || k === 'kind' || k === 'entries') continue;
+      if (typeof item === 'string') {
+        const val = item.trim();
+        if (val) out[k] = { value: val, updatedAt: fallbackTs };
+        continue;
+      }
+      if (!isPlainObj(item)) continue;
+      const val = typeof item.value === 'string' ? item.value.trim() : '';
+      const ts =
+        typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) && item.updatedAt > 0
+          ? Math.round(item.updatedAt)
+          : fallbackTs;
+      const clearedAt =
+        typeof item.clearedAt === 'number' && Number.isFinite(item.clearedAt) && item.clearedAt > 0
+          ? Math.round(item.clearedAt)
+          : undefined;
+      out[k] = clearedAt ? { value: val, updatedAt: ts, clearedAt } : { value: val, updatedAt: ts };
+    }
+    return out;
+  };
+
+  const ex = readEntries(existingPayload, existingUpdatedAt);
+  const inc = readEntries(incomingPayload, incomingUpdatedAt);
+  const keys = new Set([...Object.keys(ex), ...Object.keys(inc)]);
+  const merged: Record<string, SecretSyncEntry> = {};
+
+  for (const k of keys) {
+    const a = ex[k];
+    const b = inc[k];
+    if (a && !b) {
+      merged[k] = a;
+      continue;
+    }
+    if (!a && b) {
+      if (b.value || b.clearedAt) merged[k] = b;
+      continue;
+    }
+    if (!a || !b) continue;
+
+    // Explicit clear wins only when strictly newer than the non-empty entry
+    const aCleared = Boolean(a.clearedAt && !a.value);
+    const bCleared = Boolean(b.clearedAt && !b.value);
+    if (bCleared && !aCleared) {
+      merged[k] = (b.clearedAt || 0) >= a.updatedAt ? b : a;
+      continue;
+    }
+    if (aCleared && !bCleared) {
+      merged[k] = b.value && b.updatedAt > (a.clearedAt || 0) ? b : a;
+      continue;
+    }
+    if (a.value && !b.value) {
+      merged[k] = a;
+      continue;
+    }
+    if (!a.value && b.value) {
+      merged[k] = b;
+      continue;
+    }
+    merged[k] = b.updatedAt >= a.updatedAt ? b : a;
+  }
+
+  return { kind: 'api_secrets_v1', entries: merged };
 }
 
 const LEGACY_MSG_ID_TS_RE = /^msg-(\d{13})(?:[-_].*)?$/;
@@ -574,7 +669,7 @@ export class SyncStore {
   private persist(): void {
     mkdirSync(this.syncDir, { recursive: true });
     const tmp = `${this.stateFile}.tmp`;
-    writeFileSync(tmp, JSON.stringify(this.state, null, 2), 'utf8');
+    writeFileSync(tmp, JSON.stringify(this.state, null, 2), { encoding: 'utf8', mode: 0o600 });
     renameSync(tmp, this.stateFile);
   }
 
@@ -603,6 +698,7 @@ export class SyncStore {
       presets: 0,
       galleryMeta: 0,
       risuData: 0,
+      secrets: 0,
       blobs: 0,
     };
     for (const ns of SYNC_NAMESPACES) {
@@ -849,6 +945,37 @@ export class SyncStore {
         bucket[id] = nextRec;
         this.setCachedPayloadJson('chats', id, mergedJson);
         touchedNamespaces.add('chats');
+        outRecords.push(nextRec);
+        merged += 1;
+        continue;
+      }
+
+      // secrets 네임스페이스는 항상 Non-Empty LWW 필드별 안전 병합 (빈칸 덮어쓰기 방지)
+      if (raw.namespace === 'secrets' && !existing.deletedAt) {
+        const existingJson = this.getCachedPayloadJson('secrets', id, existing.payload);
+        const mergedPayload = mergeSecretsPayload(
+          existing.payload,
+          raw.payload,
+          existing.updatedAt,
+          incomingUpdatedAt
+        );
+        const mergedJson = JSON.stringify(mergedPayload);
+        if (mergedJson === existingJson && incomingUpdatedAt <= existing.updatedAt) {
+          skipped += 1;
+          continue;
+        }
+        this.state.cursor += 1;
+        const nextRec: SyncRecord = {
+          id,
+          namespace: 'secrets',
+          updatedAt: Math.max(existing.updatedAt, incomingUpdatedAt),
+          deviceId: cleanDevice,
+          cursor: this.state.cursor,
+          payload: mergedPayload,
+        };
+        bucket[id] = nextRec;
+        this.setCachedPayloadJson('secrets', id, mergedJson);
+        touchedNamespaces.add('secrets');
         outRecords.push(nextRec);
         merged += 1;
         continue;

@@ -1132,4 +1132,159 @@ describe('RONA Sync 실시간 양방향 동기화 허브', () => {
       ['new-m1']
     );
   });
+
+  it('merges secrets namespace with Non-Empty LWW and keeps counts.secrets accurate', async () => {
+    const authHeaders = { Authorization: `Bearer ${TOKEN}` };
+
+    const seedRes = await req(port, 'POST', '/api/sync/push', {
+      headers: authHeaders,
+      body: {
+        deviceId: 'phone-a',
+        changes: [
+          {
+            id: 'api_secrets_v1',
+            namespace: 'secrets',
+            updatedAt: 1_000_000,
+            payload: {
+              kind: 'api_secrets_v1',
+              entries: {
+                hfToken: { value: 'hf_keep_me', updatedAt: 1_000_000 },
+                elevenLabsApiKey: { value: 'el_old_key', updatedAt: 1_000_000 },
+                civitaiToken: { value: 'civ_clear_me', updatedAt: 1_000_000 },
+              },
+            },
+          },
+        ],
+      },
+    });
+    assert.equal(seedRes.status, 200);
+    assert.equal(seedRes.json.applied, 1);
+
+    // Empty incoming without clearedAt MUST NOT wipe hfToken; newer non-empty wins; explicit clearedAt clears
+    const mergeRes = await req(port, 'POST', '/api/sync/push', {
+      headers: authHeaders,
+      body: {
+        deviceId: 'pc-b',
+        changes: [
+          {
+            id: 'api_secrets_v1',
+            namespace: 'secrets',
+            updatedAt: 1_005_000,
+            payload: {
+              kind: 'api_secrets_v1',
+              entries: {
+                hfToken: { value: '', updatedAt: 1_009_000 },
+                elevenLabsApiKey: { value: 'el_new_key', updatedAt: 1_004_000 },
+                civitaiToken: { value: '', updatedAt: 1_005_000, clearedAt: 1_005_000 },
+                'provider:anthropic': { value: 'sk-ant-synced', updatedAt: 1_005_000 },
+              },
+            },
+          },
+        ],
+      },
+    });
+    assert.equal(mergeRes.status, 200);
+
+    const statusRes = await req(port, 'GET', '/api/sync/status', { headers: authHeaders });
+    assert.equal(statusRes.status, 200);
+    assert.equal(statusRes.json.counts.secrets, 1);
+
+    const pulled = await req(port, 'POST', '/api/sync/pull', {
+      headers: authHeaders,
+      body: { sinceCursor: 0, namespaces: ['secrets'] },
+    });
+    assert.equal(pulled.status, 200);
+    const rec = pulled.json.records.find((r) => r.id === 'api_secrets_v1');
+    assert.ok(rec);
+    assert.equal(rec.payload.entries.hfToken.value, 'hf_keep_me');
+    assert.equal(rec.payload.entries.elevenLabsApiKey.value, 'el_new_key');
+    assert.equal(rec.payload.entries.civitaiToken.value, '');
+    assert.equal(rec.payload.entries.civitaiToken.clearedAt, 1_005_000);
+    assert.equal(rec.payload.entries['provider:anthropic'].value, 'sk-ant-synced');
+  });
+
+  it('propagates batched LTM bulk-delete tombstones via pull and SSE', async () => {
+    const authHeaders = { Authorization: `Bearer ${TOKEN}` };
+
+    const pushSeed = await req(port, 'POST', '/api/sync/push', {
+      headers: authHeaders,
+      body: {
+        deviceId: 'phone-a',
+        changes: [
+          {
+            id: 'ltm-bulk-1',
+            namespace: 'ltm',
+            updatedAt: 2_000_000,
+            payload: { id: 'ltm-bulk-1', summary: '삭제 대상 1', pinned: false },
+          },
+          {
+            id: 'ltm-bulk-2',
+            namespace: 'ltm',
+            updatedAt: 2_000_000,
+            payload: { id: 'ltm-bulk-2', summary: '고정 유지', pinned: true },
+          },
+        ],
+      },
+    });
+    assert.equal(pushSeed.status, 200);
+    const preCursor = pushSeed.json.cursor;
+
+    const events = [];
+    const sseReq = http.request({
+      host: '127.0.0.1',
+      port,
+      method: 'GET',
+      path: `/api/sync/events?sinceCursor=${preCursor}`,
+      headers: { ...authHeaders, Accept: 'text/event-stream' },
+    });
+    const sseReady = new Promise((resolve, reject) => {
+      let buf = '';
+      sseReq.on('response', (res) => {
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          buf += chunk;
+          const parts = buf.split('\n\n');
+          buf = parts.pop() || '';
+          for (const part of parts) {
+            if (part.includes('data:')) events.push(part);
+          }
+          resolve();
+        });
+      });
+      sseReq.on('error', reject);
+      sseReq.end();
+    });
+
+    await new Promise((r) => setTimeout(r, 80));
+    const bulkDel = await req(port, 'POST', '/api/sync/push', {
+      headers: authHeaders,
+      body: {
+        deviceId: 'phone-a',
+        changes: [
+          {
+            id: 'ltm-bulk-1',
+            namespace: 'ltm',
+            updatedAt: 2_010_000,
+            deleted: true,
+            deletedAt: 2_010_000,
+          },
+        ],
+      },
+    });
+    assert.equal(bulkDel.status, 200);
+    assert.equal(bulkDel.json.applied, 1);
+
+    await Promise.race([sseReady, new Promise((r) => setTimeout(r, 500))]);
+    sseReq.destroy();
+
+    const pulled = await req(port, 'POST', '/api/sync/pull', {
+      headers: authHeaders,
+      body: { sinceCursor: preCursor, namespaces: ['ltm'] },
+    });
+    assert.equal(pulled.status, 200);
+    const tomb = pulled.json.records.find((r) => r.id === 'ltm-bulk-1');
+    assert.ok(tomb);
+    assert.equal(tomb.deleted, true);
+    assert.ok(events.length >= 1, 'Expected SSE event for batched LTM tombstone');
+  });
 });
