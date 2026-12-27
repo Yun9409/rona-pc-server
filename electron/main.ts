@@ -21,6 +21,12 @@ import { pathToFileURL } from 'node:url';
 import { inflateRawSync } from 'node:zlib';
 import type { AppContext } from '../src/app';
 import {
+  EMBEDDED_WATCHDOG_FAILURE_THRESHOLD,
+  EMBEDDED_WATCHDOG_PING_TIMEOUT_MS,
+  createEmbeddedWatchdogController,
+  isServerWorkBusy,
+} from '../src/watchdogPolicy';
+import {
   checkDesktopReleaseUpdate,
   downloadAndVerifyDesktopInstaller,
   launchSilentNsisUpdateAndRelaunch,
@@ -1476,40 +1482,36 @@ function startEmbeddedServerWatchdog(): void {
   if (embeddedServerWatchdogTimer) {
     clearInterval(embeddedServerWatchdogTimer);
   }
-  embeddedServerWatchdogTimer = setInterval(() => {
-    if (isQuitting || serverRestartInFlight) return;
-    if (!httpServer || !httpServer.listening || !serverCtx) {
-      void restartEmbeddedPcServer('watchdog-not-listening').catch((err) => {
+  const controller = createEmbeddedWatchdogController({
+    pingTimeoutMs: EMBEDDED_WATCHDOG_PING_TIMEOUT_MS,
+    failureThreshold: EMBEDDED_WATCHDOG_FAILURE_THRESHOLD,
+    shouldSkip: () => Boolean(isQuitting || serverRestartInFlight),
+    isBusy: () => {
+      try {
+        return isServerWorkBusy(serverCtx?.manager?.getActiveWorkStatus?.());
+      } catch {
+        return false;
+      }
+    },
+    isListening: () => Boolean(httpServer && httpServer.listening && serverCtx),
+    ping: async (timeoutMs) => {
+      const res = await fetch(`${getLocalBaseUrl()}/api/ping`, {
+        headers: { 'Cache-Control': 'no-cache' },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      return { ok: res.ok, status: res.status };
+    },
+    restart: (reason) => {
+      watchdogConsecutiveFailures = 0;
+      return restartEmbeddedPcServer(reason).catch((err) => {
         console.warn('[RONA Desktop] 워치독 재시작 실패:', err instanceof Error ? err.message : err);
       });
-      return;
-    }
-    void fetch(`${getLocalBaseUrl()}/api/ping`, {
-      headers: { 'Cache-Control': 'no-cache' },
-      signal: AbortSignal.timeout(4_000),
-    })
-      .then((res) => {
-        if (res.ok) {
-          watchdogConsecutiveFailures = 0;
-          return;
-        }
-        watchdogConsecutiveFailures += 1;
-        if (watchdogConsecutiveFailures >= 2) {
-          watchdogConsecutiveFailures = 0;
-          void restartEmbeddedPcServer(`watchdog-ping-http-${res.status}`).catch((err) => {
-            console.warn('[RONA Desktop] 워치독 재시작 실패:', err instanceof Error ? err.message : err);
-          });
-        }
-      })
-      .catch(() => {
-        watchdogConsecutiveFailures += 1;
-        if (watchdogConsecutiveFailures >= 2) {
-          watchdogConsecutiveFailures = 0;
-          void restartEmbeddedPcServer('watchdog-ping-timeout').catch((err) => {
-            console.warn('[RONA Desktop] 워치독 재시작 실패:', err instanceof Error ? err.message : err);
-          });
-        }
-      });
+    },
+  });
+  embeddedServerWatchdogTimer = setInterval(() => {
+    void controller.tick().then(() => {
+      watchdogConsecutiveFailures = controller.getConsecutiveFailures();
+    });
   }, EMBEDDED_WATCHDOG_INTERVAL_MS);
   embeddedServerWatchdogTimer.unref();
 }

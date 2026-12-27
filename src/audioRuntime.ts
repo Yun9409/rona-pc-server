@@ -483,11 +483,33 @@ function findFirstExisting(candidates: string[]): string {
 }
 
 export function resolveAudioModelsRoots(serverCfg: AudioServerCfg): string[] {
-  const roots: string[] = [path.join(appRoot(), 'models', 'audio')];
+  const audio = getEffectiveAudioConfig(serverCfg);
+  const rawRoots: string[] = [
+    path.join(appRoot(), 'models', 'audio'),
+    path.join(process.cwd(), 'models', 'audio'),
+  ];
   if (serverCfg.comfyui_models_root?.trim()) {
-    roots.push(path.join(serverCfg.comfyui_models_root.trim(), 'audio'));
+    rawRoots.push(path.join(serverCfg.comfyui_models_root.trim(), 'audio'));
   }
-  return [...new Set(roots)];
+  if (serverCfg.runtime_dir?.trim()) {
+    rawRoots.push(path.join(path.dirname(serverCfg.runtime_dir.trim()), 'models', 'audio'));
+  }
+  const configuredDirs = [
+    audio.zonosModelDir,
+    audio.supertonicModelDir,
+    audio.sttModelDir,
+  ].filter((d): d is string => Boolean(d && d.trim()));
+  for (const dir of configuredDirs) {
+    rawRoots.push(dir.trim());
+    rawRoots.push(path.dirname(dir.trim()));
+  }
+  const configuredFiles = [audio.sileroVadModelPath, audio.whisperModelPath].filter(
+    (f): f is string => Boolean(f && f.trim())
+  );
+  for (const file of configuredFiles) {
+    rawRoots.push(path.dirname(file.trim()));
+  }
+  return [...new Set(rawRoots.map((r) => path.resolve(r)))];
 }
 
 export function primaryAudioModelsDir(): string {
@@ -499,6 +521,20 @@ function resolveArtifactTargetPath(serverCfg: AudioServerCfg, spec: KoreanAudioA
     return path.join(serverCfg.runtime_dir, spec.targetSubpath);
   }
   return path.join(appRoot(), 'models', spec.targetSubpath);
+}
+
+function resolveArtifactCandidatePaths(serverCfg: AudioServerCfg, spec: KoreanAudioArtifactSpec): string[] {
+  const primary = resolveArtifactTargetPath(serverCfg, spec);
+  if (spec.targetBase === 'runtime') {
+    return [primary];
+  }
+  const leaf = path.basename(spec.targetSubpath);
+  const candidates: string[] = [primary];
+  for (const root of resolveAudioModelsRoots(serverCfg)) {
+    candidates.push(path.join(root, leaf));
+    candidates.push(path.join(root, spec.targetSubpath));
+  }
+  return [...new Set(candidates.map((c) => path.resolve(c)))];
 }
 
 function getEffectiveAudioConfig(serverCfg: AudioServerCfg): AudioConfig {
@@ -1050,13 +1086,74 @@ function computePathDiskBytes(targetPath: string, maxDepth = 4): number {
   }
 }
 
-function isArtifactInstalled(serverCfg: AudioServerCfg, spec: KoreanAudioArtifactSpec): boolean {
-  const target = resolveArtifactTargetPath(serverCfg, spec);
-  if (spec.kind === 'single_file') {
-    return existsSync(target);
+function resolveInstalledArtifactInfo(
+  serverCfg: AudioServerCfg,
+  spec: KoreanAudioArtifactSpec
+): { installed: boolean; path: string } {
+  const defaultTarget = resolveArtifactTargetPath(serverCfg, spec);
+  const audio = getEffectiveAudioConfig(serverCfg);
+  const runtimeDir = serverCfg.runtime_dir;
+
+  if (spec.id === 'runtime-audiocpp') {
+    const zBins = detectZonosBinaries(audio, runtimeDir);
+    if (zBins.serverPath || zBins.cliPath) {
+      return { installed: true, path: path.dirname(zBins.serverPath || zBins.cliPath) };
+    }
+  } else if (spec.id === 'runtime-sherpa-onnx') {
+    const sOff = detectSherpaBinary(audio, runtimeDir, 'sherpa-onnx-offline');
+    const sTts = detectSherpaBinary(audio, runtimeDir, 'sherpa-onnx-offline-tts');
+    if (sOff || sTts) {
+      return { installed: true, path: path.dirname(sOff || sTts) };
+    }
+  } else if (spec.id === 'tts-zonos3-mini') {
+    const zm = detectZonosModels(audio, serverCfg);
+    if (zm.backbonePath) {
+      return { installed: true, path: zm.dir || path.dirname(zm.backbonePath) };
+    }
+  } else if (spec.id === 'tts-supertonic3-ko') {
+    const sm = detectSupertonicModels(audio, serverCfg);
+    if (sm.dir) {
+      return { installed: true, path: sm.dir };
+    }
+  } else if (spec.id === 'stt-qwen3-asr-0.6b') {
+    const qm = detectQwen3AsrModels(audio, serverCfg);
+    if (qm.dir) {
+      return { installed: true, path: qm.dir };
+    }
+  } else if (spec.id === 'stt-zipformer-ko') {
+    const zfm = detectZipformerKoModels(audio, serverCfg);
+    if (zfm.dir) {
+      return { installed: true, path: zfm.dir };
+    }
+  } else if (spec.id === 'vad-silero') {
+    const vadPath = detectSileroVadPath(audio, serverCfg);
+    if (vadPath) {
+      return { installed: true, path: vadPath };
+    }
+  } else if (spec.id === 'stt-whisper-ko-turbo') {
+    const wm = detectWhisperModel(audio, serverCfg);
+    if (wm) {
+      return { installed: true, path: wm };
+    }
   }
-  if (!existsSync(target)) return false;
-  return spec.requiredMarkers.some((marker) => Boolean(findFileRecursive(target, marker, 3)));
+
+  for (const candidate of resolveArtifactCandidatePaths(serverCfg, spec)) {
+    if (spec.kind === 'single_file') {
+      if (existsSync(candidate)) {
+        return { installed: true, path: candidate };
+      }
+      continue;
+    }
+    if (!existsSync(candidate)) continue;
+    if (spec.requiredMarkers.some((marker) => Boolean(findFileRecursive(candidate, marker, 3)))) {
+      return { installed: true, path: candidate };
+    }
+  }
+  return { installed: false, path: defaultTarget };
+}
+
+function isArtifactInstalled(serverCfg: AudioServerCfg, spec: KoreanAudioArtifactSpec): boolean {
+  return resolveInstalledArtifactInfo(serverCfg, spec).installed;
 }
 
 export function getAudioCatalog(serverCfg: AudioServerCfg): {
@@ -1067,8 +1164,7 @@ export function getAudioCatalog(serverCfg: AudioServerCfg): {
   return {
     ok: true,
     artifacts: KOREAN_AUDIO_ARTIFACTS.map((spec) => {
-      const targetPath = resolveArtifactTargetPath(serverCfg, spec);
-      const installed = isArtifactInstalled(serverCfg, spec);
+      const info = resolveInstalledArtifactInfo(serverCfg, spec);
       return {
         id: spec.id,
         name: spec.name,
@@ -1076,9 +1172,9 @@ export function getAudioCatalog(serverCfg: AudioServerCfg): {
         recommended: spec.recommended,
         description: spec.description,
         sizeHint: spec.sizeHint,
-        sizeBytes: installed ? computePathDiskBytes(targetPath) : 0,
-        installed,
-        targetPath,
+        sizeBytes: info.installed ? computePathDiskBytes(info.path) : 0,
+        installed: info.installed,
+        targetPath: info.path,
       };
     }),
     installStatus: getAudioInstallStatus(),
@@ -1429,8 +1525,9 @@ export function getAudioStatus(
   };
 
   const models: AudioModelRuntimeInfo[] = KOREAN_AUDIO_ARTIFACTS.map((spec) => {
-    const targetPath = resolveArtifactTargetPath(serverCfg, spec);
-    const installed = isArtifactInstalled(serverCfg, spec);
+    const info = resolveInstalledArtifactInfo(serverCfg, spec);
+    const targetPath = info.path;
+    const installed = info.installed;
     const isZonosSpec = spec.id === 'tts-zonos3-mini';
     const isSupertonicSpec = spec.id === 'tts-supertonic3-ko';
     const isActiveModel =

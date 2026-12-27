@@ -611,34 +611,192 @@ export function ensurePromptTextTerminalPunctuation(promptText: string): string 
 
 export class VoiceBankStore {
   readonly dir: string;
+  private readonly legacyDir: string | null;
 
   constructor(customRoot?: string) {
     this.dir = voicesDir(customRoot);
     mkdirSync(this.dir, { recursive: true });
+    const cwdVoices = path.resolve(process.cwd(), 'voices');
+    this.legacyDir =
+      !customRoot && cwdVoices !== path.resolve(this.dir) ? cwdVoices : null;
+  }
+
+  private readPromptTextMap(dir: string): Map<string, string> {
+    const map = new Map<string, string>();
+    const pf = promptTextFile(dir);
+    if (!existsSync(pf)) return map;
+    try {
+      const lines = readFileSync(pf, 'utf8').split(/\r?\n/);
+      for (const line of lines) {
+        const sep = line.indexOf('|');
+        if (sep <= 0) continue;
+        const id = line.slice(0, sep).trim();
+        const prompt = line.slice(sep + 1).trim();
+        if (id && prompt) map.set(id, prompt);
+      }
+    } catch {
+      /* ignore malformed prompt_text */
+    }
+    return map;
+  }
+
+  private readOrRecoverEntriesFromDir(
+    dir: string,
+    persistIfRecovered: boolean
+  ): { entries: VoiceBankEntry[]; recovered: boolean } {
+    const idxFile = voicesIndexFile(dir);
+    let parsedEntries: VoiceBankEntry[] = [];
+    if (existsSync(idxFile)) {
+      try {
+        const parsed = JSON.parse(readFileSync(idxFile, 'utf8')) as unknown;
+        if (Array.isArray(parsed)) {
+          parsedEntries = parsed
+            .filter((item): item is VoiceBankEntry =>
+              Boolean(item && typeof item === 'object' && typeof (item as VoiceBankEntry).id === 'string')
+            )
+            .map((entry) => {
+              const embPath = path.join(dir, `${entry.id}.embedding.npy`);
+              const wavFile = entry.wavFile || `${entry.id}.wav`;
+              return {
+                ...entry,
+                wavFile,
+                savedFilePath: path.join(dir, wavFile),
+                hasEmbedding: existsSync(embPath),
+                embeddingFile: existsSync(embPath) ? `${entry.id}.embedding.npy` : entry.embeddingFile,
+              };
+            });
+        }
+      } catch {
+        parsedEntries = [];
+      }
+    }
+
+    const knownIds = new Set(parsedEntries.map((e) => e.id));
+    const knownWavFiles = new Set(parsedEntries.map((e) => e.wavFile));
+    const promptMap = this.readPromptTextMap(dir);
+    let recovered = false;
+
+    try {
+      if (existsSync(dir)) {
+        const files = readdirSync(dir);
+        for (const file of files) {
+          const lower = file.toLowerCase();
+          if (!lower.endsWith('.wav') || lower.endsWith('.16k.wav') || lower.endsWith('.tmp')) {
+            continue;
+          }
+          if (knownWavFiles.has(file)) continue;
+          const stem = file.slice(0, -4);
+          if (!isValidVoiceId(stem) || knownIds.has(stem)) continue;
+          const fullWav = path.join(dir, file);
+          let sampleRate = TARGET_VOICE_SAMPLE_RATE;
+          let durationSec = 0;
+          try {
+            const decoded = parseWavBuffer(readFileSync(fullWav));
+            if (decoded && decoded.sampleRate > 0) {
+              sampleRate = decoded.sampleRate;
+              durationSec = Number((decoded.samples.length / decoded.sampleRate).toFixed(3));
+            }
+          } catch {
+            /* keep defaults for unreadable wav */
+          }
+          const embPath = path.join(dir, `${stem}.embedding.npy`);
+          const wav16k = `${stem}.16k.wav`;
+          const now = Date.now();
+          parsedEntries.push({
+            id: stem,
+            name: stem,
+            source: 'other',
+            sourceFileName: file,
+            promptText: promptMap.get(stem) || '',
+            language: 'ko',
+            sampleRate,
+            durationSec,
+            wavFile: file,
+            savedFilePath: fullWav,
+            ...(existsSync(path.join(dir, wav16k)) ? { wav16kFile: wav16k } : {}),
+            ...(existsSync(embPath) ? { embeddingFile: `${stem}.embedding.npy` } : {}),
+            hasEmbedding: existsSync(embPath),
+            createdAt: now,
+            updatedAt: now,
+          });
+          knownIds.add(stem);
+          knownWavFiles.add(file);
+          recovered = true;
+        }
+      }
+    } catch {
+      /* ignore directory scan error */
+    }
+
+    if (recovered && persistIfRecovered) {
+      try {
+        atomicWriteFile(idxFile, JSON.stringify(parsedEntries, null, 2));
+        this.syncPromptTextFile(parsedEntries);
+      } catch {
+        /* ignore write failure during read recovery */
+      }
+    }
+
+    return { entries: parsedEntries, recovered };
   }
 
   private readEntries(): VoiceBankEntry[] {
-    const idxFile = voicesIndexFile(this.dir);
-    if (!existsSync(idxFile)) return [];
-    try {
-      const parsed = JSON.parse(readFileSync(idxFile, 'utf8')) as unknown;
-      if (!Array.isArray(parsed)) return [];
-      return parsed
-        .filter((item): item is VoiceBankEntry => Boolean(item && typeof item === 'object' && typeof (item as VoiceBankEntry).id === 'string'))
-        .map((entry) => {
-          const embPath = path.join(this.dir, `${entry.id}.embedding.npy`);
-          const wavFile = entry.wavFile || `${entry.id}.wav`;
-          return {
-            ...entry,
-            wavFile,
-            savedFilePath: path.join(this.dir, wavFile),
-            hasEmbedding: existsSync(embPath),
-            embeddingFile: existsSync(embPath) ? `${entry.id}.embedding.npy` : entry.embeddingFile,
-          };
-        });
-    } catch {
-      return [];
+    const primary = this.readOrRecoverEntriesFromDir(this.dir, true);
+    if (primary.entries.length > 0) {
+      return primary.entries;
     }
+    if (this.legacyDir && existsSync(this.legacyDir)) {
+      const legacy = this.readOrRecoverEntriesFromDir(this.legacyDir, false);
+      if (legacy.entries.length > 0) {
+        const migrated: VoiceBankEntry[] = [];
+        for (const entry of legacy.entries) {
+          const srcWav = path.join(this.legacyDir, entry.wavFile || `${entry.id}.wav`);
+          const dstWavName = entry.wavFile || `${entry.id}.wav`;
+          const dstWav = path.join(this.dir, dstWavName);
+          if (existsSync(srcWav) && !existsSync(dstWav)) {
+            try {
+              copyFileSync(srcWav, dstWav);
+            } catch {
+              /* ignore copy failure */
+            }
+          }
+          const src16k = path.join(this.legacyDir, entry.wav16kFile || `${entry.id}.16k.wav`);
+          const dst16kName = entry.wav16kFile || `${entry.id}.16k.wav`;
+          const dst16k = path.join(this.dir, dst16kName);
+          if (existsSync(src16k) && !existsSync(dst16k)) {
+            try {
+              copyFileSync(src16k, dst16k);
+            } catch {
+              /* ignore copy failure */
+            }
+          }
+          const srcEmb = path.join(this.legacyDir, `${entry.id}.embedding.npy`);
+          const dstEmb = path.join(this.dir, `${entry.id}.embedding.npy`);
+          if (existsSync(srcEmb) && !existsSync(dstEmb)) {
+            try {
+              copyFileSync(srcEmb, dstEmb);
+            } catch {
+              /* ignore copy failure */
+            }
+          }
+          migrated.push({
+            ...entry,
+            wavFile: dstWavName,
+            savedFilePath: dstWav,
+            hasEmbedding: existsSync(dstEmb),
+            ...(existsSync(dstEmb) ? { embeddingFile: `${entry.id}.embedding.npy` } : {}),
+            ...(existsSync(dst16k) ? { wav16kFile: dst16kName } : {}),
+          });
+        }
+        try {
+          this.writeEntries(migrated);
+        } catch {
+          /* ignore index persist error */
+        }
+        return migrated;
+      }
+    }
+    return primary.entries;
   }
 
   private writeEntries(entries: VoiceBankEntry[]): void {

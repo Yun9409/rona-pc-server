@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
+  VoiceBankStore,
   buildOptimalPcAudioConfigForInstalledArtifacts,
   defaultConfig,
+  encodeWav16BitMono,
   getAudioCatalog,
   getAudioStatus,
 } from '../dist/lib.mjs';
@@ -79,5 +84,56 @@ describe('PC 음성 실행 환경 및 모델 메타데이터 API 검증', () => 
     );
     assert.equal(afterSttVad.sttProvider, 'qwen3_asr_local');
     assert.ok(afterSttVad.sileroVadModelPath.includes('silero_vad.onnx'));
+  });
+
+  it('comfyui_models_root/audio 아래 ZONOS3-Mini 모델 설치를 상태와 카탈로그가 모두 인식한다', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rona-audio-scan-'));
+    try {
+      const zonosDir = path.join(tmpRoot, 'audio', 'ZONOS3-Mini-GGUF');
+      fs.mkdirSync(zonosDir, { recursive: true });
+      fs.writeFileSync(path.join(zonosDir, 'backbone-ptq.gguf'), Buffer.alloc(16, 1));
+      fs.writeFileSync(path.join(zonosDir, 'zac-keep2.gguf'), Buffer.alloc(16, 1));
+      fs.writeFileSync(path.join(zonosDir, 'spk-encoder.gguf'), Buffer.alloc(16, 1));
+
+      const cfg = { ...defaultConfig(), comfyui_models_root: tmpRoot };
+      const status = getAudioStatus(cfg);
+      const catalog = getAudioCatalog(cfg);
+
+      const stModel = status.models.find((m) => m.id === 'tts-zonos3-mini');
+      const catArt = catalog.artifacts.find((a) => a.id === 'tts-zonos3-mini');
+      assert.ok(stModel);
+      assert.ok(catArt);
+      assert.equal(stModel.installed, true);
+      assert.equal(catArt.installed, true);
+      assert.equal(path.resolve(stModel.path), path.resolve(zonosDir));
+      assert.equal(path.resolve(catArt.targetPath), path.resolve(zonosDir));
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('index.json이 없는 보이스 폴더의 유효한 .wav 파일을 자동 복구하고 .16k.wav는 제외한다', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rona-voice-recover-'));
+    try {
+      const voicesDir = path.join(tmpRoot, 'voices');
+      fs.mkdirSync(voicesDir, { recursive: true });
+      const samples = new Float32Array(44100);
+      for (let i = 0; i < samples.length; i += 1) {
+        samples[i] = Math.sin((2 * Math.PI * 440 * i) / 44100) * 0.25;
+      }
+      const wavBuf = encodeWav16BitMono(samples, 44100);
+      fs.writeFileSync(path.join(voicesDir, 'alice_sample.wav'), wavBuf);
+      fs.writeFileSync(path.join(voicesDir, 'alice_sample.16k.wav'), wavBuf);
+
+      const store = new VoiceBankStore(tmpRoot);
+      const entries = store.list();
+      assert.equal(entries.length, 1);
+      assert.equal(entries[0].id, 'alice_sample');
+      assert.equal(entries[0].sampleRate, 44100);
+      assert.ok(entries[0].durationSec >= 0.9 && entries[0].durationSec <= 1.1);
+      assert.equal(fs.existsSync(path.join(voicesDir, 'index.json')), true);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

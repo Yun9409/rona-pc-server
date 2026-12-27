@@ -1,6 +1,17 @@
 export { createContext, resolvePublicDir, SERVER_VERSION } from './app';
 export type { AppContext } from './app';
 export {
+  EMBEDDED_WATCHDOG_FAILURE_THRESHOLD,
+  EMBEDDED_WATCHDOG_PING_TIMEOUT_MS,
+  createEmbeddedWatchdogController,
+  isServerWorkBusy,
+} from './watchdogPolicy';
+export type {
+  EmbeddedWatchdogController,
+  EmbeddedWatchdogControllerOptions,
+  WatchdogWorkStatus,
+} from './watchdogPolicy';
+export {
   DEQUANT_CHUNK_ELEMS,
   DequantCancelledError,
   IO_CHUNK_BYTES,

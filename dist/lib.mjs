@@ -13419,6 +13419,89 @@ async function createContext(opts = {}) {
   return ctx;
 }
 
+// src/watchdogPolicy.ts
+var EMBEDDED_WATCHDOG_PING_TIMEOUT_MS = 12e3;
+var EMBEDDED_WATCHDOG_FAILURE_THRESHOLD = 4;
+var BUSY_STATES = /* @__PURE__ */ new Set([
+  "SD_LOADING",
+  "SD_GENERATING",
+  "LLM_LOADING",
+  "LLM_GENERATING",
+  "VIDEO_LOADING",
+  "VIDEO_GENERATING"
+]);
+function isServerWorkBusy(status) {
+  if (!status) return false;
+  if (status.busy === true) return true;
+  if (status.sdBusy === true) return true;
+  if (status.llmBusy === true) return true;
+  if (status.videoBusy === true) return true;
+  if (status.sdRunning === true || typeof status.sdRunning === "number" && status.sdRunning > 0) {
+    return true;
+  }
+  if (typeof status.sdQueued === "number" && status.sdQueued > 0) return true;
+  if (typeof status.activeLlmRequests === "number" && status.activeLlmRequests > 0) return true;
+  if (status.videoRunning === true || typeof status.videoRunning === "number" && status.videoRunning > 0) {
+    return true;
+  }
+  if (typeof status.videoQueued === "number" && status.videoQueued > 0) return true;
+  if (typeof status.state === "string" && BUSY_STATES.has(status.state)) return true;
+  return false;
+}
+function createEmbeddedWatchdogController(opts) {
+  const pingTimeoutMs = opts.pingTimeoutMs ?? EMBEDDED_WATCHDOG_PING_TIMEOUT_MS;
+  const failureThreshold = Math.max(1, opts.failureThreshold ?? EMBEDDED_WATCHDOG_FAILURE_THRESHOLD);
+  let consecutiveFailures = 0;
+  return {
+    getConsecutiveFailures: () => consecutiveFailures,
+    reset: () => {
+      consecutiveFailures = 0;
+    },
+    tick: async () => {
+      if (opts.shouldSkip?.()) return "skipped";
+      if (opts.isBusy()) {
+        consecutiveFailures = 0;
+        return "busy";
+      }
+      if (!opts.isListening()) {
+        consecutiveFailures = 0;
+        await opts.restart("watchdog-not-listening");
+        return "restarted";
+      }
+      try {
+        const res = await opts.ping(pingTimeoutMs);
+        if (res?.ok) {
+          consecutiveFailures = 0;
+          return "ok";
+        }
+        if (opts.isBusy()) {
+          consecutiveFailures = 0;
+          return "busy";
+        }
+        consecutiveFailures += 1;
+        if (consecutiveFailures >= failureThreshold) {
+          consecutiveFailures = 0;
+          await opts.restart(`watchdog-ping-http-${res?.status ?? "error"}`);
+          return "restarted";
+        }
+        return "failure";
+      } catch {
+        if (opts.isBusy()) {
+          consecutiveFailures = 0;
+          return "busy";
+        }
+        consecutiveFailures += 1;
+        if (consecutiveFailures >= failureThreshold) {
+          consecutiveFailures = 0;
+          await opts.restart("watchdog-ping-timeout");
+          return "restarted";
+        }
+        return "failure";
+      }
+    }
+  };
+}
+
 // src/risuRuntime.ts
 import { createHash as createHash7 } from "node:crypto";
 import {
@@ -14613,30 +14696,170 @@ function ensurePromptTextTerminalPunctuation(promptText) {
 }
 var VoiceBankStore = class {
   dir;
+  legacyDir;
   constructor(customRoot) {
     this.dir = voicesDir(customRoot);
     mkdirSync11(this.dir, { recursive: true });
+    const cwdVoices = path15.resolve(process.cwd(), "voices");
+    this.legacyDir = !customRoot && cwdVoices !== path15.resolve(this.dir) ? cwdVoices : null;
+  }
+  readPromptTextMap(dir) {
+    const map = /* @__PURE__ */ new Map();
+    const pf = promptTextFile(dir);
+    if (!existsSync15(pf)) return map;
+    try {
+      const lines = readFileSync7(pf, "utf8").split(/\r?\n/);
+      for (const line of lines) {
+        const sep = line.indexOf("|");
+        if (sep <= 0) continue;
+        const id = line.slice(0, sep).trim();
+        const prompt = line.slice(sep + 1).trim();
+        if (id && prompt) map.set(id, prompt);
+      }
+    } catch {
+    }
+    return map;
+  }
+  readOrRecoverEntriesFromDir(dir, persistIfRecovered) {
+    const idxFile = voicesIndexFile(dir);
+    let parsedEntries = [];
+    if (existsSync15(idxFile)) {
+      try {
+        const parsed = JSON.parse(readFileSync7(idxFile, "utf8"));
+        if (Array.isArray(parsed)) {
+          parsedEntries = parsed.filter(
+            (item) => Boolean(item && typeof item === "object" && typeof item.id === "string")
+          ).map((entry) => {
+            const embPath = path15.join(dir, `${entry.id}.embedding.npy`);
+            const wavFile = entry.wavFile || `${entry.id}.wav`;
+            return {
+              ...entry,
+              wavFile,
+              savedFilePath: path15.join(dir, wavFile),
+              hasEmbedding: existsSync15(embPath),
+              embeddingFile: existsSync15(embPath) ? `${entry.id}.embedding.npy` : entry.embeddingFile
+            };
+          });
+        }
+      } catch {
+        parsedEntries = [];
+      }
+    }
+    const knownIds = new Set(parsedEntries.map((e) => e.id));
+    const knownWavFiles = new Set(parsedEntries.map((e) => e.wavFile));
+    const promptMap = this.readPromptTextMap(dir);
+    let recovered = false;
+    try {
+      if (existsSync15(dir)) {
+        const files = readdirSync6(dir);
+        for (const file of files) {
+          const lower = file.toLowerCase();
+          if (!lower.endsWith(".wav") || lower.endsWith(".16k.wav") || lower.endsWith(".tmp")) {
+            continue;
+          }
+          if (knownWavFiles.has(file)) continue;
+          const stem = file.slice(0, -4);
+          if (!isValidVoiceId(stem) || knownIds.has(stem)) continue;
+          const fullWav = path15.join(dir, file);
+          let sampleRate = TARGET_VOICE_SAMPLE_RATE;
+          let durationSec = 0;
+          try {
+            const decoded = parseWavBuffer(readFileSync7(fullWav));
+            if (decoded && decoded.sampleRate > 0) {
+              sampleRate = decoded.sampleRate;
+              durationSec = Number((decoded.samples.length / decoded.sampleRate).toFixed(3));
+            }
+          } catch {
+          }
+          const embPath = path15.join(dir, `${stem}.embedding.npy`);
+          const wav16k = `${stem}.16k.wav`;
+          const now = Date.now();
+          parsedEntries.push({
+            id: stem,
+            name: stem,
+            source: "other",
+            sourceFileName: file,
+            promptText: promptMap.get(stem) || "",
+            language: "ko",
+            sampleRate,
+            durationSec,
+            wavFile: file,
+            savedFilePath: fullWav,
+            ...existsSync15(path15.join(dir, wav16k)) ? { wav16kFile: wav16k } : {},
+            ...existsSync15(embPath) ? { embeddingFile: `${stem}.embedding.npy` } : {},
+            hasEmbedding: existsSync15(embPath),
+            createdAt: now,
+            updatedAt: now
+          });
+          knownIds.add(stem);
+          knownWavFiles.add(file);
+          recovered = true;
+        }
+      }
+    } catch {
+    }
+    if (recovered && persistIfRecovered) {
+      try {
+        atomicWriteFile(idxFile, JSON.stringify(parsedEntries, null, 2));
+        this.syncPromptTextFile(parsedEntries);
+      } catch {
+      }
+    }
+    return { entries: parsedEntries, recovered };
   }
   readEntries() {
-    const idxFile = voicesIndexFile(this.dir);
-    if (!existsSync15(idxFile)) return [];
-    try {
-      const parsed = JSON.parse(readFileSync7(idxFile, "utf8"));
-      if (!Array.isArray(parsed)) return [];
-      return parsed.filter((item) => Boolean(item && typeof item === "object" && typeof item.id === "string")).map((entry) => {
-        const embPath = path15.join(this.dir, `${entry.id}.embedding.npy`);
-        const wavFile = entry.wavFile || `${entry.id}.wav`;
-        return {
-          ...entry,
-          wavFile,
-          savedFilePath: path15.join(this.dir, wavFile),
-          hasEmbedding: existsSync15(embPath),
-          embeddingFile: existsSync15(embPath) ? `${entry.id}.embedding.npy` : entry.embeddingFile
-        };
-      });
-    } catch {
-      return [];
+    const primary = this.readOrRecoverEntriesFromDir(this.dir, true);
+    if (primary.entries.length > 0) {
+      return primary.entries;
     }
+    if (this.legacyDir && existsSync15(this.legacyDir)) {
+      const legacy = this.readOrRecoverEntriesFromDir(this.legacyDir, false);
+      if (legacy.entries.length > 0) {
+        const migrated = [];
+        for (const entry of legacy.entries) {
+          const srcWav = path15.join(this.legacyDir, entry.wavFile || `${entry.id}.wav`);
+          const dstWavName = entry.wavFile || `${entry.id}.wav`;
+          const dstWav = path15.join(this.dir, dstWavName);
+          if (existsSync15(srcWav) && !existsSync15(dstWav)) {
+            try {
+              copyFileSync2(srcWav, dstWav);
+            } catch {
+            }
+          }
+          const src16k = path15.join(this.legacyDir, entry.wav16kFile || `${entry.id}.16k.wav`);
+          const dst16kName = entry.wav16kFile || `${entry.id}.16k.wav`;
+          const dst16k = path15.join(this.dir, dst16kName);
+          if (existsSync15(src16k) && !existsSync15(dst16k)) {
+            try {
+              copyFileSync2(src16k, dst16k);
+            } catch {
+            }
+          }
+          const srcEmb = path15.join(this.legacyDir, `${entry.id}.embedding.npy`);
+          const dstEmb = path15.join(this.dir, `${entry.id}.embedding.npy`);
+          if (existsSync15(srcEmb) && !existsSync15(dstEmb)) {
+            try {
+              copyFileSync2(srcEmb, dstEmb);
+            } catch {
+            }
+          }
+          migrated.push({
+            ...entry,
+            wavFile: dstWavName,
+            savedFilePath: dstWav,
+            hasEmbedding: existsSync15(dstEmb),
+            ...existsSync15(dstEmb) ? { embeddingFile: `${entry.id}.embedding.npy` } : {},
+            ...existsSync15(dst16k) ? { wav16kFile: dst16kName } : {}
+          });
+        }
+        try {
+          this.writeEntries(migrated);
+        } catch {
+        }
+        return migrated;
+      }
+    }
+    return primary.entries;
   }
   writeEntries(entries) {
     mkdirSync11(this.dir, { recursive: true });
@@ -15179,17 +15402,52 @@ function findFirstExisting(candidates) {
   return "";
 }
 function resolveAudioModelsRoots(serverCfg) {
-  const roots = [path16.join(appRoot(), "models", "audio")];
+  const audio = getEffectiveAudioConfig(serverCfg);
+  const rawRoots = [
+    path16.join(appRoot(), "models", "audio"),
+    path16.join(process.cwd(), "models", "audio")
+  ];
   if (serverCfg.comfyui_models_root?.trim()) {
-    roots.push(path16.join(serverCfg.comfyui_models_root.trim(), "audio"));
+    rawRoots.push(path16.join(serverCfg.comfyui_models_root.trim(), "audio"));
   }
-  return [...new Set(roots)];
+  if (serverCfg.runtime_dir?.trim()) {
+    rawRoots.push(path16.join(path16.dirname(serverCfg.runtime_dir.trim()), "models", "audio"));
+  }
+  const configuredDirs = [
+    audio.zonosModelDir,
+    audio.supertonicModelDir,
+    audio.sttModelDir
+  ].filter((d) => Boolean(d && d.trim()));
+  for (const dir of configuredDirs) {
+    rawRoots.push(dir.trim());
+    rawRoots.push(path16.dirname(dir.trim()));
+  }
+  const configuredFiles = [audio.sileroVadModelPath, audio.whisperModelPath].filter(
+    (f) => Boolean(f && f.trim())
+  );
+  for (const file of configuredFiles) {
+    rawRoots.push(path16.dirname(file.trim()));
+  }
+  return [...new Set(rawRoots.map((r) => path16.resolve(r)))];
 }
 function resolveArtifactTargetPath(serverCfg, spec) {
   if (spec.targetBase === "runtime") {
     return path16.join(serverCfg.runtime_dir, spec.targetSubpath);
   }
   return path16.join(appRoot(), "models", spec.targetSubpath);
+}
+function resolveArtifactCandidatePaths(serverCfg, spec) {
+  const primary = resolveArtifactTargetPath(serverCfg, spec);
+  if (spec.targetBase === "runtime") {
+    return [primary];
+  }
+  const leaf = path16.basename(spec.targetSubpath);
+  const candidates = [primary];
+  for (const root of resolveAudioModelsRoots(serverCfg)) {
+    candidates.push(path16.join(root, leaf));
+    candidates.push(path16.join(root, spec.targetSubpath));
+  }
+  return [...new Set(candidates.map((c) => path16.resolve(c)))];
 }
 function getEffectiveAudioConfig(serverCfg) {
   return sanitizeAudioConfig(serverCfg.audio, defaultAudioConfig());
@@ -15623,20 +15881,71 @@ function computePathDiskBytes(targetPath, maxDepth = 4) {
     return 0;
   }
 }
-function isArtifactInstalled(serverCfg, spec) {
-  const target = resolveArtifactTargetPath(serverCfg, spec);
-  if (spec.kind === "single_file") {
-    return existsSync16(target);
+function resolveInstalledArtifactInfo(serverCfg, spec) {
+  const defaultTarget = resolveArtifactTargetPath(serverCfg, spec);
+  const audio = getEffectiveAudioConfig(serverCfg);
+  const runtimeDir = serverCfg.runtime_dir;
+  if (spec.id === "runtime-audiocpp") {
+    const zBins = detectZonosBinaries(audio, runtimeDir);
+    if (zBins.serverPath || zBins.cliPath) {
+      return { installed: true, path: path16.dirname(zBins.serverPath || zBins.cliPath) };
+    }
+  } else if (spec.id === "runtime-sherpa-onnx") {
+    const sOff = detectSherpaBinary(audio, runtimeDir, "sherpa-onnx-offline");
+    const sTts = detectSherpaBinary(audio, runtimeDir, "sherpa-onnx-offline-tts");
+    if (sOff || sTts) {
+      return { installed: true, path: path16.dirname(sOff || sTts) };
+    }
+  } else if (spec.id === "tts-zonos3-mini") {
+    const zm = detectZonosModels(audio, serverCfg);
+    if (zm.backbonePath) {
+      return { installed: true, path: zm.dir || path16.dirname(zm.backbonePath) };
+    }
+  } else if (spec.id === "tts-supertonic3-ko") {
+    const sm = detectSupertonicModels(audio, serverCfg);
+    if (sm.dir) {
+      return { installed: true, path: sm.dir };
+    }
+  } else if (spec.id === "stt-qwen3-asr-0.6b") {
+    const qm = detectQwen3AsrModels(audio, serverCfg);
+    if (qm.dir) {
+      return { installed: true, path: qm.dir };
+    }
+  } else if (spec.id === "stt-zipformer-ko") {
+    const zfm = detectZipformerKoModels(audio, serverCfg);
+    if (zfm.dir) {
+      return { installed: true, path: zfm.dir };
+    }
+  } else if (spec.id === "vad-silero") {
+    const vadPath = detectSileroVadPath(audio, serverCfg);
+    if (vadPath) {
+      return { installed: true, path: vadPath };
+    }
+  } else if (spec.id === "stt-whisper-ko-turbo") {
+    const wm = detectWhisperModel(audio, serverCfg);
+    if (wm) {
+      return { installed: true, path: wm };
+    }
   }
-  if (!existsSync16(target)) return false;
-  return spec.requiredMarkers.some((marker) => Boolean(findFileRecursive(target, marker, 3)));
+  for (const candidate of resolveArtifactCandidatePaths(serverCfg, spec)) {
+    if (spec.kind === "single_file") {
+      if (existsSync16(candidate)) {
+        return { installed: true, path: candidate };
+      }
+      continue;
+    }
+    if (!existsSync16(candidate)) continue;
+    if (spec.requiredMarkers.some((marker) => Boolean(findFileRecursive(candidate, marker, 3)))) {
+      return { installed: true, path: candidate };
+    }
+  }
+  return { installed: false, path: defaultTarget };
 }
 function getAudioCatalog(serverCfg) {
   return {
     ok: true,
     artifacts: KOREAN_AUDIO_ARTIFACTS.map((spec) => {
-      const targetPath = resolveArtifactTargetPath(serverCfg, spec);
-      const installed = isArtifactInstalled(serverCfg, spec);
+      const info = resolveInstalledArtifactInfo(serverCfg, spec);
       return {
         id: spec.id,
         name: spec.name,
@@ -15644,9 +15953,9 @@ function getAudioCatalog(serverCfg) {
         recommended: spec.recommended,
         description: spec.description,
         sizeHint: spec.sizeHint,
-        sizeBytes: installed ? computePathDiskBytes(targetPath) : 0,
-        installed,
-        targetPath
+        sizeBytes: info.installed ? computePathDiskBytes(info.path) : 0,
+        installed: info.installed,
+        targetPath: info.path
       };
     }),
     installStatus: getAudioInstallStatus()
@@ -15918,8 +16227,9 @@ function getAudioStatus(serverCfg, env) {
     cpuCores: Number(env?.cpu?.logicalCores) || cpus?.length || 0
   };
   const models = KOREAN_AUDIO_ARTIFACTS.map((spec) => {
-    const targetPath = resolveArtifactTargetPath(serverCfg, spec);
-    const installed = isArtifactInstalled(serverCfg, spec);
+    const info = resolveInstalledArtifactInfo(serverCfg, spec);
+    const targetPath = info.path;
+    const installed = info.installed;
     const isZonosSpec = spec.id === "tts-zonos3-mini";
     const isSupertonicSpec = spec.id === "tts-supertonic3-ko";
     const isActiveModel = isZonosSpec && activeTts === "zonos3_clone" || isSupertonicSpec && activeTts === "supertonic3_ko" || spec.id === "stt-qwen3-asr-0.6b" && activeStt === "qwen3_asr_local" || spec.id === "stt-zipformer-ko" && activeStt === "zipformer_ko_local" || spec.id === "stt-whisper-ko-turbo" && activeStt === "whisper_local" || spec.id === "vad-silero" && Boolean(sileroVadPath);
@@ -21772,6 +22082,8 @@ export {
   DESKTOP_UPDATE_SKEW_MS,
   DESKTOP_VERSION_JSON_URL,
   DequantCancelledError,
+  EMBEDDED_WATCHDOG_FAILURE_THRESHOLD,
+  EMBEDDED_WATCHDOG_PING_TIMEOUT_MS,
   EMBEDDING_POOLINGS,
   EmbeddingRuntimeError,
   HttpError,
@@ -21828,6 +22140,7 @@ export {
   conditionReferenceAudioToWav,
   configFilePath,
   createContext,
+  createEmbeddedWatchdogController,
   createHttpServer,
   decodeHtmlEntities,
   decodeKoreanTextBuffer,
@@ -21904,6 +22217,7 @@ export {
   isSafeArchiveEntryPath,
   isSafeRelativePath,
   isSafetensorsPath,
+  isServerWorkBusy,
   isSwaOrHybridLlamaModel,
   isTrustedDesktopDownloadUrl,
   isTrustedModelHubDownloadUrl,
