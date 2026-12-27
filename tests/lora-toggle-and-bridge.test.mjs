@@ -348,10 +348,10 @@ describe('RONA PC Server Stage 4: zero-restart LoRA toggle, polling/preview tuni
     });
     assert.equal(calls.filter((c) => c.url === '/api/sd/upscale').length, 0);
 
-    // 3) Synced Lana static build manifest matches v1.1.35
+    // 3) Synced Lana static build manifest matches v1.1.38
     const syncedManifest = JSON.parse(
       readFileSync(path.join(root, 'public', 'lana', 'manifest.json'), 'utf8')
     );
-    assert.equal(syncedManifest.version, '1.1.35');
+    assert.equal(syncedManifest.version, '1.1.38');
   });
 });

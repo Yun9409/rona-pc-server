@@ -402,11 +402,13 @@ async function buildStatus(ctx: AppContext, withLogs: boolean) {
       bmoeServer: rt.bmoeServerPath,
       bmoeCli: rt.bmoeCliPath,
       sdServer: rt.sdServerPath,
+      sdCli: rt.sdCliPath,
       llamaReady: Boolean(ctx.config.llama_binary_path || rt.llamaServerPath),
       bmoeReady: Boolean(ctx.config.bmoe_binary_path || rt.bmoeServerPath),
       bmoeCudaPackReady: rt.bmoeCudaPackReady,
       bmoeVersion: rt.bmoeVersion || rt.manifest?.bmoe?.tag || '',
       sdReady: Boolean(ctx.config.sd_binary_path || rt.sdServerPath),
+      sdCliReady: ctx.sdConverter.hasSdCliBinary(),
       manifest: rt.manifest,
       sizeBytes: withLogs ? runtimeDirSize(rt.runtimeDir) : undefined,
       notes: rt.notes,
@@ -774,6 +776,45 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
   if (method === 'POST' && p === '/api/models/rescan') {
     const fresh = ctx.rescan();
     sendJson(res, 200, publicCatalog(fresh));
+    return;
+  }
+  if (method === 'POST' && p === '/api/models/download') {
+    const body = await readJson(req);
+    try {
+      const job = ctx.modelDownloader.startDownload({
+        url: pickString(body, 'url', 'downloadUrl') || '',
+        fileName: pickString(body, 'fileName', 'filename') || '',
+        displayName: pickString(body, 'displayName', 'name'),
+        category: pickString(body, 'category', 'targetCategory', 'targetRole', 'sdCategory'),
+        authToken: pickString(body, 'authToken'),
+        authProvider: (pickString(body, 'authProvider') || '') as 'huggingface' | 'civitai' | '',
+        hfMirrorBaseUrl: pickString(body, 'hfMirrorBaseUrl'),
+        autoConvertGguf: pickBool(body, 'autoConvertGguf', 'autoConvert') === true,
+        convertWeightType: pickString(body, 'convertWeightType', 'weightType'),
+        deleteSourceAfterConvert: pickBool(body, 'deleteSourceAfterConvert', 'deleteSource') === true,
+      });
+      sendJson(res, 202, { ok: true, job });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '모델 다운로드 시작에 실패했습니다.';
+      const status = /이미 다른 모델/.test(msg) ? 409 : 400;
+      sendError(res, status, msg);
+    }
+    return;
+  }
+  if (method === 'GET' && p === '/api/models/download/status') {
+    const dlStatus = ctx.modelDownloader.getStatus();
+    const convStatus = ctx.sdConverter.getStatus(dlStatus.active?.convertJobId || dlStatus.latest?.convertJobId || undefined);
+    sendJson(res, 200, {
+      ok: true,
+      ...dlStatus,
+      convert: convStatus.job,
+      sdCliReady: convStatus.sdCliReady,
+    });
+    return;
+  }
+  if (method === 'POST' && p === '/api/models/download/cancel') {
+    const result = ctx.modelDownloader.cancelDownload();
+    sendJson(res, 200, result);
     return;
   }
   if (method === 'GET' && p === '/api/ontology/catalog') {
@@ -1304,6 +1345,64 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
     const result = await ctx.manager.upscaleImage(upReq, clientAbort.signal);
     sendJson(res, 200, result);
     return;
+  }
+
+  // ───────────── 체크포인트 GGUF 양자화 및 INT8 역양자화 변환 API (/api/sd/convert*) ─────────────
+  if (method === 'POST' && p === '/api/sd/convert') {
+    const body = await readJson(req);
+    try {
+      const job = ctx.sdConverter.startConversion({
+        modelId: pickString(body, 'modelId', 'id'),
+        modelRef: pickString(body, 'modelRef', 'model', 'modelPath', 'relativePath', 'fileName'),
+        weightType: pickString(body, 'weightType', 'weight_type', 'grade', 'quant') || 'q8_0',
+        deleteSource: pickBool(body, 'deleteSource', 'delete_source') === true,
+        overwrite: pickBool(body, 'overwrite') === true,
+        tensorTypeRules: pickString(body, 'tensorTypeRules', 'tensor_type_rules'),
+        threads: pickNumber(body, 'threads', 'cpuThreads'),
+      });
+      sendJson(res, 202, { ok: true, id: job.id, job });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'GGUF 양자화 변환을 시작하지 못했습니다.';
+      const status = /이미 다른 체크포인트/.test(msg)
+        ? 409
+        : /sd-cli/.test(msg)
+          ? 503
+          : /찾지 못했습니다|찾을 수 없습니다/.test(msg)
+            ? 404
+            : 400;
+      sendError(res, status, msg);
+    }
+    return;
+  }
+  if (method === 'GET' && p === '/api/sd/convert/status') {
+    const jobId = url.searchParams.get('id') || undefined;
+    sendJson(res, 200, { ok: true, ...ctx.sdConverter.getStatus(jobId) });
+    return;
+  }
+  if (method === 'POST' && p === '/api/sd/convert/cancel') {
+    const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
+    const jobId = pickString(body, 'id', 'jobId');
+    const result = await ctx.sdConverter.cancelConversion(jobId);
+    sendJson(res, 200, result);
+    return;
+  }
+  const sdConvJobMatch = p.match(/^\/api\/sd\/convert\/jobs\/([^/]+)(\/cancel)?$/);
+  if (sdConvJobMatch) {
+    const jobId = decodeURIComponent(sdConvJobMatch[1]);
+    if (sdConvJobMatch[2] === '/cancel' && method === 'POST') {
+      const result = await ctx.sdConverter.cancelConversion(jobId);
+      sendJson(res, 200, result);
+      return;
+    }
+    if (!sdConvJobMatch[2] && method === 'GET') {
+      const st = ctx.sdConverter.getStatus(jobId);
+      if (!st.job) {
+        sendError(res, 404, '변환 작업을 찾을 수 없습니다.');
+        return;
+      }
+      sendJson(res, 200, { ok: true, ...st });
+      return;
+    }
   }
 
   // ───────────── 모바일 노드 프록시 (/api/mobile-node/*) ─────────────

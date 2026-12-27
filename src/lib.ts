@@ -1,6 +1,68 @@
 export { createContext, resolvePublicDir, SERVER_VERSION } from './app';
 export type { AppContext } from './app';
 export {
+  DEQUANT_CHUNK_ELEMS,
+  DequantCancelledError,
+  IO_CHUNK_BYTES,
+  InsufficientDiskSpaceError,
+  MAX_COMFY_QUANT_BYTES,
+  MAX_HEADER_BYTES,
+  MAX_SCALE_ELEMENTS,
+  UnsupportedInt8FormatError,
+  bf16ToFloat,
+  dequantizeSafetensorsInt8ToBf16,
+  dtypeElementBytes,
+  f16ToFloat,
+  floatToBf16Bits,
+  getAvailableDiskBytesForDir,
+  inspectSafetensorsInt8,
+  isSafetensorsPath,
+  isValidConvrotGroupSize,
+  rotateConvrotInPlace,
+} from './safetensorsInt8Dequantizer';
+export type {
+  ComfyQuantMeta,
+  DequantizeToBf16Options,
+  Int8ScaleMode,
+  Int8TensorPlan,
+  OutputTensorPlan,
+  SafetensorsDequantProgress,
+  SafetensorsDequantizeSummary,
+  SafetensorsInt8InspectionResult,
+  SafetensorsTensorInfo,
+} from './safetensorsInt8Dequantizer';
+export {
+  PC_SD_CONVERT_GRADES,
+  SD_CONVERT_STAGE_LABELS,
+  SdModelConverter,
+  buildConvertedGgufPath,
+  buildDefaultSdConvertTensorRules,
+  isConvertibleCheckpointFilename,
+  normalizeSdConvertWeightType,
+  parseSdConvertPercent,
+  validateConvertedGgufFile,
+} from './sdModelConverter';
+export type {
+  NormalizedSdWeightType,
+  SdConvertGradePreset,
+  SdConvertGradeSpec,
+  SdConvertJob,
+  SdConvertRequest,
+  SdConvertStage,
+  SdModelConverterDeps,
+} from './sdModelConverter';
+export {
+  ModelHubDownloadManager,
+  isTrustedModelHubDownloadUrl,
+  normalizeDownloadCategory,
+  sanitizeDownloadFileName,
+} from './modelHubDownloadManager';
+export type {
+  ModelHubDownloadJob,
+  ModelHubDownloadManagerDeps,
+  ModelHubDownloadRequest,
+} from './modelHubDownloadManager';
+export {
   DEFAULT_RISU_MANIFEST_URL,
   extractRisuZipSafely,
   getRisuInstallProgress,

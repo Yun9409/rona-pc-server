@@ -1124,8 +1124,10 @@ async function buildServerInfoPayload(): Promise<DesktopServerInfo> {
     runtime: {
       llamaReady: Boolean(serverCtx.config.llama_binary_path || rt.llamaServerPath),
       sdReady: Boolean(serverCtx.config.sd_binary_path || rt.sdServerPath),
+      sdCliReady: Boolean(serverCtx.config.sd_cli_binary_path || rt.sdCliPath),
       llamaServer: serverCtx.config.llama_binary_path || rt.llamaServerPath,
       sdServer: serverCtx.config.sd_binary_path || rt.sdServerPath,
+      sdCli: serverCtx.config.sd_cli_binary_path || rt.sdCliPath,
       cudaSource: rt.cuda.source,
       cudaVersion: rt.cuda.version,
     },

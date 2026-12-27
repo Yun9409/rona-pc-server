@@ -40,6 +40,7 @@ export interface RuntimeInfo {
   bmoeCudaPackReady: boolean;
   bmoeVersion: string;
   sdServerPath: string;
+  sdCliPath: string;
   manifest: RuntimeManifest | null;
   notes: string[];
 }
@@ -283,7 +284,7 @@ export function hasBmoeCudaPack(bmoeServerPath: string, runtimeDir: string): boo
 export function probeRuntime(
   runtimeDir: string,
   backend: GpuBackend,
-  overrides: { llama?: string; bmoe?: string; sd?: string } = {},
+  overrides: { llama?: string; bmoe?: string; sd?: string; sdCli?: string } = {},
   env: NodeJS.ProcessEnv = process.env
 ): RuntimeInfo {
   const cuda = backend === 'cuda' ? probeCuda(runtimeDir, env) : { source: 'none' as const, path: '', version: '', dlls: [], notes: [] };
@@ -303,6 +304,13 @@ export function probeRuntime(
   const bmoeCudaPackReady = Boolean(bmoeServerPath && hasBmoeCudaPack(bmoeServerPath, runtimeDir));
   const sdServerPath =
     overrides.sd && existsSync(overrides.sd) ? overrides.sd : findBinary(path.join(runtimeDir, 'sd'), 'sd-server');
+  const sdSiblingDir = sdServerPath ? path.dirname(sdServerPath) : '';
+  const sdCliPath =
+    overrides.sdCli && existsSync(overrides.sdCli)
+      ? overrides.sdCli
+      : (sdSiblingDir ? findBinary(sdSiblingDir, 'sd-cli', 1) || findBinary(sdSiblingDir, 'sd', 1) : '') ||
+        findBinary(path.join(runtimeDir, 'sd'), 'sd-cli') ||
+        findBinary(path.join(runtimeDir, 'sd'), 'sd');
   const manifest = readManifest(runtimeDir);
   const bmoeVersion = manifest?.bmoe?.tag || '';
   const notes = [...cuda.notes];
@@ -325,6 +333,7 @@ export function probeRuntime(
     bmoeCudaPackReady,
     bmoeVersion,
     sdServerPath,
+    sdCliPath,
     manifest,
     notes,
   };

@@ -5,12 +5,14 @@ import { appRoot, loadConfig, loadPresets, saveConfig, savePresets, sanitizeConf
 import { probeRuntime, type RuntimeInfo } from './cudaRuntime';
 import { detectCpu, detectGpu, recommendedLlmPreset, recommendedSdPreset, refreshVram } from './gpu';
 import { getCachedModels, invalidateModelScanCache, MODEL_SCAN_CACHE_TTL_MS, scanModels } from './modelScanner';
+import { ModelHubDownloadManager } from './modelHubDownloadManager';
+import { SdModelConverter } from './sdModelConverter';
 import { SyncStore } from './syncStore';
 import type { CpuInfo, GpuInfo, ModelCatalog, PresetStore, ServerConfig } from './types';
 import { ServerUpdater, type UpdaterOptions } from './updater';
 import { VramManager } from './vramManager';
 
-export const SERVER_VERSION = '1.0.57';
+export const SERVER_VERSION = '1.0.58';
 
 export interface AppContext {
   appVersion: string;
@@ -21,6 +23,8 @@ export interface AppContext {
   cpu: CpuInfo;
   runtime: RuntimeInfo;
   manager: VramManager;
+  sdConverter: SdModelConverter;
+  modelDownloader: ModelHubDownloadManager;
   syncStore: SyncStore;
   updater: ServerUpdater;
   requestShutdown?: () => Promise<void>;
@@ -78,8 +82,11 @@ export async function createContext(
       llama: config.llama_binary_path,
       bmoe: config.bmoe_binary_path,
       sd: config.sd_binary_path,
+      sdCli: config.sd_cli_binary_path,
     }),
     manager: undefined as unknown as VramManager,
+    sdConverter: undefined as unknown as SdModelConverter,
+    modelDownloader: undefined as unknown as ModelHubDownloadManager,
     syncStore,
     updater: new ServerUpdater({
       currentVersion: effectiveVersion,
@@ -111,6 +118,7 @@ export async function createContext(
         llama: ctx.config.llama_binary_path,
         bmoe: ctx.config.bmoe_binary_path,
         sd: ctx.config.sd_binary_path,
+        sdCli: ctx.config.sd_cli_binary_path,
       });
       return ctx.runtime;
     },
@@ -145,6 +153,22 @@ export async function createContext(
     getPresets: () => ctx.presets,
     getRuntime: () => ctx.runtime,
     getGpu: () => ctx.gpu,
+    log: (m) => logger(m),
+  });
+  ctx.sdConverter = new SdModelConverter({
+    getConfig: () => ctx.config,
+    getCatalog: () => ctx.getModelsCatalog(false),
+    getRuntime: () => ctx.runtime,
+    getRecommendedThreads: () => ctx.cpu.recommendedThreads,
+    rescanModels: () => ctx.rescan(),
+    unloadActiveEngines: () => ctx.manager.unloadAll(),
+    log: (m) => logger(m),
+  });
+  ctx.modelDownloader = new ModelHubDownloadManager({
+    getConfig: () => ctx.config,
+    applyConfig: (patch) => ctx.applyConfig(patch),
+    rescanModels: () => ctx.rescan(),
+    getSdConverter: () => ctx.sdConverter,
     log: (m) => logger(m),
   });
   return ctx;

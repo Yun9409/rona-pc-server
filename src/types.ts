@@ -385,10 +385,12 @@ export interface ServerConfig {
   llama_binary_path: string;
   bmoe_binary_path?: string;
   sd_binary_path: string;
+  sd_cli_binary_path?: string;
   /** 고급: 실행 파일 앞에 붙는 인자(래퍼 스크립트용) */
   llama_binary_prefix_args: string[];
   bmoe_binary_prefix_args?: string[];
   sd_binary_prefix_args: string[];
+  sd_cli_binary_prefix_args?: string[];
   llm_load_timeout_sec: number;
   sd_load_timeout_sec: number;
   desktop?: DesktopSettings;
