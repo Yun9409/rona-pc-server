@@ -1,5 +1,23 @@
 export { createContext, resolvePublicDir, SERVER_VERSION } from './app';
 export type { AppContext } from './app';
+export {
+  DEFAULT_RISU_MANIFEST_URL,
+  extractRisuZipSafely,
+  getRisuInstallProgress,
+  getRisuInstallStatus,
+  installRisuFromManifest,
+  isTrustedRisuDownloadUrl,
+  resolveRisuInstallDir,
+  resolveRisuMiniAppsRoot,
+  uninstallRisuBundle,
+} from './risuRuntime';
+export type {
+  RisuInstallOptions,
+  RisuInstallProgress,
+  RisuInstallResult,
+  RisuInstallStatus,
+  RisuUninstallResult,
+} from './risuRuntime';
 export type {
   ActiveLlmEngineKind,
   AudioConfig,

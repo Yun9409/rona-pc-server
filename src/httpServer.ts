@@ -65,6 +65,13 @@ import { getOntologyCatalog } from './ontology/matcher';
 import { describeHttpStatusKo } from './httpStatusMessage';
 import { isValidBlobHash, isValidSyncNamespace } from './syncStore';
 import {
+  getRisuInstallProgress,
+  getRisuInstallStatus,
+  installRisuFromManifest,
+  resolveRisuInstallDir,
+  uninstallRisuBundle,
+} from './risuRuntime';
+import {
   SD_STAGE_LABELS,
   VIDEO_STAGE_LABELS,
   type SdGenerateRequest,
@@ -650,15 +657,22 @@ function serveStatic(ctx: AppContext, url: URL, res: ServerResponse): boolean {
     return false;
   }
   if (pathname === '/risu' || pathname === '/risu/' || pathname.startsWith('/risu/')) {
-    const risuRoot = path.join(ctx.publicDir, 'desktop', 'risu');
     const rel = pathname === '/risu' || pathname === '/risu/' ? '/index.html' : pathname.slice('/risu'.length);
-    let f = safeJoin(risuRoot, rel);
-    if (f && existsSync(f) && statSync(f).isDirectory()) {
-      f = path.join(f, 'index.html');
-    }
-    if (f && existsSync(f) && statSync(f).isFile()) {
-      serveFile(res, f);
-      return true;
+    const risuRoots = [resolveRisuInstallDir(), path.join(ctx.publicDir, 'desktop', 'risu')];
+    for (const risuRoot of risuRoots) {
+      let f = safeJoin(risuRoot, rel);
+      if (f && existsSync(f) && statSync(f).isDirectory()) {
+        f = path.join(f, 'index.html');
+      }
+      if (f && existsSync(f) && statSync(f).isFile()) {
+        const ext = path.extname(f).toLowerCase();
+        const extra =
+          ext === '.html' || path.basename(f) === 'kora-risu-bridge.js'
+            ? { 'Cache-Control': 'no-store' }
+            : undefined;
+        serveFile(res, f, extra);
+        return true;
+      }
     }
     return false;
   }
@@ -2146,6 +2160,46 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
       sendJson(res, 200, { ok: true, job });
       return;
     }
+  }
+
+  // ───────────── RisuAI PC 온디맨드 설치·제거·상태 API (/api/miniapps/risu/*) ─────────────
+  if (method === 'GET' && p === '/api/miniapps/risu/status') {
+    sendJson(res, 200, getRisuInstallStatus());
+    return;
+  }
+  if (method === 'GET' && p === '/api/miniapps/risu/progress') {
+    sendJson(res, 200, getRisuInstallProgress());
+    return;
+  }
+  if (method === 'POST' && p === '/api/miniapps/risu/install') {
+    const body = await readJson(req);
+    const manifestUrl = pickString(body, 'manifestUrl', 'manifest_url');
+    const currentSha = pickString(body, 'currentSha', 'current_sha');
+    const currentBuiltAt = pickString(body, 'currentBuiltAt', 'current_built_at');
+    const force = Boolean(body.force);
+    try {
+      const result = await installRisuFromManifest({
+        manifestUrl: manifestUrl || undefined,
+        currentSha: currentSha || undefined,
+        currentBuiltAt: currentBuiltAt || undefined,
+        force,
+        allowLoopback: process.env.RONA_RISU_ALLOW_LOOPBACK === '1',
+        logger: ctx.logger,
+      });
+      sendJson(res, 200, result);
+    } catch (err) {
+      sendError(res, 400, err instanceof Error ? err.message : 'RisuAI 설치에 실패했습니다.');
+    }
+    return;
+  }
+  if ((method === 'POST' && p === '/api/miniapps/risu/uninstall') || (method === 'DELETE' && p === '/api/miniapps/risu')) {
+    try {
+      const result = uninstallRisuBundle({ logger: ctx.logger });
+      sendJson(res, 200, result);
+    } catch (err) {
+      sendError(res, 409, err instanceof Error ? err.message : 'RisuAI 제거에 실패했습니다.');
+    }
+    return;
   }
 
   if (method === 'GET' && p === '/api/outputs') {

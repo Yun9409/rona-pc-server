@@ -111,6 +111,7 @@ interface ServerLibModule {
   sanitizeDesktopSettings: (input: unknown, base?: DesktopSettings) => DesktopSettings;
   saveConfig: (cfg: ServerConfig) => void;
   voicesDir?: (customRoot?: string) => string;
+  resolveRisuInstallDir?: (baseRoot?: string) => string;
   stopZonosServer?: () => Promise<void>;
   stopEmbeddingServer?: () => Promise<void>;
 }
@@ -1014,6 +1015,38 @@ function registerDesktopProtocol(publicDir: string): void {
       }
       if (decodedPath === '/' || decodedPath === '') {
         decodedPath = '/index.html';
+      }
+
+      // RisuAI 온디맨드 로컬 설치 번들(server-data/miniapps/risu) 우선 서빙 (동일 오리진 IndexedDB/Sync 일관성 유지)
+      if (decodedPath === '/risu' || decodedPath === '/risu/' || decodedPath.startsWith('/risu/')) {
+        const risuRel =
+          decodedPath === '/risu' || decodedPath === '/risu/'
+            ? '/index.html'
+            : decodedPath.slice('/risu'.length);
+        const risuInstalledDir = serverLib?.resolveRisuInstallDir
+          ? serverLib.resolveRisuInstallDir()
+          : path.join(
+              process.env.RONA_PC_SERVER_HOME || path.join(app.getPath('userData'), 'server-data'),
+              'miniapps',
+              'risu'
+            );
+        let risuFile = resolveStaticCandidate(risuInstalledDir, risuRel);
+        if (!risuFile) {
+          risuFile = resolveStaticCandidate(path.join(desktopRoot, 'risu'), risuRel);
+        }
+        if (!risuFile) {
+          return new Response('Not Found', { status: 404, headers: { 'Cache-Control': 'no-store' } });
+        }
+        const risuExt = path.extname(risuFile).toLowerCase();
+        const risuBody = readFileSync(risuFile);
+        const noStoreRisu = risuExt === '.html' || path.basename(risuFile) === 'kora-risu-bridge.js';
+        return new Response(risuBody, {
+          status: 200,
+          headers: {
+            'Content-Type': STATIC_MIME[risuExt] || 'application/octet-stream',
+            'Cache-Control': noStoreRisu ? 'no-store' : 'public, max-age=300',
+          },
+        });
       }
 
       // 백그라운드 웹 UI OTA(%LOCALAPPDATA%\rona-pc-server\web_ota\current) 우선 제공, 미포함 내장 자산(/desktop-modules/* 등)은 public/desktop 폴백
