@@ -620,12 +620,17 @@ const BUILTIN_HIRES_UPSCALERS: Record<string, string> = {
 const NON_MODEL_CAP_UPSCALER_RE =
   /^(none|null|off|disabled|default|model|lanczos|nearest|bilinear|bicubic|latent(\s*\(.*\))?)$/i;
 
+const INVALID_DIFFUSION_NON_UPSCALER_RE =
+  /^(?:diffusion_pytorch_model|pytorch_model|model|unet|vae|ae|taesd|clip[_-]?[lg]?|t5[_-]?xxl|lora|adapter_model)(?:[._-].*)?$/i;
+
 function isNonModelCapabilityUpscalerName(raw: string): boolean {
   const trimmed = String(raw || '').trim();
   if (!trimmed) return true;
   if (NON_MODEL_CAP_UPSCALER_RE.test(trimmed)) return true;
   const stem = stripFileExt(trimmed);
-  return !stem || NON_MODEL_CAP_UPSCALER_RE.test(stem);
+  if (!stem || NON_MODEL_CAP_UPSCALER_RE.test(stem)) return true;
+  if (INVALID_DIFFUSION_NON_UPSCALER_RE.test(stem)) return true;
+  return false;
 }
 
 function stripFileExt(nameOrPath: string): string {
@@ -645,6 +650,7 @@ function resolveHiresUpscalerName(
   catalog: ModelCatalog,
   mountedEntries: Array<{ entry: ModelEntry; stem: string; fileName: string }>
 ): string {
+  const fallback = 'Latent (bicubic antialiased)';
   const clean = (raw || '').trim();
   const cleanLow = clean.toLowerCase();
   if (!clean || cleanLow === 'default' || cleanLow === 'none' || cleanLow === 'null' || cleanLow === 'off' || cleanLow === 'disabled') {
@@ -652,6 +658,9 @@ function resolveHiresUpscalerName(
   }
   const builtin = BUILTIN_HIRES_UPSCALERS[cleanLow];
   if (builtin) return builtin;
+  if (isNonModelCapabilityUpscalerName(clean)) {
+    return mountedEntries.length > 0 ? mountedEntries[0].stem : fallback;
+  }
   const wantStem = stripFileExt(clean).toLowerCase();
   const wantLow = clean.toLowerCase();
   const mountedHit = mountedEntries.find(
@@ -664,8 +673,12 @@ function resolveHiresUpscalerName(
   );
   if (mountedHit) return mountedHit.stem;
   const catHit = resolveModelRef(catalog, clean, ['upscalers']);
-  if (catHit) return stripFileExt(catHit.filename);
-  return stripFileExt(clean);
+  if (catHit && !isNonModelCapabilityUpscalerName(catHit.filename)) {
+    const stem = stripFileExt(catHit.filename);
+    if (stem && !/[\\/]/.test(stem) && !/\.[a-z0-9]{2,12}$/i.test(stem)) return stem;
+  }
+  if (mountedEntries.length > 0) return mountedEntries[0].stem;
+  return fallback;
 }
 
 /** sd-server는 구조화 `lora` 필드로만 LoRA를 적용하므로 활성 LoRA와 중복되는 프롬프트 `<lora:...>` 태그를 정리합니다. */
@@ -2573,7 +2586,11 @@ export class VramManager extends EventEmitter {
     entries: Array<{ entry: ModelEntry; stem: string; fileName: string }>;
   } {
     const valid = catalog.models.filter(
-      (m) => m.category === 'upscalers' && Boolean(m.absolutePath) && existsSync(m.absolutePath)
+      (m) =>
+        m.category === 'upscalers' &&
+        Boolean(m.absolutePath) &&
+        existsSync(m.absolutePath) &&
+        !isNonModelCapabilityUpscalerName(m.filename)
     );
     if (valid.length === 0) {
       return { dir: null, stagedDir: null, entries: [] };
