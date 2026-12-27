@@ -1729,7 +1729,11 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
   // ───────────── PC 음성 런타임 (한국어 멀티 STT·TTS · ZONOS3 클로닝 · 보이스 뱅크) ─────────────
   const audioPath = p.startsWith('/v1/audio/') ? `/api/audio/${p.slice('/v1/audio/'.length)}` : p;
   if (method === 'GET' && audioPath === '/api/audio/status') {
-    sendJson(res, 200, getAudioStatus(ctx.config));
+    sendJson(
+      res,
+      200,
+      getAudioStatus(ctx.config, { gpu: ctx.gpu, cpu: ctx.cpu, cuda: ctx.runtime.cuda })
+    );
     return;
   }
   if (method === 'PUT' && audioPath === '/api/audio/config') {
@@ -1737,7 +1741,11 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
     const prevAudio = sanitizeAudioConfig(ctx.config.audio, defaultAudioConfig());
     const nextAudio = sanitizeAudioConfig(body, prevAudio);
     ctx.applyConfig({ audio: nextAudio });
-    sendJson(res, 200, { ok: true, audio: ctx.config.audio, status: getAudioStatus(ctx.config) });
+    sendJson(res, 200, {
+      ok: true,
+      audio: ctx.config.audio,
+      status: getAudioStatus(ctx.config, { gpu: ctx.gpu, cpu: ctx.cpu, cuda: ctx.runtime.cuda }),
+    });
     return;
   }
   if (method === 'GET' && audioPath === '/api/audio/catalog') {

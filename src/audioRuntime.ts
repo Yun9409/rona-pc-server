@@ -20,7 +20,9 @@ import { appRoot, defaultAudioConfig, sanitizeAudioConfig } from './config';
 import { filterKoreanSttHallucinations, prepareKoreanTtsChunks } from './koreanSpeechNormalizer';
 import type {
   AudioConfig,
+  CpuInfo,
   ExternalCloneApiFormat,
+  GpuInfo,
   ServerConfig,
   SttProvider,
   TtsProvider,
@@ -35,6 +37,7 @@ import {
   resampleFloat32,
   STT_SAMPLE_RATE,
   VoiceBankStore,
+  voicesDir,
   type VoiceBankEntry,
 } from './voiceBankStore';
 
@@ -268,6 +271,37 @@ export interface AudioEngineProbeStatus {
   reason?: string;
 }
 
+export interface AudioDeviceEnvInfo {
+  audioBackend: ZonosBackend;
+  gpuBackend: string;
+  gpuDeviceName: string;
+  vramTotalMb: number;
+  vramUsedMb: number;
+  vramFreeMb: number;
+  cudaVersion: string;
+  cudaSource: string;
+  cpuModel: string;
+  cpuCores: number;
+}
+
+export interface AudioModelRuntimeInfo {
+  id: KoreanAudioArtifactSpec['id'];
+  name: string;
+  category: KoreanAudioArtifactSpec['category'];
+  installed: boolean;
+  active: boolean;
+  status: 'running' | 'ready' | 'not_installed';
+  sizeHint: string;
+  sizeBytes: number;
+  path: string;
+}
+
+export interface AudioRuntimeStatusEnv {
+  gpu?: Partial<GpuInfo>;
+  cpu?: Partial<CpuInfo>;
+  cuda?: { source?: string; version?: string; path?: string };
+}
+
 export interface AudioRuntimeStatus {
   ok: true;
   stt: {
@@ -306,6 +340,10 @@ export interface AudioRuntimeStatus {
   recommendedTts: TtsProvider;
   voiceBankCount: number;
   zonosServerRunning: boolean;
+  zonosBackend: ZonosBackend;
+  voiceBankDir: string;
+  device: AudioDeviceEnvInfo;
+  models: AudioModelRuntimeInfo[];
 }
 
 export interface SttRequestBody {
@@ -368,6 +406,7 @@ export interface AudioCatalogEntry {
   recommended: boolean;
   description: string;
   sizeHint: string;
+  sizeBytes: number;
   installed: boolean;
   targetPath: string;
 }
@@ -977,6 +1016,31 @@ async function downloadFileWithProgress(
   }
 }
 
+function computePathDiskBytes(targetPath: string, maxDepth = 4): number {
+  if (!targetPath || !existsSync(targetPath)) return 0;
+  try {
+    const st = statSync(targetPath);
+    if (st.isFile()) return st.size;
+    if (!st.isDirectory() || maxDepth <= 0) return 0;
+    let total = 0;
+    for (const entry of readdirSync(targetPath, { withFileTypes: true })) {
+      const full = path.join(targetPath, entry.name);
+      if (entry.isFile()) {
+        try {
+          total += statSync(full).size;
+        } catch {
+          /* 무시 */
+        }
+      } else if (entry.isDirectory()) {
+        total += computePathDiskBytes(full, maxDepth - 1);
+      }
+    }
+    return total;
+  } catch {
+    return 0;
+  }
+}
+
 function isArtifactInstalled(serverCfg: AudioServerCfg, spec: KoreanAudioArtifactSpec): boolean {
   const target = resolveArtifactTargetPath(serverCfg, spec);
   if (spec.kind === 'single_file') {
@@ -993,16 +1057,21 @@ export function getAudioCatalog(serverCfg: AudioServerCfg): {
 } {
   return {
     ok: true,
-    artifacts: KOREAN_AUDIO_ARTIFACTS.map((spec) => ({
-      id: spec.id,
-      name: spec.name,
-      category: spec.category,
-      recommended: spec.recommended,
-      description: spec.description,
-      sizeHint: spec.sizeHint,
-      installed: isArtifactInstalled(serverCfg, spec),
-      targetPath: resolveArtifactTargetPath(serverCfg, spec),
-    })),
+    artifacts: KOREAN_AUDIO_ARTIFACTS.map((spec) => {
+      const targetPath = resolveArtifactTargetPath(serverCfg, spec);
+      const installed = isArtifactInstalled(serverCfg, spec);
+      return {
+        id: spec.id,
+        name: spec.name,
+        category: spec.category,
+        recommended: spec.recommended,
+        description: spec.description,
+        sizeHint: spec.sizeHint,
+        sizeBytes: installed ? computePathDiskBytes(targetPath) : 0,
+        installed,
+        targetPath,
+      };
+    }),
     installStatus: getAudioInstallStatus(),
   };
 }
@@ -1113,7 +1182,10 @@ export function startAudioArtifactInstall(
 
 // ───────────────────── 상태 점검 ─────────────────────
 
-export function getAudioStatus(serverCfg: AudioServerCfg): AudioRuntimeStatus {
+export function getAudioStatus(
+  serverCfg: AudioServerCfg,
+  env?: AudioRuntimeStatusEnv
+): AudioRuntimeStatus {
   const audio = getEffectiveAudioConfig(serverCfg);
   const runtimeDir = serverCfg.runtime_dir;
 
@@ -1281,6 +1353,52 @@ export function getAudioStatus(serverCfg: AudioServerCfg): AudioRuntimeStatus {
         ? 'supertonic3_ko'
         : 'zonos3_clone';
 
+  const zonosRunning = isZonosServerRunning();
+  const voiceBankDirPath = voicesDir();
+  const cpus = os.cpus();
+  const device: AudioDeviceEnvInfo = {
+    audioBackend: audio.zonosBackend,
+    gpuBackend: String(env?.gpu?.backend || 'cpu'),
+    gpuDeviceName: String(env?.gpu?.deviceName || ''),
+    vramTotalMb: Number(env?.gpu?.vramTotalMb) || 0,
+    vramUsedMb: Number(env?.gpu?.vramUsedMb) || 0,
+    vramFreeMb: Number(env?.gpu?.vramFreeMb) || 0,
+    cudaVersion: String(env?.cuda?.version || ''),
+    cudaSource: String(env?.cuda?.source || 'none'),
+    cpuModel: String(env?.cpu?.model || cpus?.[0]?.model || ''),
+    cpuCores: Number(env?.cpu?.logicalCores) || cpus?.length || 0,
+  };
+
+  const models: AudioModelRuntimeInfo[] = KOREAN_AUDIO_ARTIFACTS.map((spec) => {
+    const targetPath = resolveArtifactTargetPath(serverCfg, spec);
+    const installed = isArtifactInstalled(serverCfg, spec);
+    const isZonosSpec = spec.id === 'tts-zonos3-mini';
+    const isSupertonicSpec = spec.id === 'tts-supertonic3-ko';
+    const isActiveModel =
+      (isZonosSpec && activeTts === 'zonos3_clone') ||
+      (isSupertonicSpec && activeTts === 'supertonic3_ko') ||
+      (spec.id === 'stt-qwen3-asr-0.6b' && activeStt === 'qwen3_asr_local') ||
+      (spec.id === 'stt-zipformer-ko' && activeStt === 'zipformer_ko_local') ||
+      (spec.id === 'stt-whisper-ko-turbo' && activeStt === 'whisper_local') ||
+      (spec.id === 'vad-silero' && Boolean(sileroVadPath));
+    const statusLabel: 'running' | 'ready' | 'not_installed' = !installed
+      ? 'not_installed'
+      : isZonosSpec && zonosRunning
+        ? 'running'
+        : 'ready';
+    return {
+      id: spec.id,
+      name: spec.name,
+      category: spec.category,
+      installed,
+      active: isActiveModel && installed,
+      status: statusLabel,
+      sizeHint: spec.sizeHint,
+      sizeBytes: installed ? computePathDiskBytes(targetPath) : 0,
+      path: targetPath,
+    };
+  });
+
   return {
     ok: true,
     stt: {
@@ -1315,7 +1433,11 @@ export function getAudioStatus(serverCfg: AudioServerCfg): AudioRuntimeStatus {
     recommendedStt,
     recommendedTts,
     voiceBankCount,
-    zonosServerRunning: isZonosServerRunning(),
+    zonosServerRunning: zonosRunning,
+    zonosBackend: audio.zonosBackend,
+    voiceBankDir: voiceBankDirPath,
+    device,
+    models,
   };
 }
 

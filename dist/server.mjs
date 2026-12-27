@@ -10729,7 +10729,7 @@ ${this.tail(proc)}`);
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.51";
+var SERVER_VERSION = "1.0.53";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path10.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path10.dirname(fileURLToPath(import.meta.url));
@@ -12377,6 +12377,29 @@ async function downloadFileWithProgress(url, destPath, signal, onProgress) {
     throw err;
   }
 }
+function computePathDiskBytes(targetPath, maxDepth = 4) {
+  if (!targetPath || !existsSync12(targetPath)) return 0;
+  try {
+    const st = statSync9(targetPath);
+    if (st.isFile()) return st.size;
+    if (!st.isDirectory() || maxDepth <= 0) return 0;
+    let total = 0;
+    for (const entry of readdirSync6(targetPath, { withFileTypes: true })) {
+      const full = path12.join(targetPath, entry.name);
+      if (entry.isFile()) {
+        try {
+          total += statSync9(full).size;
+        } catch {
+        }
+      } else if (entry.isDirectory()) {
+        total += computePathDiskBytes(full, maxDepth - 1);
+      }
+    }
+    return total;
+  } catch {
+    return 0;
+  }
+}
 function isArtifactInstalled(serverCfg, spec) {
   const target = resolveArtifactTargetPath(serverCfg, spec);
   if (spec.kind === "single_file") {
@@ -12388,16 +12411,21 @@ function isArtifactInstalled(serverCfg, spec) {
 function getAudioCatalog(serverCfg) {
   return {
     ok: true,
-    artifacts: KOREAN_AUDIO_ARTIFACTS.map((spec) => ({
-      id: spec.id,
-      name: spec.name,
-      category: spec.category,
-      recommended: spec.recommended,
-      description: spec.description,
-      sizeHint: spec.sizeHint,
-      installed: isArtifactInstalled(serverCfg, spec),
-      targetPath: resolveArtifactTargetPath(serverCfg, spec)
-    })),
+    artifacts: KOREAN_AUDIO_ARTIFACTS.map((spec) => {
+      const targetPath = resolveArtifactTargetPath(serverCfg, spec);
+      const installed = isArtifactInstalled(serverCfg, spec);
+      return {
+        id: spec.id,
+        name: spec.name,
+        category: spec.category,
+        recommended: spec.recommended,
+        description: spec.description,
+        sizeHint: spec.sizeHint,
+        sizeBytes: installed ? computePathDiskBytes(targetPath) : 0,
+        installed,
+        targetPath
+      };
+    }),
     installStatus: getAudioInstallStatus()
   };
 }
@@ -12491,7 +12519,7 @@ function startAudioArtifactInstall(serverCfg, artifactIds) {
   })();
   return { accepted: true, status: getAudioInstallStatus() };
 }
-function getAudioStatus(serverCfg) {
+function getAudioStatus(serverCfg, env) {
   const audio = getEffectiveAudioConfig(serverCfg);
   const runtimeDir = serverCfg.runtime_dir;
   const sherpaOfflineBin = detectSherpaBinary(audio, runtimeDir, "sherpa-onnx-offline");
@@ -12615,6 +12643,40 @@ function getAudioStatus(serverCfg) {
   }
   const recommendedStt = sttOrder.find((p) => sttEngines[p].available) ?? "qwen3_asr_local";
   const recommendedTts = ttsEngines.zonos3_clone.available ? "zonos3_clone" : ttsEngines.supertonic3_ko.available ? "supertonic3_ko" : "zonos3_clone";
+  const zonosRunning = isZonosServerRunning();
+  const voiceBankDirPath = voicesDir();
+  const cpus = os6.cpus();
+  const device = {
+    audioBackend: audio.zonosBackend,
+    gpuBackend: String(env?.gpu?.backend || "cpu"),
+    gpuDeviceName: String(env?.gpu?.deviceName || ""),
+    vramTotalMb: Number(env?.gpu?.vramTotalMb) || 0,
+    vramUsedMb: Number(env?.gpu?.vramUsedMb) || 0,
+    vramFreeMb: Number(env?.gpu?.vramFreeMb) || 0,
+    cudaVersion: String(env?.cuda?.version || ""),
+    cudaSource: String(env?.cuda?.source || "none"),
+    cpuModel: String(env?.cpu?.model || cpus?.[0]?.model || ""),
+    cpuCores: Number(env?.cpu?.logicalCores) || cpus?.length || 0
+  };
+  const models = KOREAN_AUDIO_ARTIFACTS.map((spec) => {
+    const targetPath = resolveArtifactTargetPath(serverCfg, spec);
+    const installed = isArtifactInstalled(serverCfg, spec);
+    const isZonosSpec = spec.id === "tts-zonos3-mini";
+    const isSupertonicSpec = spec.id === "tts-supertonic3-ko";
+    const isActiveModel = isZonosSpec && activeTts === "zonos3_clone" || isSupertonicSpec && activeTts === "supertonic3_ko" || spec.id === "stt-qwen3-asr-0.6b" && activeStt === "qwen3_asr_local" || spec.id === "stt-zipformer-ko" && activeStt === "zipformer_ko_local" || spec.id === "stt-whisper-ko-turbo" && activeStt === "whisper_local" || spec.id === "vad-silero" && Boolean(sileroVadPath);
+    const statusLabel = !installed ? "not_installed" : isZonosSpec && zonosRunning ? "running" : "ready";
+    return {
+      id: spec.id,
+      name: spec.name,
+      category: spec.category,
+      installed,
+      active: isActiveModel && installed,
+      status: statusLabel,
+      sizeHint: spec.sizeHint,
+      sizeBytes: installed ? computePathDiskBytes(targetPath) : 0,
+      path: targetPath
+    };
+  });
   return {
     ok: true,
     stt: {
@@ -12645,7 +12707,11 @@ function getAudioStatus(serverCfg) {
     recommendedStt,
     recommendedTts,
     voiceBankCount,
-    zonosServerRunning: isZonosServerRunning()
+    zonosServerRunning: zonosRunning,
+    zonosBackend: audio.zonosBackend,
+    voiceBankDir: voiceBankDirPath,
+    device,
+    models
   };
 }
 function decodeBase64Payload(raw) {
@@ -17823,7 +17889,11 @@ data: ${JSON.stringify(ev)}
   }
   const audioPath = p.startsWith("/v1/audio/") ? `/api/audio/${p.slice("/v1/audio/".length)}` : p;
   if (method === "GET" && audioPath === "/api/audio/status") {
-    sendJson(res, 200, getAudioStatus(ctx.config));
+    sendJson(
+      res,
+      200,
+      getAudioStatus(ctx.config, { gpu: ctx.gpu, cpu: ctx.cpu, cuda: ctx.runtime.cuda })
+    );
     return;
   }
   if (method === "PUT" && audioPath === "/api/audio/config") {
@@ -17831,7 +17901,11 @@ data: ${JSON.stringify(ev)}
     const prevAudio = sanitizeAudioConfig(ctx.config.audio, defaultAudioConfig());
     const nextAudio = sanitizeAudioConfig(body, prevAudio);
     ctx.applyConfig({ audio: nextAudio });
-    sendJson(res, 200, { ok: true, audio: ctx.config.audio, status: getAudioStatus(ctx.config) });
+    sendJson(res, 200, {
+      ok: true,
+      audio: ctx.config.audio,
+      status: getAudioStatus(ctx.config, { gpu: ctx.gpu, cpu: ctx.cpu, cuda: ctx.runtime.cuda })
+    });
     return;
   }
   if (method === "GET" && audioPath === "/api/audio/catalog") {
