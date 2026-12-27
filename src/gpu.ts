@@ -113,16 +113,35 @@ export async function detectGpu(): Promise<GpuInfo> {
   };
 }
 
-/** 실행 중 VRAM 가용량만 다시 읽습니다. */
+let cachedVramSnapshot: { gpu: GpuInfo; ts: number } | null = null;
+const VRAM_REFRESH_TTL_MS = 3000;
+
+/** 실행 중 VRAM 가용량만 다시 읽습니다. (3초 TTL 캐시로 과도한 nvidia-smi 호출 방지) */
 export async function refreshVram(gpu: GpuInfo): Promise<GpuInfo> {
   if (gpu.backend !== 'cuda') return gpu;
+  const now = Date.now();
+  if (cachedVramSnapshot && now - cachedVramSnapshot.ts < VRAM_REFRESH_TTL_MS) {
+    return {
+      ...gpu,
+      vramTotalMb: cachedVramSnapshot.gpu.vramTotalMb,
+      vramFreeMb: cachedVramSnapshot.gpu.vramFreeMb,
+      vramUsedMb: cachedVramSnapshot.gpu.vramUsedMb,
+    };
+  }
   const nv = await run('nvidia-smi', ['--query-gpu=memory.total,memory.free,memory.used', '--format=csv,noheader,nounits']);
   if (!nv.ok) return gpu;
   const line = nv.stdout.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
   if (!line) return gpu;
   const [total, free, used] = line.split(',').map((p) => Number(p.trim()));
   if (!Number.isFinite(total)) return gpu;
-  return { ...gpu, vramTotalMb: Math.round(total), vramFreeMb: Math.round(free || 0), vramUsedMb: Math.round(used || 0) };
+  const next: GpuInfo = {
+    ...gpu,
+    vramTotalMb: Math.round(total),
+    vramFreeMb: Math.round(free || 0),
+    vramUsedMb: Math.round(used || 0),
+  };
+  cachedVramSnapshot = { gpu: next, ts: now };
+  return next;
 }
 
 const KNOWN_HYBRID: Array<{ re: RegExp; p: number; e: number }> = [

@@ -82,10 +82,10 @@ export interface KoreanAudioArtifactSpec {
 export const KOREAN_AUDIO_ARTIFACTS: readonly KoreanAudioArtifactSpec[] = [
   {
     id: 'runtime-audiocpp',
-    name: 'audio.cpp 음성 클로닝 런타임',
+    name: '목소리 복제 실행 엔진 (audio.cpp)',
     category: 'runtime',
     recommended: true,
-    description: 'ZONOS3-Mini 제로샷 한국어 보이스 클로닝을 CPU로 구동하는 경량 실행 엔진',
+    description: '목소리 복제(ZONOS3-Mini)를 PC CPU에서 가볍게 실행하는 필수 엔진입니다.',
     sizeHint: '약 35 MB',
     kind: 'archive',
     targetBase: 'runtime',
@@ -96,10 +96,10 @@ export const KOREAN_AUDIO_ARTIFACTS: readonly KoreanAudioArtifactSpec[] = [
   },
   {
     id: 'runtime-sherpa-onnx',
-    name: 'sherpa-onnx 음성 런타임',
+    name: '한국어 음성·인식 실행 엔진 (sherpa-onnx)',
     category: 'runtime',
     recommended: true,
-    description: 'Qwen3-ASR, Zipformer 한국어 음성 인식과 Supertonic-3 한국어 음성을 구동하는 런타임',
+    description: '기본 한국어 목소리 10종과 내 말 받아쓰기 모델을 실행하는 필수 엔진입니다.',
     sizeHint: '약 60 MB',
     kind: 'archive',
     targetBase: 'runtime',
@@ -113,7 +113,7 @@ export const KOREAN_AUDIO_ARTIFACTS: readonly KoreanAudioArtifactSpec[] = [
     name: 'ZONOS3-Mini 보이스 클로닝 모델',
     category: 'tts',
     recommended: true,
-    description: 'ElevenLabs 레퍼런스 음성 파일로 한국어 대사를 즉석 복제 합성하는 추천 모델',
+    description: '목소리 복제용 · 짧은 목소리 샘플만 등록하면 캐릭터가 그 목소리로 한국어 대사를 말합니다.',
     sizeHint: '약 1.4 GB',
     kind: 'files',
     targetBase: 'models',
@@ -143,7 +143,7 @@ export const KOREAN_AUDIO_ARTIFACTS: readonly KoreanAudioArtifactSpec[] = [
     name: 'Supertonic-3 한국어 기본 음성',
     category: 'tts',
     recommended: true,
-    description: '레퍼런스 음성 미지정 캐릭터용 초고속 자연어 한국어 TTS 모델',
+    description: '기본 한국어 목소리 10종용 · 별도 녹음 없이 바로 쓸 수 있는 빠르고 자연스러운 한국어 목소리입니다.',
     sizeHint: '약 145 MB',
     kind: 'files',
     targetBase: 'models',
@@ -185,7 +185,7 @@ export const KOREAN_AUDIO_ARTIFACTS: readonly KoreanAudioArtifactSpec[] = [
     name: 'Qwen3-ASR 0.6B 한국어 음성 인식',
     category: 'stt',
     recommended: true,
-    description: 'PC CPU에서 VRAM 사용 없이 높은 정확도로 한국어를 인식하는 1순위 모델',
+    description: '내 말 받아쓰기용(추천 1순위) · PC에서 가장 높은 정확도로 한국어 음성을 글자로 바꿔줍니다.',
     sizeHint: '약 520 MB',
     kind: 'files',
     targetBase: 'models',
@@ -223,7 +223,7 @@ export const KOREAN_AUDIO_ARTIFACTS: readonly KoreanAudioArtifactSpec[] = [
     name: 'Zipformer 한국어 경량 음성 인식',
     category: 'stt',
     recommended: true,
-    description: 'KsponSpeech 기반 초저지연 한국어 자유발화 전용 경량 인식 모델',
+    description: '빠른 받아쓰기용 · 용량이 작고 반응 속도가 빨라 가볍게 한국어 말하기 입력을 쓸 때 좋습니다.',
     sizeHint: '약 73 MB',
     kind: 'archive',
     targetBase: 'models',
@@ -237,7 +237,7 @@ export const KOREAN_AUDIO_ARTIFACTS: readonly KoreanAudioArtifactSpec[] = [
     name: 'Silero VAD 무음 감지기',
     category: 'vad',
     recommended: true,
-    description: '음성 인식 전 무음 구간을 제거해 환각을 방지하는 경량 VAD 모델',
+    description: '말끝 자동 감지용 · 침묵 구간을 자동으로 걸러 받아쓰기 정확도와 속도를 높여줍니다.',
     sizeHint: '약 2 MB',
     kind: 'single_file',
     targetBase: 'models',
@@ -255,7 +255,7 @@ export const KOREAN_AUDIO_ARTIFACTS: readonly KoreanAudioArtifactSpec[] = [
     name: 'Whisper Large v3 Turbo',
     category: 'stt',
     recommended: false,
-    description: 'whisper.cpp 기반 다국어·한국어 고정밀 음성 인식 양자화 모델',
+    description: '다국어·소음 환경 받아쓰기용 · 외국어가 섞이거나 주변 소음이 있는 음성을 안정적으로 인식합니다.',
     sizeHint: '약 547 MB',
     kind: 'single_file',
     targetBase: 'models',
@@ -1085,9 +1085,52 @@ export function getAudioCatalog(serverCfg: AudioServerCfg): {
   };
 }
 
+/**
+ * Computes PC-optimal AudioConfig immediately after voice/ASR/VAD artifacts finish installing.
+ */
+export function buildOptimalPcAudioConfigForInstalledArtifacts(
+  currentAudio: AudioConfig,
+  completedIds: readonly string[],
+  serverCfg: AudioServerCfg
+): AudioConfig {
+  const next: AudioConfig = {
+    ...currentAudio,
+    koreanTextNormalize: true,
+  };
+  const idSet = new Set(completedIds);
+
+  if (idSet.has('tts-zonos3-mini')) {
+    next.ttsProvider = 'zonos3_clone';
+    next.zonosBackend = currentAudio.zonosBackend || 'cpu';
+  } else if (idSet.has('tts-supertonic3-ko')) {
+    if (next.ttsProvider !== 'zonos3_clone') {
+      next.ttsProvider = 'supertonic3_ko';
+    }
+    next.supertonicSteps = Math.max(8, Number(currentAudio.supertonicSteps) || 8);
+  }
+
+  if (idSet.has('stt-qwen3-asr-0.6b')) {
+    next.sttProvider = 'qwen3_asr_local';
+  } else if (idSet.has('stt-zipformer-ko')) {
+    next.sttProvider = 'zipformer_ko_local';
+  } else if (idSet.has('stt-whisper-ko-turbo')) {
+    next.sttProvider = 'whisper_local';
+  }
+
+  if (idSet.has('vad-silero')) {
+    const vadSpec = KOREAN_AUDIO_ARTIFACTS.find((a) => a.id === 'vad-silero');
+    if (vadSpec) {
+      next.sileroVadModelPath = resolveArtifactTargetPath(serverCfg, vadSpec);
+    }
+  }
+
+  return next;
+}
+
 export function startAudioArtifactInstall(
   serverCfg: AudioServerCfg,
-  artifactIds: string[]
+  artifactIds: string[],
+  options?: { onComplete?: (completedIds: string[]) => void }
 ): { accepted: boolean; status: AudioInstallStatus; error?: string } {
   if (audioInstallState.running) {
     return {
@@ -1170,7 +1213,14 @@ export function startAudioArtifactInstall(
       }
 
       audioInstallState.percent = 100;
-      audioInstallState.message = '한국어 음성 구성 요소 설치가 완료되었습니다.';
+      if (audioInstallState.completed.length > 0 && options?.onComplete) {
+        try {
+          options.onComplete([...audioInstallState.completed]);
+        } catch {
+          // Ignore callback errors
+        }
+      }
+      audioInstallState.message = '설치 완료 · PC 환경에 맞는 최적 설정이 자동 적용되었습니다.';
       audioInstallState.finishedAt = Date.now();
     } catch (err) {
       const aborted = signal.aborted || audioInstallState.cancelled;

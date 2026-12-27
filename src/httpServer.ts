@@ -5,6 +5,7 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
 import { SERVER_VERSION, type AppContext } from './app';
 import {
+  buildOptimalPcAudioConfigForInstalledArtifacts,
   cancelAudioInstall,
   getAudioCatalog,
   getAudioInstallStatus,
@@ -1759,7 +1760,17 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
       : typeof body.id === 'string'
         ? [body.id]
         : [];
-    const result = startAudioArtifactInstall(ctx.config, idsRaw);
+    const result = startAudioArtifactInstall(ctx.config, idsRaw, {
+      onComplete: (completedIds) => {
+        const prevAudio = sanitizeAudioConfig(ctx.config.audio, defaultAudioConfig());
+        const optimalAudio = buildOptimalPcAudioConfigForInstalledArtifacts(
+          prevAudio,
+          completedIds,
+          ctx.config
+        );
+        ctx.applyConfig({ audio: optimalAudio });
+      },
+    });
     sendJson(res, result.accepted ? 202 : 400, result);
     return;
   }

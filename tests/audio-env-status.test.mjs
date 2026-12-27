@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { defaultConfig, getAudioCatalog, getAudioStatus } from '../dist/lib.mjs';
+import {
+  buildOptimalPcAudioConfigForInstalledArtifacts,
+  defaultConfig,
+  getAudioCatalog,
+  getAudioStatus,
+} from '../dist/lib.mjs';
 
 describe('PC 음성 실행 환경 및 모델 메타데이터 API 검증', () => {
   it('getAudioStatus가 PC GPU/CUDA/CPU 장치 정보와 음성 모델 목록·보이스 폴더 경로를 반환한다', () => {
@@ -47,5 +52,32 @@ describe('PC 음성 실행 환경 및 모델 메타데이터 API 검증', () => 
       assert.equal(typeof art.sizeBytes, 'number');
       assert.ok(typeof art.targetPath === 'string' && art.targetPath.length > 0);
     }
+  });
+
+  it('buildOptimalPcAudioConfigForInstalledArtifacts가 모델 설치 완료 시 PC 최적 TTS·STT·VAD 설정을 자동 적용한다', () => {
+    const cfg = defaultConfig();
+    const afterZonos = buildOptimalPcAudioConfigForInstalledArtifacts(
+      cfg.audio,
+      ['runtime-audiocpp', 'tts-zonos3-mini'],
+      cfg
+    );
+    assert.equal(afterZonos.ttsProvider, 'zonos3_clone');
+    assert.equal(afterZonos.koreanTextNormalize, true);
+
+    const afterSupertonic = buildOptimalPcAudioConfigForInstalledArtifacts(
+      { ...cfg.audio, ttsProvider: 'browser_fallback', supertonicSteps: 6 },
+      ['runtime-sherpa-onnx', 'tts-supertonic3-ko'],
+      cfg
+    );
+    assert.equal(afterSupertonic.ttsProvider, 'supertonic3_ko');
+    assert.equal(afterSupertonic.supertonicSteps, 8);
+
+    const afterSttVad = buildOptimalPcAudioConfigForInstalledArtifacts(
+      cfg.audio,
+      ['stt-qwen3-asr-0.6b', 'vad-silero'],
+      cfg
+    );
+    assert.equal(afterSttVad.sttProvider, 'qwen3_asr_local');
+    assert.ok(afterSttVad.sileroVadModelPath.includes('silero_vad.onnx'));
   });
 });

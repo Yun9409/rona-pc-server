@@ -41,6 +41,7 @@ export {
 } from './syncStore';
 export {
   KOREAN_AUDIO_ARTIFACTS,
+  buildOptimalPcAudioConfigForInstalledArtifacts,
   cancelAudioInstall,
   getAudioCatalog,
   getAudioInstallStatus,
