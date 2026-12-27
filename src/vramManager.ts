@@ -819,6 +819,7 @@ export class VramManager extends EventEmitter {
   private lastLlmWarnings: string[] = [];
   private lastSdWarnings: string[] = [];
   private lastLlmLogs: string[] = [];
+  private lastSdLogs: string[] = [];
   private lastLlmEngineKind: ActiveLlmEngineKind = 'llama';
   private lastLlmActiveBackend = '';
   private lastLlmRoutingReason = '';
@@ -841,6 +842,13 @@ export class VramManager extends EventEmitter {
     if (!t) return;
     this.lastLlmLogs.push(t);
     if (this.lastLlmLogs.length > 400) this.lastLlmLogs.shift();
+  }
+
+  private pushSdLog(line: string) {
+    const t = line.trim();
+    if (!t) return;
+    this.lastSdLogs.push(t);
+    if (this.lastSdLogs.length > 400) this.lastSdLogs.shift();
   }
 
   private setState(next: EngineState) {
@@ -905,6 +913,7 @@ export class VramManager extends EventEmitter {
         proc.logs.push(t);
         if (proc.logs.length > 400) proc.logs.shift();
         if (opts.kind === 'llm') this.pushLlmLog(t);
+        if (opts.kind === 'sd') this.pushSdLog(t);
         for (const l of proc.lineListeners) l(t);
       }
     };
@@ -914,6 +923,7 @@ export class VramManager extends EventEmitter {
       const errLine = `프로세스 오류: ${err.message}`;
       proc.logs.push(errLine);
       if (opts.kind === 'llm') this.pushLlmLog(errLine);
+      if (opts.kind === 'sd') this.pushSdLog(errLine);
       if (!proc.exited) {
         proc.exited = true;
         resolveExit();
@@ -4676,11 +4686,80 @@ export class VramManager extends EventEmitter {
     };
   }
 
+  /** 실시간 SD 엔진(stdout/stderr 링버퍼) 로그를 반환합니다. */
+  getSdLogs(limit = 120): {
+    running: boolean;
+    modelName: string;
+    pid: number;
+    lines: string[];
+  } {
+    const safeLimit = Math.min(400, Math.max(10, Math.round(limit || 120)));
+    const sd = this.sd && !this.sd.exited ? this.sd : null;
+    const lines = (sd ? sd.logs : this.lastSdLogs).slice(-safeLimit);
+    return {
+      running: Boolean(sd),
+      modelName: sd?.modelName ?? '',
+      pid: sd?.pid ?? 0,
+      lines,
+    };
+  }
+
   /** 진행 중인 작업을 중단하고 LLM·대기 BMoE·SD·영상 프로세스를 모두 종료합니다. */
-  async unloadAll(): Promise<void> {
+  async unloadAll(opts?: { timeoutMs?: number }): Promise<void> {
     this.abortPreloadIfActive();
     this.current?.abort();
-    const release = await this.acquire();
+    for (const r of this.jobs.values()) {
+      if (r.job.status === 'queued' || r.job.status === 'running') {
+        r.cancelled = true;
+        try {
+          r.ac.abort();
+        } catch {
+          /* 무시 */
+        }
+      }
+    }
+    for (const r of this.videoJobs.values()) {
+      if (r.job.status === 'queued' || r.job.status === 'running') {
+        r.cancelled = true;
+        try {
+          r.ac.abort();
+        } catch {
+          /* 무시 */
+        }
+      }
+    }
+
+    const timeoutMs =
+      typeof opts?.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+        ? Math.max(500, Math.round(opts.timeoutMs))
+        : 0;
+
+    let release: (() => void) | null = null;
+    if (timeoutMs > 0) {
+      let acquireResolved = false;
+      const acquirePromise = this.acquire().then((rel) => {
+        acquireResolved = true;
+        return rel;
+      });
+      const raced = await Promise.race([
+        acquirePromise,
+        sleep(timeoutMs).then(() => null),
+      ]);
+      if (raced) {
+        release = raced;
+      } else {
+        this.log(
+          `[unloadAll] 엔진 락 대기(${timeoutMs}ms) 시간 초과 — 실행 중인 하위 프로세스를 강제 정리합니다.`
+        );
+        // 락이 뒤늦게 풀리면 즉시 반환하여 영구 점유 방지
+        void acquirePromise.then((rel) => {
+          if (acquireResolved) rel();
+        });
+      }
+    } else {
+      release = await this.acquire();
+    }
+
     try {
       this.clearIdleTimer();
       this.clearParkedBmoeIdleTimer();
@@ -4693,10 +4772,10 @@ export class VramManager extends EventEmitter {
       this.video = null;
       this.lastLlmWarnings = [];
       this.lastSdWarnings = [];
-      await Promise.all(procs.map((p) => this.stopProc(p)));
+      await Promise.allSettled(procs.map((p) => this.stopProc(p)));
       this.setState('IDLE');
     } finally {
-      release();
+      release?.();
     }
   }
 

@@ -43,6 +43,11 @@ export interface DesktopServerInfo {
   baseUrl: string;
   lanUrl: string;
   port: number;
+  requestedPort?: number;
+  portConflict?: boolean;
+  portConflictMessage?: string;
+  lastStartupError?: string;
+  diagnosticLogs?: string[];
   authEnabled: boolean;
   authToken: string;
   state: string;
@@ -104,6 +109,7 @@ export interface RonaDesktopApi {
   pickFile: (options?: DesktopPickFileOptions) => Promise<DesktopPickFileResult>;
   pickDirectory: (options?: DesktopPickDirectoryOptions) => Promise<DesktopPickDirectoryResult>;
   getServerInfo: () => Promise<DesktopServerInfo>;
+  getDiagnosticLogs: () => Promise<string[]>;
   restartServer: () => Promise<DesktopServerInfo>;
   onServerRestarted: (listener: (info: DesktopServerInfo) => void) => () => void;
   rescanModels: () => Promise<DesktopServerInfo['models']>;
@@ -146,6 +152,7 @@ const desktopApi: RonaDesktopApi = {
   pickFile: (options) => ipcRenderer.invoke('desktop:pick-file', options ?? {}),
   pickDirectory: (options) => ipcRenderer.invoke('desktop:pick-directory', options ?? {}),
   getServerInfo: () => ipcRenderer.invoke('desktop:get-server-info'),
+  getDiagnosticLogs: () => ipcRenderer.invoke('desktop:get-diagnostic-logs'),
   restartServer: () => ipcRenderer.invoke('desktop:restart-server'),
   onServerRestarted: (listener) => {
     if (typeof listener !== 'function') return () => {};

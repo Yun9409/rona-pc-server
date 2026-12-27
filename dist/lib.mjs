@@ -9874,6 +9874,7 @@ var VramManager = class extends EventEmitter {
   lastLlmWarnings = [];
   lastSdWarnings = [];
   lastLlmLogs = [];
+  lastSdLogs = [];
   lastLlmEngineKind = "llama";
   lastLlmActiveBackend = "";
   lastLlmRoutingReason = "";
@@ -9889,6 +9890,12 @@ var VramManager = class extends EventEmitter {
     if (!t) return;
     this.lastLlmLogs.push(t);
     if (this.lastLlmLogs.length > 400) this.lastLlmLogs.shift();
+  }
+  pushSdLog(line) {
+    const t = line.trim();
+    if (!t) return;
+    this.lastSdLogs.push(t);
+    if (this.lastSdLogs.length > 400) this.lastSdLogs.shift();
   }
   setState(next) {
     if (this.state === next) return;
@@ -9939,6 +9946,7 @@ var VramManager = class extends EventEmitter {
         proc.logs.push(t);
         if (proc.logs.length > 400) proc.logs.shift();
         if (opts.kind === "llm") this.pushLlmLog(t);
+        if (opts.kind === "sd") this.pushSdLog(t);
         for (const l of proc.lineListeners) l(t);
       }
     };
@@ -9948,6 +9956,7 @@ var VramManager = class extends EventEmitter {
       const errLine = `\uD504\uB85C\uC138\uC2A4 \uC624\uB958: ${err.message}`;
       proc.logs.push(errLine);
       if (opts.kind === "llm") this.pushLlmLog(errLine);
+      if (opts.kind === "sd") this.pushSdLog(errLine);
       if (!proc.exited) {
         proc.exited = true;
         resolveExit();
@@ -13162,11 +13171,65 @@ ${this.tail(proc)}`);
       lines
     };
   }
+  /** 실시간 SD 엔진(stdout/stderr 링버퍼) 로그를 반환합니다. */
+  getSdLogs(limit = 120) {
+    const safeLimit = Math.min(400, Math.max(10, Math.round(limit || 120)));
+    const sd = this.sd && !this.sd.exited ? this.sd : null;
+    const lines = (sd ? sd.logs : this.lastSdLogs).slice(-safeLimit);
+    return {
+      running: Boolean(sd),
+      modelName: sd?.modelName ?? "",
+      pid: sd?.pid ?? 0,
+      lines
+    };
+  }
   /** 진행 중인 작업을 중단하고 LLM·대기 BMoE·SD·영상 프로세스를 모두 종료합니다. */
-  async unloadAll() {
+  async unloadAll(opts) {
     this.abortPreloadIfActive();
     this.current?.abort();
-    const release = await this.acquire();
+    for (const r of this.jobs.values()) {
+      if (r.job.status === "queued" || r.job.status === "running") {
+        r.cancelled = true;
+        try {
+          r.ac.abort();
+        } catch {
+        }
+      }
+    }
+    for (const r of this.videoJobs.values()) {
+      if (r.job.status === "queued" || r.job.status === "running") {
+        r.cancelled = true;
+        try {
+          r.ac.abort();
+        } catch {
+        }
+      }
+    }
+    const timeoutMs = typeof opts?.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? Math.max(500, Math.round(opts.timeoutMs)) : 0;
+    let release = null;
+    if (timeoutMs > 0) {
+      let acquireResolved = false;
+      const acquirePromise = this.acquire().then((rel) => {
+        acquireResolved = true;
+        return rel;
+      });
+      const raced = await Promise.race([
+        acquirePromise,
+        sleep(timeoutMs).then(() => null)
+      ]);
+      if (raced) {
+        release = raced;
+      } else {
+        this.log(
+          `[unloadAll] \uC5D4\uC9C4 \uB77D \uB300\uAE30(${timeoutMs}ms) \uC2DC\uAC04 \uCD08\uACFC \u2014 \uC2E4\uD589 \uC911\uC778 \uD558\uC704 \uD504\uB85C\uC138\uC2A4\uB97C \uAC15\uC81C \uC815\uB9AC\uD569\uB2C8\uB2E4.`
+        );
+        void acquirePromise.then((rel) => {
+          if (acquireResolved) rel();
+        });
+      }
+    } else {
+      release = await this.acquire();
+    }
     try {
       this.clearIdleTimer();
       this.clearParkedBmoeIdleTimer();
@@ -13179,10 +13242,10 @@ ${this.tail(proc)}`);
       this.video = null;
       this.lastLlmWarnings = [];
       this.lastSdWarnings = [];
-      await Promise.all(procs.map((p) => this.stopProc(p)));
+      await Promise.allSettled(procs.map((p) => this.stopProc(p)));
       this.setState("IDLE");
     } finally {
-      release();
+      release?.();
     }
   }
   /** 현재 진행 중인 LLM·이미지·영상 생성 작업 유무를 반환합니다(원격 업데이트·상호배제 차단용). */
@@ -13284,7 +13347,7 @@ ${this.tail(proc)}`);
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.58";
+var SERVER_VERSION = "1.0.63";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path13.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path13.dirname(fileURLToPath(import.meta.url));
@@ -13292,7 +13355,18 @@ function resolvePublicDir() {
   return candidates.find((c) => existsSync13(c)) || candidates[0];
 }
 async function createContext(opts = {}) {
-  const logger = opts.logger ?? ((m) => console.log(`[rona-pc-server] ${m}`));
+  const rawLogger = opts.logger ?? ((m) => console.log(`[rona-pc-server] ${m}`));
+  const recentServerLogs = [];
+  const logger = (msg) => {
+    const ts = (/* @__PURE__ */ new Date()).toISOString();
+    recentServerLogs.push(`[${ts}] ${msg}`);
+    if (recentServerLogs.length > 300) {
+      recentServerLogs.splice(0, recentServerLogs.length - 300);
+    }
+    rawLogger(msg);
+  };
+  let gpuRefreshInFlight = null;
+  let lastGpuRefreshAttemptAt = 0;
   const effectiveVersion = (opts.appVersion || opts.updaterOptions?.currentVersion || SERVER_VERSION).trim();
   let config = loadConfig();
   if (opts.configOverride) config = sanitizeConfig({ ...config, ...opts.configOverride }, config);
@@ -13369,8 +13443,24 @@ async function createContext(opts = {}) {
       return ctx.runtime;
     },
     async refreshGpu() {
-      ctx.gpu = await refreshVram(ctx.gpu);
-      return ctx.gpu;
+      if (gpuRefreshInFlight) return gpuRefreshInFlight;
+      lastGpuRefreshAttemptAt = Date.now();
+      gpuRefreshInFlight = refreshVram(ctx.gpu).then((nextGpu) => {
+        ctx.gpu = nextGpu;
+        return nextGpu;
+      }).catch(() => ctx.gpu).finally(() => {
+        gpuRefreshInFlight = null;
+      });
+      return gpuRefreshInFlight;
+    },
+    triggerGpuRefresh() {
+      if (gpuRefreshInFlight) return;
+      if (Date.now() - lastGpuRefreshAttemptAt < 2500) return;
+      void ctx.refreshGpu();
+    },
+    getRecentServerLogs(limit = 120) {
+      const safeLimit = Math.min(300, Math.max(10, Math.round(limit || 120)));
+      return recentServerLogs.slice(-safeLimit);
     },
     applyConfig(next) {
       const prev = ctx.config;
@@ -13417,6 +13507,188 @@ async function createContext(opts = {}) {
     log: (m) => logger(m)
   });
   return ctx;
+}
+
+// src/desktopLifecycle.ts
+import { execFile as execFile6 } from "node:child_process";
+import net2 from "node:net";
+function createDesktopDiagLogBuffer(maxLines = 300) {
+  const lines = [];
+  const cap = Math.max(20, Math.round(maxLines));
+  return {
+    record(stage, message) {
+      const ts = (/* @__PURE__ */ new Date()).toISOString();
+      const entry = `[${ts}] [${stage}] ${message}`;
+      lines.push(entry);
+      if (lines.length > cap) {
+        lines.splice(0, lines.length - cap);
+      }
+      return entry;
+    },
+    getLines(limit = 120) {
+      const n = Math.min(cap, Math.max(1, Math.round(limit || 120)));
+      return lines.slice(-n);
+    },
+    clear() {
+      lines.length = 0;
+    }
+  };
+}
+async function runWithTimeout(task, timeoutMs, label) {
+  const safeTimeout = Math.max(100, Math.round(timeoutMs));
+  let timer = null;
+  let settled = false;
+  try {
+    const taskPromise = Promise.resolve().then(task);
+    taskPromise.catch(() => void 0);
+    const outcome = await Promise.race([
+      taskPromise.then((value) => {
+        settled = true;
+        return { timedOut: false, value };
+      }),
+      new Promise((resolve) => {
+        timer = setTimeout(() => {
+          if (!settled) resolve({ timedOut: true });
+        }, safeTimeout);
+        timer.unref?.();
+      })
+    ]);
+    return outcome;
+  } catch (err) {
+    return {
+      timedOut: false,
+      error: err instanceof Error ? err : new Error(`${label}: ${String(err)}`)
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+async function inspectPortOwner(port, timeoutMs = 2e3) {
+  if (process.platform !== "win32" || !Number.isFinite(port) || port <= 0) {
+    return null;
+  }
+  const runCmd = (cmd, args) => new Promise((resolve) => {
+    try {
+      execFile6(cmd, args, { timeout: timeoutMs, windowsHide: true }, (_err, stdout) => {
+        resolve(String(stdout || ""));
+      });
+    } catch {
+      resolve("");
+    }
+  });
+  const netstatOut = await runCmd("netstat", ["-ano", "-p", "TCP"]);
+  const portPattern = new RegExp(`:${Math.trunc(port)}\\s+\\S+\\s+LISTENING\\s+(\\d+)`, "i");
+  const match = netstatOut.match(portPattern);
+  if (!match) return null;
+  const pid = Number(match[1]);
+  if (!Number.isFinite(pid) || pid <= 0) return null;
+  const taskOut = await runCmd("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"]);
+  const firstLine = taskOut.split(/\r?\n/).find((l) => l.trim().startsWith('"')) || "";
+  const nameMatch = firstLine.match(/^"([^"]+)"/);
+  const processName = nameMatch?.[1]?.trim() || "\uC54C \uC218 \uC5C6\uB294 \uD504\uB85C\uC138\uC2A4";
+  return { pid, processName };
+}
+async function waitUntilPortReleased(port, host = "127.0.0.1", maxWaitMs = 2e3) {
+  if (!Number.isFinite(port) || port <= 0) return true;
+  const deadline = Date.now() + Math.max(100, maxWaitMs);
+  const probeHost = host === "0.0.0.0" || host === "::" || !host ? "127.0.0.1" : host;
+  while (Date.now() < deadline) {
+    const busy = await new Promise((resolve) => {
+      const sock = net2.createConnection({ port, host: probeHost });
+      const done = (isBusy) => {
+        try {
+          sock.destroy();
+        } catch {
+        }
+        resolve(isBusy);
+      };
+      sock.setTimeout(250, () => done(false));
+      sock.once("connect", () => done(true));
+      sock.once("error", () => done(false));
+    });
+    if (!busy) return true;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  return false;
+}
+async function bindPortWithRecovery(opts) {
+  const { targetPort, host, listenOn, onLog } = opts;
+  const retryDelays = opts.primaryRetryDelaysMs ?? [300, 500, 700, 900];
+  const fallbackRange = opts.fallbackRange ?? 10;
+  const inspectOwnerFn = opts.inspectOwner ?? ((p) => inspectPortOwner(p));
+  const tryBind = async (port) => {
+    try {
+      const boundPort = await listenOn(port, host);
+      return { ok: true, boundPort };
+    } catch (err) {
+      return { ok: false, err };
+    }
+  };
+  if (targetPort === 0) {
+    const boundPort = await listenOn(0, host);
+    return {
+      boundPort,
+      requestedPort: 0,
+      portConflict: false,
+      portConflictMessage: "",
+      owner: null
+    };
+  }
+  let lastErr = null;
+  for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+    const res = await tryBind(targetPort);
+    if (res.ok) {
+      if (attempt > 0) {
+        onLog?.("port-bind", `\uD3EC\uD2B8 ${targetPort} \uC7AC\uC2DC\uB3C4 ${attempt}\uD68C \uD6C4 \uBC14\uC778\uB529 \uC131\uACF5.`);
+      }
+      return {
+        boundPort: res.boundPort,
+        requestedPort: targetPort,
+        portConflict: false,
+        portConflictMessage: "",
+        owner: null
+      };
+    }
+    lastErr = res.err;
+    if (res.err?.code !== "EADDRINUSE") {
+      throw res.err;
+    }
+    if (attempt < retryDelays.length) {
+      const delay = retryDelays[attempt];
+      onLog?.(
+        "port-retry",
+        `\uD3EC\uD2B8 ${targetPort} \uC810\uC720 \uAC10\uC9C0(EADDRINUSE) \u2014 ${delay}ms \uD6C4 \uC7AC\uC2DC\uB3C4 (${attempt + 1}/${retryDelays.length})`
+      );
+      await new Promise((r) => setTimeout(r, delay));
+    }
+  }
+  const owner = await inspectOwnerFn(targetPort).catch(() => null);
+  const ownerText = owner ? `${owner.processName} (PID ${owner.pid})` : "\uB2E4\uB978 \uD504\uB85C\uC138\uC2A4";
+  onLog?.(
+    "port-conflict",
+    `\uAE30\uBCF8 \uD3EC\uD2B8 ${targetPort}\uC774 ${ownerText}\uC5D0 \uC758\uD574 \uACC4\uC18D \uC810\uC720\uB418\uC5B4 \uC788\uC2B5\uB2C8\uB2E4. \uC21C\uCC28 \uB300\uCCB4 \uD3EC\uD2B8\uB97C \uD0D0\uC0C9\uD569\uB2C8\uB2E4.`
+  );
+  for (let offset = 1; offset <= fallbackRange; offset += 1) {
+    const candidatePort = targetPort + offset;
+    const res = await tryBind(candidatePort);
+    if (res.ok) {
+      const portConflictMessage = `\uAE30\uBCF8 \uD3EC\uD2B8 ${targetPort}\uC774 ${ownerText}\uC5D0 \uC758\uD574 \uC0AC\uC6A9 \uC911\uC774\uC5B4\uC11C \uD3EC\uD2B8 ${res.boundPort}\uB85C \uC784\uC2DC \uC2E4\uD589 \uC911\uC785\uB2C8\uB2E4. \uBAA8\uBC14\uC77C(${targetPort}) \uC5F0\uB3D9\uC744 \uBCF5\uAD6C\uD558\uB824\uBA74 \uC810\uC720 \uD504\uB85C\uC138\uC2A4\uB97C \uC885\uB8CC\uD55C \uB4A4 \uB85C\uCEEC \uC5D4\uC9C4 \uC7AC\uC2DC\uC791\uC744 \uB20C\uB7EC \uC8FC\uC138\uC694.`;
+      onLog?.("port-conflict", portConflictMessage);
+      return {
+        boundPort: res.boundPort,
+        requestedPort: targetPort,
+        portConflict: true,
+        portConflictMessage,
+        owner
+      };
+    }
+    if (res.err?.code !== "EADDRINUSE") {
+      throw res.err;
+    }
+  }
+  const failMsg = `\uAE30\uBCF8 \uD3EC\uD2B8 ${targetPort} \uBC0F \uB300\uCCB4 \uD3EC\uD2B8(${targetPort + 1}~${targetPort + fallbackRange})\uAC00 \uBAA8\uB450 \uC810\uC720 \uC911\uC785\uB2C8\uB2E4(\uC810\uC720: ${ownerText}).`;
+  onLog?.("port-error", failMsg);
+  throw lastErr ?? new Error(failMsg);
 }
 
 // src/watchdogPolicy.ts
@@ -14001,7 +14273,7 @@ import http3 from "node:http";
 import path18 from "node:path";
 
 // src/audioRuntime.ts
-import { execFile as execFile7, spawn as spawn5 } from "node:child_process";
+import { execFile as execFile8, spawn as spawn5 } from "node:child_process";
 import {
   createWriteStream as createWriteStream7,
   existsSync as existsSync16,
@@ -14215,7 +14487,7 @@ function filterKoreanSttHallucinations(transcript) {
 }
 
 // src/voiceBankStore.ts
-import { execFile as execFile6 } from "node:child_process";
+import { execFile as execFile7 } from "node:child_process";
 import { randomBytes as randomBytes3 } from "node:crypto";
 import {
   copyFileSync as copyFileSync2,
@@ -14231,7 +14503,7 @@ import {
 import os6 from "node:os";
 import path15 from "node:path";
 import { promisify } from "node:util";
-var execFileAsync = promisify(execFile6);
+var execFileAsync = promisify(execFile7);
 var TARGET_VOICE_SAMPLE_RATE = 44100;
 var STT_SAMPLE_RATE = 16e3;
 var SILENCE_RMS_THRESHOLD = Math.pow(10, -40 / 20);
@@ -15156,7 +15428,7 @@ function splitPcTextWithProsodyPauses(rawText, pauseScale = 1) {
 }
 
 // src/audioRuntime.ts
-var execFileAsync2 = promisify2(execFile7);
+var execFileAsync2 = promisify2(execFile8);
 var IS_WIN2 = process.platform === "win32";
 var EXE = IS_WIN2 ? ".exe" : "";
 var KOREAN_AUDIO_ARTIFACTS = [
@@ -16845,7 +17117,7 @@ async function runLocalTts(serverCfg, body) {
         args.push("--model", (body.voice || audio.ttsVoice).trim());
       }
       await new Promise((resolve, reject) => {
-        const child = execFile7(
+        const child = execFile8(
           legacyBin,
           args,
           { timeout: 3e4, windowsHide: true },
@@ -19066,7 +19338,7 @@ async function proxyMobileNodeLlmChat(cfg, body, res, signal) {
 }
 
 // src/externalHttpProxy.ts
-import net2 from "node:net";
+import net3 from "node:net";
 var ALLOWED_EXTERNAL_PROXY_DOMAINS = [
   "huggingface.co",
   "hf.co",
@@ -19085,7 +19357,7 @@ function isPrivateOrBlockedIp(hostname) {
   if (clean === "localhost" || clean === "::1" || clean.endsWith(".local") || clean.endsWith(".internal")) {
     return true;
   }
-  const ipVer = net2.isIP(clean);
+  const ipVer = net3.isIP(clean);
   if (ipVer === 4) {
     const parts = clean.split(".").map((p) => Number(p));
     if (parts[0] === 127 || parts[0] === 10 || parts[0] === 0) return true;
@@ -19339,7 +19611,7 @@ async function executeImageProxyRequest(body, fetchImpl = fetch) {
 
 // src/webSearchTool.ts
 import { lookup as nodeDnsLookup } from "node:dns/promises";
-import net3 from "node:net";
+import net4 from "node:net";
 var WebSearchToolError = class extends Error {
   status;
   code;
@@ -19428,7 +19700,7 @@ function parseIpv6Groups(raw) {
 }
 function isBlockedIpAddress(rawIp) {
   const clean = rawIp.replace(/^\[|\]$/g, "").split("%")[0].toLowerCase().trim();
-  const ver = net3.isIP(clean);
+  const ver = net4.isIP(clean);
   if (ver === 4) {
     const [a, b, c, d] = clean.split(".").map((n) => Number(n));
     return isBlockedIpv4Tuple(a, b, c, d);
@@ -19475,7 +19747,7 @@ function isBlockedHostnameLiteral(hostname) {
   if (clean === "localhost" || clean === "0.0.0.0" || clean.endsWith(".local") || clean.endsWith(".internal") || clean.endsWith(".localhost") || clean.endsWith(".lan")) {
     return true;
   }
-  if (net3.isIP(clean) !== 0) {
+  if (net4.isIP(clean) !== 0) {
     return isBlockedIpAddress(clean);
   }
   return false;
@@ -19498,7 +19770,7 @@ async function assertSafePublicHttpUrl(rawUrl, opts) {
   if (isBlockedHostnameLiteral(cleanHost)) {
     throw new WebSearchToolError(400, `\uBCF4\uC548 \uC815\uCC45\uC5D0 \uB530\uB77C \uB0B4\uBD80 \uB610\uB294 \uC0AC\uC124 \uC8FC\uC18C(${cleanHost}) \uC811\uADFC\uC774 \uCC28\uB2E8\uB418\uC5C8\uC2B5\uB2C8\uB2E4.`, "SSRF_BLOCKED");
   }
-  if (net3.isIP(cleanHost) === 0) {
+  if (net4.isIP(cleanHost) === 0) {
     const lookupFn = opts?.lookup ?? ((host, options) => nodeDnsLookup(host, options));
     let records;
     try {
@@ -20218,7 +20490,8 @@ function normalizeVideoBody(body) {
   };
 }
 async function buildStatus(ctx, withLogs) {
-  const gpu = await ctx.refreshGpu();
+  const gpu = ctx.gpu;
+  ctx.triggerGpuRefresh();
   const rt = ctx.runtime;
   const counts = {};
   for (const m of ctx.catalog.models) counts[m.category] = (counts[m.category] || 0) + 1;
@@ -20887,12 +21160,34 @@ async function route(ctx, req, res) {
   }
   if (method === "GET" && p === "/api/engine/logs") {
     const limit = Number(url.searchParams.get("limit") || 120);
-    const logs = ctx.manager.getLlmLogs(Number.isFinite(limit) ? limit : 120);
+    const safeLimit = Number.isFinite(limit) ? limit : 120;
+    const scope = (url.searchParams.get("scope") || "").trim().toLowerCase();
+    const logs = ctx.manager.getLlmLogs(safeLimit);
+    const sdLogs = ctx.manager.getSdLogs(safeLimit);
+    const serverLogs = ctx.getRecentServerLogs(safeLimit);
     sendJson(res, 200, {
       ok: true,
       state: ctx.manager.state,
       stateLabel: STATE_LABELS[ctx.manager.state],
-      ...logs
+      ...logs,
+      ...scope === "sd" ? { lines: sdLogs.lines } : {},
+      ...scope === "all" ? { lines: [...serverLogs, ...sdLogs.lines, ...logs.lines].slice(-safeLimit) } : {},
+      sdLogs: sdLogs.lines,
+      serverLogs
+    });
+    return;
+  }
+  if (method === "GET" && p === "/api/sd/logs") {
+    const limit = Number(url.searchParams.get("limit") || 120);
+    const safeLimit = Number.isFinite(limit) ? limit : 120;
+    const sdLogs = ctx.manager.getSdLogs(safeLimit);
+    const serverLogs = ctx.getRecentServerLogs(safeLimit);
+    sendJson(res, 200, {
+      ok: true,
+      state: ctx.manager.state,
+      stateLabel: STATE_LABELS[ctx.manager.state],
+      ...sdLogs,
+      serverLogs
     });
     return;
   }
@@ -22118,6 +22413,7 @@ export {
   applyLlmSafetyGuards,
   assertSafePublicHttpUrl,
   bf16ToFloat,
+  bindPortWithRecovery,
   bmoeDataDirFor,
   buildBmoeArgs,
   buildConvertedGgufPath,
@@ -22140,6 +22436,7 @@ export {
   conditionReferenceAudioToWav,
   configFilePath,
   createContext,
+  createDesktopDiagLogBuffer,
   createEmbeddedWatchdogController,
   createHttpServer,
   decodeHtmlEntities,
@@ -22202,6 +22499,7 @@ export {
   inferLegacyMessageIdTimestampMs,
   inferVariantTagFromName,
   inspectGgufMoeMetadata,
+  inspectPortOwner,
   inspectSafetensorsInt8,
   installRisuFromManifest,
   installState,
@@ -22294,6 +22592,7 @@ export {
   runEmbeddings,
   runLocalStt,
   runLocalTts,
+  runWithTimeout,
   sanitizeAudioConfig,
   sanitizeAuxiliaryConfig,
   sanitizeChatCompletionBody,
@@ -22325,5 +22624,6 @@ export {
   validateSdPresetPatch,
   validateServerEnginePatch,
   verifyFileSha256,
-  voicesDir
+  voicesDir,
+  waitUntilPortReleased
 };

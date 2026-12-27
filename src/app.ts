@@ -21,7 +21,7 @@ import type { CpuInfo, GpuInfo, ModelCatalog, PresetStore, ServerConfig } from '
 import { ServerUpdater, type UpdaterOptions } from './updater';
 import { VramManager } from './vramManager';
 
-export const SERVER_VERSION = '1.0.58';
+export const SERVER_VERSION = '1.0.63';
 
 export interface AppContext {
   appVersion: string;
@@ -46,6 +46,8 @@ export interface AppContext {
   invalidateModelCache(): void;
   refreshRuntime(): RuntimeInfo;
   refreshGpu(): Promise<GpuInfo>;
+  triggerGpuRefresh(): void;
+  getRecentServerLogs(limit?: number): string[];
   applyConfig(next: Partial<ServerConfig>): { config: ServerConfig; restartRequired: boolean };
   applyPresets(next: PresetStore): void;
   recommended(): { llm: ReturnType<typeof recommendedLlmPreset>; sd: ReturnType<typeof recommendedSdPreset> };
@@ -68,7 +70,18 @@ export async function createContext(
     appVersion?: string;
   } = {}
 ): Promise<AppContext> {
-  const logger = opts.logger ?? ((m: string) => console.log(`[rona-pc-server] ${m}`));
+  const rawLogger = opts.logger ?? ((m: string) => console.log(`[rona-pc-server] ${m}`));
+  const recentServerLogs: string[] = [];
+  const logger = (msg: string) => {
+    const ts = new Date().toISOString();
+    recentServerLogs.push(`[${ts}] ${msg}`);
+    if (recentServerLogs.length > 300) {
+      recentServerLogs.splice(0, recentServerLogs.length - 300);
+    }
+    rawLogger(msg);
+  };
+  let gpuRefreshInFlight: Promise<GpuInfo> | null = null;
+  let lastGpuRefreshAttemptAt = 0;
   const effectiveVersion = (opts.appVersion || opts.updaterOptions?.currentVersion || SERVER_VERSION).trim();
   let config = loadConfig();
   if (opts.configOverride) config = sanitizeConfig({ ...config, ...opts.configOverride }, config);
@@ -147,8 +160,27 @@ export async function createContext(
       return ctx.runtime;
     },
     async refreshGpu() {
-      ctx.gpu = await refreshVram(ctx.gpu);
-      return ctx.gpu;
+      if (gpuRefreshInFlight) return gpuRefreshInFlight;
+      lastGpuRefreshAttemptAt = Date.now();
+      gpuRefreshInFlight = refreshVram(ctx.gpu)
+        .then((nextGpu) => {
+          ctx.gpu = nextGpu;
+          return nextGpu;
+        })
+        .catch(() => ctx.gpu)
+        .finally(() => {
+          gpuRefreshInFlight = null;
+        });
+      return gpuRefreshInFlight;
+    },
+    triggerGpuRefresh() {
+      if (gpuRefreshInFlight) return;
+      if (Date.now() - lastGpuRefreshAttemptAt < 2500) return;
+      void ctx.refreshGpu();
+    },
+    getRecentServerLogs(limit = 120) {
+      const safeLimit = Math.min(300, Math.max(10, Math.round(limit || 120)));
+      return recentServerLogs.slice(-safeLimit);
     },
     applyConfig(next) {
       const prev = ctx.config;

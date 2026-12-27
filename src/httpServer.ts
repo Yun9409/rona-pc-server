@@ -366,7 +366,8 @@ function normalizeVideoBody(body: Record<string, unknown>): VideoGenerateRequest
 // ───────────── 상태 ─────────────
 
 async function buildStatus(ctx: AppContext, withLogs: boolean) {
-  const gpu = await ctx.refreshGpu();
+  const gpu = ctx.gpu;
+  ctx.triggerGpuRefresh();
   const rt = ctx.runtime;
   const counts: Record<string, number> = {};
   for (const m of ctx.catalog.models) counts[m.category] = (counts[m.category] || 0) + 1;
@@ -1098,12 +1099,34 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
   }
   if (method === 'GET' && p === '/api/engine/logs') {
     const limit = Number(url.searchParams.get('limit') || 120);
-    const logs = ctx.manager.getLlmLogs(Number.isFinite(limit) ? limit : 120);
+    const safeLimit = Number.isFinite(limit) ? limit : 120;
+    const scope = (url.searchParams.get('scope') || '').trim().toLowerCase();
+    const logs = ctx.manager.getLlmLogs(safeLimit);
+    const sdLogs = ctx.manager.getSdLogs(safeLimit);
+    const serverLogs = ctx.getRecentServerLogs(safeLimit);
     sendJson(res, 200, {
       ok: true,
       state: ctx.manager.state,
       stateLabel: STATE_LABELS[ctx.manager.state],
       ...logs,
+      ...(scope === 'sd' ? { lines: sdLogs.lines } : {}),
+      ...(scope === 'all' ? { lines: [...serverLogs, ...sdLogs.lines, ...logs.lines].slice(-safeLimit) } : {}),
+      sdLogs: sdLogs.lines,
+      serverLogs,
+    });
+    return;
+  }
+  if (method === 'GET' && p === '/api/sd/logs') {
+    const limit = Number(url.searchParams.get('limit') || 120);
+    const safeLimit = Number.isFinite(limit) ? limit : 120;
+    const sdLogs = ctx.manager.getSdLogs(safeLimit);
+    const serverLogs = ctx.getRecentServerLogs(safeLimit);
+    sendJson(res, 200, {
+      ok: true,
+      state: ctx.manager.state,
+      stateLabel: STATE_LABELS[ctx.manager.state],
+      ...sdLogs,
+      serverLogs,
     });
     return;
   }

@@ -21,6 +21,12 @@ import { pathToFileURL } from 'node:url';
 import { inflateRawSync } from 'node:zlib';
 import type { AppContext } from '../src/app';
 import {
+  bindPortWithRecovery,
+  createDesktopDiagLogBuffer,
+  runWithTimeout,
+  waitUntilPortReleased,
+} from '../src/desktopLifecycle';
+import {
   EMBEDDED_WATCHDOG_FAILURE_THRESHOLD,
   EMBEDDED_WATCHDOG_PING_TIMEOUT_MS,
   createEmbeddedWatchdogController,
@@ -141,6 +147,18 @@ let serverCtx: AppContext | null = null;
 let httpServer: http.Server | null = null;
 let serverLib: ServerLibModule | null = null;
 let activePort = 8787;
+let requestedPort = 8787;
+let portConflict = false;
+let portConflictMessage = '';
+let lastStartupError = '';
+const desktopDiagLogs = createDesktopDiagLogBuffer(300);
+
+function logDesktopDiag(stage: string, message: string, level: 'info' | 'warn' | 'error' = 'info'): void {
+  const line = desktopDiagLogs.record(stage, message);
+  if (level === 'error') console.error(`[RONA Desktop] ${line}`);
+  else if (level === 'warn') console.warn(`[RONA Desktop] ${line}`);
+  else console.log(`[RONA Desktop] ${line}`);
+}
 let desktopSettings: DesktopSettings = {
   closeToTray: true,
   releaseWindowOnTrayMinimize: true,
@@ -1100,19 +1118,30 @@ function registerDesktopProtocol(publicDir: string): void {
 
 async function buildServerInfoPayload(): Promise<DesktopServerInfo> {
   if (!serverCtx || !serverLib) {
-    throw new Error('로컬 PC 서버가 아직 준비되지 않았습니다.');
+    const detail = lastStartupError ? ` (${lastStartupError})` : '';
+    throw new Error(`로컬 PC 서버가 아직 준비되지 않았습니다.${detail}`);
   }
-  const gpu = await serverCtx.refreshGpu();
+  const gpu = serverCtx.gpu;
+  serverCtx.triggerGpuRefresh();
   const snap = serverCtx.manager.snapshot(false);
   const pub = serverLib.publicCatalog(serverCtx.catalog);
   const rt = serverCtx.runtime;
   const meta = readDesktopBuildMeta();
+  const recentLogs = [
+    ...desktopDiagLogs.getLines(80),
+    ...(serverCtx.getRecentServerLogs?.(60) || []),
+  ].slice(-120);
   return {
     ok: true,
     version: meta.appVersion || serverLib.SERVER_VERSION,
     baseUrl: getLocalBaseUrl(),
     lanUrl: getLanBaseUrl(),
     port: activePort,
+    requestedPort,
+    portConflict,
+    portConflictMessage,
+    lastStartupError,
+    diagnosticLogs: recentLogs,
     authEnabled: serverCtx.config.auth_enabled,
     authToken: serverCtx.config.auth_token,
     state: snap.state,
@@ -1266,6 +1295,10 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('desktop:get-server-info', () => buildServerInfoPayload());
+  ipcMain.handle('desktop:get-diagnostic-logs', () => [
+    ...desktopDiagLogs.getLines(160),
+    ...(serverCtx?.getRecentServerLogs?.(120) || []),
+  ].slice(-200));
 
   ipcMain.handle('desktop:restart-server', async () => restartEmbeddedPcServer('renderer-request'));
 
@@ -1426,31 +1459,65 @@ function registerIpcHandlers(): void {
   );
 }
 
+const STOP_SUBSYSTEM_TIMEOUT_MS = 6000;
+
 async function stopEmbeddedPcServerOnly(): Promise<void> {
-  try {
-    await serverLib?.stopEmbeddingServer?.();
-    await serverLib?.stopZonosServer?.();
-    if (serverCtx) {
-      await serverCtx.manager.unloadAll();
-    }
-  } catch (err) {
-    console.warn('[RONA Desktop] 엔진 종료 중 오류:', err instanceof Error ? err.message : err);
+  const prevPort = activePort;
+  const prevHost = serverCtx?.config.host || '127.0.0.1';
+  logDesktopDiag('stop', `로컬 엔진 및 HTTP 서버(포트 ${prevPort}) 정리 시작`);
+
+  if (serverLib?.stopEmbeddingServer) {
+    const res = await runWithTimeout(() => serverLib!.stopEmbeddingServer!(), STOP_SUBSYSTEM_TIMEOUT_MS, 'stopEmbeddingServer');
+    if (res.timedOut) logDesktopDiag('stop', `임베딩 엔진 종료 시간 초과(${STOP_SUBSYSTEM_TIMEOUT_MS}ms) — 다음 단계로 계속 진행합니다.`, 'warn');
+    else if (res.error) logDesktopDiag('stop', `임베딩 엔진 종료 오류: ${res.error.message}`, 'warn');
   }
+  if (serverLib?.stopZonosServer) {
+    const res = await runWithTimeout(() => serverLib!.stopZonosServer!(), STOP_SUBSYSTEM_TIMEOUT_MS, 'stopZonosServer');
+    if (res.timedOut) logDesktopDiag('stop', `음성 엔진 종료 시간 초과(${STOP_SUBSYSTEM_TIMEOUT_MS}ms) — 다음 단계로 계속 진행합니다.`, 'warn');
+    else if (res.error) logDesktopDiag('stop', `음성 엔진 종료 오류: ${res.error.message}`, 'warn');
+  }
+  if (serverCtx) {
+    const ctxRef = serverCtx;
+    const res = await runWithTimeout(
+      () => ctxRef.manager.unloadAll({ timeoutMs: 4500 }),
+      STOP_SUBSYSTEM_TIMEOUT_MS,
+      'manager.unloadAll'
+    );
+    if (res.timedOut) {
+      logDesktopDiag('stop', `VRAM 엔진 unloadAll 시간 초과(${STOP_SUBSYSTEM_TIMEOUT_MS}ms) — HTTP 서버 강제 정리를 계속 진행합니다.`, 'warn');
+    } else if (res.error) {
+      logDesktopDiag('stop', `VRAM 엔진 unloadAll 오류: ${res.error.message}`, 'warn');
+    }
+  }
+
   const srv = httpServer;
   httpServer = null;
   serverCtx = null;
   if (srv) {
     try {
+      srv.closeIdleConnections?.();
       srv.closeAllConnections?.();
       await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 1500);
+        const timer = setTimeout(() => {
+          logDesktopDiag('stop', `HTTP 서버 close 타임아웃(2500ms) — 소켓 강제 해제`, 'warn');
+          resolve();
+        }, 2500);
         srv.close(() => {
           clearTimeout(timer);
           resolve();
         });
       });
-    } catch {
-      /* 무시 */
+    } catch (err) {
+      logDesktopDiag('stop', `HTTP 서버 종료 중 오류: ${err instanceof Error ? err.message : String(err)}`, 'warn');
+    }
+  }
+
+  if (prevPort > 0) {
+    const released = await waitUntilPortReleased(prevPort, prevHost, 2000);
+    if (released) {
+      logDesktopDiag('stop', `포트 ${prevPort} 반환 확인 완료`);
+    } else {
+      logDesktopDiag('stop', `포트 ${prevPort}가 아직 점유 상태입니다(잔여 소켓 또는 외부 프로세스).`, 'warn');
     }
   }
 }
@@ -1458,17 +1525,45 @@ async function stopEmbeddedPcServerOnly(): Promise<void> {
 async function restartEmbeddedPcServer(reason: string): Promise<DesktopServerInfo> {
   if (serverRestartInFlight) return serverRestartInFlight;
   serverRestartInFlight = (async () => {
-    console.warn(`[RONA Desktop] 로컬 엔진 자동 복구/재시작 실행 (${reason})...`);
-    await stopEmbeddedPcServerOnly();
+    logDesktopDiag('restart', `로컬 엔진 자동 복구/재시작 실행 (${reason})`, 'warn');
     const targetPublicDir = lastPublicDir || resolvePublicDirForDesktop();
-    await startEmbeddedPcServer(targetPublicDir);
-    rebuildTrayMenu();
-    watchdogConsecutiveFailures = 0;
-    const info = await buildServerInfoPayload();
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('desktop:server-restarted', info);
+    const maxAttempts = 2;
+    let lastErr: unknown = null;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      await stopEmbeddedPcServerOnly();
+      try {
+        await startEmbeddedPcServer(targetPublicDir);
+        rebuildTrayMenu();
+        watchdogConsecutiveFailures = 0;
+        const info = await buildServerInfoPayload();
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('desktop:server-restarted', info);
+        }
+        logDesktopDiag(
+          'restart',
+          `로컬 엔진 재시작 완료 (시도 ${attempt}/${maxAttempts}, 포트 ${info.port}${info.portConflict ? `, 요청 포트 ${info.requestedPort} 충돌` : ''})`
+        );
+        return info;
+      } catch (err) {
+        lastErr = err;
+        const errMsg = err instanceof Error ? err.message : String(err);
+        lastStartupError = errMsg;
+        logDesktopDiag(
+          'restart-error',
+          `로컬 엔진 재시작 시도 ${attempt}/${maxAttempts} 실패: ${errMsg}`,
+          'error'
+        );
+        if (attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 800));
+        }
+      }
     }
-    return info;
+
+    rebuildTrayMenu();
+    const finalMsg =
+      lastErr instanceof Error ? lastErr.message : String(lastErr || '알 수 없는 서버 재시작 오류');
+    throw new Error(`로컬 엔진 재시작에 실패했습니다: ${finalMsg}`);
   })();
   try {
     return await serverRestartInFlight;
@@ -1518,6 +1613,9 @@ function startEmbeddedServerWatchdog(): void {
 
 async function startEmbeddedPcServer(publicDir: string): Promise<void> {
   lastPublicDir = publicDir;
+  portConflict = false;
+  portConflictMessage = '';
+  logDesktopDiag('startup', `로컬 PC 서버 기동 시작 (publicDir=${publicDir})`);
   if (!process.env.RONA_PC_SERVER_HOME) {
     process.env.RONA_PC_SERVER_HOME = app.isPackaged
       ? path.join(app.getPath('userData'), 'server-data')
@@ -1528,97 +1626,134 @@ async function startEmbeddedPcServer(publicDir: string): Promise<void> {
 
   const libPath = path.join(resolveRepoRoot(), 'dist', 'lib.mjs');
   if (!existsSync(libPath)) {
-    throw new Error(`서버 라이브러리를 찾을 수 없습니다: ${libPath} (npm run desktop:build 를 먼저 실행해 주세요)`);
+    const errMsg = `서버 라이브러리를 찾을 수 없습니다: ${libPath} (npm run desktop:build 를 먼저 실행해 주세요)`;
+    lastStartupError = errMsg;
+    logDesktopDiag('startup-error', errMsg, 'error');
+    throw new Error(errMsg);
   }
-  serverLib = (await import(pathToFileURL(libPath).href)) as ServerLibModule;
 
-  const portEnv = process.env.RONA_DESKTOP_PORT ? Number(process.env.RONA_DESKTOP_PORT) : undefined;
-  const hostEnv = process.env.RONA_DESKTOP_HOST;
-  const configOverride: Partial<ServerConfig> = {
-    ...(typeof portEnv === 'number' && Number.isFinite(portEnv) && portEnv >= 0 ? { port: Math.trunc(portEnv) } : {}),
-    ...(hostEnv ? { host: hostEnv } : {}),
-  };
+  let localCtx: AppContext | null = null;
+  let localHttpServer: http.Server | null = null;
+  try {
+    serverLib = (await import(pathToFileURL(libPath).href)) as ServerLibModule;
 
-  const desktopMeta = readDesktopBuildMeta();
-  const effectiveDesktopVersion = desktopMeta.appVersion || serverLib.SERVER_VERSION;
-  serverCtx = await serverLib.createContext({
-    logger: (msg) => console.log(`[RONA Desktop Server] ${msg}`),
-    configOverride: Object.keys(configOverride).length > 0 ? configOverride : undefined,
-    appVersion: effectiveDesktopVersion,
-    updaterOptions: {
-      desktopMode: true,
-      currentVersion: effectiveDesktopVersion,
-      desktopBuiltAt: desktopMeta.builtAt,
-      desktopExePath: app.getPath('exe'),
-      desktopLaunchArgs: () => (desktopSettings.startMinimizedToTray ? ['--minimized'] : []),
-    },
-    requestShutdown: () => performFullQuit(),
-    openFolder: async (dirPath: string) => {
-      mkdirSync(dirPath, { recursive: true });
-      const errMsg = await shell.openPath(dirPath);
-      return { ok: !errMsg, ...(errMsg ? { error: errMsg } : {}) };
-    },
-  });
+    const portEnv = process.env.RONA_DESKTOP_PORT ? Number(process.env.RONA_DESKTOP_PORT) : undefined;
+    const hostEnv = process.env.RONA_DESKTOP_HOST;
+    const configOverride: Partial<ServerConfig> = {
+      ...(typeof portEnv === 'number' && Number.isFinite(portEnv) && portEnv >= 0 ? { port: Math.trunc(portEnv) } : {}),
+      ...(hostEnv ? { host: hostEnv } : {}),
+    };
 
-  desktopSettings = serverLib.sanitizeDesktopSettings(
-    serverCtx.config.desktop,
-    serverLib.defaultDesktopSettings()
-  );
-
-  httpServer = serverLib.createHttpServer(serverCtx);
-  const targetHost = serverCtx.config.host || '0.0.0.0';
-  const targetPort = typeof portEnv === 'number' && Number.isFinite(portEnv) ? Math.trunc(portEnv) : serverCtx.config.port;
-
-  const listenOn = (port: number, host: string) =>
-    new Promise<number>((resolve, reject) => {
-      if (!httpServer) return reject(new Error('HTTP 서버 인스턴스가 없습니다.'));
-      const onError = (err: NodeJS.ErrnoException) => {
-        httpServer?.off('listening', onListening);
-        reject(err);
-      };
-      const onListening = () => {
-        httpServer?.off('error', onError);
-        const addr = httpServer?.address();
-        const boundPort = typeof addr === 'object' && addr ? addr.port : port;
-        resolve(boundPort);
-      };
-      httpServer.once('error', onError);
-      httpServer.once('listening', onListening);
-      httpServer.listen(port, host);
+    const desktopMeta = readDesktopBuildMeta();
+    const effectiveDesktopVersion = desktopMeta.appVersion || serverLib.SERVER_VERSION;
+    localCtx = await serverLib.createContext({
+      logger: (msg) => logDesktopDiag('server', msg),
+      configOverride: Object.keys(configOverride).length > 0 ? configOverride : undefined,
+      appVersion: effectiveDesktopVersion,
+      updaterOptions: {
+        desktopMode: true,
+        currentVersion: effectiveDesktopVersion,
+        desktopBuiltAt: desktopMeta.builtAt,
+        desktopExePath: app.getPath('exe'),
+        desktopLaunchArgs: () => (desktopSettings.startMinimizedToTray ? ['--minimized'] : []),
+      },
+      requestShutdown: () => performFullQuit(),
+      openFolder: async (dirPath: string) => {
+        mkdirSync(dirPath, { recursive: true });
+        const errMsg = await shell.openPath(dirPath);
+        return { ok: !errMsg, ...(errMsg ? { error: errMsg } : {}) };
+      },
     });
 
-  try {
-    activePort = await listenOn(targetPort, targetHost);
+    desktopSettings = serverLib.sanitizeDesktopSettings(
+      localCtx.config.desktop,
+      serverLib.defaultDesktopSettings()
+    );
+
+    localHttpServer = serverLib.createHttpServer(localCtx);
+    const targetHost = localCtx.config.host || '0.0.0.0';
+    const targetPort = typeof portEnv === 'number' && Number.isFinite(portEnv) ? Math.trunc(portEnv) : localCtx.config.port;
+    requestedPort = targetPort;
+
+    const listenOn = (port: number, host: string) =>
+      new Promise<number>((resolve, reject) => {
+        if (!localHttpServer) return reject(new Error('HTTP 서버 인스턴스가 없습니다.'));
+        const onError = (err: NodeJS.ErrnoException) => {
+          localHttpServer?.off('listening', onListening);
+          reject(err);
+        };
+        const onListening = () => {
+          localHttpServer?.off('error', onError);
+          const addr = localHttpServer?.address();
+          const boundPort = typeof addr === 'object' && addr ? addr.port : port;
+          resolve(boundPort);
+        };
+        localHttpServer.once('error', onError);
+        localHttpServer.once('listening', onListening);
+        localHttpServer.listen(port, host);
+      });
+
+    const bindRes = await bindPortWithRecovery({
+      targetPort,
+      host: targetHost,
+      listenOn,
+      onLog: (stage, message) =>
+        logDesktopDiag(
+          stage,
+          message,
+          stage === 'port-error' ? 'error' : stage === 'port-conflict' || stage === 'port-retry' ? 'warn' : 'info'
+        ),
+    });
+
+    serverCtx = localCtx;
+    httpServer = localHttpServer;
+    activePort = bindRes.boundPort;
+    requestedPort = bindRes.requestedPort;
+    portConflict = bindRes.portConflict;
+    portConflictMessage = bindRes.portConflictMessage;
+    lastStartupError = '';
+
+    const currentHttpServer = httpServer;
+    currentHttpServer.on('close', () => {
+      if (!isQuitting && !serverRestartInFlight && httpServer === currentHttpServer) {
+        logDesktopDiag('http-close', '로컬 HTTP 서버 예기치 않은 종료 감지 — 자동 복구 실행', 'warn');
+        void restartEmbeddedPcServer('http-unexpected-close').catch((err) => {
+          logDesktopDiag('http-close-error', `서버 비정상 종료 복구 실패: ${err instanceof Error ? err.message : String(err)}`, 'error');
+        });
+      }
+    });
+    currentHttpServer.on('error', (err) => {
+      if (!isQuitting && !serverRestartInFlight && httpServer === currentHttpServer) {
+        logDesktopDiag('http-error', `로컬 HTTP 서버 오류 감지: ${err instanceof Error ? err.message : String(err)}`, 'error');
+        void restartEmbeddedPcServer('http-error').catch((restartErr) => {
+          logDesktopDiag('http-error-recovery', `서버 오류 복구 실패: ${restartErr instanceof Error ? restartErr.message : String(restartErr)}`, 'error');
+        });
+      }
+    });
+
+    logDesktopDiag(
+      'startup-ready',
+      `로컬 PC 서버 기동 완료: ${getLocalBaseUrl()} (LAN: ${getLanBaseUrl()}, 요청 포트: ${requestedPort}, 실제 포트: ${activePort}, GPU: ${serverCtx.gpu.deviceName} · ${serverCtx.gpu.backend.toUpperCase()})`
+    );
   } catch (err) {
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (code === 'EADDRINUSE') {
-      console.warn(`[RONA Desktop] 포트 ${targetPort}이 이미 사용 중이어서 임시 로컬 포트로 자동 전환합니다.`);
-      activePort = await listenOn(0, targetHost);
-    } else {
-      throw err;
+    const errMsg = err instanceof Error ? err.message : String(err);
+    lastStartupError = errMsg;
+    logDesktopDiag('startup-error', `로컬 PC 서버 기동 실패: ${errMsg}`, 'error');
+    if (localHttpServer) {
+      try {
+        localHttpServer.closeAllConnections?.();
+        localHttpServer.close();
+      } catch {
+        /* 무시 */
+      }
     }
+    if (localCtx) {
+      await runWithTimeout(() => localCtx!.manager.unloadAll({ timeoutMs: 3000 }), 4000, 'cleanup-failed-start');
+    }
+    httpServer = null;
+    serverCtx = null;
+    throw err;
   }
-
-  const currentHttpServer = httpServer;
-  currentHttpServer.on('close', () => {
-    if (!isQuitting && !serverRestartInFlight && httpServer === currentHttpServer) {
-      void restartEmbeddedPcServer('http-unexpected-close').catch((err) => {
-        console.warn('[RONA Desktop] 서버 비정상 종료 복구 실패:', err instanceof Error ? err.message : err);
-      });
-    }
-  });
-  currentHttpServer.on('error', (err) => {
-    if (!isQuitting && !serverRestartInFlight && httpServer === currentHttpServer) {
-      console.warn('[RONA Desktop] 로컬 HTTP 서버 오류 감지:', err instanceof Error ? err.message : err);
-      void restartEmbeddedPcServer('http-error').catch((restartErr) => {
-        console.warn('[RONA Desktop] 서버 오류 복구 실패:', restartErr instanceof Error ? restartErr.message : restartErr);
-      });
-    }
-  });
-
-  console.log(
-    `[RONA Desktop] 로컬 PC 서버 기동 완료: ${getLocalBaseUrl()} (LAN: ${getLanBaseUrl()}, GPU: ${serverCtx.gpu.deviceName} · ${serverCtx.gpu.backend.toUpperCase()})`
-  );
 }
 
 async function performFullQuit(): Promise<void> {
@@ -1951,6 +2086,15 @@ if (!gotSingleInstanceLock) {
       void performFullQuit();
     }
   });
+
+  for (const sig of ['SIGINT', 'SIGTERM'] as const) {
+    process.on(sig, () => {
+      if (!isQuitting) {
+        logDesktopDiag('signal', `${sig} 수신 — 서버 및 포트 정리 후 종료합니다.`, 'warn');
+        void performFullQuit();
+      }
+    });
+  }
 
   app.on('window-all-closed', () => {
     if (isQuitting || !desktopSettings.closeToTray) {

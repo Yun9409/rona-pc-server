@@ -1,6 +1,19 @@
 export { createContext, resolvePublicDir, SERVER_VERSION } from './app';
 export type { AppContext } from './app';
 export {
+  bindPortWithRecovery,
+  createDesktopDiagLogBuffer,
+  inspectPortOwner,
+  runWithTimeout,
+  waitUntilPortReleased,
+} from './desktopLifecycle';
+export type {
+  BindPortWithRecoveryOptions,
+  BindPortWithRecoveryResult,
+  DesktopDiagLogBuffer,
+  PortOwnerInfo,
+} from './desktopLifecycle';
+export {
   EMBEDDED_WATCHDOG_FAILURE_THRESHOLD,
   EMBEDDED_WATCHDOG_PING_TIMEOUT_MS,
   createEmbeddedWatchdogController,

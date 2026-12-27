@@ -9849,6 +9849,7 @@ var VramManager = class extends EventEmitter {
   lastLlmWarnings = [];
   lastSdWarnings = [];
   lastLlmLogs = [];
+  lastSdLogs = [];
   lastLlmEngineKind = "llama";
   lastLlmActiveBackend = "";
   lastLlmRoutingReason = "";
@@ -9864,6 +9865,12 @@ var VramManager = class extends EventEmitter {
     if (!t) return;
     this.lastLlmLogs.push(t);
     if (this.lastLlmLogs.length > 400) this.lastLlmLogs.shift();
+  }
+  pushSdLog(line2) {
+    const t = line2.trim();
+    if (!t) return;
+    this.lastSdLogs.push(t);
+    if (this.lastSdLogs.length > 400) this.lastSdLogs.shift();
   }
   setState(next) {
     if (this.state === next) return;
@@ -9914,6 +9921,7 @@ var VramManager = class extends EventEmitter {
         proc.logs.push(t);
         if (proc.logs.length > 400) proc.logs.shift();
         if (opts.kind === "llm") this.pushLlmLog(t);
+        if (opts.kind === "sd") this.pushSdLog(t);
         for (const l of proc.lineListeners) l(t);
       }
     };
@@ -9923,6 +9931,7 @@ var VramManager = class extends EventEmitter {
       const errLine = `\uD504\uB85C\uC138\uC2A4 \uC624\uB958: ${err.message}`;
       proc.logs.push(errLine);
       if (opts.kind === "llm") this.pushLlmLog(errLine);
+      if (opts.kind === "sd") this.pushSdLog(errLine);
       if (!proc.exited) {
         proc.exited = true;
         resolveExit();
@@ -13137,11 +13146,65 @@ ${this.tail(proc)}`);
       lines
     };
   }
+  /** 실시간 SD 엔진(stdout/stderr 링버퍼) 로그를 반환합니다. */
+  getSdLogs(limit = 120) {
+    const safeLimit = Math.min(400, Math.max(10, Math.round(limit || 120)));
+    const sd = this.sd && !this.sd.exited ? this.sd : null;
+    const lines = (sd ? sd.logs : this.lastSdLogs).slice(-safeLimit);
+    return {
+      running: Boolean(sd),
+      modelName: sd?.modelName ?? "",
+      pid: sd?.pid ?? 0,
+      lines
+    };
+  }
   /** 진행 중인 작업을 중단하고 LLM·대기 BMoE·SD·영상 프로세스를 모두 종료합니다. */
-  async unloadAll() {
+  async unloadAll(opts) {
     this.abortPreloadIfActive();
     this.current?.abort();
-    const release = await this.acquire();
+    for (const r of this.jobs.values()) {
+      if (r.job.status === "queued" || r.job.status === "running") {
+        r.cancelled = true;
+        try {
+          r.ac.abort();
+        } catch {
+        }
+      }
+    }
+    for (const r of this.videoJobs.values()) {
+      if (r.job.status === "queued" || r.job.status === "running") {
+        r.cancelled = true;
+        try {
+          r.ac.abort();
+        } catch {
+        }
+      }
+    }
+    const timeoutMs = typeof opts?.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? Math.max(500, Math.round(opts.timeoutMs)) : 0;
+    let release = null;
+    if (timeoutMs > 0) {
+      let acquireResolved = false;
+      const acquirePromise = this.acquire().then((rel) => {
+        acquireResolved = true;
+        return rel;
+      });
+      const raced = await Promise.race([
+        acquirePromise,
+        sleep(timeoutMs).then(() => null)
+      ]);
+      if (raced) {
+        release = raced;
+      } else {
+        this.log(
+          `[unloadAll] \uC5D4\uC9C4 \uB77D \uB300\uAE30(${timeoutMs}ms) \uC2DC\uAC04 \uCD08\uACFC \u2014 \uC2E4\uD589 \uC911\uC778 \uD558\uC704 \uD504\uB85C\uC138\uC2A4\uB97C \uAC15\uC81C \uC815\uB9AC\uD569\uB2C8\uB2E4.`
+        );
+        void acquirePromise.then((rel) => {
+          if (acquireResolved) rel();
+        });
+      }
+    } else {
+      release = await this.acquire();
+    }
     try {
       this.clearIdleTimer();
       this.clearParkedBmoeIdleTimer();
@@ -13154,10 +13217,10 @@ ${this.tail(proc)}`);
       this.video = null;
       this.lastLlmWarnings = [];
       this.lastSdWarnings = [];
-      await Promise.all(procs.map((p) => this.stopProc(p)));
+      await Promise.allSettled(procs.map((p) => this.stopProc(p)));
       this.setState("IDLE");
     } finally {
-      release();
+      release?.();
     }
   }
   /** 현재 진행 중인 LLM·이미지·영상 생성 작업 유무를 반환합니다(원격 업데이트·상호배제 차단용). */
@@ -13259,7 +13322,7 @@ ${this.tail(proc)}`);
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.58";
+var SERVER_VERSION = "1.0.63";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path13.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path13.dirname(fileURLToPath(import.meta.url));
@@ -13267,7 +13330,18 @@ function resolvePublicDir() {
   return candidates.find((c) => existsSync13(c)) || candidates[0];
 }
 async function createContext(opts = {}) {
-  const logger = opts.logger ?? ((m) => console.log(`[rona-pc-server] ${m}`));
+  const rawLogger = opts.logger ?? ((m) => console.log(`[rona-pc-server] ${m}`));
+  const recentServerLogs = [];
+  const logger = (msg) => {
+    const ts = (/* @__PURE__ */ new Date()).toISOString();
+    recentServerLogs.push(`[${ts}] ${msg}`);
+    if (recentServerLogs.length > 300) {
+      recentServerLogs.splice(0, recentServerLogs.length - 300);
+    }
+    rawLogger(msg);
+  };
+  let gpuRefreshInFlight = null;
+  let lastGpuRefreshAttemptAt = 0;
   const effectiveVersion = (opts.appVersion || opts.updaterOptions?.currentVersion || SERVER_VERSION).trim();
   let config = loadConfig();
   if (opts.configOverride) config = sanitizeConfig({ ...config, ...opts.configOverride }, config);
@@ -13344,8 +13418,24 @@ async function createContext(opts = {}) {
       return ctx.runtime;
     },
     async refreshGpu() {
-      ctx.gpu = await refreshVram(ctx.gpu);
-      return ctx.gpu;
+      if (gpuRefreshInFlight) return gpuRefreshInFlight;
+      lastGpuRefreshAttemptAt = Date.now();
+      gpuRefreshInFlight = refreshVram(ctx.gpu).then((nextGpu) => {
+        ctx.gpu = nextGpu;
+        return nextGpu;
+      }).catch(() => ctx.gpu).finally(() => {
+        gpuRefreshInFlight = null;
+      });
+      return gpuRefreshInFlight;
+    },
+    triggerGpuRefresh() {
+      if (gpuRefreshInFlight) return;
+      if (Date.now() - lastGpuRefreshAttemptAt < 2500) return;
+      void ctx.refreshGpu();
+    },
+    getRecentServerLogs(limit = 120) {
+      const safeLimit = Math.min(300, Math.max(10, Math.round(limit || 120)));
+      return recentServerLogs.slice(-safeLimit);
     },
     applyConfig(next) {
       const prev = ctx.config;
@@ -20084,7 +20174,8 @@ function normalizeVideoBody(body) {
   };
 }
 async function buildStatus(ctx, withLogs) {
-  const gpu = await ctx.refreshGpu();
+  const gpu = ctx.gpu;
+  ctx.triggerGpuRefresh();
   const rt = ctx.runtime;
   const counts = {};
   for (const m of ctx.catalog.models) counts[m.category] = (counts[m.category] || 0) + 1;
@@ -20753,12 +20844,34 @@ async function route(ctx, req, res) {
   }
   if (method === "GET" && p === "/api/engine/logs") {
     const limit = Number(url.searchParams.get("limit") || 120);
-    const logs = ctx.manager.getLlmLogs(Number.isFinite(limit) ? limit : 120);
+    const safeLimit = Number.isFinite(limit) ? limit : 120;
+    const scope = (url.searchParams.get("scope") || "").trim().toLowerCase();
+    const logs = ctx.manager.getLlmLogs(safeLimit);
+    const sdLogs = ctx.manager.getSdLogs(safeLimit);
+    const serverLogs = ctx.getRecentServerLogs(safeLimit);
     sendJson(res, 200, {
       ok: true,
       state: ctx.manager.state,
       stateLabel: STATE_LABELS[ctx.manager.state],
-      ...logs
+      ...logs,
+      ...scope === "sd" ? { lines: sdLogs.lines } : {},
+      ...scope === "all" ? { lines: [...serverLogs, ...sdLogs.lines, ...logs.lines].slice(-safeLimit) } : {},
+      sdLogs: sdLogs.lines,
+      serverLogs
+    });
+    return;
+  }
+  if (method === "GET" && p === "/api/sd/logs") {
+    const limit = Number(url.searchParams.get("limit") || 120);
+    const safeLimit = Number.isFinite(limit) ? limit : 120;
+    const sdLogs = ctx.manager.getSdLogs(safeLimit);
+    const serverLogs = ctx.getRecentServerLogs(safeLimit);
+    sendJson(res, 200, {
+      ok: true,
+      state: ctx.manager.state,
+      stateLabel: STATE_LABELS[ctx.manager.state],
+      ...sdLogs,
+      serverLogs
     });
     return;
   }
