@@ -55,6 +55,13 @@
   td.col-name, td.col-path { word-break:break-word; overflow-wrap:anywhere; }
   .hidden { display:none !important; }
   .sec-title { margin:14px 0 6px; font-size:13px; font-weight:700; color:var(--accent-text); }
+  .modal-backdrop { position:fixed; inset:0; z-index:50; background:rgba(15,23,42,.55); display:flex; align-items:center; justify-content:center; padding:16px; }
+  .modal-dialog { width:100%; max-width:420px; background:var(--card); border:1px solid var(--line); border-radius:16px; padding:18px; box-shadow:0 18px 44px rgba(0,0,0,.28); }
+  .modal-dialog h3 { margin:0 0 8px; font-size:15px; }
+  .modal-dialog p { margin:0 0 12px; font-size:13px; color:var(--muted); white-space:pre-line; line-height:1.5; }
+  .modal-actions { display:flex; justify-content:flex-end; gap:8px; margin-top:14px; }
+  .token-row { display:flex; gap:6px; align-items:center; }
+  .token-row input { flex:1; }
   @media (max-width:560px) { nav button { font-size:12px; } }
 </style>
 </head>
@@ -106,6 +113,69 @@
     return n;
   }
   function getToken() { return localStorage.getItem(TOKEN_KEY) || ''; }
+  var activeTokenModalPromise = null;
+  function openTokenModal(title, message, initialValue) {
+    if (activeTokenModalPromise) return activeTokenModalPromise;
+    activeTokenModalPromise = new Promise(function (resolve) {
+      var settled = false;
+      function finish(val) {
+        if (settled) return;
+        settled = true;
+        activeTokenModalPromise = null;
+        document.removeEventListener('keydown', onKey);
+        if (backdrop.parentNode) backdrop.remove();
+        resolve(val);
+      }
+      var input = el('input', { type: 'password', autocomplete: 'off', spellcheck: 'false', placeholder: '서버 토큰 입력' });
+      input.value = initialValue || '';
+      var toggleBtn = el('button', { class: 'btn', type: 'button', text: '보기', onclick: function () {
+        var masked = input.type === 'password';
+        input.type = masked ? 'text' : 'password';
+        toggleBtn.textContent = masked ? '숨기기' : '보기';
+      } });
+      var cancelBtn = el('button', { class: 'btn', type: 'button', text: '취소', onclick: function () { finish(null); } });
+      var okBtn = el('button', { class: 'btn primary', type: 'button', text: '확인', onclick: function () { finish(input.value); } });
+      var dialog = el('div', { class: 'modal-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': title }, [
+        el('h3', { text: title }),
+        el('p', { text: message }),
+        el('div', { class: 'token-row' }, [input, toggleBtn]),
+        el('div', { class: 'modal-actions' }, [cancelBtn, okBtn])
+      ]);
+      var backdrop = el('div', { class: 'modal-backdrop' }, [dialog]);
+      backdrop.addEventListener('click', function (ev) { if (ev.target === backdrop) finish(null); });
+      input.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') { ev.preventDefault(); finish(input.value); } });
+      function onKey(ev) { if (ev.key === 'Escape') { ev.preventDefault(); finish(null); } }
+      document.addEventListener('keydown', onKey);
+      document.body.appendChild(backdrop);
+      setTimeout(function () { input.focus(); input.select(); }, 0);
+    });
+    return activeTokenModalPromise;
+  }
+  function openConfirmModal(title, message, confirmLabel) {
+    return new Promise(function (resolve) {
+      var settled = false;
+      function finish(ok) {
+        if (settled) return;
+        settled = true;
+        document.removeEventListener('keydown', onKey);
+        if (backdrop.parentNode) backdrop.remove();
+        resolve(ok);
+      }
+      var cancelBtn = el('button', { class: 'btn', type: 'button', text: '취소', onclick: function () { finish(false); } });
+      var okBtn = el('button', { class: 'btn primary', type: 'button', text: confirmLabel || '확인', onclick: function () { finish(true); } });
+      var dialog = el('div', { class: 'modal-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': title }, [
+        el('h3', { text: title }),
+        el('p', { text: message }),
+        el('div', { class: 'modal-actions' }, [cancelBtn, okBtn])
+      ]);
+      var backdrop = el('div', { class: 'modal-backdrop' }, [dialog]);
+      backdrop.addEventListener('click', function (ev) { if (ev.target === backdrop) finish(false); });
+      function onKey(ev) { if (ev.key === 'Escape') { ev.preventDefault(); finish(false); } }
+      document.addEventListener('keydown', onKey);
+      document.body.appendChild(backdrop);
+      setTimeout(function () { okBtn.focus(); }, 0);
+    });
+  }
   function api(path, init, retried) {
     init = init || {};
     var headers = Object.assign({}, init.headers || {});
@@ -113,8 +183,10 @@
     if (init.body && typeof init.body !== 'string') { init.body = JSON.stringify(init.body); headers['Content-Type'] = 'application/json'; }
     return fetch(path, Object.assign({}, init, { headers: headers })).then(function (res) {
       if (res.status === 401 && !retried) {
-        var t = window.prompt('서버 토큰을 입력해 주세요. (PC 서버 콘솔에 표시됩니다)');
-        if (t) { localStorage.setItem(TOKEN_KEY, t.trim()); return api(path, init, true); }
+        return openTokenModal('서버 토큰 입력', 'PC 서버 콘솔에 표시된 서버 토큰을 입력해 주세요.', getToken()).then(function (t) {
+          if (t && t.trim()) { localStorage.setItem(TOKEN_KEY, t.trim()); return api(path, init, true); }
+          throw new Error('서버 인증 토큰이 필요합니다.');
+        });
       }
       return res.text().then(function (text) {
         var data = null; try { data = text ? JSON.parse(text) : null; } catch (e) {}
@@ -216,8 +288,8 @@
   var SD_SECTIONS = [
     { title: '메모리 · 속도 · 호환성', fields: [
       { k: 'flash_attn', label: 'Flash Attention 사용', type: 'bool', hint: '켜면 기본적으로 확산 모델과 VAE에 적용합니다.' },
-      { k: 'flash_attn_mode', label: 'Flash Attention 세부 모드', type: 'select', opts: [['', '기본(체크박스 따름)'], ['off,diffusion=on,vae=on', '확산 + VAE (권장)'], ['off,diffusion=on', '확산만'], ['on', '전체 켜기'], ['auto', '자동'], ['off', '끄기']] },
-      { k: 'lora_apply_mode', label: 'LoRA 적용 방식', type: 'select', opts: [['auto', '자동 (권장)'], ['immediately', '가중치 병합'], ['at_runtime', '실행 시 적용']], hint: '양자화 모델에서는 자동 모드가 화질 저하를 방지합니다.' },
+      { k: 'flash_attn_mode', label: 'Flash Attention 세부 모드', type: 'select', opts: [['', '기본 설정 따름'], ['off,diffusion=on,vae=on', '확산 + VAE'], ['off,diffusion=on', '확산만'], ['on', '전체 켜기'], ['auto', '자동'], ['off', '끄기']] },
+      { k: 'lora_apply_mode', label: 'LoRA 적용 방식', type: 'select', opts: [['auto', '자동'], ['immediately', '가중치 병합'], ['at_runtime', '실행 시 적용']], hint: '양자화 모델에서는 자동 모드가 화질 저하를 방지합니다.' },
       { k: 'offload_to_cpu', label: '가중치 CPU 오프로드', type: 'bool' },
       { k: 'clip_on_cpu', label: '텍스트 인코더 CPU 유지', type: 'bool' },
       { k: 'vae_on_cpu', label: 'VAE CPU 유지', type: 'bool' },
@@ -336,7 +408,7 @@
       el('dl', { class: 'kv' }, [
         el('dt', { text: 'CUDA' }), el('dd', { text: cudaText + (c.path ? ' · ' + c.path : '') }),
         el('dt', { text: 'llama-server' }), el('dd', { text: rt.llamaServer || (rt.llamaReady ? '사용자 지정 경로' : '없음') }),
-        el('dt', { text: 'sd-server' }), el('dd', { text: rt.sdServer || (rt.sdReady ? '사용자 지정 경로' : '없음') })
+        el('dt', { text: '이미지 생성 엔진' }), el('dd', { text: rt.sdServer || (rt.sdReady ? '사용자 지정 경로' : '없음') })
       ]),
       c.source === 'bundled' ? el('div', { class: 'banner info', text: '번들 CUDA ' + (c.version || '12.x') + ' 런타임 사용 중 · 시스템 CUDA와 독립 실행' }) : null,
       runtimeWarnings.map(function (n) { return el('div', { class: 'banner warn', text: n }); })[0] || null,
@@ -471,13 +543,15 @@
           text: '지금 설치 및 재시작',
           disabled: busy ? 'disabled' : null,
           onclick: function () {
-            if (!window.confirm('검증된 설치 파일로 업데이트를 시작하고 서버를 재시작할까요?')) return;
-            api('/api/update/apply', { method: 'POST', body: {} }).then(function (r) {
-              state.update = r.update;
-              toast('업데이트 설치를 시작했습니다. 완료 후 서버가 자동으로 다시 시작됩니다.', 'ok');
-              startReconnectWatcher(u.currentVersion || s.version);
-              renderStatus();
-            }).catch(function (e) { toast(e.message, 'err'); });
+            openConfirmModal('업데이트 설치 및 재시작', '검증된 설치 파일로 업데이트를 시작하고 서버를 재시작할까요?', '설치 및 재시작').then(function (ok) {
+              if (!ok) return;
+              api('/api/update/apply', { method: 'POST', body: {} }).then(function (r) {
+                state.update = r.update;
+                toast('업데이트 설치를 시작했습니다. 완료 후 서버가 자동으로 다시 시작됩니다.', 'ok');
+                startReconnectWatcher(u.currentVersion || s.version);
+                renderStatus();
+              }).catch(function (e) { toast(e.message, 'err'); });
+            });
           }
         }));
       } else {
@@ -486,13 +560,15 @@
           text: u.status === 'downloading' ? ('내려받는 중 (' + (u.progressPercent || 0) + '%)') : '다운로드 및 업데이트',
           disabled: busy ? 'disabled' : null,
           onclick: function () {
-            if (!window.confirm('새 버전(v' + u.latestVersion + ') 설치 파일을 내려받아 검증한 뒤 자동으로 업데이트할까요?\n설정과 CUDA 런타임은 그대로 유지됩니다.')) return;
-            api('/api/update/download', { method: 'POST', body: { autoApply: true } }).then(function (r) {
-              state.update = r.update;
-              toast('업데이트 파일 내려받기를 시작했습니다.', 'ok');
-              startReconnectWatcher(u.currentVersion || s.version);
-              renderStatus();
-            }).catch(function (e) { toast(e.message, 'err'); });
+            openConfirmModal('서버 업데이트 다운로드', '새 버전 v' + u.latestVersion + ' 설치 파일을 내려받아 검증한 뒤 자동으로 업데이트할까요?\n설정과 CUDA 런타임은 그대로 유지됩니다.', '다운로드 및 업데이트').then(function (ok) {
+              if (!ok) return;
+              api('/api/update/download', { method: 'POST', body: { autoApply: true } }).then(function (r) {
+                state.update = r.update;
+                toast('업데이트 파일 내려받기를 시작했습니다.', 'ok');
+                startReconnectWatcher(u.currentVersion || s.version);
+                renderStatus();
+              }).catch(function (e) { toast(e.message, 'err'); });
+            });
           }
         }));
       }
@@ -621,7 +697,7 @@
     sdModels().forEach(function (m) { var o = el('option', { value: m.id, text: m.displayName + (state.presets.sd[m.id] ? ' ✓' : '') }); if (state.sdSel === m.id) o.selected = true; sel.appendChild(o); });
     sel.addEventListener('change', function () { state.sdSel = sel.value; state.sd = currentSdPreset(); renderSd(); });
     root.appendChild(el('div', { class: 'card' }, [
-      el('h2', { text: '이미지 설정 (sd-server)' }),
+      el('h2', { text: '이미지 생성 엔진 설정' }),
       el('p', { class: 'desc', text: '이미지 생성은 요청이 들어올 때만 모델을 올리고, 끝나면 바로 종료해 VRAM을 돌려줍니다.' }),
       el('div', { class: 'field' }, [el('label', { text: '적용 대상 모델' }), sel])
     ]));
@@ -656,7 +732,7 @@
       { k: 'outputs_dir', label: '이미지 출력 폴더', type: 'text' },
       { k: 'runtime_dir', label: '런타임 폴더', type: 'text' },
       { k: 'llama_binary_path', label: 'llama-server 직접 지정 경로', type: 'text', hint: '비우면 런타임 폴더의 파일을 사용합니다.' },
-      { k: 'sd_binary_path', label: 'sd-server 직접 지정 경로', type: 'text' }
+      { k: 'sd_binary_path', label: '이미지 생성 엔진 직접 지정 경로', type: 'text' }
     ];
     var box = el('div', { class: 'card' }, [el('h2', { text: '서버 설정' })]);
     var grid = el('div', { class: 'grid' });
@@ -720,8 +796,9 @@
   }
   document.querySelectorAll('#tabs button').forEach(function (b) { b.addEventListener('click', function () { showTab(b.dataset.tab); }); });
   $('#btnToken').addEventListener('click', function () {
-    var t = window.prompt('서버 토큰을 입력해 주세요.', getToken());
-    if (t !== null) { localStorage.setItem(TOKEN_KEY, t.trim()); init(); }
+    openTokenModal('서버 토큰 입력', '서버 접속에 사용할 토큰을 입력해 주세요.', getToken()).then(function (t) {
+      if (t !== null) { localStorage.setItem(TOKEN_KEY, t.trim()); init(); }
+    });
   });
 
   function init() {
