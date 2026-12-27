@@ -148,6 +148,11 @@ let boundsSaveTimer: NodeJS.Timeout | null = null;
 let activeWebOtaDir: string | null = null;
 let webOtaCheckTimer: NodeJS.Timeout | null = null;
 let webOtaCheckInFlight = false;
+let lastPublicDir = '';
+let serverRestartInFlight: Promise<DesktopServerInfo> | null = null;
+let embeddedServerWatchdogTimer: NodeJS.Timeout | null = null;
+let watchdogConsecutiveFailures = 0;
+const EMBEDDED_WATCHDOG_INTERVAL_MS = 15_000;
 
 const WEB_OTA_COMPONENTS_URL =
   'https://github.com/Yun9409/RONA-AI/releases/download/kora-latest/kora-components.json';
@@ -1256,6 +1261,8 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('desktop:get-server-info', () => buildServerInfoPayload());
 
+  ipcMain.handle('desktop:restart-server', async () => restartEmbeddedPcServer('renderer-request'));
+
   ipcMain.handle('desktop:rescan-models', async () => {
     if (!serverCtx) throw new Error('로컬 PC 서버가 준비되지 않았습니다.');
     serverCtx.rescan();
@@ -1413,7 +1420,102 @@ function registerIpcHandlers(): void {
   );
 }
 
+async function stopEmbeddedPcServerOnly(): Promise<void> {
+  try {
+    await serverLib?.stopEmbeddingServer?.();
+    await serverLib?.stopZonosServer?.();
+    if (serverCtx) {
+      await serverCtx.manager.unloadAll();
+    }
+  } catch (err) {
+    console.warn('[RONA Desktop] 엔진 종료 중 오류:', err instanceof Error ? err.message : err);
+  }
+  const srv = httpServer;
+  httpServer = null;
+  serverCtx = null;
+  if (srv) {
+    try {
+      srv.closeAllConnections?.();
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 1500);
+        srv.close(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    } catch {
+      /* 무시 */
+    }
+  }
+}
+
+async function restartEmbeddedPcServer(reason: string): Promise<DesktopServerInfo> {
+  if (serverRestartInFlight) return serverRestartInFlight;
+  serverRestartInFlight = (async () => {
+    console.warn(`[RONA Desktop] 로컬 엔진 자동 복구/재시작 실행 (${reason})...`);
+    await stopEmbeddedPcServerOnly();
+    const targetPublicDir = lastPublicDir || resolvePublicDirForDesktop();
+    await startEmbeddedPcServer(targetPublicDir);
+    rebuildTrayMenu();
+    watchdogConsecutiveFailures = 0;
+    const info = await buildServerInfoPayload();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('desktop:server-restarted', info);
+    }
+    return info;
+  })();
+  try {
+    return await serverRestartInFlight;
+  } finally {
+    serverRestartInFlight = null;
+  }
+}
+
+function startEmbeddedServerWatchdog(): void {
+  if (IS_SMOKE_TEST) return;
+  if (embeddedServerWatchdogTimer) {
+    clearInterval(embeddedServerWatchdogTimer);
+  }
+  embeddedServerWatchdogTimer = setInterval(() => {
+    if (isQuitting || serverRestartInFlight) return;
+    if (!httpServer || !httpServer.listening || !serverCtx) {
+      void restartEmbeddedPcServer('watchdog-not-listening').catch((err) => {
+        console.warn('[RONA Desktop] 워치독 재시작 실패:', err instanceof Error ? err.message : err);
+      });
+      return;
+    }
+    void fetch(`${getLocalBaseUrl()}/api/ping`, {
+      headers: { 'Cache-Control': 'no-cache' },
+      signal: AbortSignal.timeout(4_000),
+    })
+      .then((res) => {
+        if (res.ok) {
+          watchdogConsecutiveFailures = 0;
+          return;
+        }
+        watchdogConsecutiveFailures += 1;
+        if (watchdogConsecutiveFailures >= 2) {
+          watchdogConsecutiveFailures = 0;
+          void restartEmbeddedPcServer(`watchdog-ping-http-${res.status}`).catch((err) => {
+            console.warn('[RONA Desktop] 워치독 재시작 실패:', err instanceof Error ? err.message : err);
+          });
+        }
+      })
+      .catch(() => {
+        watchdogConsecutiveFailures += 1;
+        if (watchdogConsecutiveFailures >= 2) {
+          watchdogConsecutiveFailures = 0;
+          void restartEmbeddedPcServer('watchdog-ping-timeout').catch((err) => {
+            console.warn('[RONA Desktop] 워치독 재시작 실패:', err instanceof Error ? err.message : err);
+          });
+        }
+      });
+  }, EMBEDDED_WATCHDOG_INTERVAL_MS);
+  embeddedServerWatchdogTimer.unref();
+}
+
 async function startEmbeddedPcServer(publicDir: string): Promise<void> {
+  lastPublicDir = publicDir;
   if (!process.env.RONA_PC_SERVER_HOME) {
     process.env.RONA_PC_SERVER_HOME = app.isPackaged
       ? path.join(app.getPath('userData'), 'server-data')
@@ -1495,6 +1597,23 @@ async function startEmbeddedPcServer(publicDir: string): Promise<void> {
     }
   }
 
+  const currentHttpServer = httpServer;
+  currentHttpServer.on('close', () => {
+    if (!isQuitting && !serverRestartInFlight && httpServer === currentHttpServer) {
+      void restartEmbeddedPcServer('http-unexpected-close').catch((err) => {
+        console.warn('[RONA Desktop] 서버 비정상 종료 복구 실패:', err instanceof Error ? err.message : err);
+      });
+    }
+  });
+  currentHttpServer.on('error', (err) => {
+    if (!isQuitting && !serverRestartInFlight && httpServer === currentHttpServer) {
+      console.warn('[RONA Desktop] 로컬 HTTP 서버 오류 감지:', err instanceof Error ? err.message : err);
+      void restartEmbeddedPcServer('http-error').catch((restartErr) => {
+        console.warn('[RONA Desktop] 서버 오류 복구 실패:', restartErr instanceof Error ? restartErr.message : restartErr);
+      });
+    }
+  });
+
   console.log(
     `[RONA Desktop] 로컬 PC 서버 기동 완료: ${getLocalBaseUrl()} (LAN: ${getLanBaseUrl()}, GPU: ${serverCtx.gpu.deviceName} · ${serverCtx.gpu.backend.toUpperCase()})`
   );
@@ -1512,34 +1631,16 @@ async function performFullQuit(): Promise<void> {
       clearInterval(webOtaCheckTimer);
       webOtaCheckTimer = null;
     }
+    if (embeddedServerWatchdogTimer) {
+      clearInterval(embeddedServerWatchdogTimer);
+      embeddedServerWatchdogTimer = null;
+    }
     try {
       captureAndSaveWindowBounds();
     } catch {
       /* 무시 */
     }
-    try {
-      await serverLib?.stopEmbeddingServer?.();
-      await serverLib?.stopZonosServer?.();
-      if (serverCtx) {
-        await serverCtx.manager.unloadAll();
-      }
-    } catch (err) {
-      console.warn('[RONA Desktop] 엔진 종료 중 오류:', err instanceof Error ? err.message : err);
-    }
-    try {
-      if (httpServer) {
-        httpServer.closeAllConnections?.();
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, 1500);
-          httpServer?.close(() => {
-            clearTimeout(timer);
-            resolve();
-          });
-        });
-      }
-    } catch {
-      /* 무시 */
-    }
+    await stopEmbeddedPcServerOnly();
     try {
       if (tray && !tray.isDestroyed()) {
         tray.destroy();
@@ -1868,6 +1969,7 @@ if (!gotSingleInstanceLock) {
       registerDesktopCorsHeaders();
       registerDesktopProtocol(publicDir);
       await startEmbeddedPcServer(publicDir);
+      startEmbeddedServerWatchdog();
       registerIpcHandlers();
       applyLoginItemSettings(desktopSettings);
       setupTray();

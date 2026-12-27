@@ -38,6 +38,7 @@ var SD_STAGE_LABELS = {
   loading_sd: "\uC774\uBBF8\uC9C0 \uBAA8\uB378 \uB85C\uB4DC \uC911",
   conditioning: "\uD504\uB86C\uD504\uD2B8 \uC778\uCF54\uB529 \uC911",
   sampling: "\uC0D8\uD50C\uB9C1 \uC911",
+  hires_fix: "Hires.fix",
   generating: "\uC0DD\uC131 \uC911",
   vae_decode: "VAE \uB514\uCF54\uB529 \uC911",
   cleanup: "\uBA54\uBAA8\uB9AC \uC815\uB9AC \uC911",
@@ -369,6 +370,7 @@ function defaultConfig() {
     sd_cli_binary_prefix_args: [],
     llm_load_timeout_sec: 600,
     sd_load_timeout_sec: 600,
+    sd_attn_default_migrated: false,
     desktop: defaultDesktopSettings(),
     mobileNode: defaultMobileNodeConfig(),
     auxiliary: defaultAuxiliaryConfig(),
@@ -889,10 +891,11 @@ function sanitizeSdPreset(input, base = defaultSdPreset()) {
   const baseCache = base.conditioning_cache_size ?? defaults.conditioning_cache_size ?? 8;
   const baseBatchedCfg = base.batched_cfg ?? defaults.batched_cfg ?? "off";
   const baseTaeMode = base.tae_decode_mode ?? defaults.tae_decode_mode ?? "preview_only";
-  const hasExplicitAttnType = typeof src.attn_type === "string";
+  const rawAttnType = typeof src.attn_type === "string" ? src.attn_type.trim() : "";
+  const hasExplicitAttnType = rawAttnType.length > 0;
   const explicitFlashAttnMode = typeof src.flash_attn_mode === "string" ? src.flash_attn_mode.trim() : "";
   const flashAttnTurnedOff = "flash_attn" in src && (src.flash_attn === false || src.flash_attn === 0 || src.flash_attn === "0" || typeof src.flash_attn === "string" && /^(?:false|off)$/i.test(src.flash_attn.trim())) || explicitFlashAttnMode.toLowerCase() === "off";
-  const nextAttnType = hasExplicitAttnType ? src.attn_type.trim() : flashAttnTurnedOff ? "off" : explicitFlashAttnMode ? "" : (base.attn_type ?? "").trim();
+  const nextAttnType = hasExplicitAttnType ? rawAttnType : flashAttnTurnedOff ? "off" : explicitFlashAttnMode ? "" : (base.attn_type ?? defaults.attn_type ?? "sage").trim();
   return {
     flash_attn: sanitizeSdFlashAttn(src.flash_attn, base.flash_attn),
     flash_attn_mode: str(src.flash_attn_mode, base.flash_attn_mode ?? "").trim(),
@@ -951,6 +954,7 @@ function sanitizeConfig(input, base) {
     sd_cli_binary_prefix_args: strArray(src.sd_cli_binary_prefix_args, base.sd_cli_binary_prefix_args ?? []),
     llm_load_timeout_sec: Math.round(num(src.llm_load_timeout_sec, base.llm_load_timeout_sec, 10, 7200)),
     sd_load_timeout_sec: Math.round(num(src.sd_load_timeout_sec, base.sd_load_timeout_sec, 10, 7200)),
+    sd_attn_default_migrated: bool(src.sd_attn_default_migrated, Boolean(base.sd_attn_default_migrated)),
     desktop: sanitizeDesktopSettings(src.desktop, base.desktop ?? defaultDesktopSettings()),
     mobileNode: sanitizeMobileNodeConfig(src.mobileNode, base.mobileNode ?? defaultMobileNodeConfig()),
     auxiliary: sanitizeAuxiliaryConfig(src.auxiliary, base.auxiliary ?? defaultAuxiliaryConfig()),
@@ -1001,6 +1005,64 @@ function saveConfig(cfg, engineDefaults) {
   if (engineDefaults?.llm_default) payload.llm_default = engineDefaults.llm_default;
   if (engineDefaults?.sd_default) payload.sd_default = engineDefaults.sd_default;
   atomicWriteJson(file, payload);
+}
+function readRawStoredSdDefault() {
+  const pFile = presetsFilePath();
+  const cFile = configFilePath();
+  const cfgRaw = readRawJsonObject(cFile);
+  const presetRaw = readRawJsonObject(pFile);
+  const cfgSd = cfgRaw && isPlainObject(cfgRaw.sd_default) ? cfgRaw.sd_default : null;
+  const presetSd = presetRaw && isPlainObject(presetRaw.sd_default) ? presetRaw.sd_default : null;
+  if (cfgSd && presetSd) {
+    let cfgMtime = 0;
+    let presetMtime = 0;
+    try {
+      cfgMtime = statSync(cFile).mtimeMs;
+      presetMtime = statSync(pFile).mtimeMs;
+    } catch {
+    }
+    return cfgMtime > presetMtime ? cfgSd : presetSd;
+  }
+  return cfgSd ?? presetSd ?? null;
+}
+function migrateLegacySdAttentionDefault(cfg, presets, rawSdDefault, gpuBackend) {
+  if (cfg.sd_attn_default_migrated) {
+    return { config: cfg, presets, migrated: false, flagUpdated: false };
+  }
+  if (gpuBackend === "cpu") {
+    return { config: cfg, presets, migrated: false, flagUpdated: false };
+  }
+  const rawAttn = rawSdDefault && typeof rawSdDefault.attn_type === "string" ? rawSdDefault.attn_type.trim() : "";
+  const rawFlashMode = rawSdDefault && typeof rawSdDefault.flash_attn_mode === "string" ? rawSdDefault.flash_attn_mode.trim() : "";
+  const hasExplicitNonEmptyAttn = rawAttn.length > 0;
+  const hasExplicitFlashMode = rawFlashMode.length > 0;
+  const currentAttn = String(presets.sd_default?.attn_type ?? "").trim();
+  if (!hasExplicitNonEmptyAttn && !hasExplicitFlashMode && (rawSdDefault !== null || !currentAttn)) {
+    const legacyEmpty = rawSdDefault !== null && (rawAttn === "" || !("attn_type" in rawSdDefault));
+    const currentNeedsUpgrade = !currentAttn || currentAttn === "off" || presets.sd_default.flash_attn !== true;
+    if (legacyEmpty && currentNeedsUpgrade) {
+      return {
+        config: { ...cfg, sd_attn_default_migrated: true },
+        presets: {
+          ...presets,
+          sd_default: {
+            ...presets.sd_default,
+            attn_type: "sage",
+            flash_attn: true,
+            flash_attn_mode: ""
+          }
+        },
+        migrated: true,
+        flagUpdated: true
+      };
+    }
+  }
+  return {
+    config: { ...cfg, sd_attn_default_migrated: true },
+    presets,
+    migrated: false,
+    flagUpdated: true
+  };
 }
 function loadPresets() {
   const pFile = presetsFilePath();
@@ -11031,6 +11093,7 @@ ${this.tail(proc)}`);
       stageElapsedMs: 0,
       stageTeMs: 0,
       stageDitMs: 0,
+      stageHiresMs: 0,
       stageVaeMs: 0,
       previewDataUrl: null,
       previewStep: -1,
@@ -11064,10 +11127,17 @@ ${this.tail(proc)}`);
       stageStartedAt: null,
       teStartedAt: null,
       ditStartedAt: null,
+      hiresStartedAt: null,
       vaeStartedAt: null,
       stageTeMs: 0,
       stageDitMs: 0,
+      stageHiresMs: 0,
       stageVaeMs: 0,
+      hiresEnabled: false,
+      pass1TotalSteps: 0,
+      pass1PeakStep: 0,
+      inHiresPass: false,
+      hiresPassPeakStep: 0,
       previewDataUrl: null,
       previewStep: -1
     };
@@ -11096,6 +11166,7 @@ ${this.tail(proc)}`);
     rec.job.stageElapsedMs = rec.stageStartedAt && running ? Math.max(0, now - rec.stageStartedAt) : rec.job.stageElapsedMs || 0;
     rec.job.stageTeMs = rec.stageTeMs + (running && rec.teStartedAt ? Math.max(0, now - rec.teStartedAt) : 0);
     rec.job.stageDitMs = rec.stageDitMs + (running && rec.ditStartedAt ? Math.max(0, now - rec.ditStartedAt) : 0);
+    rec.job.stageHiresMs = (rec.stageHiresMs || 0) + (running && rec.hiresStartedAt ? Math.max(0, now - rec.hiresStartedAt) : 0);
     rec.job.stageVaeMs = rec.stageVaeMs + (running && rec.vaeStartedAt ? Math.max(0, now - rec.vaeStartedAt) : 0);
     rec.job.previewDataUrl = rec.previewDataUrl;
     rec.job.previewStep = rec.previewStep;
@@ -11108,6 +11179,10 @@ ${this.tail(proc)}`);
     if (rec.ditStartedAt) {
       rec.stageDitMs += Math.max(0, now - rec.ditStartedAt);
       rec.ditStartedAt = null;
+    }
+    if (rec.hiresStartedAt) {
+      rec.stageHiresMs = (rec.stageHiresMs || 0) + Math.max(0, now - rec.hiresStartedAt);
+      rec.hiresStartedAt = null;
     }
     if (rec.vaeStartedAt) {
       rec.stageVaeMs += Math.max(0, now - rec.vaeStartedAt);
@@ -11133,6 +11208,17 @@ ${this.tail(proc)}`);
       }
       return;
     }
+    if (phase === "hires_fix") {
+      if (!rec.hiresStartedAt) {
+        this.closeOpenPhaseTimers(rec, now);
+        rec.hiresStartedAt = now;
+        rec.stageStartedAt = now;
+        rec.job.stage = "hires_fix";
+        rec.job.stageLabel = SD_STAGE_LABELS.hires_fix;
+        rec.job.subStage = "hires_fix";
+      }
+      return;
+    }
     if (phase === "vae_decode") {
       if (!rec.vaeStartedAt) {
         this.closeOpenPhaseTimers(rec, now);
@@ -11141,6 +11227,34 @@ ${this.tail(proc)}`);
         rec.job.subStage = "vae_decode";
       }
     }
+  }
+  updateSdStepProgress(rec, step, total, now = Date.now()) {
+    if (!(total > 0)) return;
+    if (rec.hiresEnabled && !rec.inHiresPass) {
+      const peak = rec.pass1PeakStep || 0;
+      const totalChanged = Boolean(rec.pass1TotalSteps && total > 0 && total !== rec.pass1TotalSteps);
+      if (peak > 0 && (step < peak || totalChanged)) {
+        rec.inHiresPass = true;
+        rec.hiresPassPeakStep = 0;
+      }
+    }
+    if (rec.inHiresPass) {
+      this.enterJobPhase(rec, "hires_fix", now);
+      rec.hiresPassPeakStep = Math.max(rec.hiresPassPeakStep || 0, step);
+      rec.job.step = Math.min(rec.hiresPassPeakStep, total);
+      rec.job.totalSteps = total;
+      const hiresPct = Math.min(90, 45 + Math.round(rec.job.step / total * 45));
+      rec.job.percent = Math.max(rec.job.percent, hiresPct);
+      rec.job.phase = `Hires.fix (${rec.job.step}/${total})`;
+      return;
+    }
+    this.enterJobPhase(rec, "sampling", now);
+    rec.pass1PeakStep = Math.max(rec.pass1PeakStep || 0, step);
+    rec.job.step = Math.max(rec.job.step, step);
+    rec.job.totalSteps = total;
+    const pct = rec.hiresEnabled ? Math.min(45, 10 + Math.round(rec.job.step / total * 35)) : Math.min(93, 25 + Math.round(rec.job.step / total * 68));
+    rec.job.percent = Math.max(rec.job.percent, pct);
+    rec.job.phase = `\uC0D8\uD50C\uB9C1 \uC911 (${rec.job.step}/${total})`;
   }
   getJobSnapshot(id, opts) {
     const rec = this.jobs.get(id);
@@ -11155,7 +11269,7 @@ ${this.tail(proc)}`);
   setStage(rec, stage, percent) {
     const now = Date.now();
     if (rec.job.stage !== stage) {
-      if (stage === "conditioning" || stage === "sampling" || stage === "vae_decode") {
+      if (stage === "conditioning" || stage === "sampling" || stage === "hires_fix" || stage === "vae_decode") {
         this.enterJobPhase(rec, stage, now);
       } else {
         if (stage === "cleanup" || stage === "done" || stage === "error" || stage === "cancelled") {
@@ -11566,18 +11680,24 @@ ${this.tail(proc)}`);
       const step = Number(m[1]);
       const total = Number(m[2]);
       if (!(total > 0)) return;
-      this.enterJobPhase(rec, "sampling", now);
-      rec.job.step = step;
-      rec.job.totalSteps = total;
-      rec.job.percent = Math.max(rec.job.percent, 25 + Math.round(step / total * 68));
-      rec.job.phase = `\uC0D8\uD50C\uB9C1 \uC911 (${step}/${total})`;
+      this.updateSdStepProgress(rec, step, total, now);
       this.syncJobTimers(rec, now);
       this.emit("job", { ...rec.job });
       return;
     }
-    if (/get_learned_condition|conditioning|encode_prompt|text_encoder/i.test(line2) && !rec.ditStartedAt) {
+    if (rec.hiresEnabled && !rec.inHiresPass && (rec.ditStartedAt || (rec.pass1PeakStep || 0) > 0) && /hires|second\s+pass|high[\s-]?res|upscal(?:ing|e)\s+latent/i.test(line2)) {
+      rec.inHiresPass = true;
+      rec.hiresPassPeakStep = 0;
+      this.enterJobPhase(rec, "hires_fix", now);
+      rec.job.percent = Math.max(rec.job.percent, 46);
+      rec.job.phase = "Hires.fix \uC801\uC6A9 \uC911...";
+      this.syncJobTimers(rec, now);
+      this.emit("job", { ...rec.job });
+      return;
+    }
+    if (/get_learned_condition|conditioning|encode_prompt|text_encoder/i.test(line2) && !rec.ditStartedAt && !rec.inHiresPass) {
       this.enterJobPhase(rec, "conditioning", now);
-      rec.job.percent = Math.max(rec.job.percent, 20);
+      rec.job.percent = Math.max(rec.job.percent, rec.hiresEnabled ? 8 : 20);
       rec.job.phase = "\uD504\uB86C\uD504\uD2B8 \uC778\uCF54\uB529 \uC911...";
       this.syncJobTimers(rec, now);
       this.emit("job", { ...rec.job });
@@ -11585,7 +11705,7 @@ ${this.tail(proc)}`);
     }
     if (/decode_first_stage|vae\s*decode|decoding\s+latent/i.test(line2)) {
       this.enterJobPhase(rec, "vae_decode", now);
-      rec.job.percent = Math.max(rec.job.percent, 94);
+      rec.job.percent = Math.max(rec.job.percent, rec.hiresEnabled ? 92 : 94);
       rec.job.phase = "VAE \uB514\uCF54\uB529 \uC911...";
       this.syncJobTimers(rec, now);
       this.emit("job", { ...rec.job });
@@ -11920,6 +12040,11 @@ ${this.tail(proc)}`);
         const hiresEnabledFlag = rawHires?.enabled === true || rawHires?.enabled === "on" || rawHires?.enabled === void 0 && rec.req.enable_hr === true;
         let hiresTargetLongEdge = 0;
         if (hiresEnabledFlag) {
+          rec.hiresEnabled = true;
+          rec.pass1TotalSteps = job.totalSteps;
+          rec.pass1PeakStep = 0;
+          rec.inHiresPass = false;
+          rec.hiresPassPeakStep = 0;
           const hiresObj = { enabled: true };
           const explicitMode = typeof rawHires?.upscaler === "string" ? rawHires.upscaler.trim() : "";
           const modelField = typeof rawHires?.upscalerModel === "string" ? rawHires.upscalerModel.trim() : "";
@@ -12024,11 +12149,7 @@ ${this.tail(sdProc)}`);
                 const pStep = typeof polled.preview.step === "number" ? polled.preview.step : -1;
                 const pTotal = typeof polled.preview.total_steps === "number" && polled.preview.total_steps > 0 ? polled.preview.total_steps : job.totalSteps;
                 if (pStep >= 0 && pTotal > 0) {
-                  this.enterJobPhase(rec, "sampling", now);
-                  job.step = Math.max(job.step, pStep);
-                  job.totalSteps = pTotal;
-                  job.percent = Math.max(job.percent, Math.min(93, 25 + Math.round(job.step / pTotal * 68)));
-                  job.phase = `\uC0D8\uD50C\uB9C1 \uC911 (${job.step}/${pTotal})`;
+                  this.updateSdStepProgress(rec, pStep, pTotal, now);
                   updatedPreviewOrStep = true;
                 }
                 if (polled.preview.b64_json) {
@@ -13150,8 +13271,23 @@ async function createContext(opts = {}) {
   const effectiveVersion = (opts.appVersion || opts.updaterOptions?.currentVersion || SERVER_VERSION).trim();
   let config = loadConfig();
   if (opts.configOverride) config = sanitizeConfig({ ...config, ...opts.configOverride }, config);
-  const presets = loadPresets();
+  let presets = loadPresets();
   const gpu = await detectGpu();
+  const attnMigration = migrateLegacySdAttentionDefault(
+    config,
+    presets,
+    readRawStoredSdDefault(),
+    gpu.backend
+  );
+  if (attnMigration.flagUpdated || attnMigration.migrated) {
+    config = attnMigration.config;
+    presets = attnMigration.presets;
+    saveConfig(config, attnMigration.migrated ? { sd_default: presets.sd_default } : void 0);
+    if (attnMigration.migrated) {
+      savePresets(presets);
+      logger("[config] \uAE30\uC874 \uC124\uC815\uC758 \uC774\uBBF8\uC9C0 \uC5B4\uD150\uC158 \uAE30\uBCF8\uAC12\uC744 SageAttention(sage)\uC73C\uB85C \uB9C8\uC774\uADF8\uB808\uC774\uC158\uD588\uC2B5\uB2C8\uB2E4.");
+    }
+  }
   const cpu = detectCpu();
   mkdirSync9(config.outputs_dir, { recursive: true });
   const syncDir = path13.join(path13.dirname(config.outputs_dir), "sync");

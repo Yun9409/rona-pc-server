@@ -223,10 +223,17 @@ interface JobRecord {
   stageStartedAt: number | null;
   teStartedAt: number | null;
   ditStartedAt: number | null;
+  hiresStartedAt?: number | null;
   vaeStartedAt: number | null;
   stageTeMs: number;
   stageDitMs: number;
+  stageHiresMs?: number;
   stageVaeMs: number;
+  hiresEnabled?: boolean;
+  pass1TotalSteps?: number;
+  pass1PeakStep?: number;
+  inHiresPass?: boolean;
+  hiresPassPeakStep?: number;
   previewDataUrl: string | null;
   previewStep: number;
 }
@@ -2226,6 +2233,7 @@ export class VramManager extends EventEmitter {
       stageElapsedMs: 0,
       stageTeMs: 0,
       stageDitMs: 0,
+      stageHiresMs: 0,
       stageVaeMs: 0,
       previewDataUrl: null,
       previewStep: -1,
@@ -2259,10 +2267,17 @@ export class VramManager extends EventEmitter {
       stageStartedAt: null,
       teStartedAt: null,
       ditStartedAt: null,
+      hiresStartedAt: null,
       vaeStartedAt: null,
       stageTeMs: 0,
       stageDitMs: 0,
+      stageHiresMs: 0,
       stageVaeMs: 0,
+      hiresEnabled: false,
+      pass1TotalSteps: 0,
+      pass1PeakStep: 0,
+      inHiresPass: false,
+      hiresPassPeakStep: 0,
       previewDataUrl: null,
       previewStep: -1,
     };
@@ -2297,6 +2312,8 @@ export class VramManager extends EventEmitter {
       rec.stageTeMs + (running && rec.teStartedAt ? Math.max(0, now - rec.teStartedAt) : 0);
     rec.job.stageDitMs =
       rec.stageDitMs + (running && rec.ditStartedAt ? Math.max(0, now - rec.ditStartedAt) : 0);
+    rec.job.stageHiresMs =
+      (rec.stageHiresMs || 0) + (running && rec.hiresStartedAt ? Math.max(0, now - rec.hiresStartedAt) : 0);
     rec.job.stageVaeMs =
       rec.stageVaeMs + (running && rec.vaeStartedAt ? Math.max(0, now - rec.vaeStartedAt) : 0);
     rec.job.previewDataUrl = rec.previewDataUrl;
@@ -2312,13 +2329,21 @@ export class VramManager extends EventEmitter {
       rec.stageDitMs += Math.max(0, now - rec.ditStartedAt);
       rec.ditStartedAt = null;
     }
+    if (rec.hiresStartedAt) {
+      rec.stageHiresMs = (rec.stageHiresMs || 0) + Math.max(0, now - rec.hiresStartedAt);
+      rec.hiresStartedAt = null;
+    }
     if (rec.vaeStartedAt) {
       rec.stageVaeMs += Math.max(0, now - rec.vaeStartedAt);
       rec.vaeStartedAt = null;
     }
   }
 
-  private enterJobPhase(rec: JobRecord, phase: 'conditioning' | 'sampling' | 'vae_decode', now = Date.now()): void {
+  private enterJobPhase(
+    rec: JobRecord,
+    phase: 'conditioning' | 'sampling' | 'hires_fix' | 'vae_decode',
+    now = Date.now()
+  ): void {
     if (phase === 'conditioning') {
       if (!rec.teStartedAt) {
         this.closeOpenPhaseTimers(rec, now);
@@ -2337,6 +2362,17 @@ export class VramManager extends EventEmitter {
       }
       return;
     }
+    if (phase === 'hires_fix') {
+      if (!rec.hiresStartedAt) {
+        this.closeOpenPhaseTimers(rec, now);
+        rec.hiresStartedAt = now;
+        rec.stageStartedAt = now;
+        rec.job.stage = 'hires_fix';
+        rec.job.stageLabel = SD_STAGE_LABELS.hires_fix;
+        rec.job.subStage = 'hires_fix';
+      }
+      return;
+    }
     if (phase === 'vae_decode') {
       if (!rec.vaeStartedAt) {
         this.closeOpenPhaseTimers(rec, now);
@@ -2345,6 +2381,37 @@ export class VramManager extends EventEmitter {
         rec.job.subStage = 'vae_decode';
       }
     }
+  }
+
+  private updateSdStepProgress(rec: JobRecord, step: number, total: number, now = Date.now()): void {
+    if (!(total > 0)) return;
+    if (rec.hiresEnabled && !rec.inHiresPass) {
+      const peak = rec.pass1PeakStep || 0;
+      const totalChanged = Boolean(rec.pass1TotalSteps && total > 0 && total !== rec.pass1TotalSteps);
+      if (peak > 0 && (step < peak || totalChanged)) {
+        rec.inHiresPass = true;
+        rec.hiresPassPeakStep = 0;
+      }
+    }
+    if (rec.inHiresPass) {
+      this.enterJobPhase(rec, 'hires_fix', now);
+      rec.hiresPassPeakStep = Math.max(rec.hiresPassPeakStep || 0, step);
+      rec.job.step = Math.min(rec.hiresPassPeakStep, total);
+      rec.job.totalSteps = total;
+      const hiresPct = Math.min(90, 45 + Math.round((rec.job.step / total) * 45));
+      rec.job.percent = Math.max(rec.job.percent, hiresPct);
+      rec.job.phase = `Hires.fix (${rec.job.step}/${total})`;
+      return;
+    }
+    this.enterJobPhase(rec, 'sampling', now);
+    rec.pass1PeakStep = Math.max(rec.pass1PeakStep || 0, step);
+    rec.job.step = Math.max(rec.job.step, step);
+    rec.job.totalSteps = total;
+    const pct = rec.hiresEnabled
+      ? Math.min(45, 10 + Math.round((rec.job.step / total) * 35))
+      : Math.min(93, 25 + Math.round((rec.job.step / total) * 68));
+    rec.job.percent = Math.max(rec.job.percent, pct);
+    rec.job.phase = `샘플링 중 (${rec.job.step}/${total})`;
   }
 
   getJobSnapshot(id: string, opts?: { lastPreviewStep?: number }): SdJob | null {
@@ -2365,7 +2432,7 @@ export class VramManager extends EventEmitter {
   private setStage(rec: JobRecord, stage: SdJobStage, percent?: number) {
     const now = Date.now();
     if (rec.job.stage !== stage) {
-      if (stage === 'conditioning' || stage === 'sampling' || stage === 'vae_decode') {
+      if (stage === 'conditioning' || stage === 'sampling' || stage === 'hires_fix' || stage === 'vae_decode') {
         this.enterJobPhase(rec, stage, now);
       } else {
         if (stage === 'cleanup' || stage === 'done' || stage === 'error' || stage === 'cancelled') {
@@ -2848,18 +2915,29 @@ export class VramManager extends EventEmitter {
       const step = Number(m[1]);
       const total = Number(m[2]);
       if (!(total > 0)) return;
-      this.enterJobPhase(rec, 'sampling', now);
-      rec.job.step = step;
-      rec.job.totalSteps = total;
-      rec.job.percent = Math.max(rec.job.percent, 25 + Math.round((step / total) * 68));
-      rec.job.phase = `샘플링 중 (${step}/${total})`;
+      this.updateSdStepProgress(rec, step, total, now);
       this.syncJobTimers(rec, now);
       this.emit('job', { ...rec.job });
       return;
     }
-    if (/get_learned_condition|conditioning|encode_prompt|text_encoder/i.test(line) && !rec.ditStartedAt) {
+    if (
+      rec.hiresEnabled &&
+      !rec.inHiresPass &&
+      (rec.ditStartedAt || (rec.pass1PeakStep || 0) > 0) &&
+      /hires|second\s+pass|high[\s-]?res|upscal(?:ing|e)\s+latent/i.test(line)
+    ) {
+      rec.inHiresPass = true;
+      rec.hiresPassPeakStep = 0;
+      this.enterJobPhase(rec, 'hires_fix', now);
+      rec.job.percent = Math.max(rec.job.percent, 46);
+      rec.job.phase = 'Hires.fix 적용 중...';
+      this.syncJobTimers(rec, now);
+      this.emit('job', { ...rec.job });
+      return;
+    }
+    if (/get_learned_condition|conditioning|encode_prompt|text_encoder/i.test(line) && !rec.ditStartedAt && !rec.inHiresPass) {
       this.enterJobPhase(rec, 'conditioning', now);
-      rec.job.percent = Math.max(rec.job.percent, 20);
+      rec.job.percent = Math.max(rec.job.percent, rec.hiresEnabled ? 8 : 20);
       rec.job.phase = '프롬프트 인코딩 중...';
       this.syncJobTimers(rec, now);
       this.emit('job', { ...rec.job });
@@ -2867,7 +2945,7 @@ export class VramManager extends EventEmitter {
     }
     if (/decode_first_stage|vae\s*decode|decoding\s+latent/i.test(line)) {
       this.enterJobPhase(rec, 'vae_decode', now);
-      rec.job.percent = Math.max(rec.job.percent, 94);
+      rec.job.percent = Math.max(rec.job.percent, rec.hiresEnabled ? 92 : 94);
       rec.job.phase = 'VAE 디코딩 중...';
       this.syncJobTimers(rec, now);
       this.emit('job', { ...rec.job });
@@ -3304,6 +3382,11 @@ export class VramManager extends EventEmitter {
           (rawHires?.enabled === undefined && rec.req.enable_hr === true);
         let hiresTargetLongEdge = 0;
         if (hiresEnabledFlag) {
+          rec.hiresEnabled = true;
+          rec.pass1TotalSteps = job.totalSteps;
+          rec.pass1PeakStep = 0;
+          rec.inHiresPass = false;
+          rec.hiresPassPeakStep = 0;
           const hiresObj: Record<string, unknown> = { enabled: true };
           const explicitMode = typeof rawHires?.upscaler === 'string' ? rawHires.upscaler.trim() : '';
           const modelField = typeof rawHires?.upscalerModel === 'string' ? rawHires.upscalerModel.trim() : '';
@@ -3450,11 +3533,7 @@ export class VramManager extends EventEmitter {
                   ? polled.preview.total_steps
                   : job.totalSteps;
                 if (pStep >= 0 && pTotal > 0) {
-                  this.enterJobPhase(rec, 'sampling', now);
-                  job.step = Math.max(job.step, pStep);
-                  job.totalSteps = pTotal;
-                  job.percent = Math.max(job.percent, Math.min(93, 25 + Math.round((job.step / pTotal) * 68)));
-                  job.phase = `샘플링 중 (${job.step}/${pTotal})`;
+                  this.updateSdStepProgress(rec, pStep, pTotal, now);
                   updatedPreviewOrStep = true;
                 }
                 if (polled.preview.b64_json) {

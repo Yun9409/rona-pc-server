@@ -1,7 +1,16 @@
 import { existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { appRoot, loadConfig, loadPresets, saveConfig, savePresets, sanitizeConfig } from './config';
+import {
+  appRoot,
+  loadConfig,
+  loadPresets,
+  migrateLegacySdAttentionDefault,
+  readRawStoredSdDefault,
+  saveConfig,
+  savePresets,
+  sanitizeConfig,
+} from './config';
 import { probeRuntime, type RuntimeInfo } from './cudaRuntime';
 import { detectCpu, detectGpu, recommendedLlmPreset, recommendedSdPreset, refreshVram } from './gpu';
 import { getCachedModels, invalidateModelScanCache, MODEL_SCAN_CACHE_TTL_MS, scanModels } from './modelScanner';
@@ -63,8 +72,23 @@ export async function createContext(
   const effectiveVersion = (opts.appVersion || opts.updaterOptions?.currentVersion || SERVER_VERSION).trim();
   let config = loadConfig();
   if (opts.configOverride) config = sanitizeConfig({ ...config, ...opts.configOverride }, config);
-  const presets = loadPresets();
+  let presets = loadPresets();
   const gpu = await detectGpu();
+  const attnMigration = migrateLegacySdAttentionDefault(
+    config,
+    presets,
+    readRawStoredSdDefault(),
+    gpu.backend
+  );
+  if (attnMigration.flagUpdated || attnMigration.migrated) {
+    config = attnMigration.config;
+    presets = attnMigration.presets;
+    saveConfig(config, attnMigration.migrated ? { sd_default: presets.sd_default } : undefined);
+    if (attnMigration.migrated) {
+      savePresets(presets);
+      logger('[config] 기존 설정의 이미지 어텐션 기본값을 SageAttention(sage)으로 마이그레이션했습니다.');
+    }
+  }
   const cpu = detectCpu();
   mkdirSync(config.outputs_dir, { recursive: true });
 

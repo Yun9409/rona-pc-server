@@ -401,6 +401,7 @@ export interface ServerConfig {
   sd_cli_binary_prefix_args?: string[];
   llm_load_timeout_sec: number;
   sd_load_timeout_sec: number;
+  sd_attn_default_migrated?: boolean;
   desktop?: DesktopSettings;
   mobileNode?: MobileNodeConfig;
   auxiliary?: AuxiliaryConfig;
@@ -440,6 +441,7 @@ export type SdJobStage =
   | 'loading_sd'
   | 'conditioning'
   | 'sampling'
+  | 'hires_fix'
   | 'generating'
   | 'vae_decode'
   | 'cleanup'
@@ -453,6 +455,7 @@ export const SD_STAGE_LABELS: Record<SdJobStage, string> = {
   loading_sd: '이미지 모델 로드 중',
   conditioning: '프롬프트 인코딩 중',
   sampling: '샘플링 중',
+  hires_fix: 'Hires.fix',
   generating: '생성 중',
   vae_decode: 'VAE 디코딩 중',
   cleanup: '메모리 정리 중',
@@ -540,7 +543,7 @@ export interface SdJob {
   id: string;
   status: 'queued' | 'running' | 'done' | 'error' | 'cancelled';
   stage: SdJobStage;
-  subStage?: 'conditioning' | 'sampling' | 'vae_decode';
+  subStage?: 'conditioning' | 'sampling' | 'hires_fix' | 'vae_decode';
   stageLabel: string;
   percent: number;
   step: number;
@@ -554,6 +557,7 @@ export interface SdJob {
   stageElapsedMs?: number;
   stageTeMs?: number;
   stageDitMs?: number;
+  stageHiresMs?: number;
   stageVaeMs?: number;
   previewDataUrl?: string | null;
   previewStep?: number;

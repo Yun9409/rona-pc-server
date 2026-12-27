@@ -380,6 +380,7 @@ export function defaultConfig(): ServerConfig {
     sd_cli_binary_prefix_args: [],
     llm_load_timeout_sec: 600,
     sd_load_timeout_sec: 600,
+    sd_attn_default_migrated: false,
     desktop: defaultDesktopSettings(),
     mobileNode: defaultMobileNodeConfig(),
     auxiliary: defaultAuxiliaryConfig(),
@@ -1011,7 +1012,8 @@ export function sanitizeSdPreset(input: unknown, base: SdPreset = defaultSdPrese
   const baseCache = base.conditioning_cache_size ?? defaults.conditioning_cache_size ?? 8;
   const baseBatchedCfg = base.batched_cfg ?? defaults.batched_cfg ?? 'off';
   const baseTaeMode = base.tae_decode_mode ?? defaults.tae_decode_mode ?? 'preview_only';
-  const hasExplicitAttnType = typeof src.attn_type === 'string';
+  const rawAttnType = typeof src.attn_type === 'string' ? src.attn_type.trim() : '';
+  const hasExplicitAttnType = rawAttnType.length > 0;
   const explicitFlashAttnMode = typeof src.flash_attn_mode === 'string' ? src.flash_attn_mode.trim() : '';
   const flashAttnTurnedOff =
     ('flash_attn' in src &&
@@ -1021,12 +1023,12 @@ export function sanitizeSdPreset(input: unknown, base: SdPreset = defaultSdPrese
         (typeof src.flash_attn === 'string' && /^(?:false|off)$/i.test(src.flash_attn.trim())))) ||
     explicitFlashAttnMode.toLowerCase() === 'off';
   const nextAttnType = hasExplicitAttnType
-    ? (src.attn_type as string).trim()
+    ? rawAttnType
     : flashAttnTurnedOff
       ? 'off'
       : explicitFlashAttnMode
         ? ''
-        : (base.attn_type ?? '').trim();
+        : (base.attn_type ?? defaults.attn_type ?? 'sage').trim();
   return {
     flash_attn: sanitizeSdFlashAttn(src.flash_attn, base.flash_attn),
     flash_attn_mode: str(src.flash_attn_mode, base.flash_attn_mode ?? '').trim(),
@@ -1086,6 +1088,7 @@ export function sanitizeConfig(input: unknown, base: ServerConfig): ServerConfig
     sd_cli_binary_prefix_args: strArray(src.sd_cli_binary_prefix_args, base.sd_cli_binary_prefix_args ?? []),
     llm_load_timeout_sec: Math.round(num(src.llm_load_timeout_sec, base.llm_load_timeout_sec, 10, 7200)),
     sd_load_timeout_sec: Math.round(num(src.sd_load_timeout_sec, base.sd_load_timeout_sec, 10, 7200)),
+    sd_attn_default_migrated: bool(src.sd_attn_default_migrated, Boolean(base.sd_attn_default_migrated)),
     desktop: sanitizeDesktopSettings(src.desktop, base.desktop ?? defaultDesktopSettings()),
     mobileNode: sanitizeMobileNodeConfig(src.mobileNode, base.mobileNode ?? defaultMobileNodeConfig()),
     auxiliary: sanitizeAuxiliaryConfig(src.auxiliary, base.auxiliary ?? defaultAuxiliaryConfig()),
@@ -1159,6 +1162,83 @@ export function saveDesktopSettings(patch: Partial<DesktopSettings>): DesktopSet
   const next = sanitizeDesktopSettings({ ...current, ...patch }, current);
   saveConfig({ ...cfg, desktop: next });
   return next;
+}
+
+export function readRawStoredSdDefault(): Record<string, unknown> | null {
+  const pFile = presetsFilePath();
+  const cFile = configFilePath();
+  const cfgRaw = readRawJsonObject(cFile);
+  const presetRaw = readRawJsonObject(pFile);
+  const cfgSd = cfgRaw && isPlainObject(cfgRaw.sd_default) ? cfgRaw.sd_default : null;
+  const presetSd = presetRaw && isPlainObject(presetRaw.sd_default) ? presetRaw.sd_default : null;
+  if (cfgSd && presetSd) {
+    let cfgMtime = 0;
+    let presetMtime = 0;
+    try {
+      cfgMtime = statSync(cFile).mtimeMs;
+      presetMtime = statSync(pFile).mtimeMs;
+    } catch {
+      /* fallback order */
+    }
+    return cfgMtime > presetMtime ? cfgSd : presetSd;
+  }
+  return cfgSd ?? presetSd ?? null;
+}
+
+export function migrateLegacySdAttentionDefault(
+  cfg: ServerConfig,
+  presets: PresetStore,
+  rawSdDefault: Record<string, unknown> | null,
+  gpuBackend: string
+): { config: ServerConfig; presets: PresetStore; migrated: boolean; flagUpdated: boolean } {
+  if (cfg.sd_attn_default_migrated) {
+    return { config: cfg, presets, migrated: false, flagUpdated: false };
+  }
+  if (gpuBackend === 'cpu') {
+    return { config: cfg, presets, migrated: false, flagUpdated: false };
+  }
+  const rawAttn =
+    rawSdDefault && typeof rawSdDefault.attn_type === 'string'
+      ? rawSdDefault.attn_type.trim()
+      : '';
+  const rawFlashMode =
+    rawSdDefault && typeof rawSdDefault.flash_attn_mode === 'string'
+      ? rawSdDefault.flash_attn_mode.trim()
+      : '';
+  const hasExplicitNonEmptyAttn = rawAttn.length > 0;
+  const hasExplicitFlashMode = rawFlashMode.length > 0;
+  const currentAttn = String(presets.sd_default?.attn_type ?? '').trim();
+
+  if (
+    (!hasExplicitNonEmptyAttn && !hasExplicitFlashMode) &&
+    (rawSdDefault !== null || !currentAttn)
+  ) {
+    const legacyEmpty = rawSdDefault !== null && (rawAttn === '' || !('attn_type' in rawSdDefault));
+    const currentNeedsUpgrade = !currentAttn || currentAttn === 'off' || presets.sd_default.flash_attn !== true;
+    if (legacyEmpty && currentNeedsUpgrade) {
+      return {
+        config: { ...cfg, sd_attn_default_migrated: true },
+        presets: {
+          ...presets,
+          sd_default: {
+            ...presets.sd_default,
+            attn_type: 'sage',
+            flash_attn: true,
+            flash_attn_mode: '',
+          },
+        },
+        migrated: true,
+        flagUpdated: true,
+      };
+    }
+  }
+
+  return {
+    config: { ...cfg, sd_attn_default_migrated: true },
+    presets,
+    migrated: false,
+    flagUpdated: true,
+  };
 }
 
 export function loadPresets(): PresetStore {

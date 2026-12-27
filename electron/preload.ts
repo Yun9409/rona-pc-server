@@ -104,6 +104,8 @@ export interface RonaDesktopApi {
   pickFile: (options?: DesktopPickFileOptions) => Promise<DesktopPickFileResult>;
   pickDirectory: (options?: DesktopPickDirectoryOptions) => Promise<DesktopPickDirectoryResult>;
   getServerInfo: () => Promise<DesktopServerInfo>;
+  restartServer: () => Promise<DesktopServerInfo>;
+  onServerRestarted: (listener: (info: DesktopServerInfo) => void) => () => void;
   rescanModels: () => Promise<DesktopServerInfo['models']>;
   copyServerAddress: () => Promise<{ ok: boolean; url: string }>;
   openVoicesFolder: () => Promise<{ ok: boolean; folderPath?: string; error?: string }>;
@@ -144,6 +146,21 @@ const desktopApi: RonaDesktopApi = {
   pickFile: (options) => ipcRenderer.invoke('desktop:pick-file', options ?? {}),
   pickDirectory: (options) => ipcRenderer.invoke('desktop:pick-directory', options ?? {}),
   getServerInfo: () => ipcRenderer.invoke('desktop:get-server-info'),
+  restartServer: () => ipcRenderer.invoke('desktop:restart-server'),
+  onServerRestarted: (listener) => {
+    if (typeof listener !== 'function') return () => {};
+    const handler = (_event: Electron.IpcRendererEvent, info: DesktopServerInfo) => {
+      try {
+        listener(info);
+      } catch {
+        /* ignore renderer callback error */
+      }
+    };
+    ipcRenderer.on('desktop:server-restarted', handler);
+    return () => {
+      ipcRenderer.removeListener('desktop:server-restarted', handler);
+    };
+  },
   rescanModels: () => ipcRenderer.invoke('desktop:rescan-models'),
   copyServerAddress: () => ipcRenderer.invoke('desktop:copy-server-address'),
   openVoicesFolder: () => ipcRenderer.invoke('desktop:open-voices-folder'),
