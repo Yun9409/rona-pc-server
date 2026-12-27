@@ -232,7 +232,7 @@ function extractWebOtaZipToDir(zipBuf: Buffer, outDir: string): void {
       break;
     }
   }
-  if (eocdPos < 0) throw new Error('유효한 웹 OTA ZIP 아카이브가 아닙니다.');
+  if (eocdPos < 0) throw new Error('유효한 웹 업데이트 ZIP 아카이브가 아닙니다.');
 
   const totalEntries = zipBuf.readUInt16LE(eocdPos + 10);
   let pos = zipBuf.readUInt32LE(eocdPos + 16);
@@ -328,7 +328,7 @@ async function checkAndApplyWebOtaInBackground(bundledMeta: DesktopBuildMeta): P
       mkdirSync(stagingDir, { recursive: true });
       extractWebOtaZipToDir(zipBuf, stagingDir);
       if (!existsSync(path.join(stagingDir, 'index.html'))) {
-        throw new Error('웹 OTA 번들에 index.html이 없습니다.');
+        throw new Error('웹 업데이트 번들에 index.html이 없습니다.');
       }
       if (existsSync(currentDir)) {
         renameSync(currentDir, prevDir);
@@ -1089,7 +1089,7 @@ function registerDesktopProtocol(publicDir: string): void {
 
 async function buildServerInfoPayload(): Promise<DesktopServerInfo> {
   if (!serverCtx || !serverLib) {
-    throw new Error('내장 PC 서버가 아직 준비되지 않았습니다.');
+    throw new Error('로컬 PC 서버가 아직 준비되지 않았습니다.');
   }
   const gpu = await serverCtx.refreshGpu();
   const snap = serverCtx.manager.snapshot(false);
@@ -1257,7 +1257,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('desktop:get-server-info', () => buildServerInfoPayload());
 
   ipcMain.handle('desktop:rescan-models', async () => {
-    if (!serverCtx) throw new Error('내장 PC 서버가 준비되지 않았습니다.');
+    if (!serverCtx) throw new Error('로컬 PC 서버가 준비되지 않았습니다.');
     serverCtx.rescan();
     const info = await buildServerInfoPayload();
     return info.models;
@@ -1496,7 +1496,7 @@ async function startEmbeddedPcServer(publicDir: string): Promise<void> {
   }
 
   console.log(
-    `[RONA Desktop] 내장 PC 서버 기동 완료: ${getLocalBaseUrl()} (LAN: ${getLanBaseUrl()}, GPU: ${serverCtx.gpu.deviceName} · ${serverCtx.gpu.backend.toUpperCase()})`
+    `[RONA Desktop] 로컬 PC 서버 기동 완료: ${getLocalBaseUrl()} (LAN: ${getLanBaseUrl()}, GPU: ${serverCtx.gpu.deviceName} · ${serverCtx.gpu.backend.toUpperCase()})`
   );
 }
 
