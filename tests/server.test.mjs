@@ -167,9 +167,11 @@ describe('하드웨어·CUDA 런타임', () => {
     const lowSd = lib.recommendedSdPreset(cpu, { backend: 'cpu', vramTotalMb: 0 });
     assert.equal(lowSd.vae_on_cpu, true);
     assert.equal(lowSd.vae_tile_size, 256);
+    assert.equal(lowSd.attn_type, 'off');
     const highSd = lib.recommendedSdPreset(cpu, { backend: 'cuda', vramTotalMb: 24576 });
     assert.equal(highSd.offload_to_cpu, false);
     assert.equal(highSd.vae_tiling, false);
+    assert.equal(highSd.attn_type, 'sage');
   });
 
   it('CUDA: 시스템 12.x 우선, 없으면 번들 DLL을 PATH 앞에 배치', { skip: process.platform !== 'win32' }, () => {
@@ -895,6 +897,7 @@ describe('VRAM 상호배타 수명주기', () => {
       checkpointPath: 'x.safetensors',
       preset: {
         ...lib.defaultSdPreset(),
+        attn_type: '',
         flash_attn: true,
         vae_tiling: true,
         vae_tile_size: 512,
@@ -920,7 +923,7 @@ describe('VRAM 상호배타 수명주기', () => {
       host: '127.0.0.1',
       port: 1234,
       checkpointPath: 'x.safetensors',
-      preset: { ...lib.defaultSdPreset(), flash_attn: true },
+      preset: { ...lib.defaultSdPreset(), attn_type: '', flash_attn: true },
       probe: { flags: new Set(['--listen-ip', '--listen-port', '--model', '--diffusion-fa']), text: '', ok: true },
     });
     assert.ok(legacy.args.includes('--diffusion-fa'));

@@ -89,8 +89,9 @@ export function defaultLlmPreset(): LlmPreset {
 
 export function defaultSdPreset(): SdPreset {
   return {
-    flash_attn: false,
+    flash_attn: true,
     flash_attn_mode: '',
+    attn_type: 'sage',
     offload_to_cpu: false,
     clip_on_cpu: false,
     vae_on_cpu: false,
@@ -1010,10 +1011,26 @@ export function sanitizeSdPreset(input: unknown, base: SdPreset = defaultSdPrese
   const baseCache = base.conditioning_cache_size ?? defaults.conditioning_cache_size ?? 8;
   const baseBatchedCfg = base.batched_cfg ?? defaults.batched_cfg ?? 'off';
   const baseTaeMode = base.tae_decode_mode ?? defaults.tae_decode_mode ?? 'preview_only';
+  const hasExplicitAttnType = typeof src.attn_type === 'string';
+  const explicitFlashAttnMode = typeof src.flash_attn_mode === 'string' ? src.flash_attn_mode.trim() : '';
+  const flashAttnTurnedOff =
+    ('flash_attn' in src &&
+      (src.flash_attn === false ||
+        src.flash_attn === 0 ||
+        src.flash_attn === '0' ||
+        (typeof src.flash_attn === 'string' && /^(?:false|off)$/i.test(src.flash_attn.trim())))) ||
+    explicitFlashAttnMode.toLowerCase() === 'off';
+  const nextAttnType = hasExplicitAttnType
+    ? (src.attn_type as string).trim()
+    : flashAttnTurnedOff
+      ? 'off'
+      : explicitFlashAttnMode
+        ? ''
+        : (base.attn_type ?? '').trim();
   return {
     flash_attn: sanitizeSdFlashAttn(src.flash_attn, base.flash_attn),
     flash_attn_mode: str(src.flash_attn_mode, base.flash_attn_mode ?? '').trim(),
-    attn_type: str(src.attn_type, base.attn_type ?? '').trim(),
+    attn_type: nextAttnType,
     offload_to_cpu: bool(src.offload_to_cpu, base.offload_to_cpu),
     clip_on_cpu: bool(src.clip_on_cpu, base.clip_on_cpu),
     vae_on_cpu: bool(src.vae_on_cpu, base.vae_on_cpu),

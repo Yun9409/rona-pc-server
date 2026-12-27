@@ -241,6 +241,7 @@ export function recommendedSdPreset(cpu: CpuInfo, gpu?: Pick<GpuInfo, 'backend' 
   return {
     ...defaultSdPreset(),
     flash_attn: !isCpuOnly,
+    attn_type: isCpuOnly ? 'off' : 'sage',
     offload_to_cpu: !highVram && !midHighVram,
     clip_on_cpu: !highVram,
     vae_on_cpu: lowVram,

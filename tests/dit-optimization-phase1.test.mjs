@@ -124,8 +124,14 @@ describe('RONA PC Server DiT optimization phase 1 regressions', () => {
     rmSync(home, { recursive: true, force: true });
   });
 
-  it('targets stable-diffusion.cpp master-1307-0a45f1e, passes --listen-port/--hires-upscalers-dir, supports --attn-type SageAttention, and guards sage3 on non-Blackwell GPU', () => {
-    assert.equal(lib.TARGET_SD_TAG, 'master-1307-0a45f1e');
+  it('targets stable-diffusion.cpp master-1348-d0c29f3 & llama.cpp b13701+/b13733, defaults SageAttention ON while preserving explicit user modes, guards CPU/legacy/sage3, and persists across reload', () => {
+    assert.equal(lib.TARGET_SD_TAG, 'master-1348-d0c29f3');
+    assert.equal(lib.MIN_RECOMMENDED_LLAMA_BUILD, 13701);
+    assert.equal(lib.TARGET_LLAMA_TAG, 'b13733');
+
+    const defaultPreset = lib.defaultSdPreset();
+    assert.equal(defaultPreset.flash_attn, true);
+    assert.equal(defaultPreset.attn_type, 'sage');
 
     const modernProbe = {
       ok: true,
@@ -142,12 +148,69 @@ describe('RONA PC Server DiT optimization phase 1 regressions', () => {
       ]),
     };
 
-    // Default (no attn_type) preserves --flash-attn behavior
+    // Default SageAttention ON emits --attn-type sage on CUDA and Vulkan without warnings
+    for (const gpu of [
+      { backend: 'cuda', deviceName: 'NVIDIA GeForce RTX 4070', computeCap: '8.9', smArch: 'SM89' },
+      { backend: 'vulkan', deviceName: 'AMD Radeon RX 7800 XT', computeCap: '', smArch: '' },
+    ]) {
+      const sageDefault = lib.buildSdArgs({
+        host: '127.0.0.1',
+        port: 8088,
+        hiresUpscalersDir: 'C:\\models\\upscalers',
+        gpu,
+        preset: defaultPreset,
+        probe: modernProbe,
+      });
+      assert.equal(sageDefault.args[sageDefault.args.indexOf('--attn-type') + 1], 'sage');
+      assert.equal(sageDefault.args.includes('--flash-attn'), false);
+      assert.deepEqual(sageDefault.warnings, []);
+    }
+
+    // CPU-only environment falls back safely without --attn-type sage
+    const cpuFallback = lib.buildSdArgs({
+      host: '127.0.0.1',
+      port: 8088,
+      gpu: { backend: 'cpu', deviceName: 'CPU', computeCap: '', smArch: '' },
+      preset: defaultPreset,
+      probe: modernProbe,
+    });
+    assert.equal(cpuFallback.args.includes('--attn-type'), false);
+    assert.ok(cpuFallback.warnings.some((w) => w.includes('CPU') && w.includes('sage')));
+
+    // Legacy sd-server without --attn-type falls back to --flash-attn with warning
+    const legacyProbe = {
+      ok: true,
+      text: '--listen-ip --listen-port --flash-attn',
+      flags: new Set(['--listen-ip', '--listen-port', '--flash-attn']),
+    };
+    const legacyFallback = lib.buildSdArgs({
+      host: '127.0.0.1',
+      port: 8088,
+      gpu: { backend: 'cuda', deviceName: 'NVIDIA GeForce RTX 4070', computeCap: '8.9', smArch: 'SM89' },
+      preset: defaultPreset,
+      probe: legacyProbe,
+    });
+    assert.equal(legacyFallback.args.includes('--attn-type'), false);
+    assert.equal(legacyFallback.args[legacyFallback.args.indexOf('--flash-attn') + 1], 'off,diffusion=on,vae=on');
+    assert.ok(legacyFallback.warnings.some((w) => w.includes('--attn-type') && w.includes('폴백')));
+
+    // Legacy OFF emits --flash-attn off without warning
+    const legacyOff = lib.buildSdArgs({
+      host: '127.0.0.1',
+      port: 8088,
+      gpu: { backend: 'cuda', deviceName: 'NVIDIA GeForce RTX 4070', computeCap: '8.9', smArch: 'SM89' },
+      preset: { ...defaultPreset, flash_attn: false, attn_type: 'off' },
+      probe: legacyProbe,
+    });
+    assert.equal(legacyOff.args[legacyOff.args.indexOf('--flash-attn') + 1], 'off');
+    assert.deepEqual(legacyOff.warnings, []);
+
+    // Explicit empty attn_type preserves --flash-attn behavior
     const defaultBuilt = lib.buildSdArgs({
       host: '127.0.0.1',
       port: 8089,
       hiresUpscalersDir: 'C:\\models\\upscalers',
-      preset: { ...lib.defaultSdPreset(), flash_attn: true, flash_attn_mode: 'off,diffusion=on,vae=on' },
+      preset: { ...lib.defaultSdPreset(), attn_type: '', flash_attn: true, flash_attn_mode: 'off,diffusion=on,vae=on' },
       probe: modernProbe,
     });
     assert.ok(defaultBuilt.args.includes('--listen-port'));
@@ -156,15 +219,17 @@ describe('RONA PC Server DiT optimization phase 1 regressions', () => {
     assert.ok(defaultBuilt.args.includes('--flash-attn'));
     assert.equal(defaultBuilt.args.includes('--attn-type'), false);
 
-    // Explicit sage2++ emits --attn-type sage2++
-    const sageBuilt = lib.buildSdArgs({
-      host: '127.0.0.1',
-      port: 8090,
-      gpu: { backend: 'cuda', deviceName: 'NVIDIA GeForce RTX 4070', computeCap: '8.9', smArch: 'SM89' },
-      preset: { ...lib.defaultSdPreset(), attn_type: 'sage2++' },
-      probe: modernProbe,
-    });
-    assert.equal(sageBuilt.args[sageBuilt.args.indexOf('--attn-type') + 1], 'sage2++');
+    // Explicit user modes (off, flash, sage2, sage2++, int8) emit exact --attn-type
+    for (const mode of ['off', 'flash', 'sage2', 'sage2++', 'int8']) {
+      const modeBuilt = lib.buildSdArgs({
+        host: '127.0.0.1',
+        port: 8090,
+        gpu: { backend: 'cuda', deviceName: 'NVIDIA GeForce RTX 4070', computeCap: '8.9', smArch: 'SM89' },
+        preset: { ...lib.defaultSdPreset(), attn_type: mode, flash_attn: mode !== 'off' },
+        probe: modernProbe,
+      });
+      assert.equal(modeBuilt.args[modeBuilt.args.indexOf('--attn-type') + 1], mode);
+    }
 
     // Non-Blackwell GPU (RTX 4070 SM89) guards sage3 -> downgrades to sage2 with warning
     const guardedBuilt = lib.buildSdArgs({
@@ -176,6 +241,60 @@ describe('RONA PC Server DiT optimization phase 1 regressions', () => {
     });
     assert.equal(guardedBuilt.args[guardedBuilt.args.indexOf('--attn-type') + 1], 'sage2');
     assert.ok(guardedBuilt.warnings.some((w) => w.includes('sage3')));
+
+    // Blackwell GPU (RTX 5090 SM120) retains sage3
+    const blackwellBuilt = lib.buildSdArgs({
+      host: '127.0.0.1',
+      port: 8092,
+      gpu: { backend: 'cuda', deviceName: 'NVIDIA GeForce RTX 5090', computeCap: '12.0', smArch: 'SM120' },
+      preset: { ...lib.defaultSdPreset(), attn_type: 'sage3' },
+      probe: modernProbe,
+    });
+    assert.equal(blackwellBuilt.args[blackwellBuilt.args.indexOf('--attn-type') + 1], 'sage3');
+    assert.deepEqual(blackwellBuilt.warnings, []);
+
+    // Persistence across restart (savePresets / loadPresets) never overwrites explicit user choices
+    const prevHome = process.env.RONA_PC_SERVER_HOME;
+    const tmpHome = mkdtempSync(path.join(tmpdir(), 'rona-pc-sage-persist-'));
+    try {
+      process.env.RONA_PC_SERVER_HOME = tmpHome;
+      const fresh = lib.loadPresets();
+      assert.equal(fresh.sd_default.flash_attn, true);
+      assert.equal(fresh.sd_default.attn_type, 'sage');
+
+      // Legacy OFF (flash_attn: false without attn_type) resolves to attn_type: 'off' and persists
+      const legacyOffPreset = lib.sanitizeSdPreset({ flash_attn: false });
+      assert.equal(legacyOffPreset.flash_attn, false);
+      assert.equal(legacyOffPreset.attn_type, 'off');
+      writeFileSync(lib.presetsFilePath(), JSON.stringify({ ...fresh, sd_default: legacyOffPreset }, null, 2), 'utf8');
+      const reloadedLegacyOff = lib.loadPresets();
+      assert.equal(reloadedLegacyOff.sd_default.flash_attn, false);
+      assert.equal(reloadedLegacyOff.sd_default.attn_type, 'off');
+
+      // Explicit flash_attn_mode without attn_type clears attn_type to '' so --flash-attn mode is honored
+      const explicitFlashMode = lib.sanitizeSdPreset({ flash_attn: true, flash_attn_mode: 'off,diffusion=on,vae=on' });
+      assert.equal(explicitFlashMode.attn_type, '');
+      assert.equal(explicitFlashMode.flash_attn_mode, 'off,diffusion=on,vae=on');
+
+      // Explicit modes survive presets.json reload without being reset to sage
+      for (const explicit of [
+        { flash_attn: false, attn_type: 'off' },
+        { flash_attn: true, attn_type: 'flash' },
+        { flash_attn: true, attn_type: 'sage2' },
+        { flash_attn: true, attn_type: 'sage2++' },
+        { flash_attn: true, attn_type: 'int8' },
+      ]) {
+        const nextPreset = lib.sanitizeSdPreset(explicit);
+        writeFileSync(lib.presetsFilePath(), JSON.stringify({ ...fresh, sd_default: nextPreset }, null, 2), 'utf8');
+        const reloaded = lib.loadPresets();
+        assert.equal(reloaded.sd_default.flash_attn, explicit.flash_attn);
+        assert.equal(reloaded.sd_default.attn_type, explicit.attn_type);
+      }
+    } finally {
+      if (prevHome === undefined) delete process.env.RONA_PC_SERVER_HOME;
+      else process.env.RONA_PC_SERVER_HOME = prevHome;
+      rmSync(tmpHome, { recursive: true, force: true });
+    }
   });
 
   it('reuses loaded DiT sd-server without restarting on standalone upscaleImage() and sends upscaler/repeats/tile_size=256', async () => {

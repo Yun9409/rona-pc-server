@@ -196,30 +196,45 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
   if (!hasExtraAttn) {
     if (explicitAttnType) {
       const guardedAttn = sanitizeAttnTypeExpr(explicitAttnType, input.gpu, attnWarnings);
-      const attnTypeFlag = probe && probe.ok ? pickFlag(probe, ['--attn-type']) : '--attn-type';
-      if (attnTypeFlag) {
-        g.push([attnTypeFlag, guardedAttn]);
-      } else {
+      if (input.gpu?.backend === 'cpu' && ADVANCED_ATTN_TOKEN_RE.test(guardedAttn)) {
         attnWarnings.push(
-          `현재 sd-server가 --attn-type(${guardedAttn})을 지원하지 않아 --flash-attn으로 폴백했습니다.`
+          `CPU 환경에서는 ${guardedAttn} 어텐션을 사용할 수 없어 기본 어텐션으로 폴백했습니다.`
         );
-        const modernFlag = pickFlag(probe, ['--flash-attn']);
-        if (modernFlag) {
-          g.push([modernFlag, guardedAttn.toLowerCase() === 'off' ? 'off' : 'off,diffusion=on,vae=on']);
-        } else if (guardedAttn.toLowerCase() !== 'off') {
-          add(['--diffusion-fa', '--fa']);
+      } else {
+        const attnTypeFlag = probe && probe.ok ? pickFlag(probe, ['--attn-type']) : '--attn-type';
+        if (attnTypeFlag) {
+          g.push([attnTypeFlag, guardedAttn]);
+        } else if (guardedAttn.toLowerCase() === 'off') {
+          const modernFlag = pickFlag(probe, ['--flash-attn']);
+          if (modernFlag) g.push([modernFlag, 'off']);
+        } else {
+          attnWarnings.push(
+            `현재 sd-server가 --attn-type(${guardedAttn})을 지원하지 않아 --flash-attn으로 폴백했습니다.`
+          );
+          const modernFlag = pickFlag(probe, ['--flash-attn']);
+          if (modernFlag) {
+            g.push([modernFlag, 'off,diffusion=on,vae=on']);
+          } else {
+            add(['--diffusion-fa', '--fa']);
+          }
         }
       }
     } else if (flashAttnVal) {
       if (ADVANCED_ATTN_TOKEN_RE.test(flashAttnVal)) {
         const guardedAttn = sanitizeAttnTypeExpr(flashAttnVal, input.gpu, attnWarnings);
-        const attnTypeFlag = pickFlag(probe, ['--attn-type']);
-        if (attnTypeFlag) {
-          g.push([attnTypeFlag, guardedAttn]);
+        if (input.gpu?.backend === 'cpu' && ADVANCED_ATTN_TOKEN_RE.test(guardedAttn)) {
+          attnWarnings.push(
+            `CPU 환경에서는 ${guardedAttn} 어텐션을 사용할 수 없어 기본 어텐션으로 폴백했습니다.`
+          );
         } else {
-          const modernFlag = pickFlag(probe, ['--flash-attn']);
-          if (modernFlag) g.push([modernFlag, 'off,diffusion=on,vae=on']);
-          else add(['--diffusion-fa', '--fa']);
+          const attnTypeFlag = pickFlag(probe, ['--attn-type']);
+          if (attnTypeFlag) {
+            g.push([attnTypeFlag, guardedAttn]);
+          } else {
+            const modernFlag = pickFlag(probe, ['--flash-attn']);
+            if (modernFlag) g.push([modernFlag, 'off,diffusion=on,vae=on']);
+            else add(['--diffusion-fa', '--fa']);
+          }
         }
       } else {
         const modernFlag = pickFlag(probe, ['--flash-attn']);

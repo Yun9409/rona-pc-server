@@ -1036,9 +1036,9 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
       } else if (sdCheck && sdCheck.ok && Object.keys(sdCheck.value).length > 0) {
         if (sdModelId) {
           const base = nextPresets.sd[sdModelId] ?? nextPresets.sd_default;
-          nextPresets.sd[sdModelId] = sanitizeSdPreset({ ...base, ...sdCheck.value }, base);
+          nextPresets.sd[sdModelId] = sanitizeSdPreset(sdCheck.value, base);
         } else {
-          nextPresets.sd_default = sanitizeSdPreset({ ...nextPresets.sd_default, ...sdCheck.value }, nextPresets.sd_default);
+          nextPresets.sd_default = sanitizeSdPreset(sdCheck.value, nextPresets.sd_default);
         }
         sdChanged = true;
       }

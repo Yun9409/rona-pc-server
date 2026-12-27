@@ -116,8 +116,9 @@ function defaultLlmPreset() {
 }
 function defaultSdPreset() {
   return {
-    flash_attn: false,
+    flash_attn: true,
     flash_attn_mode: "",
+    attn_type: "sage",
     offload_to_cpu: false,
     clip_on_cpu: false,
     vae_on_cpu: false,
@@ -888,10 +889,14 @@ function sanitizeSdPreset(input, base = defaultSdPreset()) {
   const baseCache = base.conditioning_cache_size ?? defaults.conditioning_cache_size ?? 8;
   const baseBatchedCfg = base.batched_cfg ?? defaults.batched_cfg ?? "off";
   const baseTaeMode = base.tae_decode_mode ?? defaults.tae_decode_mode ?? "preview_only";
+  const hasExplicitAttnType = typeof src.attn_type === "string";
+  const explicitFlashAttnMode = typeof src.flash_attn_mode === "string" ? src.flash_attn_mode.trim() : "";
+  const flashAttnTurnedOff = "flash_attn" in src && (src.flash_attn === false || src.flash_attn === 0 || src.flash_attn === "0" || typeof src.flash_attn === "string" && /^(?:false|off)$/i.test(src.flash_attn.trim())) || explicitFlashAttnMode.toLowerCase() === "off";
+  const nextAttnType = hasExplicitAttnType ? src.attn_type.trim() : flashAttnTurnedOff ? "off" : explicitFlashAttnMode ? "" : (base.attn_type ?? "").trim();
   return {
     flash_attn: sanitizeSdFlashAttn(src.flash_attn, base.flash_attn),
     flash_attn_mode: str(src.flash_attn_mode, base.flash_attn_mode ?? "").trim(),
-    attn_type: str(src.attn_type, base.attn_type ?? "").trim(),
+    attn_type: nextAttnType,
     offload_to_cpu: bool(src.offload_to_cpu, base.offload_to_cpu),
     clip_on_cpu: bool(src.clip_on_cpu, base.clip_on_cpu),
     vae_on_cpu: bool(src.vae_on_cpu, base.vae_on_cpu),
@@ -1083,8 +1088,8 @@ import { pipeline } from "node:stream/promises";
 var IS_WIN = process.platform === "win32";
 var CUDA_MAJOR = 12;
 var CUDA_DLLS = [`cudart64_${CUDA_MAJOR}.dll`, `cublas64_${CUDA_MAJOR}.dll`, `cublasLt64_${CUDA_MAJOR}.dll`];
-var MIN_RECOMMENDED_LLAMA_BUILD = 13602;
-var TARGET_LLAMA_TAG = "b13604";
+var MIN_RECOMMENDED_LLAMA_BUILD = 13701;
+var TARGET_LLAMA_TAG = "b13733";
 var BMOE_TARGET_VERSION = "v0.59.0";
 var BMOE_RELEASE_REPOS = ["Helldez/BigMoeOnEdge", "Yun9409/BigMoeOnEdge"];
 var BMOE_CUDA_PACK_MARKER_WIN = "ggml-cuda.dll";
@@ -1874,6 +1879,7 @@ function recommendedSdPreset(cpu, gpu) {
   return {
     ...defaultSdPreset(),
     flash_attn: !isCpuOnly,
+    attn_type: isCpuOnly ? "off" : "sage",
     offload_to_cpu: !highVram && !midHighVram,
     clip_on_cpu: !highVram,
     vae_on_cpu: lowVram,
@@ -8777,30 +8783,45 @@ function buildSdArgs(input) {
   if (!hasExtraAttn) {
     if (explicitAttnType) {
       const guardedAttn = sanitizeAttnTypeExpr(explicitAttnType, input.gpu, attnWarnings);
-      const attnTypeFlag = probe && probe.ok ? pickFlag(probe, ["--attn-type"]) : "--attn-type";
-      if (attnTypeFlag) {
-        g.push([attnTypeFlag, guardedAttn]);
-      } else {
+      if (input.gpu?.backend === "cpu" && ADVANCED_ATTN_TOKEN_RE.test(guardedAttn)) {
         attnWarnings.push(
-          `\uD604\uC7AC sd-server\uAC00 --attn-type(${guardedAttn})\uC744 \uC9C0\uC6D0\uD558\uC9C0 \uC54A\uC544 --flash-attn\uC73C\uB85C \uD3F4\uBC31\uD588\uC2B5\uB2C8\uB2E4.`
+          `CPU \uD658\uACBD\uC5D0\uC11C\uB294 ${guardedAttn} \uC5B4\uD150\uC158\uC744 \uC0AC\uC6A9\uD560 \uC218 \uC5C6\uC5B4 \uAE30\uBCF8 \uC5B4\uD150\uC158\uC73C\uB85C \uD3F4\uBC31\uD588\uC2B5\uB2C8\uB2E4.`
         );
-        const modernFlag = pickFlag(probe, ["--flash-attn"]);
-        if (modernFlag) {
-          g.push([modernFlag, guardedAttn.toLowerCase() === "off" ? "off" : "off,diffusion=on,vae=on"]);
-        } else if (guardedAttn.toLowerCase() !== "off") {
-          add(["--diffusion-fa", "--fa"]);
+      } else {
+        const attnTypeFlag = probe && probe.ok ? pickFlag(probe, ["--attn-type"]) : "--attn-type";
+        if (attnTypeFlag) {
+          g.push([attnTypeFlag, guardedAttn]);
+        } else if (guardedAttn.toLowerCase() === "off") {
+          const modernFlag = pickFlag(probe, ["--flash-attn"]);
+          if (modernFlag) g.push([modernFlag, "off"]);
+        } else {
+          attnWarnings.push(
+            `\uD604\uC7AC sd-server\uAC00 --attn-type(${guardedAttn})\uC744 \uC9C0\uC6D0\uD558\uC9C0 \uC54A\uC544 --flash-attn\uC73C\uB85C \uD3F4\uBC31\uD588\uC2B5\uB2C8\uB2E4.`
+          );
+          const modernFlag = pickFlag(probe, ["--flash-attn"]);
+          if (modernFlag) {
+            g.push([modernFlag, "off,diffusion=on,vae=on"]);
+          } else {
+            add(["--diffusion-fa", "--fa"]);
+          }
         }
       }
     } else if (flashAttnVal) {
       if (ADVANCED_ATTN_TOKEN_RE.test(flashAttnVal)) {
         const guardedAttn = sanitizeAttnTypeExpr(flashAttnVal, input.gpu, attnWarnings);
-        const attnTypeFlag = pickFlag(probe, ["--attn-type"]);
-        if (attnTypeFlag) {
-          g.push([attnTypeFlag, guardedAttn]);
+        if (input.gpu?.backend === "cpu" && ADVANCED_ATTN_TOKEN_RE.test(guardedAttn)) {
+          attnWarnings.push(
+            `CPU \uD658\uACBD\uC5D0\uC11C\uB294 ${guardedAttn} \uC5B4\uD150\uC158\uC744 \uC0AC\uC6A9\uD560 \uC218 \uC5C6\uC5B4 \uAE30\uBCF8 \uC5B4\uD150\uC158\uC73C\uB85C \uD3F4\uBC31\uD588\uC2B5\uB2C8\uB2E4.`
+          );
         } else {
-          const modernFlag = pickFlag(probe, ["--flash-attn"]);
-          if (modernFlag) g.push([modernFlag, "off,diffusion=on,vae=on"]);
-          else add(["--diffusion-fa", "--fa"]);
+          const attnTypeFlag = pickFlag(probe, ["--attn-type"]);
+          if (attnTypeFlag) {
+            g.push([attnTypeFlag, guardedAttn]);
+          } else {
+            const modernFlag = pickFlag(probe, ["--flash-attn"]);
+            if (modernFlag) g.push([modernFlag, "off,diffusion=on,vae=on"]);
+            else add(["--diffusion-fa", "--fa"]);
+          }
         }
       } else {
         const modernFlag = pickFlag(probe, ["--flash-attn"]);
@@ -20312,9 +20333,9 @@ async function route(ctx, req, res) {
       } else if (sdCheck && sdCheck.ok && Object.keys(sdCheck.value).length > 0) {
         if (sdModelId) {
           const base = nextPresets.sd[sdModelId] ?? nextPresets.sd_default;
-          nextPresets.sd[sdModelId] = sanitizeSdPreset({ ...base, ...sdCheck.value }, base);
+          nextPresets.sd[sdModelId] = sanitizeSdPreset(sdCheck.value, base);
         } else {
-          nextPresets.sd_default = sanitizeSdPreset({ ...nextPresets.sd_default, ...sdCheck.value }, nextPresets.sd_default);
+          nextPresets.sd_default = sanitizeSdPreset(sdCheck.value, nextPresets.sd_default);
         }
         sdChanged = true;
       }
