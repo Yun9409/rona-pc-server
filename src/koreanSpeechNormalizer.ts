@@ -164,6 +164,9 @@ export function prepareKoreanTtsChunks(rawText: string, opts: KoreanTtsChunkOpti
 
   let text = rawText.normalize('NFC');
 
+  // 숨은 감정 태그([[EMO:...]]) 완전 제거 (음성 발화 누출 방지)
+  text = text.replace(/\[\[\s*EMO\s*:\s*[a-zA-Z0-9가-힣_-]{1,36}(?:\s*:\s*[0-9]*\.?[0-9]+)?\s*\]\]/gi, ' ');
+
   // 사고 과정·도구 호출·코드 블록 제거
   text = text.replace(/<think>[\s\S]*?<\/think>/gi, ' ');
   text = text.replace(/<think>[\s\S]*$/gi, ' ');

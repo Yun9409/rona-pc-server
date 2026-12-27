@@ -10729,7 +10729,7 @@ ${this.tail(proc)}`);
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.53";
+var SERVER_VERSION = "1.0.54";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path10.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path10.dirname(fileURLToPath(import.meta.url));
@@ -10977,6 +10977,7 @@ function prepareKoreanTtsChunks(rawText, opts = {}) {
   const preserveExpressiveTags = opts.preserveExpressiveTags === true;
   const maxChunkChars = typeof opts.maxChunkChars === "number" && Number.isFinite(opts.maxChunkChars) && opts.maxChunkChars > 0 ? Math.trunc(opts.maxChunkChars) : 200;
   let text = rawText.normalize("NFC");
+  text = text.replace(/\[\[\s*EMO\s*:\s*[a-zA-Z0-9가-힣_-]{1,36}(?:\s*:\s*[0-9]*\.?[0-9]+)?\s*\]\]/gi, " ");
   text = text.replace(/<think>[\s\S]*?<\/think>/gi, " ");
   text = text.replace(/<think>[\s\S]*$/gi, " ");
   text = text.replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, " ");
@@ -11215,11 +11216,15 @@ function resampleFloat32(samples, fromRate, toRate) {
   }
   return out;
 }
-function mergeWavBuffersWithSilence(wavBuffers, gapMs = 120, targetSampleRate) {
+function mergeWavBuffersWithVariableSilence(wavBuffers, gapMsList, targetSampleRate) {
   const decoded = [];
-  for (const buf of wavBuffers) {
-    const parsed = parseWavBuffer(buf);
-    if (parsed && parsed.samples.length > 0) decoded.push(parsed);
+  const keptGaps = [];
+  for (let i = 0; i < wavBuffers.length; i++) {
+    const parsed = parseWavBuffer(wavBuffers[i]);
+    if (parsed && parsed.samples.length > 0) {
+      decoded.push(parsed);
+      keptGaps.push(typeof gapMsList[i] === "number" && Number.isFinite(gapMsList[i]) ? gapMsList[i] : 120);
+    }
   }
   if (decoded.length === 0) {
     return encodeWav16BitMono(new Float32Array(0), targetSampleRate || TARGET_VOICE_SAMPLE_RATE);
@@ -11228,15 +11233,22 @@ function mergeWavBuffersWithSilence(wavBuffers, gapMs = 120, targetSampleRate) {
   const resampled = decoded.map(
     (d) => d.sampleRate === sr ? d.samples : resampleFloat32(d.samples, d.sampleRate, sr)
   );
-  const gapSamples = Math.max(0, Math.round(sr * gapMs / 1e3));
-  const totalLen = resampled.reduce((acc, s) => acc + s.length, 0) + gapSamples * Math.max(0, resampled.length - 1);
+  const gapSamplesPerBoundary = [];
+  let totalGapSamples = 0;
+  for (let i = 0; i < resampled.length - 1; i++) {
+    const gapMs = Math.max(0, Math.min(1200, keptGaps[i] ?? 120));
+    const samples = Math.round(sr * gapMs / 1e3);
+    gapSamplesPerBoundary.push(samples);
+    totalGapSamples += samples;
+  }
+  const totalLen = resampled.reduce((acc, s) => acc + s.length, 0) + totalGapSamples;
   const merged = new Float32Array(totalLen);
   let cursor = 0;
   for (let i = 0; i < resampled.length; i++) {
     merged.set(resampled[i], cursor);
     cursor += resampled[i].length;
     if (i < resampled.length - 1) {
-      cursor += gapSamples;
+      cursor += gapSamplesPerBoundary[i];
     }
   }
   return encodeWav16BitMono(merged, sr);
@@ -11707,6 +11719,103 @@ async function extractZonosSpeakerEmbeddingWithCli(params) {
   } finally {
     rmSync6(tmpOutDir, { recursive: true, force: true });
   }
+}
+
+// src/voiceEmotionProsody.ts
+var EMO_TAG_GLOBAL_RE = /\[\[\s*EMO\s*:\s*([a-zA-Z0-9가-힣_-]{1,36})(?:\s*:\s*([0-9]*\.?[0-9]+))?\s*\]\]/gi;
+var PC_EMOTION_SPEED_PROFILES = {
+  neutral: { speedDelta: 0, pauseScale: 1 },
+  happy: { speedDelta: 0.06, pauseScale: 0.9 },
+  laugh: { speedDelta: 0.09, pauseScale: 0.85 },
+  shy: { speedDelta: -0.07, pauseScale: 1.15 },
+  love: { speedDelta: -0.05, pauseScale: 1.1 },
+  teasing: { speedDelta: 0.05, pauseScale: 0.95 },
+  sad: { speedDelta: -0.08, pauseScale: 1.2 },
+  angry: { speedDelta: 0.07, pauseScale: 0.88 },
+  contempt: { speedDelta: -0.05, pauseScale: 1.08 },
+  surprised: { speedDelta: 0.09, pauseScale: 0.85 },
+  serious: { speedDelta: -0.04, pauseScale: 1.05 },
+  fear: { speedDelta: 0.06, pauseScale: 0.92 },
+  sleepy: { speedDelta: -0.09, pauseScale: 1.22 },
+  // Sensitive expansion (7)
+  seductive: { speedDelta: -0.08, pauseScale: 1.18 },
+  flirty: { speedDelta: -0.03, pauseScale: 1.04 },
+  flustered: { speedDelta: 0.05, pauseScale: 1.08 },
+  mesmerized: { speedDelta: -0.08, pauseScale: 1.2 },
+  pleading: { speedDelta: -0.06, pauseScale: 1.15 },
+  intimate: { speedDelta: -0.09, pauseScale: 1.2 },
+  afterglow: { speedDelta: -0.1, pauseScale: 1.22 }
+};
+function clamp(v, min, max) {
+  return Math.max(min, Math.min(max, v));
+}
+function stripEmotionTags(rawText) {
+  if (typeof rawText !== "string" || !rawText) return "";
+  return rawText.replace(EMO_TAG_GLOBAL_RE, "").replace(/^[ \t]+\n/gm, "\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+function resolvePcEmotionSpeed(emotion, intensity, baseRate = 1) {
+  const safeBase = Number.isFinite(baseRate) && baseRate > 0 ? clamp(baseRate, 0.5, 2) : 1;
+  const normKey = String(emotion || "").trim().toLowerCase().replace(/\s+/g, "_").replace(/[^a-z0-9가-힣_-]+/g, "");
+  const profile = PC_EMOTION_SPEED_PROFILES[normKey] || PC_EMOTION_SPEED_PROFILES.neutral;
+  const safeIntensity = typeof intensity === "number" && Number.isFinite(intensity) ? clamp(intensity, 0.1, 1) : 0.72;
+  const scale = 0.45 + safeIntensity * 0.55;
+  const speedDeltaRatio = clamp(profile.speedDelta * scale, -0.1, 0.1);
+  const effectiveRate = Number(clamp(safeBase * (1 + speedDeltaRatio), 0.5, 2).toFixed(3));
+  const pauseScale = Number(clamp(1 + (profile.pauseScale - 1) * scale, 0.82, 1.25).toFixed(2));
+  return {
+    normalizedEmotion: normKey || "neutral",
+    effectiveRate,
+    speedDeltaRatio: Number(speedDeltaRatio.toFixed(4)),
+    pauseScale
+  };
+}
+function splitPcTextWithProsodyPauses(rawText, pauseScale = 1) {
+  const cleaned = stripEmotionTags(rawText);
+  if (!cleaned) return [];
+  const clampedScale = clamp(Number.isFinite(pauseScale) ? pauseScale : 1, 0.8, 1.25);
+  const boundaryRe = /(\.{3,}|…|—|--|[!?]{1,3})(["'”’)\]]*)(?=\s+\S|\S)/g;
+  const rawSegments = [];
+  let cursor = 0;
+  let match;
+  while ((match = boundaryRe.exec(cleaned)) !== null) {
+    const punct = match[1];
+    const closingQuote = match[2] || "";
+    const endIdx = match.index + punct.length + closingQuote.length;
+    const ahead = cleaned.slice(endIdx);
+    const hasTrailingText = /\S/.test(ahead);
+    if (!hasTrailingText) continue;
+    if (/^[!?]+$/.test(punct) && !/^\s+/.test(ahead)) {
+      continue;
+    }
+    const segmentText = cleaned.slice(cursor, endIdx).trim();
+    if (!segmentText || !/[가-힣a-zA-Z0-9]/.test(segmentText)) {
+      continue;
+    }
+    let basePause = 240;
+    if (punct === "\u2026" || /^\.{3,}$/.test(punct)) {
+      basePause = 360;
+    } else if (punct === "\u2014" || punct === "--") {
+      basePause = 310;
+    } else if (/[!?]{2,}/.test(punct)) {
+      basePause = 290;
+    } else {
+      basePause = 230;
+    }
+    const pauseAfterMs = Math.round(clamp(basePause * clampedScale, 200, 450));
+    rawSegments.push({ text: segmentText, pauseAfterMs });
+    const wsMatch = ahead.match(/^\s+/);
+    cursor = endIdx + (wsMatch ? wsMatch[0].length : 0);
+  }
+  const tail = cleaned.slice(cursor).trim();
+  if (tail && /[가-힣a-zA-Z0-9]/.test(tail)) {
+    rawSegments.push({ text: tail, pauseAfterMs: 0 });
+  } else if (rawSegments.length > 0) {
+    rawSegments[rawSegments.length - 1].pauseAfterMs = 0;
+  }
+  if (rawSegments.length === 0) {
+    return [{ text: cleaned, pauseAfterMs: 0 }];
+  }
+  return rawSegments;
 }
 
 // src/audioRuntime.ts
@@ -13068,11 +13177,41 @@ async function runLocalTts(serverCfg, body) {
     };
   }
   const preserveExpressiveTags = effectiveProvider === "supertonic3_ko";
-  const chunks = prepareKoreanTtsChunks(rawText, {
-    readNarration,
-    preserveExpressiveTags,
-    maxChunkChars: 200
-  });
+  const cleanedRawText = stripEmotionTags(rawText);
+  const prosodyMod = resolvePcEmotionSpeed(
+    body.emotion,
+    body.emotionIntensity,
+    typeof body.rate === "number" && body.rate > 0 ? body.rate : 1
+  );
+  const effectiveSpeed = body.emotion ? prosodyMod.effectiveRate : typeof body.rate === "number" && body.rate > 0 ? body.rate : void 0;
+  const chunks = [];
+  const chunkGapsMs = [];
+  if (body.prosodyPause !== false) {
+    const prosodySegments = splitPcTextWithProsodyPauses(cleanedRawText, prosodyMod.pauseScale);
+    for (const seg of prosodySegments) {
+      const subChunks = prepareKoreanTtsChunks(seg.text, {
+        readNarration,
+        preserveExpressiveTags,
+        maxChunkChars: 200
+      });
+      for (let idx = 0; idx < subChunks.length; idx++) {
+        chunks.push(subChunks[idx]);
+        const isLastOfSeg = idx === subChunks.length - 1;
+        chunkGapsMs.push(isLastOfSeg && seg.pauseAfterMs > 0 ? seg.pauseAfterMs : 120);
+      }
+    }
+  }
+  if (chunks.length === 0) {
+    const fallbackChunks = prepareKoreanTtsChunks(cleanedRawText, {
+      readNarration,
+      preserveExpressiveTags,
+      maxChunkChars: 200
+    });
+    for (const c of fallbackChunks) {
+      chunks.push(c);
+      chunkGapsMs.push(120);
+    }
+  }
   if (chunks.length === 0) {
     return {
       ok: false,
@@ -13117,7 +13256,7 @@ async function runLocalTts(serverCfg, body) {
               embeddingPath: embPath || void 0,
               language,
               textNormalization: audio.koreanTextNormalize !== false,
-              speed: typeof body.rate === "number" && body.rate > 0 ? body.rate : void 0
+              speed: effectiveSpeed
             });
             chunkWavs.push(wav);
           }
@@ -13145,7 +13284,7 @@ async function runLocalTts(serverCfg, body) {
           chunkWavs.push(wav);
         }
       }
-      const merged = chunkWavs.length === 1 ? chunkWavs[0] : mergeWavBuffersWithSilence(chunkWavs, 120, 44100);
+      const merged = chunkWavs.length === 1 ? chunkWavs[0] : mergeWavBuffersWithVariableSilence(chunkWavs, chunkGapsMs, 44100);
       return {
         ok: true,
         provider: "zonos3_clone",
@@ -13166,7 +13305,7 @@ async function runLocalTts(serverCfg, body) {
         4,
         Math.min(12, Math.round(typeof body.steps === "number" ? body.steps : audio.supertonicSteps))
       );
-      const speed = typeof body.rate === "number" && Number.isFinite(body.rate) && body.rate >= 0.5 && body.rate <= 2 ? body.rate : 1;
+      const speed = typeof effectiveSpeed === "number" && Number.isFinite(effectiveSpeed) && effectiveSpeed >= 0.5 && effectiveSpeed <= 2 ? effectiveSpeed : 1;
       const chunkWavs = [];
       for (let i = 0; i < chunks.length; i++) {
         const outWav2 = path12.join(tmpDir, `supertonic_${i}.wav`);
@@ -13196,7 +13335,7 @@ async function runLocalTts(serverCfg, body) {
         }
         chunkWavs.push(readFileSync7(outWav2));
       }
-      const merged = chunkWavs.length === 1 ? chunkWavs[0] : mergeWavBuffersWithSilence(chunkWavs, 120);
+      const merged = chunkWavs.length === 1 ? chunkWavs[0] : mergeWavBuffersWithVariableSilence(chunkWavs, chunkGapsMs);
       return {
         ok: true,
         provider: "supertonic3_ko",
@@ -18088,7 +18227,10 @@ data: ${JSON.stringify(ev)}
       speakerId: pickNumber(body, "speakerId"),
       steps: pickNumber(body, "steps"),
       readNarration: pickBool(body, "readNarration"),
-      language: pickString(body, "language") || "ko"
+      language: pickString(body, "language") || "ko",
+      emotion: pickString(body, "emotion"),
+      emotionIntensity: pickNumber(body, "emotionIntensity"),
+      prosodyPause: pickBool(body, "prosodyPause")
     });
     sendJson(res, out.ok ? 200 : 400, out);
     return;

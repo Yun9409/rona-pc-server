@@ -1933,6 +1933,9 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
       steps: pickNumber(body, 'steps'),
       readNarration: pickBool(body, 'readNarration'),
       language: pickString(body, 'language') || 'ko',
+      emotion: pickString(body, 'emotion'),
+      emotionIntensity: pickNumber(body, 'emotionIntensity'),
+      prosodyPause: pickBool(body, 'prosodyPause'),
     });
     sendJson(res, out.ok ? 200 : 400, out);
     return;

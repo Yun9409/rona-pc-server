@@ -33,6 +33,7 @@ import {
   encodeWav16BitMono,
   extractZonosSpeakerEmbeddingWithCli,
   mergeWavBuffersWithSilence,
+  mergeWavBuffersWithVariableSilence,
   parseWavBuffer,
   resampleFloat32,
   STT_SAMPLE_RATE,
@@ -40,6 +41,11 @@ import {
   voicesDir,
   type VoiceBankEntry,
 } from './voiceBankStore';
+import {
+  resolvePcEmotionSpeed,
+  splitPcTextWithProsodyPauses,
+  stripEmotionTags,
+} from './voiceEmotionProsody';
 
 const execFileAsync = promisify(execFile);
 const IS_WIN = process.platform === 'win32';
@@ -373,6 +379,9 @@ export interface TtsRequestBody {
   steps?: number;
   readNarration?: boolean;
   language?: string;
+  emotion?: string;
+  emotionIntensity?: number;
+  prosodyPause?: boolean;
 }
 
 export interface TtsResponse {
@@ -1880,11 +1889,46 @@ export async function runLocalTts(
   }
 
   const preserveExpressiveTags = effectiveProvider === 'supertonic3_ko';
-  const chunks = prepareKoreanTtsChunks(rawText, {
-    readNarration,
-    preserveExpressiveTags,
-    maxChunkChars: 200,
-  });
+  const cleanedRawText = stripEmotionTags(rawText);
+  const prosodyMod = resolvePcEmotionSpeed(
+    body.emotion,
+    body.emotionIntensity,
+    typeof body.rate === 'number' && body.rate > 0 ? body.rate : 1.0
+  );
+  const effectiveSpeed: number | undefined = body.emotion
+    ? prosodyMod.effectiveRate
+    : typeof body.rate === 'number' && body.rate > 0
+      ? body.rate
+      : undefined;
+
+  const chunks: string[] = [];
+  const chunkGapsMs: number[] = [];
+  if (body.prosodyPause !== false) {
+    const prosodySegments = splitPcTextWithProsodyPauses(cleanedRawText, prosodyMod.pauseScale);
+    for (const seg of prosodySegments) {
+      const subChunks = prepareKoreanTtsChunks(seg.text, {
+        readNarration,
+        preserveExpressiveTags,
+        maxChunkChars: 200,
+      });
+      for (let idx = 0; idx < subChunks.length; idx++) {
+        chunks.push(subChunks[idx]);
+        const isLastOfSeg = idx === subChunks.length - 1;
+        chunkGapsMs.push(isLastOfSeg && seg.pauseAfterMs > 0 ? seg.pauseAfterMs : 120);
+      }
+    }
+  }
+  if (chunks.length === 0) {
+    const fallbackChunks = prepareKoreanTtsChunks(cleanedRawText, {
+      readNarration,
+      preserveExpressiveTags,
+      maxChunkChars: 200,
+    });
+    for (const c of fallbackChunks) {
+      chunks.push(c);
+      chunkGapsMs.push(120);
+    }
+  }
   if (chunks.length === 0) {
     return {
       ok: false,
@@ -1933,7 +1977,7 @@ export async function runLocalTts(
               embeddingPath: embPath || undefined,
               language,
               textNormalization: audio.koreanTextNormalize !== false,
-              speed: typeof body.rate === 'number' && body.rate > 0 ? body.rate : undefined,
+              speed: effectiveSpeed,
             });
             chunkWavs.push(wav);
           }
@@ -1964,7 +2008,9 @@ export async function runLocalTts(
       }
 
       const merged =
-        chunkWavs.length === 1 ? chunkWavs[0] : mergeWavBuffersWithSilence(chunkWavs, 120, 44100);
+        chunkWavs.length === 1
+          ? chunkWavs[0]
+          : mergeWavBuffersWithVariableSilence(chunkWavs, chunkGapsMs, 44100);
       return {
         ok: true,
         provider: 'zonos3_clone',
@@ -1987,8 +2033,8 @@ export async function runLocalTts(
         Math.min(12, Math.round(typeof body.steps === 'number' ? body.steps : audio.supertonicSteps))
       );
       const speed =
-        typeof body.rate === 'number' && Number.isFinite(body.rate) && body.rate >= 0.5 && body.rate <= 2.0
-          ? body.rate
+        typeof effectiveSpeed === 'number' && Number.isFinite(effectiveSpeed) && effectiveSpeed >= 0.5 && effectiveSpeed <= 2.0
+          ? effectiveSpeed
           : 1.0;
 
       const chunkWavs: Buffer[] = [];
@@ -2020,7 +2066,10 @@ export async function runLocalTts(
         }
         chunkWavs.push(readFileSync(outWav));
       }
-      const merged = chunkWavs.length === 1 ? chunkWavs[0] : mergeWavBuffersWithSilence(chunkWavs, 120);
+      const merged =
+        chunkWavs.length === 1
+          ? chunkWavs[0]
+          : mergeWavBuffersWithVariableSilence(chunkWavs, chunkGapsMs);
       return {
         ok: true,
         provider: 'supertonic3_ko',

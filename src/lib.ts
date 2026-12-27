@@ -110,10 +110,17 @@ export {
   extractZonosSpeakerEmbeddingWithCli,
   isValidVoiceId,
   mergeWavBuffersWithSilence,
+  mergeWavBuffersWithVariableSilence,
   parseWavBuffer,
   resampleFloat32,
   voicesDir,
 } from './voiceBankStore';
+export {
+  resolvePcEmotionSpeed,
+  splitPcTextWithProsodyPauses,
+  stripEmotionTags,
+} from './voiceEmotionProsody';
+export type { PcEmotionSpeedResult, PcProsodySegment } from './voiceEmotionProsody';
 export type { ConditionReferenceAudioInput, ConditionReferenceAudioResult, VoiceBankEntry } from './voiceBankStore';
 export {
   cancelMobileNode,

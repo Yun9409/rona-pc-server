@@ -276,6 +276,48 @@ export function mergeWavBuffersWithSilence(
   return encodeWav16BitMono(merged, sr);
 }
 
+export function mergeWavBuffersWithVariableSilence(
+  wavBuffers: Buffer[],
+  gapMsList: number[],
+  targetSampleRate?: number
+): Buffer {
+  const decoded: DecodedAudio[] = [];
+  const keptGaps: number[] = [];
+  for (let i = 0; i < wavBuffers.length; i++) {
+    const parsed = parseWavBuffer(wavBuffers[i]);
+    if (parsed && parsed.samples.length > 0) {
+      decoded.push(parsed);
+      keptGaps.push(typeof gapMsList[i] === 'number' && Number.isFinite(gapMsList[i]) ? gapMsList[i] : 120);
+    }
+  }
+  if (decoded.length === 0) {
+    return encodeWav16BitMono(new Float32Array(0), targetSampleRate || TARGET_VOICE_SAMPLE_RATE);
+  }
+  const sr = targetSampleRate || decoded[0].sampleRate;
+  const resampled = decoded.map((d) =>
+    d.sampleRate === sr ? d.samples : resampleFloat32(d.samples, d.sampleRate, sr)
+  );
+  const gapSamplesPerBoundary: number[] = [];
+  let totalGapSamples = 0;
+  for (let i = 0; i < resampled.length - 1; i++) {
+    const gapMs = Math.max(0, Math.min(1200, keptGaps[i] ?? 120));
+    const samples = Math.round((sr * gapMs) / 1000);
+    gapSamplesPerBoundary.push(samples);
+    totalGapSamples += samples;
+  }
+  const totalLen = resampled.reduce((acc, s) => acc + s.length, 0) + totalGapSamples;
+  const merged = new Float32Array(totalLen);
+  let cursor = 0;
+  for (let i = 0; i < resampled.length; i++) {
+    merged.set(resampled[i], cursor);
+    cursor += resampled[i].length;
+    if (i < resampled.length - 1) {
+      cursor += gapSamplesPerBoundary[i];
+    }
+  }
+  return encodeWav16BitMono(merged, sr);
+}
+
 function detectRawPcmSampleRate(mimeType?: string, fileName?: string, explicitRate?: number): number | null {
   if (typeof explicitRate === 'number' && Number.isFinite(explicitRate) && explicitRate >= 8000 && explicitRate <= 192000) {
     return Math.round(explicitRate);
