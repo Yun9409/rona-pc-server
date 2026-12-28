@@ -32,6 +32,7 @@ import {
   conditionReferenceAudioToWav,
   encodeWav16BitMono,
   extractZonosSpeakerEmbeddingWithCli,
+  compressExcessiveWavSilence,
   mergeWavBuffersWithSilence,
   mergeWavBuffersWithVariableSilence,
   parseWavBuffer,
@@ -2327,13 +2328,18 @@ export async function runLocalTts(
 
   const chunks: string[] = [];
   const chunkGapsMs: number[] = [];
+  const maxSingleChunkChars = effectiveProvider === 'zonos3_clone' ? 160 : 200;
   if (body.prosodyPause !== false) {
-    const prosodySegments = splitPcTextWithProsodyPauses(cleanedRawText, prosodyMod.pauseScale);
+    const prosodySegments = splitPcTextWithProsodyPauses(cleanedRawText, prosodyMod.pauseScale, {
+      maxChunkChars: maxSingleChunkChars,
+      splitOnEllipsis: false,
+      normalizeEllipsis: true,
+    });
     for (const seg of prosodySegments) {
       const subChunks = prepareKoreanTtsChunks(seg.text, {
         readNarration,
         preserveExpressiveTags,
-        maxChunkChars: 200,
+        maxChunkChars: maxSingleChunkChars,
       });
       for (let idx = 0; idx < subChunks.length; idx++) {
         chunks.push(subChunks[idx]);
@@ -2346,7 +2352,7 @@ export async function runLocalTts(
     const fallbackChunks = prepareKoreanTtsChunks(cleanedRawText, {
       readNarration,
       preserveExpressiveTags,
-      maxChunkChars: 200,
+      maxChunkChars: maxSingleChunkChars,
     });
     for (const c of fallbackChunks) {
       chunks.push(c);
@@ -2418,7 +2424,7 @@ export async function runLocalTts(
               textNormalization: audio.koreanTextNormalize !== false,
               speed: effectiveSpeed,
             });
-            chunkWavs.push(wav);
+            chunkWavs.push(compressExcessiveWavSilence(wav));
           }
         } catch (serverErr) {
           const reason = serverErr instanceof Error ? serverErr.message : String(serverErr);
@@ -2447,14 +2453,15 @@ export async function runLocalTts(
             tmpDir,
             chunkIndex: i,
           });
-          chunkWavs.push(wav);
+          chunkWavs.push(compressExcessiveWavSilence(wav));
         }
       }
 
-      const merged =
+      const rawMerged =
         chunkWavs.length === 1
           ? chunkWavs[0]
           : mergeWavBuffersWithVariableSilence(chunkWavs, chunkGapsMs, 44100);
+      const merged = compressExcessiveWavSilence(rawMerged);
       return {
         ok: true,
         provider: 'zonos3_clone',
@@ -2508,12 +2515,13 @@ export async function runLocalTts(
         if (!existsSync(outWav)) {
           throw new Error('Supertonic-3 음성 파일이 생성되지 않았습니다.');
         }
-        chunkWavs.push(readFileSync(outWav));
+        chunkWavs.push(compressExcessiveWavSilence(readFileSync(outWav)));
       }
-      const merged =
+      const rawMerged =
         chunkWavs.length === 1
           ? chunkWavs[0]
           : mergeWavBuffersWithVariableSilence(chunkWavs, chunkGapsMs);
+      const merged = compressExcessiveWavSilence(rawMerged);
       return {
         ok: true,
         provider: 'supertonic3_ko',

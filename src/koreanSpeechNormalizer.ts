@@ -34,12 +34,39 @@ function stripAsteriskNarration(input: string): string {
     .replace(/\*([^*]+?)\*/g, ' ');
 }
 
+/**
+ * 말줄임표(..., ……, …, ⋯, ..)를 TTS가 과도한 무음을 생성하지 않도록 정규화합니다.
+ * - 문장 중간 말줄임표 -> 짧은 자연 쉼표 `, `
+ * - 물음표/느낌표 앞 말줄임표 -> 제거 (`정말...?` -> `정말?`)
+ * - 문장 끝(문자열/줄바꿈 끝, 닫는 따옴표/괄호 앞 포함) 말줄임표 -> 마침표 `.`
+ * - 줄 맨 앞 선행 말줄임표 -> 제거
+ * - 소수점(3.5, 1.2 등)의 단일 마침표는 절대 변경하지 않습니다.
+ */
+export function normalizeEllipsisForTts(rawText: string): string {
+  if (typeof rawText !== 'string' || !rawText) return '';
+  let text = rawText;
+  const MARKER = '__RONA_ELLIPSIS__';
+  text = text.replace(/(?:[…⋯]+|\.{2,})(?:\s*(?:[…⋯]+|\.{2,}))*/g, MARKER);
+  if (!text.includes(MARKER)) return rawText;
+
+  text = text.replace(new RegExp(`(^|\\n)([ \\t]*["'“”‘’(\\[\\s]*)${MARKER}[ \\t]*`, 'g'), '$1$2');
+  text = text.replace(new RegExp(`[ \\t]*${MARKER}[ \\t]*([!?]+)`, 'g'), '$1');
+  text = text.replace(new RegExp(`[ \\t]*${MARKER}(?=[ \\t]*["'”’)\\]]*(?:\\r?\\n|$))`, 'g'), '.');
+  text = text.replace(new RegExp(`[,;][ \\t]*${MARKER}[ \\t]*`, 'g'), ', ');
+  text = text.replace(new RegExp(`[ \\t]*${MARKER}[ \\t]*[,;]`, 'g'), ', ');
+  text = text.replace(new RegExp(`[ \\t]*${MARKER}[ \\t]*`, 'g'), ', ');
+  text = text.replace(/([.!?])[ \t]*,[ \t]*/g, '$1 ');
+  text = text.replace(/[ \t]+([.,!?])/g, '$1');
+  text = text.replace(/,[ \t]*,+/g, ', ');
+  text = text.replace(/^[ \t]*,[ \t]*/gm, '');
+  text = text.replace(/[ \t]{2,}/g, ' ');
+  return text.trim();
+}
+
 function cleanupPunctuationAndWhitespace(input: string): string {
   let s = input;
   // 말줄임표·연속 물결표 정리 (과도한 무음 및 발음 깨짐 방지)
-  s = s.replace(/[…]+/g, '…');
-  s = s.replace(/\.{3,}/g, '…');
-  s = s.replace(/…\s*…+/g, '…');
+  s = normalizeEllipsisForTts(s);
   s = s.replace(/[~～]{2,}/g, '~');
   s = s.replace(/([!?])\1{2,}/g, '$1$1');
   // 공백·쉼표 중복 정리

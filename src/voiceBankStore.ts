@@ -318,6 +318,151 @@ export function mergeWavBuffersWithVariableSilence(
   return encodeWav16BitMono(merged, sr);
 }
 
+export interface CompressWavSilenceOptions {
+  silenceThresholdLinear?: number;
+  frameMs?: number;
+  maxLeadingSilenceMs?: number;
+  maxTrailingSilenceMs?: number;
+  internalSilenceTriggerMs?: number;
+  maxInternalSilenceMs?: number;
+  fadeMs?: number;
+}
+
+/**
+ * ZONOS3-Mini 등 TTS 모델이 생성한 WAV PCM 버퍼의 과도한 앞뒤 꼬리 무음과
+ * 내부의 550ms 초과 연속 무음 구간을 탐지해 360ms(기본 350~400ms 이내)로 안전 압축합니다.
+ * - 짧은 호흡(<= 550ms) 및 이미 짧은 앞뒤 여백은 건드리지 않습니다.
+ * - 절단 경계에 짧은 페이드(기본 8ms)를 적용해 클릭/팝 잡음을 방지합니다.
+ */
+export function compressExcessiveWavSilence(
+  wavBuffer: Buffer,
+  options: CompressWavSilenceOptions = {}
+): Buffer {
+  const parsed = parseWavBuffer(wavBuffer);
+  if (!parsed || parsed.samples.length === 0 || parsed.sampleRate <= 0) {
+    return wavBuffer;
+  }
+
+  const sr = parsed.sampleRate;
+  const samples = parsed.samples;
+  const threshold =
+    typeof options.silenceThresholdLinear === 'number' && Number.isFinite(options.silenceThresholdLinear)
+      ? Math.max(0.0005, options.silenceThresholdLinear)
+      : 0.008; // ≈ -42 dBFS
+  const frameMs = Math.max(5, Math.min(50, Math.round(options.frameMs ?? 20)));
+  const frameSize = Math.max(1, Math.round((sr * frameMs) / 1000));
+  const maxLeadSamples = Math.max(0, Math.round((sr * (options.maxLeadingSilenceMs ?? 80)) / 1000));
+  const maxTrailSamples = Math.max(0, Math.round((sr * (options.maxTrailingSilenceMs ?? 220)) / 1000));
+  const triggerInternalSamples = Math.max(
+    frameSize,
+    Math.round((sr * (options.internalSilenceTriggerMs ?? 550)) / 1000)
+  );
+  const maxInternalSamples = Math.max(
+    0,
+    Math.min(triggerInternalSamples, Math.round((sr * (options.maxInternalSilenceMs ?? 360)) / 1000))
+  );
+  const fadeSamples = Math.max(0, Math.round((sr * (options.fadeMs ?? 8)) / 1000));
+
+  const frameCount = Math.ceil(samples.length / frameSize);
+  const isSilentFrame = new Uint8Array(frameCount);
+  let firstActiveFrame = -1;
+  let lastActiveFrame = -1;
+
+  for (let f = 0; f < frameCount; f++) {
+    const start = f * frameSize;
+    const end = Math.min(samples.length, start + frameSize);
+    let sumSq = 0;
+    const count = end - start;
+    for (let i = start; i < end; i++) {
+      const v = samples[i];
+      sumSq += v * v;
+    }
+    const rms = count > 0 ? Math.sqrt(sumSq / count) : 0;
+    if (rms < threshold) {
+      isSilentFrame[f] = 1;
+    } else {
+      if (firstActiveFrame === -1) firstActiveFrame = f;
+      lastActiveFrame = f;
+    }
+  }
+
+  // 전체가 무음인 경우 과도한 꼬리 무음 길이만 안전하게 축소
+  if (firstActiveFrame === -1) {
+    if (samples.length <= maxTrailSamples) return wavBuffer;
+    return encodeWav16BitMono(samples.subarray(0, maxTrailSamples), sr);
+  }
+
+  const activeStart = Math.max(0, firstActiveFrame * frameSize - maxLeadSamples);
+  const activeEnd = Math.min(samples.length, (lastActiveFrame + 1) * frameSize + maxTrailSamples);
+  let modified = activeStart > 0 || activeEnd < samples.length;
+
+  const keptRanges: Array<{ start: number; end: number }> = [];
+  let cursor = activeStart;
+  let f = firstActiveFrame;
+
+  while (f <= lastActiveFrame) {
+    if (!isSilentFrame[f]) {
+      f++;
+      continue;
+    }
+    const runStartFrame = f;
+    while (f <= lastActiveFrame && isSilentFrame[f]) f++;
+    const runEndFrame = f;
+    const silStart = Math.max(activeStart, runStartFrame * frameSize);
+    const silEnd = Math.min(activeEnd, runEndFrame * frameSize);
+    const silLen = silEnd - silStart;
+
+    if (silLen > triggerInternalSamples) {
+      modified = true;
+      const keepHead = Math.floor(maxInternalSamples / 2);
+      const keepTail = maxInternalSamples - keepHead;
+      const cutStart = silStart + keepHead;
+      const cutEnd = silEnd - keepTail;
+      if (cutStart > cursor) {
+        keptRanges.push({ start: cursor, end: cutStart });
+      }
+      cursor = cutEnd;
+    }
+  }
+
+  if (activeEnd > cursor) {
+    keptRanges.push({ start: cursor, end: activeEnd });
+  }
+
+  if (!modified) {
+    return wavBuffer;
+  }
+
+  const totalOut = keptRanges.reduce((acc, r) => acc + (r.end - r.start), 0);
+  const out = new Float32Array(totalOut);
+  let writePos = 0;
+
+  for (let rIdx = 0; rIdx < keptRanges.length; rIdx++) {
+    const { start, end } = keptRanges[rIdx];
+    const len = end - start;
+    const seg = samples.subarray(start, end);
+    out.set(seg, writePos);
+
+    // 절단 경계 클릭 노이즈 방지 페이드 인/아웃
+    if (fadeSamples > 0 && len > 2) {
+      const fLen = Math.min(fadeSamples, Math.floor(len / 2));
+      if (rIdx > 0 || start > 0) {
+        for (let i = 0; i < fLen; i++) {
+          out[writePos + i] *= i / fLen;
+        }
+      }
+      if (rIdx < keptRanges.length - 1 || end < samples.length) {
+        for (let i = 0; i < fLen; i++) {
+          out[writePos + len - 1 - i] *= i / fLen;
+        }
+      }
+    }
+    writePos += len;
+  }
+
+  return encodeWav16BitMono(out, sr);
+}
+
 function detectRawPcmSampleRate(mimeType?: string, fileName?: string, explicitRate?: number): number | null {
   if (typeof explicitRate === 'number' && Number.isFinite(explicitRate) && explicitRate >= 8000 && explicitRate <= 192000) {
     return Math.round(explicitRate);

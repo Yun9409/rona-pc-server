@@ -215,9 +215,14 @@ export type {
   ParsedKoreanDocumentResult,
   PdfExtractionResult,
 } from './koreanDocumentParser';
-export { filterKoreanSttHallucinations, prepareKoreanTtsChunks } from './koreanSpeechNormalizer';
+export {
+  filterKoreanSttHallucinations,
+  normalizeEllipsisForTts,
+  prepareKoreanTtsChunks,
+} from './koreanSpeechNormalizer';
 export {
   VoiceBankStore,
+  compressExcessiveWavSilence,
   conditionReferenceAudioToWav,
   encodeWav16BitMono,
   ensurePromptTextTerminalPunctuation,

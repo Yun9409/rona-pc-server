@@ -4,6 +4,8 @@
  * delivers consistent prosody pauses (200~450ms) and ±5~10% emotion speed adjustments.
  */
 
+import { normalizeEllipsisForTts } from './koreanSpeechNormalizer';
+
 const EMO_TAG_GLOBAL_RE = /\[\[\s*EMO\s*:\s*([a-zA-Z0-9가-힣_-]{1,36})(?:\s*:\s*([0-9]*\.?[0-9]+))?\s*\]\]/gi;
 
 export interface PcEmotionSpeedResult {
@@ -90,16 +92,42 @@ export function resolvePcEmotionSpeed(
 /**
  * Splits text at expressive punctuation boundaries (`...`/`…`, `—`/`--`, `!`/`?` transitions)
  * and attaches natural prosody pause durations strictly within 200~450ms.
+ * When `options.maxChunkChars` is provided with `splitOnEllipsis: false`, text fitting inside
+ * a single chunk is NOT split on ellipsis or punctuation to avoid serial re-synthesis gaps.
  */
 export function splitPcTextWithProsodyPauses(
   rawText: string,
-  pauseScale = 1.0
+  pauseScale = 1.0,
+  options?: {
+    maxChunkChars?: number;
+    splitOnEllipsis?: boolean;
+    normalizeEllipsis?: boolean;
+  }
 ): PcProsodySegment[] {
   const cleaned = stripEmotionTags(rawText);
   if (!cleaned) return [];
 
+  const shouldNormalizeEllipsis = options?.normalizeEllipsis !== false;
+  const finalizeText = (t: string) =>
+    (shouldNormalizeEllipsis ? normalizeEllipsisForTts(t) : t).trim();
+
+  const splitOnEllipsis = options?.splitOnEllipsis !== false;
+  const maxChunkChars =
+    typeof options?.maxChunkChars === 'number' &&
+    Number.isFinite(options.maxChunkChars) &&
+    options.maxChunkChars > 0
+      ? Math.round(options.maxChunkChars)
+      : 0;
+
+  if (maxChunkChars > 0 && !splitOnEllipsis && cleaned.length <= maxChunkChars) {
+    const normalized = finalizeText(cleaned);
+    return normalized ? [{ text: normalized, pauseAfterMs: 0 }] : [];
+  }
+
   const clampedScale = clamp(Number.isFinite(pauseScale) ? pauseScale : 1.0, 0.8, 1.25);
-  const boundaryRe = /(\.{3,}|…|—|--|[!?]{1,3})(["'”’)\]]*)(?=\s+\S|\S)/g;
+  const boundaryRe = splitOnEllipsis
+    ? /(\.{3,}|…|—|--|[!?]{1,3})(["'”’)\]]*)(?=\s+\S|\S)/g
+    : /(—|--|[!?]{1,3})(["'”’)\]]*)(?=\s+\S|\S)/g;
   const rawSegments: PcProsodySegment[] = [];
 
   let cursor = 0;
@@ -117,7 +145,7 @@ export function splitPcTextWithProsodyPauses(
       continue;
     }
 
-    const segmentText = cleaned.slice(cursor, endIdx).trim();
+    const segmentText = finalizeText(cleaned.slice(cursor, endIdx));
     if (!segmentText || !/[가-힣a-zA-Z0-9]/.test(segmentText)) {
       continue;
     }
@@ -140,7 +168,7 @@ export function splitPcTextWithProsodyPauses(
     cursor = endIdx + (wsMatch ? wsMatch[0].length : 0);
   }
 
-  const tail = cleaned.slice(cursor).trim();
+  const tail = finalizeText(cleaned.slice(cursor));
   if (tail && /[가-힣a-zA-Z0-9]/.test(tail)) {
     rawSegments.push({ text: tail, pauseAfterMs: 0 });
   } else if (rawSegments.length > 0) {
@@ -148,7 +176,8 @@ export function splitPcTextWithProsodyPauses(
   }
 
   if (rawSegments.length === 0) {
-    return [{ text: cleaned, pauseAfterMs: 0 }];
+    const normalized = finalizeText(cleaned);
+    return normalized ? [{ text: normalized, pauseAfterMs: 0 }] : [];
   }
   return rawSegments;
 }

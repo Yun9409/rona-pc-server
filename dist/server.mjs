@@ -8237,11 +8237,28 @@ function stripNestedParens(input) {
 function stripAsteriskNarration(input) {
   return input.replace(/\*\*([^*\n]+?)\*\*/g, "$1").replace(/\*([^*\r\n]+?)\*/g, " ").replace(/\*([^*]+?)\*/g, " ");
 }
+function normalizeEllipsisForTts(rawText) {
+  if (typeof rawText !== "string" || !rawText) return "";
+  let text = rawText;
+  const MARKER = "__RONA_ELLIPSIS__";
+  text = text.replace(/(?:[…⋯]+|\.{2,})(?:\s*(?:[…⋯]+|\.{2,}))*/g, MARKER);
+  if (!text.includes(MARKER)) return rawText;
+  text = text.replace(new RegExp(`(^|\\n)([ \\t]*["'\u201C\u201D\u2018\u2019(\\[\\s]*)${MARKER}[ \\t]*`, "g"), "$1$2");
+  text = text.replace(new RegExp(`[ \\t]*${MARKER}[ \\t]*([!?]+)`, "g"), "$1");
+  text = text.replace(new RegExp(`[ \\t]*${MARKER}(?=[ \\t]*["'\u201D\u2019)\\]]*(?:\\r?\\n|$))`, "g"), ".");
+  text = text.replace(new RegExp(`[,;][ \\t]*${MARKER}[ \\t]*`, "g"), ", ");
+  text = text.replace(new RegExp(`[ \\t]*${MARKER}[ \\t]*[,;]`, "g"), ", ");
+  text = text.replace(new RegExp(`[ \\t]*${MARKER}[ \\t]*`, "g"), ", ");
+  text = text.replace(/([.!?])[ \t]*,[ \t]*/g, "$1 ");
+  text = text.replace(/[ \t]+([.,!?])/g, "$1");
+  text = text.replace(/,[ \t]*,+/g, ", ");
+  text = text.replace(/^[ \t]*,[ \t]*/gm, "");
+  text = text.replace(/[ \t]{2,}/g, " ");
+  return text.trim();
+}
 function cleanupPunctuationAndWhitespace(input) {
   let s = input;
-  s = s.replace(/[…]+/g, "\u2026");
-  s = s.replace(/\.{3,}/g, "\u2026");
-  s = s.replace(/…\s*…+/g, "\u2026");
+  s = normalizeEllipsisForTts(s);
   s = s.replace(/[~～]{2,}/g, "~");
   s = s.replace(/([!?])\1{2,}/g, "$1$1");
   s = s.replace(/[ \t]+/g, " ");
@@ -8617,6 +8634,112 @@ function mergeWavBuffersWithVariableSilence(wavBuffers, gapMsList, targetSampleR
     }
   }
   return encodeWav16BitMono(merged, sr);
+}
+function compressExcessiveWavSilence(wavBuffer, options = {}) {
+  const parsed = parseWavBuffer(wavBuffer);
+  if (!parsed || parsed.samples.length === 0 || parsed.sampleRate <= 0) {
+    return wavBuffer;
+  }
+  const sr = parsed.sampleRate;
+  const samples = parsed.samples;
+  const threshold = typeof options.silenceThresholdLinear === "number" && Number.isFinite(options.silenceThresholdLinear) ? Math.max(5e-4, options.silenceThresholdLinear) : 8e-3;
+  const frameMs = Math.max(5, Math.min(50, Math.round(options.frameMs ?? 20)));
+  const frameSize = Math.max(1, Math.round(sr * frameMs / 1e3));
+  const maxLeadSamples = Math.max(0, Math.round(sr * (options.maxLeadingSilenceMs ?? 80) / 1e3));
+  const maxTrailSamples = Math.max(0, Math.round(sr * (options.maxTrailingSilenceMs ?? 220) / 1e3));
+  const triggerInternalSamples = Math.max(
+    frameSize,
+    Math.round(sr * (options.internalSilenceTriggerMs ?? 550) / 1e3)
+  );
+  const maxInternalSamples = Math.max(
+    0,
+    Math.min(triggerInternalSamples, Math.round(sr * (options.maxInternalSilenceMs ?? 360) / 1e3))
+  );
+  const fadeSamples = Math.max(0, Math.round(sr * (options.fadeMs ?? 8) / 1e3));
+  const frameCount = Math.ceil(samples.length / frameSize);
+  const isSilentFrame = new Uint8Array(frameCount);
+  let firstActiveFrame = -1;
+  let lastActiveFrame = -1;
+  for (let f2 = 0; f2 < frameCount; f2++) {
+    const start = f2 * frameSize;
+    const end = Math.min(samples.length, start + frameSize);
+    let sumSq = 0;
+    const count = end - start;
+    for (let i = start; i < end; i++) {
+      const v = samples[i];
+      sumSq += v * v;
+    }
+    const rms = count > 0 ? Math.sqrt(sumSq / count) : 0;
+    if (rms < threshold) {
+      isSilentFrame[f2] = 1;
+    } else {
+      if (firstActiveFrame === -1) firstActiveFrame = f2;
+      lastActiveFrame = f2;
+    }
+  }
+  if (firstActiveFrame === -1) {
+    if (samples.length <= maxTrailSamples) return wavBuffer;
+    return encodeWav16BitMono(samples.subarray(0, maxTrailSamples), sr);
+  }
+  const activeStart = Math.max(0, firstActiveFrame * frameSize - maxLeadSamples);
+  const activeEnd = Math.min(samples.length, (lastActiveFrame + 1) * frameSize + maxTrailSamples);
+  let modified = activeStart > 0 || activeEnd < samples.length;
+  const keptRanges = [];
+  let cursor = activeStart;
+  let f = firstActiveFrame;
+  while (f <= lastActiveFrame) {
+    if (!isSilentFrame[f]) {
+      f++;
+      continue;
+    }
+    const runStartFrame = f;
+    while (f <= lastActiveFrame && isSilentFrame[f]) f++;
+    const runEndFrame = f;
+    const silStart = Math.max(activeStart, runStartFrame * frameSize);
+    const silEnd = Math.min(activeEnd, runEndFrame * frameSize);
+    const silLen = silEnd - silStart;
+    if (silLen > triggerInternalSamples) {
+      modified = true;
+      const keepHead = Math.floor(maxInternalSamples / 2);
+      const keepTail = maxInternalSamples - keepHead;
+      const cutStart = silStart + keepHead;
+      const cutEnd = silEnd - keepTail;
+      if (cutStart > cursor) {
+        keptRanges.push({ start: cursor, end: cutStart });
+      }
+      cursor = cutEnd;
+    }
+  }
+  if (activeEnd > cursor) {
+    keptRanges.push({ start: cursor, end: activeEnd });
+  }
+  if (!modified) {
+    return wavBuffer;
+  }
+  const totalOut = keptRanges.reduce((acc, r) => acc + (r.end - r.start), 0);
+  const out = new Float32Array(totalOut);
+  let writePos = 0;
+  for (let rIdx = 0; rIdx < keptRanges.length; rIdx++) {
+    const { start, end } = keptRanges[rIdx];
+    const len = end - start;
+    const seg = samples.subarray(start, end);
+    out.set(seg, writePos);
+    if (fadeSamples > 0 && len > 2) {
+      const fLen = Math.min(fadeSamples, Math.floor(len / 2));
+      if (rIdx > 0 || start > 0) {
+        for (let i = 0; i < fLen; i++) {
+          out[writePos + i] *= i / fLen;
+        }
+      }
+      if (rIdx < keptRanges.length - 1 || end < samples.length) {
+        for (let i = 0; i < fLen; i++) {
+          out[writePos + len - 1 - i] *= i / fLen;
+        }
+      }
+    }
+    writePos += len;
+  }
+  return encodeWav16BitMono(out, sr);
 }
 function detectRawPcmSampleRate(mimeType, fileName, explicitRate) {
   if (typeof explicitRate === "number" && Number.isFinite(explicitRate) && explicitRate >= 8e3 && explicitRate <= 192e3) {
@@ -9274,11 +9397,19 @@ function resolvePcEmotionSpeed(emotion, intensity, baseRate = 1) {
     pauseScale
   };
 }
-function splitPcTextWithProsodyPauses(rawText, pauseScale = 1) {
+function splitPcTextWithProsodyPauses(rawText, pauseScale = 1, options) {
   const cleaned = stripEmotionTags(rawText);
   if (!cleaned) return [];
+  const shouldNormalizeEllipsis = options?.normalizeEllipsis !== false;
+  const finalizeText = (t) => (shouldNormalizeEllipsis ? normalizeEllipsisForTts(t) : t).trim();
+  const splitOnEllipsis = options?.splitOnEllipsis !== false;
+  const maxChunkChars = typeof options?.maxChunkChars === "number" && Number.isFinite(options.maxChunkChars) && options.maxChunkChars > 0 ? Math.round(options.maxChunkChars) : 0;
+  if (maxChunkChars > 0 && !splitOnEllipsis && cleaned.length <= maxChunkChars) {
+    const normalized = finalizeText(cleaned);
+    return normalized ? [{ text: normalized, pauseAfterMs: 0 }] : [];
+  }
   const clampedScale = clamp(Number.isFinite(pauseScale) ? pauseScale : 1, 0.8, 1.25);
-  const boundaryRe = /(\.{3,}|…|—|--|[!?]{1,3})(["'”’)\]]*)(?=\s+\S|\S)/g;
+  const boundaryRe = splitOnEllipsis ? /(\.{3,}|…|—|--|[!?]{1,3})(["'”’)\]]*)(?=\s+\S|\S)/g : /(—|--|[!?]{1,3})(["'”’)\]]*)(?=\s+\S|\S)/g;
   const rawSegments = [];
   let cursor = 0;
   let match;
@@ -9292,7 +9423,7 @@ function splitPcTextWithProsodyPauses(rawText, pauseScale = 1) {
     if (/^[!?]+$/.test(punct) && !/^\s+/.test(ahead)) {
       continue;
     }
-    const segmentText = cleaned.slice(cursor, endIdx).trim();
+    const segmentText = finalizeText(cleaned.slice(cursor, endIdx));
     if (!segmentText || !/[가-힣a-zA-Z0-9]/.test(segmentText)) {
       continue;
     }
@@ -9311,14 +9442,15 @@ function splitPcTextWithProsodyPauses(rawText, pauseScale = 1) {
     const wsMatch = ahead.match(/^\s+/);
     cursor = endIdx + (wsMatch ? wsMatch[0].length : 0);
   }
-  const tail = cleaned.slice(cursor).trim();
+  const tail = finalizeText(cleaned.slice(cursor));
   if (tail && /[가-힣a-zA-Z0-9]/.test(tail)) {
     rawSegments.push({ text: tail, pauseAfterMs: 0 });
   } else if (rawSegments.length > 0) {
     rawSegments[rawSegments.length - 1].pauseAfterMs = 0;
   }
   if (rawSegments.length === 0) {
-    return [{ text: cleaned, pauseAfterMs: 0 }];
+    const normalized = finalizeText(cleaned);
+    return normalized ? [{ text: normalized, pauseAfterMs: 0 }] : [];
   }
   return rawSegments;
 }
@@ -11017,13 +11149,18 @@ async function runLocalTts(serverCfg, body) {
   const effectiveSpeed = body.emotion ? prosodyMod.effectiveRate : typeof body.rate === "number" && body.rate > 0 ? body.rate : void 0;
   const chunks = [];
   const chunkGapsMs = [];
+  const maxSingleChunkChars = effectiveProvider === "zonos3_clone" ? 160 : 200;
   if (body.prosodyPause !== false) {
-    const prosodySegments = splitPcTextWithProsodyPauses(cleanedRawText, prosodyMod.pauseScale);
+    const prosodySegments = splitPcTextWithProsodyPauses(cleanedRawText, prosodyMod.pauseScale, {
+      maxChunkChars: maxSingleChunkChars,
+      splitOnEllipsis: false,
+      normalizeEllipsis: true
+    });
     for (const seg of prosodySegments) {
       const subChunks = prepareKoreanTtsChunks(seg.text, {
         readNarration,
         preserveExpressiveTags,
-        maxChunkChars: 200
+        maxChunkChars: maxSingleChunkChars
       });
       for (let idx = 0; idx < subChunks.length; idx++) {
         chunks.push(subChunks[idx]);
@@ -11036,7 +11173,7 @@ async function runLocalTts(serverCfg, body) {
     const fallbackChunks = prepareKoreanTtsChunks(cleanedRawText, {
       readNarration,
       preserveExpressiveTags,
-      maxChunkChars: 200
+      maxChunkChars: maxSingleChunkChars
     });
     for (const c of fallbackChunks) {
       chunks.push(c);
@@ -11103,7 +11240,7 @@ async function runLocalTts(serverCfg, body) {
               textNormalization: audio.koreanTextNormalize !== false,
               speed: effectiveSpeed
             });
-            chunkWavs.push(wav);
+            chunkWavs.push(compressExcessiveWavSilence(wav));
           }
         } catch (serverErr) {
           const reason = serverErr instanceof Error ? serverErr.message : String(serverErr);
@@ -11131,10 +11268,11 @@ async function runLocalTts(serverCfg, body) {
             tmpDir,
             chunkIndex: i
           });
-          chunkWavs.push(wav);
+          chunkWavs.push(compressExcessiveWavSilence(wav));
         }
       }
-      const merged = chunkWavs.length === 1 ? chunkWavs[0] : mergeWavBuffersWithVariableSilence(chunkWavs, chunkGapsMs, 44100);
+      const rawMerged = chunkWavs.length === 1 ? chunkWavs[0] : mergeWavBuffersWithVariableSilence(chunkWavs, chunkGapsMs, 44100);
+      const merged = compressExcessiveWavSilence(rawMerged);
       return {
         ok: true,
         provider: "zonos3_clone",
@@ -11183,9 +11321,10 @@ async function runLocalTts(serverCfg, body) {
         if (!existsSync12(outWav2)) {
           throw new Error("Supertonic-3 \uC74C\uC131 \uD30C\uC77C\uC774 \uC0DD\uC131\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4.");
         }
-        chunkWavs.push(readFileSync6(outWav2));
+        chunkWavs.push(compressExcessiveWavSilence(readFileSync6(outWav2)));
       }
-      const merged = chunkWavs.length === 1 ? chunkWavs[0] : mergeWavBuffersWithVariableSilence(chunkWavs, chunkGapsMs);
+      const rawMerged = chunkWavs.length === 1 ? chunkWavs[0] : mergeWavBuffersWithVariableSilence(chunkWavs, chunkGapsMs);
+      const merged = compressExcessiveWavSilence(rawMerged);
       return {
         ok: true,
         provider: "supertonic3_ko",
@@ -16876,7 +17015,7 @@ ${this.tail(proc)}`);
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.70";
+var SERVER_VERSION = "1.0.71";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path16.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path16.dirname(fileURLToPath(import.meta.url));
