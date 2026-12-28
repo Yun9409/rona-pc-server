@@ -11642,11 +11642,11 @@ function groupExtraArgs(extra) {
 // src/llmArgs.ts
 function kvBytesPer1kTokensMb(kvType) {
   const t = String(kvType || "q8_0").toLowerCase();
-  if (t === "q4_0" || t === "q4_1" || t === "iq4_nl") return 9;
-  if (t === "q5_0" || t === "q5_1") return 11;
-  if (t === "q8_0" || t === "f8_e4m3") return 16;
+  if (t === "q4_0" || t === "q4_1" || t === "iq4_nl") return 7.5;
+  if (t === "q5_0" || t === "q5_1") return 9.5;
+  if (t === "q8_0" || t === "f8_e4m3") return 14.5;
   if (t === "f32") return 56;
-  return 28;
+  return 26;
 }
 function planLlamaMoeGpuCache(opts) {
   const p = opts.preset;
@@ -11676,12 +11676,12 @@ function planLlamaMoeGpuCache(opts) {
   const batchSize = isVramTight ? Math.min(p.batch_size, 512) : p.batch_size;
   const ubatchSize = isVramTight ? Math.min(p.ubatch_size, 256) : p.ubatch_size;
   const modelSizeMb = modelBytes / (1024 * 1024);
-  const denseBaseMb = Math.min(4096, Math.max(1500, Math.round(modelSizeMb * 0.148)));
+  const denseBaseMb = Math.min(4096, Math.max(1400, Math.round(modelSizeMb * 0.142)));
   const kvPer1k = (kvBytesPer1kTokensMb(cacheTypeK) + kvBytesPer1kTokensMb(cacheTypeV)) / 2;
   const kvMb = Math.round(Math.max(1024, p.ctx_size) / 1024 * kvPer1k);
   const mtpMb = opts.mtpEnabled ? 430 : 0;
   const freeVramMb = typeof opts.gpuVramFreeMb === "number" && opts.gpuVramFreeMb > 1024 ? opts.gpuVramFreeMb : 0;
-  const usableTargetMb = freeVramMb > 0 ? Math.min(totalVramMb - 550, freeVramMb - 320) : totalVramMb - 550;
+  const usableTargetMb = freeVramMb > 0 ? Math.min(totalVramMb - 440, freeVramMb - 260) : totalVramMb - 440;
   const rawBudget = usableTargetMb - denseBaseMb - kvMb - mtpMb;
   if (rawBudget < 512) {
     return fallback;
@@ -11916,12 +11916,13 @@ function buildLlamaArgs(input) {
   }
   if (!p.kv_offload) add(["--no-kv-offload", "-nkvo"]);
   else add(["--kv-offload", "-kvo"]);
+  const effectiveLoadMode = moeAutoPlan.enabled && p.load_mode === "mmap" ? "no-mmap" : p.load_mode;
   const hasLoadMode = !probe || !probe.ok || probe.flags.has("--load-mode") || probe.flags.has("-lm");
   if (hasLoadMode) {
-    add(["--load-mode", "-lm"], p.load_mode === "no-mmap" ? "none" : p.load_mode);
-  } else if (p.load_mode === "no-mmap") {
+    add(["--load-mode", "-lm"], effectiveLoadMode === "no-mmap" ? "none" : effectiveLoadMode);
+  } else if (effectiveLoadMode === "no-mmap") {
     add(["--no-mmap"]);
-  } else if (p.load_mode === "mlock") {
+  } else if (effectiveLoadMode === "mlock") {
     add(["--mlock"]);
   } else {
     add(["--mmap"]);
@@ -16849,7 +16850,7 @@ ${this.tail(proc)}`);
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.68";
+var SERVER_VERSION = "1.0.69";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path16.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path16.dirname(fileURLToPath(import.meta.url));

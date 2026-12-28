@@ -38,11 +38,11 @@ export interface LlamaMoeAutoPlan {
 
 function kvBytesPer1kTokensMb(kvType: string): number {
   const t = String(kvType || 'q8_0').toLowerCase();
-  if (t === 'q4_0' || t === 'q4_1' || t === 'iq4_nl') return 9;
-  if (t === 'q5_0' || t === 'q5_1') return 11;
-  if (t === 'q8_0' || t === 'f8_e4m3') return 16;
+  if (t === 'q4_0' || t === 'q4_1' || t === 'iq4_nl') return 7.5;
+  if (t === 'q5_0' || t === 'q5_1') return 9.5;
+  if (t === 'q8_0' || t === 'f8_e4m3') return 14.5;
   if (t === 'f32') return 56;
-  return 28; // f16 / bf16
+  return 26; // f16 / bf16
 }
 
 /**
@@ -91,17 +91,17 @@ export function planLlamaMoeGpuCache(opts: {
   const ubatchSize = isVramTight ? Math.min(p.ubatch_size, 256) : p.ubatch_size;
 
   const modelSizeMb = modelBytes / (1024 * 1024);
-  // 비전문가(어텐션·임베딩·출력) + 컴퓨트 버퍼 기본 점유량 (26B Q5_K_M 실측 ~2650 MiB = 모델 크기의 ~14.8%)
-  const denseBaseMb = Math.min(4096, Math.max(1500, Math.round(modelSizeMb * 0.148)));
+  // 비전문가(어텐션·임베딩·출력) + 컴퓨트 버퍼 기본 점유량 (26B Q5_K_M b=512/ub=256 실측 ~2580 MiB = 모델 크기의 ~14.2%)
+  const denseBaseMb = Math.min(4096, Math.max(1400, Math.round(modelSizeMb * 0.142)));
   const kvPer1k = (kvBytesPer1kTokensMb(cacheTypeK) + kvBytesPer1kTokensMb(cacheTypeV)) / 2;
   const kvMb = Math.round((Math.max(1024, p.ctx_size) / 1024) * kvPer1k);
   const mtpMb = opts.mtpEnabled ? 430 : 0;
-  // Windows WDDM 스필 방지를 위한 안전 여유분(550 MiB 이상 확보)
+  // Windows WDDM 스필 방지를 위한 안전 여유분(260~440 MiB 확보)
   const freeVramMb = typeof opts.gpuVramFreeMb === 'number' && opts.gpuVramFreeMb > 1024 ? opts.gpuVramFreeMb : 0;
   const usableTargetMb =
     freeVramMb > 0
-      ? Math.min(totalVramMb - 550, freeVramMb - 320)
-      : totalVramMb - 550;
+      ? Math.min(totalVramMb - 440, freeVramMb - 260)
+      : totalVramMb - 440;
   const rawBudget = usableTargetMb - denseBaseMb - kvMb - mtpMb;
   if (rawBudget < 512) {
     return fallback;
@@ -460,12 +460,15 @@ export function buildLlamaArgs(input: LlamaArgsInput): LlamaArgsResult {
   if (!p.kv_offload) add(['--no-kv-offload', '-nkvo']);
   else add(['--kv-offload', '-kvo']);
   // 로딩 방식: 최신 빌드는 --load-mode, 이전 빌드는 --mmap / --no-mmap / --mlock
+  // --cpu-moe 자동 고속화 시 mmap은 CPU 전문가 텐서 페이지폴트 병목(경고: consider using --load-mode none)을 유발하므로 none으로 전환
+  const effectiveLoadMode =
+    moeAutoPlan.enabled && p.load_mode === 'mmap' ? 'no-mmap' : p.load_mode;
   const hasLoadMode = !probe || !probe.ok || probe.flags.has('--load-mode') || probe.flags.has('-lm');
   if (hasLoadMode) {
-    add(['--load-mode', '-lm'], p.load_mode === 'no-mmap' ? 'none' : p.load_mode);
-  } else if (p.load_mode === 'no-mmap') {
+    add(['--load-mode', '-lm'], effectiveLoadMode === 'no-mmap' ? 'none' : effectiveLoadMode);
+  } else if (effectiveLoadMode === 'no-mmap') {
     add(['--no-mmap']);
-  } else if (p.load_mode === 'mlock') {
+  } else if (effectiveLoadMode === 'mlock') {
     add(['--mlock']);
   } else {
     add(['--mmap']);

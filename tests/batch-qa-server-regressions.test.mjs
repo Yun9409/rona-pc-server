@@ -330,7 +330,7 @@ describe('Batch QA Server Regressions — Audio Uninstall API, SageAttention Pri
       mtpEnabled: true,
     });
     assert.equal(plan.enabled, true);
-    assert.ok(plan.moeCacheMib >= 3600 && plan.moeCacheMib <= 4400, `unexpected moeCacheMib=${plan.moeCacheMib}`);
+    assert.ok(plan.moeCacheMib >= 4000 && plan.moeCacheMib <= 4500, `unexpected moeCacheMib=${plan.moeCacheMib}`);
     assert.equal(plan.cacheTypeK, 'q8_0');
     assert.equal(plan.cacheTypeV, 'q8_0');
     assert.equal(plan.batchSize, 512);
@@ -353,6 +353,7 @@ describe('Batch QA Server Regressions — Audio Uninstall API, SageAttention Pri
     assert.equal(flagValue(built.args, '-ngl'), '99');
     assert.equal(built.args.includes('--cpu-moe'), true);
     assert.equal(flagValue(built.args, '--moe-cache-mib'), String(plan.moeCacheMib));
+    assert.equal(flagValue(built.args, '--load-mode'), 'none');
     assert.equal(flagValue(built.args, '--flash-attn'), 'on');
     assert.equal(flagValue(built.args, '--cache-type-k'), 'q8_0');
     assert.equal(flagValue(built.args, '--cache-type-v'), 'q8_0');
