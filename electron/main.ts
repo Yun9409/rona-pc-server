@@ -1131,6 +1131,32 @@ async function buildServerInfoPayload(): Promise<DesktopServerInfo> {
     ...desktopDiagLogs.getLines(80),
     ...(serverCtx.getRecentServerLogs?.(60) || []),
   ].slice(-120);
+
+  let httpReachable = false;
+  let httpPingLatencyMs: number | undefined;
+  let httpPingError: string | undefined;
+  if (httpServer && httpServer.listening) {
+    const pingStart = Date.now();
+    try {
+      const pingRes = await fetch(`${getLocalBaseUrl()}/api/ping`, {
+        method: 'GET',
+        headers: { 'Cache-Control': 'no-cache' },
+        signal: AbortSignal.timeout(2500),
+      });
+      httpPingLatencyMs = Date.now() - pingStart;
+      httpReachable = pingRes.ok;
+      if (!pingRes.ok) {
+        httpPingError = `HTTP ${pingRes.status}`;
+      }
+    } catch (err) {
+      httpPingLatencyMs = Date.now() - pingStart;
+      httpReachable = false;
+      httpPingError = err instanceof Error ? err.message : '응답 시간 초과';
+    }
+  } else {
+    httpPingError = 'HTTP 서버가 대기 중이 아닙니다.';
+  }
+
   return {
     ok: true,
     version: meta.appVersion || serverLib.SERVER_VERSION,
@@ -1141,6 +1167,9 @@ async function buildServerInfoPayload(): Promise<DesktopServerInfo> {
     portConflict,
     portConflictMessage,
     lastStartupError,
+    httpReachable,
+    ...(httpPingLatencyMs !== undefined ? { httpPingLatencyMs } : {}),
+    ...(httpPingError ? { httpPingError } : {}),
     diagnosticLogs: recentLogs,
     authEnabled: serverCtx.config.auth_enabled,
     authToken: serverCtx.config.auth_token,

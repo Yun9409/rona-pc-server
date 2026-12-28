@@ -13347,7 +13347,7 @@ ${this.tail(proc)}`);
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.63";
+var SERVER_VERSION = "1.0.64";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path13.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path13.dirname(fileURLToPath(import.meta.url));
@@ -20246,6 +20246,74 @@ async function executeWebRead(input) {
 
 // src/httpServer.ts
 var MAX_BODY = 128 * 1024 * 1024;
+var DEFAULT_BODY_IDLE_TIMEOUT_MS = 3e4;
+var STREAM_BODY_IDLE_TIMEOUT_MS = 12e4;
+var DEFAULT_SHORT_REQUEST_TIMEOUT_MS = 3e4;
+var RUNTIME_DIR_SIZE_CACHE_TTL_MS = 3e4;
+var MAX_SYNC_SSE_CONNECTIONS = 8;
+var MAX_JOB_SSE_CONNECTIONS = 16;
+var serverSseRegistries = /* @__PURE__ */ new WeakMap();
+var runtimeDirSizeCache = /* @__PURE__ */ new Map();
+function getSseRegistry(server) {
+  if (!server) {
+    return { syncClients: /* @__PURE__ */ new Set(), jobClients: /* @__PURE__ */ new Set() };
+  }
+  let reg = serverSseRegistries.get(server);
+  if (!reg) {
+    reg = { syncClients: /* @__PURE__ */ new Set(), jobClients: /* @__PURE__ */ new Set() };
+    serverSseRegistries.set(server, reg);
+  }
+  return reg;
+}
+function registerSseClient(set, maxClients, handle) {
+  while (set.size >= maxClients) {
+    const oldest = set.values().next().value;
+    if (!oldest) break;
+    set.delete(oldest);
+    try {
+      oldest.cleanup();
+      if (!oldest.res.writableEnded && !oldest.res.destroyed) {
+        oldest.res.end();
+      }
+    } catch {
+      try {
+        oldest.res.destroy();
+      } catch {
+      }
+    }
+  }
+  set.add(handle);
+}
+function safeSseWrite(res, chunk, onDead) {
+  if (res.writableEnded || res.destroyed || !res.writable) {
+    onDead();
+    return false;
+  }
+  try {
+    res.write(chunk);
+    return true;
+  } catch {
+    onDead();
+    try {
+      if (!res.destroyed) res.destroy();
+    } catch {
+    }
+    return false;
+  }
+}
+function getCachedRuntimeDirSize(runtimeDir) {
+  const now = Date.now();
+  const cached = runtimeDirSizeCache.get(runtimeDir);
+  if (cached && now - cached.cachedAt < RUNTIME_DIR_SIZE_CACHE_TTL_MS) {
+    return cached.bytes;
+  }
+  const bytes = runtimeDirSize(runtimeDir);
+  runtimeDirSizeCache.set(runtimeDir, { bytes, cachedAt: now });
+  return bytes;
+}
+function isLongRunningRoute(pathname) {
+  return pathname === "/v1/chat/completions" || pathname === "/api/sync/events" || pathname.startsWith("/api/sync/blobs/") || pathname.startsWith("/api/sd/jobs/") || pathname.startsWith("/api/sd/upscale") || pathname.startsWith("/api/sd/generate") || pathname.startsWith("/api/sd/convert") || pathname.startsWith("/api/video/") || pathname.startsWith("/api/audio/tts") || pathname.startsWith("/api/audio/stt") || pathname.startsWith("/api/audio/voices/import") || pathname.startsWith("/api/audio/elevenlabs/pull") || pathname.startsWith("/v1/audio/tts") || pathname.startsWith("/v1/audio/stt") || pathname.startsWith("/v1/audio/voices/import") || pathname.startsWith("/v1/audio/elevenlabs/pull") || pathname.startsWith("/api/mobile-node/") || pathname === "/api/auxiliary/generate" || pathname === "/api/miniapps/risu/install" || pathname === "/api/models/rescan" || pathname === "/api/models/download" || pathname === "/api/rag/parse-document" || pathname === "/v1/embeddings" || pathname === "/api/tools/web-search" || pathname === "/api/tools/web-read" || pathname === "/api/image/proxy" || pathname === "/api/hub/proxy" || pathname === "/api/llm/preload" || pathname === "/api/engine/unload" || pathname === "/api/engine/bmoe/reset-plan" || pathname === "/api/bmoe/reset-plan";
+}
 var MIME = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
@@ -20305,14 +20373,38 @@ function sendError(res, status, message, field, code) {
     }
   });
 }
-function readBody(req, maxBytes = MAX_BODY) {
+function readBody(req, maxBytes = MAX_BODY, idleTimeoutMs = DEFAULT_BODY_IDLE_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
+    let settled = false;
+    let idleTimer = null;
+    const clearTimer = () => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    };
+    const fail2 = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimer();
+      reject(err);
+    };
+    const armIdleTimer = () => {
+      clearTimer();
+      if (idleTimeoutMs <= 0) return;
+      idleTimer = setTimeout(() => {
+        fail2(new HttpError(408, "\uC694\uCCAD \uBCF8\uBB38 \uC218\uC2E0 \uC2DC\uAC04\uC774 \uCD08\uACFC\uB418\uC5C8\uC2B5\uB2C8\uB2E4."));
+        req.destroy();
+      }, idleTimeoutMs);
+    };
+    armIdleTimer();
     req.on("data", (c) => {
+      if (settled) return;
       size += c.length;
       if (maxBytes > 0 && size > maxBytes) {
-        reject(
+        fail2(
           new HttpError(
             413,
             `\uC694\uCCAD \uD06C\uAE30\uAC00 \uD5C8\uC6A9 \uD55C\uB3C4(${Math.round(maxBytes / (1024 * 1024))}MB)\uB97C \uCD08\uACFC\uD588\uC2B5\uB2C8\uB2E4.`
@@ -20322,9 +20414,18 @@ function readBody(req, maxBytes = MAX_BODY) {
         return;
       }
       chunks.push(c);
+      armIdleTimer();
     });
-    req.on("end", () => resolve(Buffer.concat(chunks)));
-    req.on("error", reject);
+    req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      clearTimer();
+      resolve(Buffer.concat(chunks));
+    });
+    req.on("aborted", () => {
+      fail2(new HttpError(499, "\uD074\uB77C\uC774\uC5B8\uD2B8 \uC5F0\uACB0\uC774 \uC911\uB2E8\uB418\uC5C8\uC2B5\uB2C8\uB2E4."));
+    });
+    req.on("error", (err) => fail2(err));
   });
 }
 async function readJson(req) {
@@ -20534,7 +20635,7 @@ async function buildStatus(ctx, withLogs) {
       sdReady: Boolean(ctx.config.sd_binary_path || rt.sdServerPath),
       sdCliReady: ctx.sdConverter.hasSdCliBinary(),
       manifest: rt.manifest,
-      sizeBytes: withLogs ? runtimeDirSize(rt.runtimeDir) : void 0,
+      sizeBytes: withLogs ? getCachedRuntimeDirSize(rt.runtimeDir) : void 0,
       notes: rt.notes,
       install: { ...installState }
     },
@@ -20833,7 +20934,8 @@ function listOutputs(ctx, limit, offset) {
   });
   return { total: files.length, items };
 }
-async function route(ctx, req, res) {
+async function route(ctx, req, res, sseRegistry) {
+  req.socket?.setNoDelay?.(true);
   const url = new URL(req.url || "/", "http://localhost");
   const method = (req.method || "GET").toUpperCase();
   const p = url.pathname;
@@ -20846,6 +20948,18 @@ async function route(ctx, req, res) {
   if (p === "/api/ping") {
     sendJson(res, 200, { ok: true, name: "rona-pc-server", version: ctx.appVersion || SERVER_VERSION, authRequired: ctx.config.auth_enabled });
     return;
+  }
+  if (isLongRunningRoute(p)) {
+    req.setTimeout?.(0);
+    res.setTimeout?.(0);
+  } else {
+    res.setTimeout?.(DEFAULT_SHORT_REQUEST_TIMEOUT_MS, () => {
+      if (!res.headersSent) {
+        sendError(res, 504, "PC \uC11C\uBC84 \uC694\uCCAD \uCC98\uB9AC \uC2DC\uAC04\uC774 \uCD08\uACFC\uB418\uC5C8\uC2B5\uB2C8\uB2E4.");
+      } else if (!res.writableEnded) {
+        res.destroy();
+      }
+    });
   }
   const protectedPath = p.startsWith("/api/") || p.startsWith("/v1/") || p.startsWith("/outputs/");
   if (protectedPath && !isAuthorized(ctx, req, url)) {
@@ -21467,7 +21581,16 @@ async function route(ctx, req, res) {
   }
   if (method === "GET" && p === "/api/mobile-node/status") {
     const mobileCfg = sanitizeMobileNodeConfig(ctx.config.mobileNode, defaultMobileNodeConfig());
-    const ping = mobileCfg.baseUrl ? await pingMobileNode(mobileCfg, { timeoutMs: 4500 }) : { ok: false, reachable: false, latencyMs: 0, baseUrl: "", error: "\uBAA8\uBC14\uC77C \uB178\uB4DC \uC8FC\uC18C\uAC00 \uC124\uC815\uB418\uC5B4 \uC788\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4." };
+    const pingAbort = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) pingAbort.abort();
+    };
+    res.on("close", onClose);
+    const ping = mobileCfg.baseUrl ? await pingMobileNode(mobileCfg, { timeoutMs: 3500, signal: pingAbort.signal }).finally(() => {
+      res.off("close", onClose);
+    }) : { ok: false, reachable: false, latencyMs: 0, baseUrl: "", error: "\uBAA8\uBC14\uC77C \uB178\uB4DC \uC8FC\uC18C\uAC00 \uC124\uC815\uB418\uC5B4 \uC788\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4." };
+    if (!mobileCfg.baseUrl) res.off("close", onClose);
+    if (res.writableEnded || res.destroyed) return;
     sendJson(res, 200, {
       ok: true,
       config: {
@@ -21767,29 +21890,61 @@ async function route(ctx, req, res) {
     return;
   }
   if (method === "GET" && p === "/api/sync/events") {
+    const reg = sseRegistry ?? getSseRegistry(null);
+    req.socket?.setTimeout?.(0);
+    req.socket?.setNoDelay?.(true);
+    req.socket?.setKeepAlive?.(true, 15e3);
     writeSseHeaders(res);
+    res.flushHeaders?.();
     const st = ctx.syncStore.getStatus();
-    res.write(`event: ready
+    let cleaned = false;
+    let heartbeat = null;
+    let unsub = null;
+    const handle = {
+      res,
+      cleanup: () => {
+        if (cleaned) return;
+        cleaned = true;
+        if (heartbeat) {
+          clearInterval(heartbeat);
+          heartbeat = null;
+        }
+        if (unsub) {
+          unsub();
+          unsub = null;
+        }
+        reg.syncClients.delete(handle);
+        req.off("close", handle.cleanup);
+        req.off("aborted", handle.cleanup);
+        req.off("error", handle.cleanup);
+        res.off("close", handle.cleanup);
+        res.off("error", handle.cleanup);
+        res.off("finish", handle.cleanup);
+      }
+    };
+    registerSseClient(reg.syncClients, MAX_SYNC_SSE_CONNECTIONS, handle);
+    if (!safeSseWrite(res, `event: ready
 data: ${JSON.stringify({ cursor: st.cursor, lastUpdatedAt: st.lastUpdatedAt })}
 
-`);
-    const unsub = ctx.syncStore.subscribe((ev) => {
-      if (!res.writableEnded) {
-        res.write(`event: sync
+`, handle.cleanup)) {
+      return;
+    }
+    unsub = ctx.syncStore.subscribe((ev) => {
+      safeSseWrite(res, `event: sync
 data: ${JSON.stringify(ev)}
 
-`);
-      }
+`, handle.cleanup);
     });
-    const heartbeat = setInterval(() => {
-      if (!res.writableEnded) res.write(": ping\n\n");
+    heartbeat = setInterval(() => {
+      safeSseWrite(res, ": ping\n\n", handle.cleanup);
     }, 25e3);
-    const cleanup = () => {
-      clearInterval(heartbeat);
-      unsub();
-    };
-    req.on("close", cleanup);
-    res.on("close", cleanup);
+    heartbeat.unref?.();
+    req.on("close", handle.cleanup);
+    req.on("aborted", handle.cleanup);
+    req.on("error", handle.cleanup);
+    res.on("close", handle.cleanup);
+    res.on("error", handle.cleanup);
+    res.on("finish", handle.cleanup);
     return;
   }
   const blobMatch = p.match(/^\/api\/sync\/blobs\/([a-fA-F0-9]{64})$/);
@@ -21836,7 +21991,7 @@ data: ${JSON.stringify(ev)}
     if (method === "PUT") {
       const rawContentType = String(req.headers["content-type"] || "application/octet-stream").trim();
       if (/^application\/json\b/i.test(rawContentType)) {
-        const rawBuf = await readBody(req, 0);
+        const rawBuf = await readBody(req, 0, STREAM_BODY_IDLE_TIMEOUT_MS);
         let parsed;
         try {
           parsed = JSON.parse(rawBuf.toString("utf8"));
@@ -22183,15 +22338,48 @@ data: ${JSON.stringify(ev)}
       return;
     }
     if (action === "events" && method === "GET") {
+      const reg = sseRegistry ?? getSseRegistry(null);
+      req.socket?.setTimeout?.(0);
+      req.socket?.setNoDelay?.(true);
+      req.socket?.setKeepAlive?.(true, 15e3);
       writeSseHeaders(res);
+      res.flushHeaders?.();
       let lastSentPreviewStep = -1;
+      let cleaned = false;
+      let ticker = null;
+      const onJob = (updated) => {
+        if (updated && updated.id === rec.job.id) writeSnapshot();
+      };
+      const handle = {
+        res,
+        cleanup: () => {
+          if (cleaned) return;
+          cleaned = true;
+          if (ticker) {
+            clearInterval(ticker);
+            ticker = null;
+          }
+          ctx.manager.off("job", onJob);
+          reg.jobClients.delete(handle);
+          req.off("close", handle.cleanup);
+          req.off("aborted", handle.cleanup);
+          req.off("error", handle.cleanup);
+          res.off("close", handle.cleanup);
+          res.off("error", handle.cleanup);
+          res.off("finish", handle.cleanup);
+        }
+      };
       const writeSnapshot = () => {
-        if (res.writableEnded) return;
+        if (cleaned || res.writableEnded || res.destroyed) {
+          handle.cleanup();
+          return;
+        }
         const snapJob = ctx.manager.getJobSnapshot(rec.job.id, { lastPreviewStep: lastSentPreviewStep }) || rec.job;
         if (snapJob.previewDataUrl && typeof snapJob.previewStep === "number" && snapJob.previewStep >= 0) {
           lastSentPreviewStep = snapJob.previewStep;
         }
-        res.write(
+        const wrote = safeSseWrite(
+          res,
           `event: job
 data: ${JSON.stringify({
             ...snapJob,
@@ -22200,24 +22388,25 @@ data: ${JSON.stringify({
             engineStateLabel: STATE_LABELS[ctx.manager.state]
           })}
 
-`
+`,
+          handle.cleanup
         );
+        if (!wrote) return;
         if (snapJob.status === "done" || snapJob.status === "error" || snapJob.status === "cancelled") {
-          cleanup();
+          handle.cleanup();
           if (!res.writableEnded) res.end();
         }
       };
-      const onJob = (updated) => {
-        if (updated && updated.id === rec.job.id) writeSnapshot();
-      };
-      const ticker = setInterval(writeSnapshot, 800);
-      const cleanup = () => {
-        clearInterval(ticker);
-        ctx.manager.off("job", onJob);
-      };
+      registerSseClient(reg.jobClients, MAX_JOB_SSE_CONNECTIONS, handle);
+      ticker = setInterval(writeSnapshot, 800);
+      ticker.unref?.();
       ctx.manager.on("job", onJob);
-      req.on("close", cleanup);
-      res.on("close", cleanup);
+      req.on("close", handle.cleanup);
+      req.on("aborted", handle.cleanup);
+      req.on("error", handle.cleanup);
+      res.on("close", handle.cleanup);
+      res.on("error", handle.cleanup);
+      res.on("finish", handle.cleanup);
       writeSnapshot();
       return;
     }
@@ -22340,8 +22529,12 @@ data: ${JSON.stringify({
   sendError(res, 404, "\uC694\uCCAD\uD55C \uACBD\uB85C\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
 }
 function createHttpServer(ctx) {
+  const sseRegistry = {
+    syncClients: /* @__PURE__ */ new Set(),
+    jobClients: /* @__PURE__ */ new Set()
+  };
   const server = http3.createServer((req, res) => {
-    route(ctx, req, res).catch((err) => {
+    route(ctx, req, res, sseRegistry).catch((err) => {
       if (err instanceof HttpError) {
         sendError(res, err.status, err.message, void 0, err.code);
         return;
@@ -22351,9 +22544,27 @@ function createHttpServer(ctx) {
       else if (!res.writableEnded) res.end();
     });
   });
+  serverSseRegistries.set(server, sseRegistry);
+  server.on("close", () => {
+    for (const handle of [...sseRegistry.syncClients, ...sseRegistry.jobClients]) {
+      try {
+        handle.cleanup();
+        if (!handle.res.writableEnded && !handle.res.destroyed) {
+          handle.res.end();
+        }
+      } catch {
+        try {
+          handle.res.destroy();
+        } catch {
+        }
+      }
+    }
+    sseRegistry.syncClients.clear();
+    sseRegistry.jobClients.clear();
+  });
   server.requestTimeout = 0;
-  server.headersTimeout = 6e4;
-  server.keepAliveTimeout = 65e3;
+  server.keepAliveTimeout = 15e3;
+  server.headersTimeout = 3e4;
   return server;
 }
 export {

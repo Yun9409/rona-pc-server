@@ -90,6 +90,124 @@ import { UPDATE_PRESERVED_PATHS } from './updater';
 import { HttpError, STATE_LABELS } from './vramManager';
 
 const MAX_BODY = 128 * 1024 * 1024;
+const DEFAULT_BODY_IDLE_TIMEOUT_MS = 30_000;
+const STREAM_BODY_IDLE_TIMEOUT_MS = 120_000;
+const DEFAULT_SHORT_REQUEST_TIMEOUT_MS = 30_000;
+const RUNTIME_DIR_SIZE_CACHE_TTL_MS = 30_000;
+const MAX_SYNC_SSE_CONNECTIONS = 8;
+const MAX_JOB_SSE_CONNECTIONS = 16;
+
+interface SseClientHandle {
+  res: ServerResponse;
+  cleanup: () => void;
+}
+
+interface ServerSseRegistry {
+  syncClients: Set<SseClientHandle>;
+  jobClients: Set<SseClientHandle>;
+}
+
+const serverSseRegistries = new WeakMap<http.Server, ServerSseRegistry>();
+const runtimeDirSizeCache = new Map<string, { bytes: number; cachedAt: number }>();
+
+function getSseRegistry(server: http.Server | null | undefined): ServerSseRegistry {
+  if (!server) {
+    return { syncClients: new Set(), jobClients: new Set() };
+  }
+  let reg = serverSseRegistries.get(server);
+  if (!reg) {
+    reg = { syncClients: new Set(), jobClients: new Set() };
+    serverSseRegistries.set(server, reg);
+  }
+  return reg;
+}
+
+function registerSseClient(set: Set<SseClientHandle>, maxClients: number, handle: SseClientHandle): void {
+  while (set.size >= maxClients) {
+    const oldest = set.values().next().value as SseClientHandle | undefined;
+    if (!oldest) break;
+    set.delete(oldest);
+    try {
+      oldest.cleanup();
+      if (!oldest.res.writableEnded && !oldest.res.destroyed) {
+        oldest.res.end();
+      }
+    } catch {
+      try {
+        oldest.res.destroy();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  set.add(handle);
+}
+
+function safeSseWrite(res: ServerResponse, chunk: string, onDead: () => void): boolean {
+  if (res.writableEnded || res.destroyed || !res.writable) {
+    onDead();
+    return false;
+  }
+  try {
+    res.write(chunk);
+    return true;
+  } catch {
+    onDead();
+    try {
+      if (!res.destroyed) res.destroy();
+    } catch {
+      /* ignore */
+    }
+    return false;
+  }
+}
+
+function getCachedRuntimeDirSize(runtimeDir: string): number {
+  const now = Date.now();
+  const cached = runtimeDirSizeCache.get(runtimeDir);
+  if (cached && now - cached.cachedAt < RUNTIME_DIR_SIZE_CACHE_TTL_MS) {
+    return cached.bytes;
+  }
+  const bytes = runtimeDirSize(runtimeDir);
+  runtimeDirSizeCache.set(runtimeDir, { bytes, cachedAt: now });
+  return bytes;
+}
+
+function isLongRunningRoute(pathname: string): boolean {
+  return (
+    pathname === '/v1/chat/completions' ||
+    pathname === '/api/sync/events' ||
+    pathname.startsWith('/api/sync/blobs/') ||
+    pathname.startsWith('/api/sd/jobs/') ||
+    pathname.startsWith('/api/sd/upscale') ||
+    pathname.startsWith('/api/sd/generate') ||
+    pathname.startsWith('/api/sd/convert') ||
+    pathname.startsWith('/api/video/') ||
+    pathname.startsWith('/api/audio/tts') ||
+    pathname.startsWith('/api/audio/stt') ||
+    pathname.startsWith('/api/audio/voices/import') ||
+    pathname.startsWith('/api/audio/elevenlabs/pull') ||
+    pathname.startsWith('/v1/audio/tts') ||
+    pathname.startsWith('/v1/audio/stt') ||
+    pathname.startsWith('/v1/audio/voices/import') ||
+    pathname.startsWith('/v1/audio/elevenlabs/pull') ||
+    pathname.startsWith('/api/mobile-node/') ||
+    pathname === '/api/auxiliary/generate' ||
+    pathname === '/api/miniapps/risu/install' ||
+    pathname === '/api/models/rescan' ||
+    pathname === '/api/models/download' ||
+    pathname === '/api/rag/parse-document' ||
+    pathname === '/v1/embeddings' ||
+    pathname === '/api/tools/web-search' ||
+    pathname === '/api/tools/web-read' ||
+    pathname === '/api/image/proxy' ||
+    pathname === '/api/hub/proxy' ||
+    pathname === '/api/llm/preload' ||
+    pathname === '/api/engine/unload' ||
+    pathname === '/api/engine/bmoe/reset-plan' ||
+    pathname === '/api/bmoe/reset-plan'
+  );
+}
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -158,14 +276,47 @@ function sendError(res: ServerResponse, status: number, message: string, field?:
   });
 }
 
-function readBody(req: IncomingMessage, maxBytes = MAX_BODY): Promise<Buffer> {
+function readBody(
+  req: IncomingMessage,
+  maxBytes = MAX_BODY,
+  idleTimeoutMs = DEFAULT_BODY_IDLE_TIMEOUT_MS
+): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
+    let settled = false;
+    let idleTimer: NodeJS.Timeout | null = null;
+
+    const clearTimer = () => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    };
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimer();
+      reject(err);
+    };
+
+    const armIdleTimer = () => {
+      clearTimer();
+      if (idleTimeoutMs <= 0) return;
+      idleTimer = setTimeout(() => {
+        fail(new HttpError(408, '요청 본문 수신 시간이 초과되었습니다.'));
+        req.destroy();
+      }, idleTimeoutMs);
+    };
+
+    armIdleTimer();
+
     req.on('data', (c: Buffer) => {
+      if (settled) return;
       size += c.length;
       if (maxBytes > 0 && size > maxBytes) {
-        reject(
+        fail(
           new HttpError(
             413,
             `요청 크기가 허용 한도(${Math.round(maxBytes / (1024 * 1024))}MB)를 초과했습니다.`
@@ -175,9 +326,18 @@ function readBody(req: IncomingMessage, maxBytes = MAX_BODY): Promise<Buffer> {
         return;
       }
       chunks.push(c);
+      armIdleTimer();
     });
-    req.on('end', () => resolve(Buffer.concat(chunks)));
-    req.on('error', reject);
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      clearTimer();
+      resolve(Buffer.concat(chunks));
+    });
+    req.on('aborted', () => {
+      fail(new HttpError(499, '클라이언트 연결이 중단되었습니다.'));
+    });
+    req.on('error', (err) => fail(err));
   });
 }
 
@@ -411,7 +571,7 @@ async function buildStatus(ctx: AppContext, withLogs: boolean) {
       sdReady: Boolean(ctx.config.sd_binary_path || rt.sdServerPath),
       sdCliReady: ctx.sdConverter.hasSdCliBinary(),
       manifest: rt.manifest,
-      sizeBytes: withLogs ? runtimeDirSize(rt.runtimeDir) : undefined,
+      sizeBytes: withLogs ? getCachedRuntimeDirSize(rt.runtimeDir) : undefined,
       notes: rt.notes,
       install: { ...installState },
     },
@@ -738,7 +898,13 @@ function listOutputs(ctx: AppContext, limit: number, offset: number) {
 
 // ───────────── 라우터 ─────────────
 
-async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse) {
+async function route(
+  ctx: AppContext,
+  req: IncomingMessage,
+  res: ServerResponse,
+  sseRegistry?: ServerSseRegistry
+) {
+  req.socket?.setNoDelay?.(true);
   const url = new URL(req.url || '/', 'http://localhost');
   const method = (req.method || 'GET').toUpperCase();
   const p = url.pathname;
@@ -753,6 +919,19 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
   if (p === '/api/ping') {
     sendJson(res, 200, { ok: true, name: 'rona-pc-server', version: ctx.appVersion || SERVER_VERSION, authRequired: ctx.config.auth_enabled });
     return;
+  }
+
+  if (isLongRunningRoute(p)) {
+    req.setTimeout?.(0);
+    res.setTimeout?.(0);
+  } else {
+    res.setTimeout?.(DEFAULT_SHORT_REQUEST_TIMEOUT_MS, () => {
+      if (!res.headersSent) {
+        sendError(res, 504, 'PC 서버 요청 처리 시간이 초과되었습니다.');
+      } else if (!res.writableEnded) {
+        res.destroy();
+      }
+    });
   }
 
   const protectedPath = p.startsWith('/api/') || p.startsWith('/v1/') || p.startsWith('/outputs/');
@@ -1431,9 +1610,18 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
   // ───────────── 모바일 노드 프록시 (/api/mobile-node/*) ─────────────
   if (method === 'GET' && p === '/api/mobile-node/status') {
     const mobileCfg = sanitizeMobileNodeConfig(ctx.config.mobileNode, defaultMobileNodeConfig());
+    const pingAbort = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) pingAbort.abort();
+    };
+    res.on('close', onClose);
     const ping = mobileCfg.baseUrl
-      ? await pingMobileNode(mobileCfg, { timeoutMs: 4500 })
+      ? await pingMobileNode(mobileCfg, { timeoutMs: 3500, signal: pingAbort.signal }).finally(() => {
+          res.off('close', onClose);
+        })
       : { ok: false, reachable: false, latencyMs: 0, baseUrl: '', error: '모바일 노드 주소가 설정되어 있지 않습니다.' };
+    if (!mobileCfg.baseUrl) res.off('close', onClose);
+    if (res.writableEnded || res.destroyed) return;
     sendJson(res, 200, {
       ok: true,
       config: {
@@ -1761,23 +1949,55 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
     return;
   }
   if (method === 'GET' && p === '/api/sync/events') {
+    const reg = sseRegistry ?? getSseRegistry(null);
+    req.socket?.setTimeout?.(0);
+    req.socket?.setNoDelay?.(true);
+    req.socket?.setKeepAlive?.(true, 15_000);
     writeSseHeaders(res);
+    res.flushHeaders?.();
     const st = ctx.syncStore.getStatus();
-    res.write(`event: ready\ndata: ${JSON.stringify({ cursor: st.cursor, lastUpdatedAt: st.lastUpdatedAt })}\n\n`);
-    const unsub = ctx.syncStore.subscribe((ev) => {
-      if (!res.writableEnded) {
-        res.write(`event: sync\ndata: ${JSON.stringify(ev)}\n\n`);
-      }
-    });
-    const heartbeat = setInterval(() => {
-      if (!res.writableEnded) res.write(': ping\n\n');
-    }, 25_000);
-    const cleanup = () => {
-      clearInterval(heartbeat);
-      unsub();
+    let cleaned = false;
+    let heartbeat: NodeJS.Timeout | null = null;
+    let unsub: (() => void) | null = null;
+    const handle: SseClientHandle = {
+      res,
+      cleanup: () => {
+        if (cleaned) return;
+        cleaned = true;
+        if (heartbeat) {
+          clearInterval(heartbeat);
+          heartbeat = null;
+        }
+        if (unsub) {
+          unsub();
+          unsub = null;
+        }
+        reg.syncClients.delete(handle);
+        req.off('close', handle.cleanup);
+        req.off('aborted', handle.cleanup);
+        req.off('error', handle.cleanup);
+        res.off('close', handle.cleanup);
+        res.off('error', handle.cleanup);
+        res.off('finish', handle.cleanup);
+      },
     };
-    req.on('close', cleanup);
-    res.on('close', cleanup);
+    registerSseClient(reg.syncClients, MAX_SYNC_SSE_CONNECTIONS, handle);
+    if (!safeSseWrite(res, `event: ready\ndata: ${JSON.stringify({ cursor: st.cursor, lastUpdatedAt: st.lastUpdatedAt })}\n\n`, handle.cleanup)) {
+      return;
+    }
+    unsub = ctx.syncStore.subscribe((ev) => {
+      safeSseWrite(res, `event: sync\ndata: ${JSON.stringify(ev)}\n\n`, handle.cleanup);
+    });
+    heartbeat = setInterval(() => {
+      safeSseWrite(res, ': ping\n\n', handle.cleanup);
+    }, 25_000);
+    heartbeat.unref?.();
+    req.on('close', handle.cleanup);
+    req.on('aborted', handle.cleanup);
+    req.on('error', handle.cleanup);
+    res.on('close', handle.cleanup);
+    res.on('error', handle.cleanup);
+    res.on('finish', handle.cleanup);
     return;
   }
   const blobMatch = p.match(/^\/api\/sync\/blobs\/([a-fA-F0-9]{64})$/);
@@ -1825,7 +2045,7 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
       const rawContentType = String(req.headers['content-type'] || 'application/octet-stream').trim();
       if (/^application\/json\b/i.test(rawContentType)) {
         // Legacy base64 JSON blob upload path (backward compatible, no MAX_BODY cap)
-        const rawBuf = await readBody(req, 0);
+        const rawBuf = await readBody(req, 0, STREAM_BODY_IDLE_TIMEOUT_MS);
         let parsed: Record<string, unknown>;
         try {
           parsed = JSON.parse(rawBuf.toString('utf8')) as Record<string, unknown>;
@@ -2191,38 +2411,72 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
       return;
     }
     if (action === 'events' && method === 'GET') {
+      const reg = sseRegistry ?? getSseRegistry(null);
+      req.socket?.setTimeout?.(0);
+      req.socket?.setNoDelay?.(true);
+      req.socket?.setKeepAlive?.(true, 15_000);
       writeSseHeaders(res);
+      res.flushHeaders?.();
       let lastSentPreviewStep = -1;
+      let cleaned = false;
+      let ticker: NodeJS.Timeout | null = null;
+      const onJob = (updated: { id?: string }) => {
+        if (updated && updated.id === rec.job.id) writeSnapshot();
+      };
+      const handle: SseClientHandle = {
+        res,
+        cleanup: () => {
+          if (cleaned) return;
+          cleaned = true;
+          if (ticker) {
+            clearInterval(ticker);
+            ticker = null;
+          }
+          ctx.manager.off('job', onJob);
+          reg.jobClients.delete(handle);
+          req.off('close', handle.cleanup);
+          req.off('aborted', handle.cleanup);
+          req.off('error', handle.cleanup);
+          res.off('close', handle.cleanup);
+          res.off('error', handle.cleanup);
+          res.off('finish', handle.cleanup);
+        },
+      };
       const writeSnapshot = () => {
-        if (res.writableEnded) return;
+        if (cleaned || res.writableEnded || res.destroyed) {
+          handle.cleanup();
+          return;
+        }
         const snapJob = ctx.manager.getJobSnapshot(rec.job.id, { lastPreviewStep: lastSentPreviewStep }) || rec.job;
         if (snapJob.previewDataUrl && typeof snapJob.previewStep === 'number' && snapJob.previewStep >= 0) {
           lastSentPreviewStep = snapJob.previewStep;
         }
-        res.write(
+        const wrote = safeSseWrite(
+          res,
           `event: job\ndata: ${JSON.stringify({
             ...snapJob,
             stageLabels: SD_STAGE_LABELS,
             engineState: ctx.manager.state,
             engineStateLabel: STATE_LABELS[ctx.manager.state],
-          })}\n\n`
+          })}\n\n`,
+          handle.cleanup
         );
+        if (!wrote) return;
         if (snapJob.status === 'done' || snapJob.status === 'error' || snapJob.status === 'cancelled') {
-          cleanup();
+          handle.cleanup();
           if (!res.writableEnded) res.end();
         }
       };
-      const onJob = (updated: { id?: string }) => {
-        if (updated && updated.id === rec.job.id) writeSnapshot();
-      };
-      const ticker = setInterval(writeSnapshot, 800);
-      const cleanup = () => {
-        clearInterval(ticker);
-        ctx.manager.off('job', onJob);
-      };
+      registerSseClient(reg.jobClients, MAX_JOB_SSE_CONNECTIONS, handle);
+      ticker = setInterval(writeSnapshot, 800);
+      ticker.unref?.();
       ctx.manager.on('job', onJob);
-      req.on('close', cleanup);
-      res.on('close', cleanup);
+      req.on('close', handle.cleanup);
+      req.on('aborted', handle.cleanup);
+      req.on('error', handle.cleanup);
+      res.on('close', handle.cleanup);
+      res.on('error', handle.cleanup);
+      res.on('finish', handle.cleanup);
       writeSnapshot();
       return;
     }
@@ -2353,8 +2607,12 @@ async function route(ctx: AppContext, req: IncomingMessage, res: ServerResponse)
 }
 
 export function createHttpServer(ctx: AppContext): http.Server {
+  const sseRegistry: ServerSseRegistry = {
+    syncClients: new Set(),
+    jobClients: new Set(),
+  };
   const server = http.createServer((req, res) => {
-    route(ctx, req, res).catch((err: unknown) => {
+    route(ctx, req, res, sseRegistry).catch((err: unknown) => {
       if (err instanceof HttpError) {
         sendError(res, err.status, err.message, undefined, err.code);
         return;
@@ -2364,8 +2622,28 @@ export function createHttpServer(ctx: AppContext): http.Server {
       else if (!res.writableEnded) res.end();
     });
   });
+  serverSseRegistries.set(server, sseRegistry);
+  server.on('close', () => {
+    for (const handle of [...sseRegistry.syncClients, ...sseRegistry.jobClients]) {
+      try {
+        handle.cleanup();
+        if (!handle.res.writableEnded && !handle.res.destroyed) {
+          handle.res.end();
+        }
+      } catch {
+        try {
+          handle.res.destroy();
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    sseRegistry.syncClients.clear();
+    sseRegistry.jobClients.clear();
+  });
+  // Keep headersTimeout strictly greater than keepAliveTimeout per Node.js HTTP docs
   server.requestTimeout = 0;
-  server.headersTimeout = 60000;
-  server.keepAliveTimeout = 65000;
+  server.keepAliveTimeout = 15_000;
+  server.headersTimeout = 30_000;
   return server;
 }
