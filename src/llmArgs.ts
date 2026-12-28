@@ -123,7 +123,8 @@ export function buildBmoeArgs(input: BmoeArgsInput): LlamaArgsResult {
     }
   }
 
-  // 전문가 고정 캐시 vs 자동 전문가 캐시 상한(--cache-ceil-mb) 보호
+  // 전문가 고정 캐시 vs 명시적 전문가 캐시 상한(--cache-ceil-mb)
+  // 기본값(0) 또는 해제(-1)일 때는 물리 RAM 50% 강제 상한을 자동 주입하지 않고 bmoe --auto 자체 플래너에 위임합니다.
   const fixedCacheMb = typeof p.bmoe_cache_mb === 'number' && p.bmoe_cache_mb > 0 ? Math.round(p.bmoe_cache_mb) : 0;
   if (fixedCacheMb > 0) {
     if (!hasExtraBmoeFlag(['--cache-mb'])) {
@@ -136,15 +137,18 @@ export function buildBmoeArgs(input: BmoeArgsInput): LlamaArgsResult {
         : 0;
     if (rawCeil > 0) {
       add(['--cache-ceil-mb'], rawCeil);
-    } else if (rawCeil === 0 && typeof input.hostTotalRamMb === 'number' && input.hostTotalRamMb > 0) {
-      const ratio = p.ctx_size >= 196608 ? 0.32 : p.ctx_size >= 65536 ? 0.40 : 0.50;
-      const autoCeilMb = Math.max(3072, Math.floor(input.hostTotalRamMb * ratio));
-      add(['--cache-ceil-mb'], autoCeilMb);
     }
   }
 
-  // 프리필 마이크로배치 폭(--ubatch) 전달
-  if (p.ubatch_size > 0 && (!probe || !probe.ok || probe.flags.has('--ubatch')) && !hasExtraBmoeFlag(['--ubatch'])) {
+  // 프리필 마이크로배치 폭(--ubatch):
+  // --auto 모드에서는 8GB급 VRAM의 CUDA0 MoE 캐시를 잠식하는 ubatch_size 강제 주입을 생략하고 bmoe 자체 플래너에 위임합니다.
+  // 수동 플래닝(--no-auto) 시에만 preset.ubatch_size를 전달합니다(extra_args에 --ubatch를 명시한 경우 그대로 존중).
+  if (
+    p.bmoe_auto_plan === false &&
+    p.ubatch_size > 0 &&
+    (!probe || !probe.ok || probe.flags.has('--ubatch')) &&
+    !hasExtraBmoeFlag(['--ubatch'])
+  ) {
     add(['--ubatch'], Math.round(p.ubatch_size));
   }
 

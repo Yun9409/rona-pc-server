@@ -2304,7 +2304,7 @@ async function route(
       emotionIntensity: pickNumber(body, 'emotionIntensity'),
       prosodyPause: pickBool(body, 'prosodyPause'),
     });
-    sendJson(res, out.ok ? 200 : 400, out);
+    sendJson(res, out.ok ? 200 : (out.statusCode ?? 400), out);
     return;
   }
 

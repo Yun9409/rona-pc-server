@@ -155,12 +155,12 @@ describe('BigMoeOnEdge MTP · 드래프트 투기적 디코딩 및 스캐너 자
     assert.equal(res.args.includes('--mtp-head-on-devices'), true);
     assert.equal(flagValue(res.args, '--draft'), '4');
     assert.equal(flagValue(res.args, '--mtp-p-min'), '0.75');
-    // 기존 Stage 2 메모리 보호 옵션 보존 확인
+    // 기존 KV·row-stream 옵션 보존 및 --auto 기본값에서 과도한 --ubatch/--cache-ceil-mb 자동 주입 제거 확인
     assert.equal(flagValue(res.args, '--cache-type-k'), 'q4_0');
     assert.equal(flagValue(res.args, '--cache-type-v'), 'q4_0');
-    assert.equal(flagValue(res.args, '--ubatch'), '512');
+    assert.equal(res.args.includes('--ubatch'), false);
     assert.equal(res.args.includes('--row-stream'), true);
-    assert.equal(flagValue(res.args, '--cache-ceil-mb'), '13107');
+    assert.equal(res.args.includes('--cache-ceil-mb'), false);
     assert.equal(res.warnings.length, 0);
 
     // CUDA 미가용 또는 n_gpu_layers === 0 시 --mtp-head-on-devices 제외

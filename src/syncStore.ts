@@ -524,8 +524,45 @@ function isDefaultSkillData(id: string, data: Record<string, unknown>): boolean 
   return false;
 }
 
+const DEFAULT_HYPA_PRESET_SIGNATURES: Record<
+  string,
+  { name: string; promptPrefix: string; interval: number; maxTokens: number }
+> = {
+  'hypa-balanced': {
+    name: '균형 요약',
+    promptPrefix: '대화의 핵심 사건, 인물 간 감정·관계 변화, 약속, 중요한 사실만 간결하고 정확하게 한국어로 요약하세요.',
+    interval: 6,
+    maxTokens: 1200,
+  },
+  'hypa-story': {
+    name: '장편 서사',
+    promptPrefix: '장편 소설의 연속성을 위해 장소·시간 흐름, 인물 성격/비밀, 복선, 감정선 변화를 빠짐없이 구조화해 요약하세요.',
+    interval: 8,
+    maxTokens: 2000,
+  },
+  'hypa-battery': {
+    name: '배터리 절약',
+    promptPrefix: '중요한 사실과 관계 변화만 2~3문장으로 아주 간결하게 요약하세요.',
+    interval: 12,
+    maxTokens: 800,
+  },
+};
+
+function isDefaultHypaPresetData(id: string, data: Record<string, unknown>): boolean {
+  const presetId = strField(data, 'id') || (id.startsWith('hypa-preset:') ? id.slice(12) : id);
+  const sig = DEFAULT_HYPA_PRESET_SIGNATURES[presetId];
+  if (!sig) return false;
+  const name = strField(data, 'name');
+  const prompt = strField(data, 'summaryPrompt');
+  const interval = typeof data.summaryIntervalTurns === 'number' ? data.summaryIntervalTurns : sig.interval;
+  const maxTokens = typeof data.maxInjectTokens === 'number' ? data.maxInjectTokens : sig.maxTokens;
+  const matchesName = !name || name === sig.name;
+  const matchesPrompt = !prompt || prompt === sig.promptPrefix;
+  return matchesName && matchesPrompt && interval === sig.interval && maxTokens === sig.maxTokens;
+}
+
 /**
- * 미수정 기본 플레이스홀더 레코드(새 기기의 기본 페르소나/프로필/샘플 캐릭터/기본 에이전트·스킬)를 판별합니다.
+ * 미수정 기본 플레이스홀더 레코드(새 기기의 기본 페르소나/프로필/샘플 캐릭터/기본 에이전트·스킬/기본 하이파 프리셋)를 판별합니다.
  */
 export function isUnmodifiedDefaultPlaceholderRecord(
   namespace: SyncNamespace,
@@ -561,6 +598,16 @@ export function isUnmodifiedDefaultPlaceholderRecord(
     }
     if (kind === 'agentBindings' || id === 'agent-bindings:active') {
       return !strField(payload, 'activeChatAgentId') && !strField(payload, 'activeWorkshopAgentId');
+    }
+  }
+
+  if (namespace === 'ltm') {
+    if (kind === 'hypaPreset' || id.startsWith('hypa-preset:')) {
+      return isDefaultHypaPresetData(id, data);
+    }
+    if (kind === 'hypaActive' || id === 'hypa-settings:active') {
+      const activeId = strField(payload, 'activeHypaPresetId');
+      return !activeId || activeId === 'hypa-balanced';
     }
   }
 

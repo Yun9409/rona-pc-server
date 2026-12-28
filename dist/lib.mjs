@@ -5903,6 +5903,38 @@ function isDefaultSkillData(id, data) {
   }
   return false;
 }
+var DEFAULT_HYPA_PRESET_SIGNATURES = {
+  "hypa-balanced": {
+    name: "\uADE0\uD615 \uC694\uC57D",
+    promptPrefix: "\uB300\uD654\uC758 \uD575\uC2EC \uC0AC\uAC74, \uC778\uBB3C \uAC04 \uAC10\uC815\xB7\uAD00\uACC4 \uBCC0\uD654, \uC57D\uC18D, \uC911\uC694\uD55C \uC0AC\uC2E4\uB9CC \uAC04\uACB0\uD558\uACE0 \uC815\uD655\uD558\uAC8C \uD55C\uAD6D\uC5B4\uB85C \uC694\uC57D\uD558\uC138\uC694.",
+    interval: 6,
+    maxTokens: 1200
+  },
+  "hypa-story": {
+    name: "\uC7A5\uD3B8 \uC11C\uC0AC",
+    promptPrefix: "\uC7A5\uD3B8 \uC18C\uC124\uC758 \uC5F0\uC18D\uC131\uC744 \uC704\uD574 \uC7A5\uC18C\xB7\uC2DC\uAC04 \uD750\uB984, \uC778\uBB3C \uC131\uACA9/\uBE44\uBC00, \uBCF5\uC120, \uAC10\uC815\uC120 \uBCC0\uD654\uB97C \uBE60\uC9D0\uC5C6\uC774 \uAD6C\uC870\uD654\uD574 \uC694\uC57D\uD558\uC138\uC694.",
+    interval: 8,
+    maxTokens: 2e3
+  },
+  "hypa-battery": {
+    name: "\uBC30\uD130\uB9AC \uC808\uC57D",
+    promptPrefix: "\uC911\uC694\uD55C \uC0AC\uC2E4\uACFC \uAD00\uACC4 \uBCC0\uD654\uB9CC 2~3\uBB38\uC7A5\uC73C\uB85C \uC544\uC8FC \uAC04\uACB0\uD558\uAC8C \uC694\uC57D\uD558\uC138\uC694.",
+    interval: 12,
+    maxTokens: 800
+  }
+};
+function isDefaultHypaPresetData(id, data) {
+  const presetId = strField(data, "id") || (id.startsWith("hypa-preset:") ? id.slice(12) : id);
+  const sig = DEFAULT_HYPA_PRESET_SIGNATURES[presetId];
+  if (!sig) return false;
+  const name = strField(data, "name");
+  const prompt = strField(data, "summaryPrompt");
+  const interval = typeof data.summaryIntervalTurns === "number" ? data.summaryIntervalTurns : sig.interval;
+  const maxTokens = typeof data.maxInjectTokens === "number" ? data.maxInjectTokens : sig.maxTokens;
+  const matchesName = !name || name === sig.name;
+  const matchesPrompt = !prompt || prompt === sig.promptPrefix;
+  return matchesName && matchesPrompt && interval === sig.interval && maxTokens === sig.maxTokens;
+}
 function isUnmodifiedDefaultPlaceholderRecord(namespace, id, payload) {
   if (!isPlainObj(payload)) return false;
   const kind = strField(payload, "kind");
@@ -5931,6 +5963,15 @@ function isUnmodifiedDefaultPlaceholderRecord(namespace, id, payload) {
     }
     if (kind === "agentBindings" || id === "agent-bindings:active") {
       return !strField(payload, "activeChatAgentId") && !strField(payload, "activeWorkshopAgentId");
+    }
+  }
+  if (namespace === "ltm") {
+    if (kind === "hypaPreset" || id.startsWith("hypa-preset:")) {
+      return isDefaultHypaPresetData(id, data);
+    }
+    if (kind === "hypaActive" || id === "hypa-settings:active") {
+      const activeId = strField(payload, "activeHypaPresetId");
+      return !activeId || activeId === "hypa-balanced";
     }
   }
   return false;
@@ -8372,13 +8413,9 @@ function buildBmoeArgs(input) {
     const rawCeil = typeof p.bmoe_cache_ceil_mb === "number" && Number.isFinite(p.bmoe_cache_ceil_mb) ? Math.round(p.bmoe_cache_ceil_mb) : 0;
     if (rawCeil > 0) {
       add(["--cache-ceil-mb"], rawCeil);
-    } else if (rawCeil === 0 && typeof input.hostTotalRamMb === "number" && input.hostTotalRamMb > 0) {
-      const ratio = p.ctx_size >= 196608 ? 0.32 : p.ctx_size >= 65536 ? 0.4 : 0.5;
-      const autoCeilMb = Math.max(3072, Math.floor(input.hostTotalRamMb * ratio));
-      add(["--cache-ceil-mb"], autoCeilMb);
     }
   }
-  if (p.ubatch_size > 0 && (!probe || !probe.ok || probe.flags.has("--ubatch")) && !hasExtraBmoeFlag(["--ubatch"])) {
+  if (p.bmoe_auto_plan === false && p.ubatch_size > 0 && (!probe || !probe.ok || probe.flags.has("--ubatch")) && !hasExtraBmoeFlag(["--ubatch"])) {
     add(["--ubatch"], Math.round(p.ubatch_size));
   }
   if (p.bmoe_row_stream === true && (!probe || !probe.ok || probe.flags.has("--row-stream")) && !hasExtraBmoeFlag(["--row-stream"])) {
@@ -13347,7 +13384,7 @@ ${this.tail(proc)}`);
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.65";
+var SERVER_VERSION = "1.0.66";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path13.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path13.dirname(fileURLToPath(import.meta.url));
@@ -16883,9 +16920,19 @@ async function runLocalTts(serverCfg, body) {
   const status = getAudioStatus(serverCfg);
   const readNarration = typeof body.readNarration === "boolean" ? body.readNarration : audio.readNarration;
   const language = (body.language || "ko").trim().toLowerCase().split(/[-_]/)[0] || "ko";
+  const requestedVoiceId = (body.voiceId || "").trim();
   const voiceStore = new VoiceBankStore();
-  const voiceEntry = body.voiceId ? voiceStore.get(body.voiceId) : null;
-  const hasVoiceRef = Boolean(voiceEntry || body.referenceAudioBase64);
+  const voiceEntry = requestedVoiceId ? voiceStore.get(requestedVoiceId) : null;
+  const hasInlineRef = Boolean(body.referenceAudioBase64 && body.referenceAudioBase64.trim());
+  if (requestedVoiceId && !voiceEntry && !hasInlineRef) {
+    return {
+      ok: false,
+      statusCode: 404,
+      provider: body.provider || "zonos3_clone",
+      message: "\uC120\uD0DD\uD55C \uC74C\uC131 \uB808\uD37C\uB7F0\uC2A4\uB97C PC \uC11C\uBC84\uC5D0\uC11C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4."
+    };
+  }
+  const hasVoiceRef = Boolean(voiceEntry || hasInlineRef);
   let effectiveProvider = "browser_fallback";
   if (body.provider && body.provider !== "browser_fallback" && status.engines.tts[body.provider]?.available) {
     effectiveProvider = body.provider;
@@ -16957,7 +17004,13 @@ async function runLocalTts(serverCfg, body) {
       const zonosModels = detectZonosModels(audio, serverCfg);
       let refWavPath = voiceEntry ? voiceStore.wavPath(voiceEntry.id) : "";
       let embPath = voiceEntry && voiceEntry.hasEmbedding ? voiceStore.embeddingPath(voiceEntry.id) : "";
-      if (!refWavPath && body.referenceAudioBase64) {
+      if (refWavPath && !existsSync16(refWavPath)) {
+        refWavPath = "";
+      }
+      if (embPath && !existsSync16(embPath)) {
+        embPath = "";
+      }
+      if (!refWavPath && hasInlineRef && body.referenceAudioBase64) {
         const refBuf = decodeBase64Payload(body.referenceAudioBase64);
         const conditioned = await conditionReferenceAudioToWav({
           buffer: refBuf,
@@ -16965,6 +17018,14 @@ async function runLocalTts(serverCfg, body) {
         });
         refWavPath = path16.join(tmpDir, "inline_ref.wav");
         writeFileSync9(refWavPath, conditioned.wav44k);
+      }
+      if (requestedVoiceId && !refWavPath && !embPath) {
+        return {
+          ok: false,
+          statusCode: 404,
+          provider: "zonos3_clone",
+          message: "\uC120\uD0DD\uD55C \uC74C\uC131 \uB808\uD37C\uB7F0\uC2A4\uB97C PC \uC11C\uBC84\uC5D0\uC11C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4."
+        };
       }
       const chunkWavs = [];
       let usedEngine = "zonos3_cli";
@@ -22240,7 +22301,7 @@ data: ${JSON.stringify(ev)}
       emotionIntensity: pickNumber(body, "emotionIntensity"),
       prosodyPause: pickBool(body, "prosodyPause")
     });
-    sendJson(res, out.ok ? 200 : 400, out);
+    sendJson(res, out.ok ? 200 : out.statusCode ?? 400, out);
     return;
   }
   if (method === "GET" && p === "/api/embeddings/status") {

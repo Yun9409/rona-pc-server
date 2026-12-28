@@ -386,6 +386,7 @@ export interface TtsRequestBody {
 
 export interface TtsResponse {
   ok: boolean;
+  statusCode?: number;
   provider: TtsProvider;
   engine?: AudioRuntimeStatus['tts']['engine'];
   audioBase64?: string;
@@ -2007,9 +2008,19 @@ export async function runLocalTts(
   const readNarration = typeof body.readNarration === 'boolean' ? body.readNarration : audio.readNarration;
   const language = (body.language || 'ko').trim().toLowerCase().split(/[-_]/)[0] || 'ko';
 
+  const requestedVoiceId = (body.voiceId || '').trim();
   const voiceStore = new VoiceBankStore();
-  const voiceEntry = body.voiceId ? voiceStore.get(body.voiceId) : null;
-  const hasVoiceRef = Boolean(voiceEntry || body.referenceAudioBase64);
+  const voiceEntry = requestedVoiceId ? voiceStore.get(requestedVoiceId) : null;
+  const hasInlineRef = Boolean(body.referenceAudioBase64 && body.referenceAudioBase64.trim());
+  if (requestedVoiceId && !voiceEntry && !hasInlineRef) {
+    return {
+      ok: false,
+      statusCode: 404,
+      provider: body.provider || 'zonos3_clone',
+      message: '선택한 음성 레퍼런스를 PC 서버에서 찾을 수 없습니다.',
+    };
+  }
+  const hasVoiceRef = Boolean(voiceEntry || hasInlineRef);
 
   // 요청 provider 우선, 없으면 레퍼런스 유무에 따라 zonos3_clone / supertonic3_ko / 가용 엔진 자동 선택
   let effectiveProvider: TtsProvider = 'browser_fallback';
@@ -2091,8 +2102,14 @@ export async function runLocalTts(
       const zonosModels = detectZonosModels(audio, serverCfg);
       let refWavPath = voiceEntry ? voiceStore.wavPath(voiceEntry.id) : '';
       let embPath = voiceEntry && voiceEntry.hasEmbedding ? voiceStore.embeddingPath(voiceEntry.id) : '';
+      if (refWavPath && !existsSync(refWavPath)) {
+        refWavPath = '';
+      }
+      if (embPath && !existsSync(embPath)) {
+        embPath = '';
+      }
 
-      if (!refWavPath && body.referenceAudioBase64) {
+      if (!refWavPath && hasInlineRef && body.referenceAudioBase64) {
         const refBuf = decodeBase64Payload(body.referenceAudioBase64);
         const conditioned = await conditionReferenceAudioToWav({
           buffer: refBuf,
@@ -2100,6 +2117,15 @@ export async function runLocalTts(
         });
         refWavPath = path.join(tmpDir, 'inline_ref.wav');
         writeFileSync(refWavPath, conditioned.wav44k);
+      }
+
+      if (requestedVoiceId && !refWavPath && !embPath) {
+        return {
+          ok: false,
+          statusCode: 404,
+          provider: 'zonos3_clone',
+          message: '선택한 음성 레퍼런스를 PC 서버에서 찾을 수 없습니다.',
+        };
       }
 
       const chunkWavs: Buffer[] = [];

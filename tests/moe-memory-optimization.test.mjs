@@ -72,7 +72,7 @@ function flagValue(args, flag) {
 }
 
 describe('PC 서버 MoE · Qwen4 Engram SSD 스트리밍 및 장문 메모리 포화 방지 회귀 검증', () => {
-  it('buildBmoeArgs가 앞 10개 고정 인자를 유지하고 --release-mmap 없이 KV·ubatch·row-stream을 전달한다', () => {
+  it('buildBmoeArgs가 앞 10개 고정 인자를 유지하고 --release-mmap 없이 KV·명시적 cache-ceil·row-stream을 전달한다', () => {
     const probe = makeProbe(BMOE_HELP_FULL);
     const preset = sanitizeLlmPreset({
       llm_engine: 'bmoe',
@@ -80,7 +80,7 @@ describe('PC 서버 MoE · Qwen4 Engram SSD 스트리밍 및 장문 메모리 �
       ctx_size: 131072,
       cache_type_k: 'q4_0',
       cache_type_v: 'q4_0',
-      ubatch_size: 512,
+      ubatch_size: 2048,
       bmoe_row_stream: true,
       bmoe_cache_mb: 0,
       bmoe_cache_ceil_mb: 12288,
@@ -112,13 +112,14 @@ describe('PC 서버 MoE · Qwen4 Engram SSD 스트리밍 및 장문 메모리 �
     assert.equal(res.args.includes('--release-mmap'), false);
     assert.equal(flagValue(res.args, '--cache-type-k'), 'q4_0');
     assert.equal(flagValue(res.args, '--cache-type-v'), 'q4_0');
-    assert.equal(flagValue(res.args, '--ubatch'), '512');
+    // --auto 모드에서는 8GB VRAM MoE 캐시 잠식을 막기 위해 기본/대형 ubatch_size를 강제 주입하지 않는다
+    assert.equal(res.args.includes('--ubatch'), false);
     assert.equal(res.args.includes('--row-stream'), true);
     assert.equal(flagValue(res.args, '--cache-ceil-mb'), '12288');
     assert.equal(res.warnings.length, 0);
   });
 
-  it('buildBmoeArgs가 32GB RAM 기준 ctx_size 구간별 --cache-ceil-mb를 자동 계산하고 -1 또는 고정 캐시 시 생략한다', () => {
+  it('buildBmoeArgs가 기본 프리셋에서 --cache-ceil-mb / --ubatch 강제 주입을 생략하고 명시 설정 시에만 전달한다', () => {
     const probe = makeProbe(BMOE_HELP_FULL);
     const runWith = (patch, hostTotalRamMb = 32768) =>
       buildBmoeArgs({
@@ -137,27 +138,36 @@ describe('PC 서버 MoE · Qwen4 Engram SSD 스트리밍 및 장문 메모리 �
         ...(typeof hostTotalRamMb === 'number' ? { hostTotalRamMb } : {}),
       });
 
-    const c16k = runWith({ ctx_size: 16384 });
-    assert.equal(flagValue(c16k.args, '--cache-ceil-mb'), '16384');
+    // 기본값(bmoe_cache_ceil_mb=0, bmoe_auto_plan=true)에서는 32GB PC에서도 --cache-ceil-mb 및 --ubatch 강제 주입 생략
+    const defAuto = runWith({ ctx_size: 16384, ubatch_size: 2048 });
+    assert.equal(defAuto.args.includes('--cache-ceil-mb'), false);
+    assert.equal(defAuto.args.includes('--ubatch'), false);
 
-    const c120k = runWith({ ctx_size: 120000 });
-    assert.equal(flagValue(c120k.args, '--cache-ceil-mb'), '13107');
+    const longAuto = runWith({ ctx_size: 120000, ubatch_size: 512 });
+    assert.equal(longAuto.args.includes('--cache-ceil-mb'), false);
+    assert.equal(longAuto.args.includes('--ubatch'), false);
 
-    const c256k = runWith({ ctx_size: 262144 });
-    assert.equal(flagValue(c256k.args, '--cache-ceil-mb'), '10485');
+    // 명시적 양수 bmoe_cache_ceil_mb 설정 시 정상 전달
+    const explicitCeil = runWith({ ctx_size: 120000, bmoe_cache_ceil_mb: 16384 });
+    assert.equal(flagValue(explicitCeil.args, '--cache-ceil-mb'), '16384');
+
+    // 수동 플래닝(--no-auto) 시 preset.ubatch_size 정상 전달
+    const manualPlan = runWith({ bmoe_auto_plan: false, ubatch_size: 512 });
+    assert.equal(manualPlan.args.includes('--no-auto'), true);
+    assert.equal(flagValue(manualPlan.args, '--ubatch'), '512');
+
+    // --auto 모드에서도 extra_args에 --ubatch를 명시한 경우 그대로 전달
+    const extraUbatch = runWith({ bmoe_auto_plan: true, extra_args: '--ubatch 256' });
+    assert.equal(flagValue(extraUbatch.args, '--ubatch'), '256');
 
     // 상한 해제(-1) 시 생략
     const uncapped = runWith({ ctx_size: 120000, bmoe_cache_ceil_mb: -1 });
     assert.equal(uncapped.args.includes('--cache-ceil-mb'), false);
 
     // 고정 전문가 캐시(--cache-mb) 지정 시 --cache-ceil-mb 생략
-    const fixed = runWith({ ctx_size: 120000, bmoe_cache_mb: 8192, bmoe_cache_ceil_mb: 0 });
+    const fixed = runWith({ ctx_size: 120000, bmoe_cache_mb: 8192, bmoe_cache_ceil_mb: 12288 });
     assert.equal(flagValue(fixed.args, '--cache-mb'), '8192');
     assert.equal(fixed.args.includes('--cache-ceil-mb'), false);
-
-    // hostTotalRamMb 미전달 시 자동 --cache-ceil-mb 생략
-    const noRamInfo = runWith({ ctx_size: 120000 }, null);
-    assert.equal(noRamInfo.args.includes('--cache-ceil-mb'), false);
   });
 
   it('buildBmoeArgs에서 f8_e4m3 KV 선택 시 q8_0으로 안전 폴백되고 경고가 기록된다', () => {
