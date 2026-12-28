@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -306,7 +307,15 @@ describe('PC 서버 HTTP 엔드포인트 (/v1/embeddings, /v1/models, /api/embed
     process.env.MOCK_LOG_DIR = logDir;
     process.env.MOCK_LLAMA_LOAD_MS = '50';
 
-    embPort = 49100 + Math.floor(Math.random() * 500);
+    embPort = await new Promise((resolve, reject) => {
+      const probe = net.createServer();
+      probe.once('error', reject);
+      probe.listen(0, '127.0.0.1', () => {
+        const addr = probe.address();
+        const freePort = typeof addr === 'object' && addr ? addr.port : 0;
+        probe.close(() => resolve(freePort));
+      });
+    });
     const ctx = await lib.createContext({
       logger: () => {},
       configOverride: {
@@ -378,7 +387,7 @@ describe('PC 서버 HTTP 엔드포인트 (/v1/embeddings, /v1/models, /api/embed
         input_role: 'query',
       },
     });
-    assert.equal(embRes.status, 200);
+    assert.equal(embRes.status, 200, `unexpected status ${embRes.status}: ${JSON.stringify(embRes.json)}`);
     assert.equal(embRes.json.object, 'list');
     assert.equal(embRes.json.model, 'bge-m3-q8_0');
     assert.equal(embRes.json.data.length, 2);
