@@ -7,6 +7,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { bmoeDataDirFor, buildRuntimeEnv, clearBmoePlanCache, type RuntimeInfo } from './cudaRuntime';
+import { getActiveZonosServerBackend, stopZonosServer } from './audioRuntime';
 import { probeSupportedFlags, type HelpProbe } from './flagGuard';
 import { resolveLlmEngineForModel } from './ggufMeta';
 import { describeHttpStatusKo } from './httpStatusMessage';
@@ -1467,6 +1468,14 @@ export class VramManager extends EventEmitter {
     return {};
   }
 
+  private async releaseGpuAudioForVram(targetLabel: string): Promise<void> {
+    const zonosBackend = getActiveZonosServerBackend();
+    if (zonosBackend && zonosBackend !== 'cpu') {
+      this.log(`[vram] ${targetLabel} 실행 전 GPU 점유 음성 엔진(${zonosBackend})을 자동 해제합니다.`);
+      await stopZonosServer().catch(() => undefined);
+    }
+  }
+
   private async ensureLlm(
     model: ModelEntry,
     preset: LlmPreset,
@@ -1481,10 +1490,34 @@ export class VramManager extends EventEmitter {
       ? (preset.llm_engine ?? 'auto')
       : (preset.llm_engine ?? cfg.llm_engine ?? 'auto');
     const bmoe = this.bmoeBinary();
+    const gpuInfo = this.deps.getGpu?.();
+    const gpuVramTotalMb = gpuInfo && gpuInfo.backend !== 'cpu' ? gpuInfo.vramTotalMb : 0;
+    const gpuVramFreeMb = gpuInfo && gpuInfo.backend !== 'cpu' ? gpuInfo.vramFreeMb : 0;
+    const hostTotalRamMb = Math.round(os.totalmem() / (1024 * 1024));
+    let preProbedLlama: { binary: string; prefix: string[]; env: NodeJS.ProcessEnv; probe: HelpProbe } | null = null;
+    if (
+      requestedMode === 'auto' &&
+      gpuVramTotalMb > 0 &&
+      gpuVramTotalMb <= 12288 &&
+      model.sizeBytes >= gpuVramTotalMb * 1024 * 1024 * 1.15 &&
+      model.sizeBytes <= hostTotalRamMb * 1024 * 1024 * 0.78
+    ) {
+      try {
+        const llamaBin = this.llmBinary();
+        const llamaProbe = await probeSupportedFlags(llamaBin.binary, llamaBin.prefix, llamaBin.env);
+        preProbedLlama = { ...llamaBin, probe: llamaProbe };
+      } catch {
+        preProbedLlama = null;
+      }
+    }
     const decision = resolveLlmEngineForModel({
       mode: requestedMode,
       model,
       bmoeAvailable: Boolean(bmoe),
+      gpuVramTotalMb,
+      hostTotalRamMb,
+      modelSizeBytes: model.sizeBytes,
+      llamaSupportsMoeCache: Boolean(preProbedLlama?.probe.ok && preProbedLlama.probe.flags.has('--moe-cache-mib')),
     });
     const extraResolutionWarnings: string[] = [];
     if (decision.warning) extraResolutionWarnings.push(decision.warning);
@@ -1523,7 +1556,6 @@ export class VramManager extends EventEmitter {
       const dataDir = bmoeDataDirFor(cfg.runtime_dir);
       mkdirSync(dataDir, { recursive: true });
       const modelsDir = path.dirname(model.absolutePath);
-      const hostTotalRamMb = Math.round(os.totalmem() / (1024 * 1024));
       const bmoeCudaAvailable = rt.backend === 'cuda' && rt.bmoeCudaPackReady;
       const probeArgs = buildBmoeArgs({
         modelPath: model.absolutePath,
@@ -1540,6 +1572,7 @@ export class VramManager extends EventEmitter {
         probe,
         hostTotalRamMb,
         modelSizeBytes: model.sizeBytes,
+        gpuVramTotalMb,
       });
       const key = createHash('sha1').update(`bmoe:${JSON.stringify(probeArgs.args)}`).digest('hex');
       const activeBackend = rt.bmoeCudaPackReady && rt.backend === 'cuda' ? 'BigMoeOnEdge CUDA' : 'BigMoeOnEdge';
@@ -1610,6 +1643,7 @@ export class VramManager extends EventEmitter {
         probe,
         hostTotalRamMb,
         modelSizeBytes: model.sizeBytes,
+        gpuVramTotalMb,
       });
       const startMsg = `[rona] ${activeBackend} 시작 (port=${port}, model=${model.displayName}, ${decision.reason})`;
       this.log(`bmoe-server 실행 인자: ${built.args.join(' ')}`);
@@ -1677,6 +1711,7 @@ export class VramManager extends EventEmitter {
             probe,
             hostTotalRamMb,
             modelSizeBytes: model.sizeBytes,
+            gpuVramTotalMb,
           });
           const fallbackStartMsg = `[rona] ${activeBackend} 단독 폴백 시작 (port=${fallbackPort}, model=${model.displayName})`;
           this.log(`bmoe-server 단독 폴백 실행 인자: ${fallbackBuilt.args.join(' ')}`);
@@ -1728,8 +1763,8 @@ export class VramManager extends EventEmitter {
       }
     }
 
-    const { binary, prefix, env } = this.llmBinary();
-    const probe = await probeSupportedFlags(binary, prefix, env);
+    const { binary, prefix, env } = preProbedLlama ?? this.llmBinary();
+    const probe = preProbedLlama ? preProbedLlama.probe : await probeSupportedFlags(binary, prefix, env);
 
     const slotSnapshotEnabled = Boolean(
       probe?.ok && probe.flags.has('--slot-save-path') && !isSwaOrHybridLlamaModel(model)
@@ -1750,6 +1785,10 @@ export class VramManager extends EventEmitter {
       port: 0,
       preset,
       probe,
+      isMoeModel: decision.isMoe,
+      modelSizeBytes: model.sizeBytes,
+      gpuVramTotalMb,
+      gpuVramFreeMb,
     });
     const key = createHash('sha1').update(`llama:${JSON.stringify(probeArgs.args)}`).digest('hex');
     const activeBackend = rt.backend === 'cuda' ? 'llama.cpp CUDA' : 'llama.cpp';
@@ -1790,6 +1829,10 @@ export class VramManager extends EventEmitter {
       port,
       preset,
       probe,
+      isMoeModel: decision.isMoe,
+      modelSizeBytes: model.sizeBytes,
+      gpuVramTotalMb,
+      gpuVramFreeMb,
     });
     const startMsg = `[rona] ${activeBackend} 시작 (port=${port}, model=${model.displayName}, ${decision.reason})`;
     this.log(`llama-server 실행 인자: ${built.args.join(' ')}`);
@@ -1854,6 +1897,10 @@ export class VramManager extends EventEmitter {
           port: fallbackPort,
           preset: standalonePreset,
           probe,
+          isMoeModel: decision.isMoe,
+          modelSizeBytes: model.sizeBytes,
+          gpuVramTotalMb,
+          gpuVramFreeMb,
         });
         this.log(`llama-server 단독 폴백 실행 인자: ${fallbackBuilt.args.join(' ')}`);
         const fallbackProc = this.spawnManaged({
@@ -1945,6 +1992,7 @@ export class VramManager extends EventEmitter {
           this.sd = null;
           await this.stopProc(sdProc);
         }
+        await this.releaseGpuAudioForVram('LLM 프리로드');
         if (ac.signal.aborted) {
           return { ok: false, skipped: 'aborted', state: this.state };
         }
@@ -2017,6 +2065,7 @@ export class VramManager extends EventEmitter {
         this.sd = null;
         await this.stopProc(sdProc);
       }
+      await this.releaseGpuAudioForVram('LLM');
       const preset = this.llmPresetFor(model);
       const { port, preset: effective } = await this.ensureLlm(model, preset, ac.signal);
       const engineKind = this.llm?.engineKind ?? this.lastLlmEngineKind;
@@ -2990,6 +3039,7 @@ export class VramManager extends EventEmitter {
         this.setStage(rec, 'unloading_llm', 3);
         await this.unloadLlmForMediaSwitch();
       }
+      await this.releaseGpuAudioForVram('이미지 생성');
       if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
 
       // 2) sd-server 준비
@@ -4052,6 +4102,7 @@ export class VramManager extends EventEmitter {
           await this.stopProc(oldSd);
         }
       }
+      await this.releaseGpuAudioForVram('영상 생성');
       if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
 
       // 2) sd-server 영상 전용 프로세스 기동
@@ -4773,6 +4824,7 @@ export class VramManager extends EventEmitter {
       this.lastLlmWarnings = [];
       this.lastSdWarnings = [];
       await Promise.allSettled(procs.map((p) => this.stopProc(p)));
+      await this.releaseGpuAudioForVram('전체 언로드');
       this.setState('IDLE');
     } finally {
       release?.();

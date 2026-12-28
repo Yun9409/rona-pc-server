@@ -82,10 +82,10 @@ export interface KoreanAudioArtifactSpec {
 export const KOREAN_AUDIO_ARTIFACTS: readonly KoreanAudioArtifactSpec[] = [
   {
     id: 'runtime-audiocpp',
-    name: '목소리 복제 실행 엔진 (audio.cpp)',
+    name: '목소리 복제 실행 엔진 · audio.cpp',
     category: 'runtime',
     recommended: true,
-    description: '목소리 복제(ZONOS3-Mini)를 PC CPU에서 가볍게 실행하는 필수 엔진입니다.',
+    description: 'ZONOS3-Mini 목소리 복제를 PC에서 가볍게 실행하는 필수 엔진입니다.',
     sizeHint: '약 35 MB',
     kind: 'archive',
     targetBase: 'runtime',
@@ -96,7 +96,7 @@ export const KOREAN_AUDIO_ARTIFACTS: readonly KoreanAudioArtifactSpec[] = [
   },
   {
     id: 'runtime-sherpa-onnx',
-    name: '한국어 음성·인식 실행 엔진 (sherpa-onnx)',
+    name: '한국어 음성·인식 실행 엔진 · sherpa-onnx',
     category: 'runtime',
     recommended: true,
     description: '기본 한국어 목소리 10종과 내 말 받아쓰기 모델을 실행하는 필수 엔진입니다.',
@@ -800,20 +800,62 @@ interface ManagedZonosServer {
 
 let activeZonosServer: ManagedZonosServer | null = null;
 let zonosStartPromise: Promise<string> | null = null;
+let zonosIdleTimer: NodeJS.Timeout | null = null;
+let zonosLastUsedAt = 0;
+
+/** 유휴 상태의 ZONOS3-Mini 음성 엔진이 RAM/VRAM을 장시간 점유하지 않도록 자동 해제합니다 (기본 3분). */
+export const DEFAULT_ZONOS_IDLE_UNLOAD_MS = 180_000;
+
+function clearZonosIdleTimer(): void {
+  if (zonosIdleTimer) {
+    clearTimeout(zonosIdleTimer);
+    zonosIdleTimer = null;
+  }
+}
+
+export function touchZonosActivity(idleUnloadMs = DEFAULT_ZONOS_IDLE_UNLOAD_MS): void {
+  zonosLastUsedAt = Date.now();
+  clearZonosIdleTimer();
+  if (idleUnloadMs <= 0 || !isZonosServerRunning()) return;
+  zonosIdleTimer = setTimeout(() => {
+    zonosIdleTimer = null;
+    if (Date.now() - zonosLastUsedAt >= idleUnloadMs - 500) {
+      void stopZonosServer();
+    }
+  }, idleUnloadMs);
+  zonosIdleTimer.unref?.();
+}
 
 export function isZonosServerRunning(): boolean {
   return Boolean(activeZonosServer && activeZonosServer.child.exitCode === null && !activeZonosServer.child.killed);
 }
 
+export function getActiveZonosServerBackend(): ZonosBackend | null {
+  if (!isZonosServerRunning() || !activeZonosServer) return null;
+  return activeZonosServer.backend;
+}
+
 export async function stopZonosServer(): Promise<void> {
+  clearZonosIdleTimer();
   const cur = activeZonosServer;
   activeZonosServer = null;
   zonosStartPromise = null;
   if (!cur) return;
   try {
     if (cur.child.exitCode === null && !cur.child.killed) {
-      cur.child.kill('SIGTERM');
+      if (IS_WIN && cur.child.pid) {
+        await new Promise<void>((resolve) => {
+          execFile('taskkill', ['/PID', String(cur.child.pid), '/T', '/F'], { windowsHide: true }, () => resolve());
+        });
+      }
+      if (cur.child.exitCode === null && !cur.child.killed) {
+        cur.child.kill('SIGTERM');
+      }
       await new Promise<void>((resolve) => {
+        if (cur.child.exitCode !== null) {
+          resolve();
+          return;
+        }
         const timer = setTimeout(() => {
           try {
             if (cur.child.exitCode === null) cur.child.kill('SIGKILL');
@@ -934,7 +976,10 @@ export async function ensureZonosServerRunning(params: {
   ) {
     try {
       const res = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(1200) });
-      if (res.ok) return baseUrl;
+      if (res.ok) {
+        touchZonosActivity();
+        return baseUrl;
+      }
     } catch {
       /* 재기동 */
     }
@@ -988,6 +1033,7 @@ export async function ensureZonosServerRunning(params: {
       await stopZonosServer();
       throw new Error('ZONOS3-Mini 음성 서버가 준비 시간 내에 응답하지 않았습니다.');
     }
+    touchZonosActivity();
     return baseUrl;
   })().finally(() => {
     zonosStartPromise = null;
@@ -1367,6 +1413,172 @@ export function startAudioArtifactInstall(
   })();
 
   return { accepted: true, status: getAudioInstallStatus() };
+}
+
+const AUDIO_ARTIFACT_ALIAS_MAP: Record<string, KoreanAudioArtifactSpec['id']> = {
+  'runtime-audiocpp': 'runtime-audiocpp',
+  'audio-cpp': 'runtime-audiocpp',
+  'audiocpp': 'runtime-audiocpp',
+  'runtime-sherpa-onnx': 'runtime-sherpa-onnx',
+  'sherpa-onnx': 'runtime-sherpa-onnx',
+  'tts-zonos3-mini': 'tts-zonos3-mini',
+  'zonos3-mini': 'tts-zonos3-mini',
+  'zonos3': 'tts-zonos3-mini',
+  'tts-supertonic3-ko': 'tts-supertonic3-ko',
+  'supertonic-3-ko': 'tts-supertonic3-ko',
+  'supertonic3': 'tts-supertonic3-ko',
+  'stt-qwen3-asr-0.6b': 'stt-qwen3-asr-0.6b',
+  'qwen3-asr-0.6b': 'stt-qwen3-asr-0.6b',
+  'stt-zipformer-ko': 'stt-zipformer-ko',
+  'zipformer-ko': 'stt-zipformer-ko',
+  'vad-silero': 'vad-silero',
+  'silero_vad.onnx': 'vad-silero',
+  'silero-vad': 'vad-silero',
+  'stt-whisper-ko-turbo': 'stt-whisper-ko-turbo',
+  'whisper-ko-turbo': 'stt-whisper-ko-turbo',
+  'whisper': 'stt-whisper-ko-turbo',
+};
+
+export interface AudioArtifactUninstallResult {
+  ok: boolean;
+  id: string;
+  name?: string;
+  deleted: boolean;
+  freedBytes: number;
+  removedPaths: string[];
+  error?: string;
+  status?: AudioRuntimeStatus;
+  catalog?: ReturnType<typeof getAudioCatalog>;
+}
+
+function isStrictChildPath(parentDir: string, targetPath: string): boolean {
+  if (!parentDir || !targetPath) return false;
+  const normParent = path.resolve(parentDir);
+  const normTarget = path.resolve(targetPath);
+  const rel = path.relative(normParent, normTarget);
+  return Boolean(rel && rel !== '.' && !rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+async function removePathWithRetry(targetPath: string, retries = 5): Promise<boolean> {
+  for (let attempt = 0; attempt < retries; attempt++) {
+    if (!existsSync(targetPath)) return true;
+    try {
+      rmSync(targetPath, { recursive: true, force: true });
+      if (!existsSync(targetPath)) return true;
+    } catch {
+      /* 파일 핸들 해제 대기 후 재시도 */
+    }
+    if (attempt < retries - 1) {
+      await new Promise((r) => setTimeout(r, 120 * (attempt + 1)));
+    }
+  }
+  return !existsSync(targetPath);
+}
+
+/**
+ * 설치된 PC 음성 모델 또는 음성 실행 엔진을 안전하게 중지·삭제하고 최신 상태와 확보 용량을 반환합니다.
+ */
+export async function uninstallAudioArtifact(
+  serverCfg: AudioServerCfg,
+  rawArtifactId: string,
+  env?: AudioRuntimeStatusEnv
+): Promise<AudioArtifactUninstallResult> {
+  const cleanKey = String(rawArtifactId || '').trim().toLowerCase();
+  const canonicalId = AUDIO_ARTIFACT_ALIAS_MAP[cleanKey];
+  const spec = canonicalId ? KOREAN_AUDIO_ARTIFACTS.find((a) => a.id === canonicalId) : undefined;
+  if (!spec) {
+    return {
+      ok: false,
+      id: rawArtifactId,
+      deleted: false,
+      freedBytes: 0,
+      removedPaths: [],
+      error: `삭제할 수 없는 음성 모델 항목입니다: ${rawArtifactId}`,
+    };
+  }
+
+  if (
+    audioInstallState.running &&
+    (audioInstallState.artifactId === spec.id || audioInstallState.queue.includes(spec.id))
+  ) {
+    return {
+      ok: false,
+      id: spec.id,
+      name: spec.name,
+      deleted: false,
+      freedBytes: 0,
+      removedPaths: [],
+      error: '현재 설치가 진행 중인 음성 모델은 삭제할 수 없습니다. 설치를 먼저 취소해 주세요.',
+    };
+  }
+
+  // 점유 중인 오디오 프로세스 안전 중지
+  if (spec.id === 'runtime-audiocpp' || spec.id === 'tts-zonos3-mini') {
+    await stopZonosServer();
+  }
+
+  const allowedParents =
+    spec.targetBase === 'runtime'
+      ? [path.resolve(serverCfg.runtime_dir)]
+      : [...resolveAudioModelsRoots(serverCfg), path.resolve(appRoot(), 'models')];
+
+  const installedInfo = resolveInstalledArtifactInfo(serverCfg, spec);
+  const rawCandidates = [
+    ...(installedInfo.installed && installedInfo.path ? [installedInfo.path] : []),
+    ...resolveArtifactCandidatePaths(serverCfg, spec),
+  ];
+
+  const uniqueExisting = [...new Set(rawCandidates.map((p) => path.resolve(p)))].filter((p) => {
+    if (!existsSync(p)) return false;
+    return allowedParents.some((parent) => isStrictChildPath(parent, p));
+  });
+
+  // runtime 아카이브가 서브폴더(bin 등) 내부로 감지된 경우 상위 대상 폴더(audio-cpp / sherpa-onnx)를 함께 정리
+  if (spec.targetBase === 'runtime') {
+    const canonicalTarget = path.resolve(resolveArtifactTargetPath(serverCfg, spec));
+    if (
+      existsSync(canonicalTarget) &&
+      allowedParents.some((parent) => isStrictChildPath(parent, canonicalTarget)) &&
+      !uniqueExisting.includes(canonicalTarget)
+    ) {
+      uniqueExisting.push(canonicalTarget);
+    }
+  }
+
+  let freedBytes = 0;
+  const removedPaths: string[] = [];
+  for (const targetPath of uniqueExisting) {
+    if (!existsSync(targetPath)) continue;
+    const sizeBefore = computePathDiskBytes(targetPath, 6);
+    const removed = await removePathWithRetry(targetPath);
+    if (removed) {
+      freedBytes += sizeBefore;
+      removedPaths.push(targetPath);
+    } else {
+      return {
+        ok: false,
+        id: spec.id,
+        name: spec.name,
+        deleted: removedPaths.length > 0,
+        freedBytes,
+        removedPaths,
+        error: `파일이 사용 중이어서 삭제하지 못했습니다: ${path.basename(targetPath)}`,
+        status: getAudioStatus(serverCfg, env),
+        catalog: getAudioCatalog(serverCfg),
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    id: spec.id,
+    name: spec.name,
+    deleted: removedPaths.length > 0,
+    freedBytes,
+    removedPaths,
+    status: getAudioStatus(serverCfg, env),
+    catalog: getAudioCatalog(serverCfg),
+  };
 }
 
 // ───────────────────── 상태 점검 ─────────────────────

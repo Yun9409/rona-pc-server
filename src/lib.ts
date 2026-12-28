@@ -144,6 +144,7 @@ export {
   isUnmodifiedDefaultPlaceholderRecord,
 } from './syncStore';
 export {
+  DEFAULT_ZONOS_IDLE_UNLOAD_MS,
   KOREAN_AUDIO_ARTIFACTS,
   buildOptimalPcAudioConfigForInstalledArtifacts,
   buildZonosServerArgs,
@@ -151,6 +152,7 @@ export {
   buildZonosServerSpeechPayload,
   cancelAudioInstall,
   ensureZonosServerRunning,
+  getActiveZonosServerBackend,
   getAudioCatalog,
   getAudioInstallStatus,
   getAudioStatus,
@@ -163,6 +165,8 @@ export {
   startAudioArtifactInstall,
   stopZonosServer,
   synthesizeZonosChunkViaServer,
+  touchZonosActivity,
+  uninstallAudioArtifact,
   validateArchiveEntriesSafe,
 } from './audioRuntime';
 export {
@@ -241,8 +245,22 @@ export {
   pingMobileNode,
   upscaleMobileNodeSd,
 } from './mobileNodeClient';
-export { applyLlmSafetyGuards, filterArgsByHelp, parseHelpFlags, probeLlamaMtpCapabilities, tokenizeArgs, groupExtraArgs } from './flagGuard';
-export { buildBmoeArgs, buildLlamaArgs, mergeSamplingBody, sanitizeChatCompletionBody } from './llmArgs';
+export {
+  applyLlmSafetyGuards,
+  filterArgsByHelp,
+  parseBmoeDescribeParamsFlags,
+  parseHelpFlags,
+  probeLlamaMtpCapabilities,
+  tokenizeArgs,
+  groupExtraArgs,
+} from './flagGuard';
+export {
+  buildBmoeArgs,
+  buildLlamaArgs,
+  mergeSamplingBody,
+  planLlamaMoeGpuCache,
+  sanitizeChatCompletionBody,
+} from './llmArgs';
 export { buildSdArgs, normalizeLoraApplyMode, resolveEffectiveLoraApplyMode } from './sdArgs';
 export { ServerUpdater, UPDATE_PRESERVED_PATHS, compareVersions, parseSha256Text, isTrustedUpdateUrl } from './updater';
 export {

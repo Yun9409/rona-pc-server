@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
-import { statSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
+import path from 'node:path';
 import type { LlmPreset } from './types';
 
 export interface GuardResult {
@@ -49,6 +50,49 @@ export function parseHelpFlags(text: string): Set<string> {
   return flags;
 }
 
+export function parseBmoeDescribeParamsFlags(jsonText: string): Set<string> {
+  const flags = new Set<string>();
+  const trimmed = (jsonText || '').trim();
+  if (!trimmed) return flags;
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    const list = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === 'object' && Array.isArray((parsed as { params?: unknown[] }).params)
+        ? (parsed as { params: unknown[] }).params
+        : [];
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as { flag?: unknown; short?: unknown; switches?: unknown };
+      if (typeof rec.flag === 'string' && rec.flag.trim().startsWith('-')) {
+        flags.add(rec.flag.trim());
+      }
+      if (typeof rec.short === 'string' && rec.short.trim().startsWith('-')) {
+        flags.add(rec.short.trim());
+      }
+      if (Array.isArray(rec.switches)) {
+        for (const sw of rec.switches) {
+          if (sw && typeof sw === 'object' && typeof (sw as { flag?: unknown }).flag === 'string') {
+            const f = (sw as { flag: string }).flag.trim();
+            if (f.startsWith('-')) flags.add(f);
+          }
+        }
+      }
+    }
+  } catch {
+    /* ignore malformed describe-params output */
+  }
+  return flags;
+}
+
+function resolveSiblingBmoeCli(binary: string): string | null {
+  const base = path.basename(binary).toLowerCase();
+  if (!base.startsWith('bmoe-server')) return null;
+  const ext = path.extname(binary);
+  const candidate = path.join(path.dirname(binary), `bmoe-cli${ext}`);
+  return existsSync(candidate) ? candidate : null;
+}
+
 export async function probeSupportedFlags(binary: string, prefixArgs: string[], env: NodeJS.ProcessEnv): Promise<HelpProbe> {
   let mtime = 0;
   try {
@@ -56,7 +100,16 @@ export async function probeSupportedFlags(binary: string, prefixArgs: string[], 
   } catch {
     /* 존재하지 않으면 실행 단계에서 오류 처리 */
   }
-  const key = `${binary}|${prefixArgs.join(' ')}|${mtime}`;
+  const siblingBmoeCli = resolveSiblingBmoeCli(binary);
+  let siblingMtime = 0;
+  if (siblingBmoeCli) {
+    try {
+      siblingMtime = statSync(siblingBmoeCli).mtimeMs;
+    } catch {
+      siblingMtime = 0;
+    }
+  }
+  const key = `${binary}|${prefixArgs.join(' ')}|${mtime}|${siblingMtime}`;
   const cached = probeCache.get(key);
   if (cached) return cached;
   const result = await new Promise<HelpProbe>((resolve) => {
@@ -76,6 +129,25 @@ export async function probeSupportedFlags(binary: string, prefixArgs: string[], 
       resolve({ flags: new Set(), text: '', ok: false });
     }
   });
+  // bmoe-server --help는 HTTP 래퍼 플래그만 출력하고 100+ 엔진 플래그는 sibling `bmoe-cli --describe-params` JSON으로 제공합니다.
+  if (siblingBmoeCli) {
+    const extraFlags = await new Promise<Set<string>>((resolve) => {
+      try {
+        execFile(
+          siblingBmoeCli,
+          ['--describe-params'],
+          { env, timeout: 15000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 },
+          (_err, stdout) => {
+            resolve(parseBmoeDescribeParamsFlags(String(stdout || '')));
+          }
+        );
+      } catch {
+        resolve(new Set());
+      }
+    });
+    for (const f of extraFlags) result.flags.add(f);
+    if (extraFlags.size > 0) result.ok = true;
+  }
   if (result.ok) probeCache.set(key, result);
   return result;
 }

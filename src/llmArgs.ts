@@ -20,6 +20,102 @@ export interface LlamaArgsInput {
   port: number;
   preset: LlmPreset;
   probe: HelpProbe | null;
+  isMoeModel?: boolean;
+  modelSizeBytes?: number;
+  gpuVramTotalMb?: number;
+  gpuVramFreeMb?: number;
+}
+
+export interface LlamaMoeAutoPlan {
+  enabled: boolean;
+  moeCacheMib: number;
+  cacheTypeK: LlmPreset['cache_type_k'];
+  cacheTypeV: LlmPreset['cache_type_v'];
+  batchSize: number;
+  ubatchSize: number;
+  note?: string;
+}
+
+function kvBytesPer1kTokensMb(kvType: string): number {
+  const t = String(kvType || 'q8_0').toLowerCase();
+  if (t === 'q4_0' || t === 'q4_1' || t === 'iq4_nl') return 9;
+  if (t === 'q5_0' || t === 'q5_1') return 11;
+  if (t === 'q8_0' || t === 'f8_e4m3') return 16;
+  if (t === 'f32') return 56;
+  return 28; // f16 / bf16
+}
+
+/**
+ * VRAM을 초과하는 중대형 MoE 모델(예: 26B-A4B Q5_K_M on 8GB GPU)을 llama-server로 실행할 때
+ * `--fit on`의 정적 오프로드(26~28 tok/s) 대신 `--fit off -ngl 99 --cpu-moe --moe-cache-mib` LRU 캐시 경로(45~52+ tok/s)를
+ * 안전 VRAM 여유분 내에서 자동 계획합니다.
+ */
+export function planLlamaMoeGpuCache(opts: {
+  preset: LlmPreset;
+  probe: HelpProbe | null;
+  isMoeModel?: boolean;
+  modelSizeBytes?: number;
+  gpuVramTotalMb?: number;
+  gpuVramFreeMb?: number;
+  mtpEnabled?: boolean;
+  hasExplicitMoeFlags?: boolean;
+}): LlamaMoeAutoPlan {
+  const p = opts.preset;
+  const fallback: LlamaMoeAutoPlan = {
+    enabled: false,
+    moeCacheMib: p.moe_cache_mb ?? 0,
+    cacheTypeK: p.cache_type_k,
+    cacheTypeV: p.cache_type_v,
+    batchSize: p.batch_size,
+    ubatchSize: p.ubatch_size,
+  };
+  if (!opts.isMoeModel) return fallback;
+  if (!opts.probe?.ok || !opts.probe.flags.has('--moe-cache-mib')) return fallback;
+  if (p.n_gpu_layers === 0) return fallback;
+  if (opts.hasExplicitMoeFlags) return fallback;
+  if (p.n_cpu_moe > 0 || (p.moe_cache_mb ?? 0) > 0 || (Array.isArray(p.override_tensor) && p.override_tensor.length > 0)) {
+    return fallback;
+  }
+  const totalVramMb = typeof opts.gpuVramTotalMb === 'number' && Number.isFinite(opts.gpuVramTotalMb) ? opts.gpuVramTotalMb : 0;
+  const modelBytes = typeof opts.modelSizeBytes === 'number' && Number.isFinite(opts.modelSizeBytes) ? opts.modelSizeBytes : 0;
+  if (totalVramMb <= 0 || modelBytes <= totalVramMb * 1024 * 1024 * 1.1) {
+    return fallback;
+  }
+
+  // MoE 모델에서는 f16/bf16 KV 캐시가 GPU 전문가 캐시 공간을 잠식하므로 q8_0으로 자동 절감
+  const cacheTypeK = p.cache_type_k === 'f16' || p.cache_type_k === 'bf16' || p.cache_type_k === 'f32' ? 'q8_0' : p.cache_type_k;
+  const cacheTypeV = p.cache_type_v === 'f16' || p.cache_type_v === 'bf16' || p.cache_type_v === 'f32' ? 'q8_0' : p.cache_type_v;
+  const isVramTight = totalVramMb <= 12288;
+  // 8~12GB GPU에서 batch_size=2048은 CUDA compute 버퍼로 ~500 MiB를 추가 소비하므로 512/256으로 최적화해 MoE 캐시 확보
+  const batchSize = isVramTight ? Math.min(p.batch_size, 512) : p.batch_size;
+  const ubatchSize = isVramTight ? Math.min(p.ubatch_size, 256) : p.ubatch_size;
+
+  const modelSizeMb = modelBytes / (1024 * 1024);
+  // 비전문가(어텐션·임베딩·출력) + 컴퓨트 버퍼 기본 점유량 (26B Q5_K_M 실측 ~2650 MiB = 모델 크기의 ~14.8%)
+  const denseBaseMb = Math.min(4096, Math.max(1500, Math.round(modelSizeMb * 0.148)));
+  const kvPer1k = (kvBytesPer1kTokensMb(cacheTypeK) + kvBytesPer1kTokensMb(cacheTypeV)) / 2;
+  const kvMb = Math.round((Math.max(1024, p.ctx_size) / 1024) * kvPer1k);
+  const mtpMb = opts.mtpEnabled ? 430 : 0;
+  // Windows WDDM 스필 방지를 위한 안전 여유분(550 MiB 이상 확보)
+  const freeVramMb = typeof opts.gpuVramFreeMb === 'number' && opts.gpuVramFreeMb > 1024 ? opts.gpuVramFreeMb : 0;
+  const usableTargetMb =
+    freeVramMb > 0
+      ? Math.min(totalVramMb - 550, freeVramMb - 320)
+      : totalVramMb - 550;
+  const rawBudget = usableTargetMb - denseBaseMb - kvMb - mtpMb;
+  if (rawBudget < 512) {
+    return fallback;
+  }
+  const moeCacheMib = Math.max(512, Math.floor(rawBudget / 100) * 100);
+  return {
+    enabled: true,
+    moeCacheMib,
+    cacheTypeK,
+    cacheTypeV,
+    batchSize,
+    ubatchSize,
+    note: `MoE 자동 고속화: GPU 전문가 캐시 ${moeCacheMib} MiB · KV ${cacheTypeK}/${cacheTypeV} · 배치 ${batchSize}/${ubatchSize}`,
+  };
 }
 
 export interface LlamaArgsResult {
@@ -49,6 +145,7 @@ export interface BmoeArgsInput {
   probe: HelpProbe | null;
   hostTotalRamMb?: number;
   modelSizeBytes?: number;
+  gpuVramTotalMb?: number;
 }
 
 const BMOE_SUPPORTED_KV_TYPES = new Set([
@@ -234,13 +331,27 @@ export function buildBmoeArgs(input: BmoeArgsInput): LlamaArgsResult {
       if (!hasExtraBmoeFlag(['--mtp-head'])) {
         add(['--mtp-head'], externalMtpPath);
       }
+      const lowVramGuard =
+        typeof input.gpuVramTotalMb === 'number' &&
+        input.gpuVramTotalMb > 0 &&
+        input.gpuVramTotalMb <= 9000 &&
+        typeof input.modelSizeBytes === 'number' &&
+        input.modelSizeBytes > input.gpuVramTotalMb * 1024 * 1024;
       if (
         input.cudaAvailable === true &&
+        !lowVramGuard &&
         p.n_gpu_layers !== 0 &&
         (!probe || !probe.ok || probe.flags.has('--mtp-head-on-devices')) &&
         !hasExtraBmoeFlag(['--mtp-head-on-devices', '--no-mtp-head-on-devices'])
       ) {
         add(['--mtp-head-on-devices']);
+      } else if (
+        lowVramGuard &&
+        probe?.ok &&
+        probe.flags.has('--no-mtp-head-on-devices') &&
+        !hasExtraBmoeFlag(['--mtp-head-on-devices', '--no-mtp-head-on-devices'])
+      ) {
+        add(['--no-mtp-head-on-devices']);
       }
     }
     addBmoeDraftWidth(true);
@@ -301,24 +412,47 @@ export function buildLlamaArgs(input: LlamaArgsInput): LlamaArgsResult {
       return flags.some((t) => f === t.toLowerCase() || f.startsWith(`${t.toLowerCase()}=`));
     });
 
+  const mtpEnabledForPlan =
+    input.specMtpEnabled !== undefined
+      ? Boolean(input.specMtpEnabled)
+      : p.specMtpEnabled === true || p.speculative_mode === 'draft-mtp';
+  const hasExplicitMoeFlags = hasExtraFlag(['--cpu-moe', '-cmoe', '--n-cpu-moe', '-ncmoe', '--moe-cache-mib', '--override-tensor', '-ot']);
+  const moeAutoPlan = planLlamaMoeGpuCache({
+    preset: p,
+    probe,
+    isMoeModel: input.isMoeModel,
+    modelSizeBytes: input.modelSizeBytes,
+    gpuVramTotalMb: input.gpuVramTotalMb,
+    gpuVramFreeMb: input.gpuVramFreeMb,
+    mtpEnabled: mtpEnabledForPlan,
+    hasExplicitMoeFlags,
+  });
+
   g.push(['-m', input.modelPath]);
   g.push(['--host', input.host]);
   g.push(['--port', String(input.port)]);
   add(['--no-webui']);
 
-  // 오프로드 / 메모리 배치
-  add(['--fit'], p.fit);
-  if (p.fit === 'on') add(['--fitc', '--fit-ctx'], p.fit_ctx);
-  if (typeof p.n_gpu_layers === 'number') add(['-ngl', '--gpu-layers', '--n-gpu-layers'], p.n_gpu_layers);
-  if (p.cpu_moe) add(['--cpu-moe', '-cmoe']);
-  else if (p.n_cpu_moe > 0) add(['--n-cpu-moe', '-ncmoe'], p.n_cpu_moe);
-  if (
-    typeof p.moe_cache_mb === 'number' &&
-    p.moe_cache_mb > 0 &&
-    (!probe || !probe.ok || probe.flags.has('--moe-cache-mib')) &&
-    !hasExtraFlag(['--moe-cache-mib'])
-  ) {
-    add(['--moe-cache-mib'], Math.round(p.moe_cache_mb));
+  // 오프로드 / 메모리 배치 (VRAM 초과 MoE 모델은 --fit on 대신 --fit off -ngl 99 --cpu-moe --moe-cache-mib 자동 적용)
+  if (moeAutoPlan.enabled) {
+    add(['--fit'], 'off');
+    add(['-ngl', '--gpu-layers', '--n-gpu-layers'], 99);
+    add(['--cpu-moe', '-cmoe']);
+    add(['--moe-cache-mib'], moeAutoPlan.moeCacheMib);
+  } else {
+    add(['--fit'], p.fit);
+    if (p.fit === 'on') add(['--fitc', '--fit-ctx'], p.fit_ctx);
+    if (typeof p.n_gpu_layers === 'number') add(['-ngl', '--gpu-layers', '--n-gpu-layers'], p.n_gpu_layers);
+    if (p.cpu_moe) add(['--cpu-moe', '-cmoe']);
+    else if (p.n_cpu_moe > 0) add(['--n-cpu-moe', '-ncmoe'], p.n_cpu_moe);
+    if (
+      typeof p.moe_cache_mb === 'number' &&
+      p.moe_cache_mb > 0 &&
+      (!probe || !probe.ok || probe.flags.has('--moe-cache-mib')) &&
+      !hasExtraFlag(['--moe-cache-mib'])
+    ) {
+      add(['--moe-cache-mib'], Math.round(p.moe_cache_mb));
+    }
   }
   for (const ot of p.override_tensor) {
     if (ot.trim()) add(['--override-tensor', '-ot'], ot.trim());
@@ -353,19 +487,20 @@ export function buildLlamaArgs(input: LlamaArgsInput): LlamaArgsResult {
   add(['--main-gpu', '-mg'], p.main_gpu);
 
   // 어텐션 / KV 캐시
+  const effectiveFlashAttn = moeAutoPlan.enabled ? 'on' : p.flash_attn;
   const faFlag = pickFlag(probe, ['--flash-attn', '-fa']);
   if (faFlag) {
-    if (flashAttnValueStyle(probe)) g.push([faFlag, p.flash_attn]);
-    else if (p.flash_attn === 'on') g.push([faFlag]);
+    if (flashAttnValueStyle(probe)) g.push([faFlag, effectiveFlashAttn]);
+    else if (effectiveFlashAttn === 'on') g.push([faFlag]);
   }
-  add(['--cache-type-k', '-ctk'], p.cache_type_k);
-  add(['--cache-type-v', '-ctv'], p.cache_type_v);
+  add(['--cache-type-k', '-ctk'], moeAutoPlan.enabled ? moeAutoPlan.cacheTypeK : p.cache_type_k);
+  add(['--cache-type-v', '-ctv'], moeAutoPlan.enabled ? moeAutoPlan.cacheTypeV : p.cache_type_v);
   if (p.swa_full) add(['--swa-full']);
 
   // 컨텍스트 / 배치 / 스레드
   add(['--ctx-size', '-c'], p.ctx_size);
-  add(['--batch-size', '-b'], p.batch_size);
-  add(['--ubatch-size', '-ub'], p.ubatch_size);
+  add(['--batch-size', '-b'], moeAutoPlan.enabled ? moeAutoPlan.batchSize : p.batch_size);
+  add(['--ubatch-size', '-ub'], moeAutoPlan.enabled ? moeAutoPlan.ubatchSize : p.ubatch_size);
   add(['--parallel', '-np'], p.parallel);
   if (p.threads > 0) add(['--threads', '-t'], p.threads);
   if (p.threads_batch > 0) add(['--threads-batch', '-tb'], p.threads_batch);

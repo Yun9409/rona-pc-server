@@ -185,14 +185,22 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
     }
   }
 
-  // 최신 sd-server --attn-type (SageAttention/Flash) 우선 지원, 미지정 시 기존 --flash-attn 동작 유지
+  // 최신 sd-server --attn-type (SageAttention 우선) 지원, 미지원 실행 파일 또는 CPU 환경에서만 내부 안전 폴백
   const hasExtraAttn =
     extraFlags.has('--flash-attn') ||
     extraFlags.has('--attn-type') ||
     extraFlags.has('--diffusion-fa') ||
     extraFlags.has('--fa');
   const explicitAttnType = (p.attn_type || '').trim();
+  const explicitFlashMode = (p.flash_attn_mode || '').trim();
   const flashAttnVal = resolveFlashAttnValue(p);
+  const flashExplicitlyOff =
+    p.flash_attn === false ||
+    p.flash_attn === 'false' ||
+    p.flash_attn === '0' ||
+    (typeof p.flash_attn === 'string' && p.flash_attn.trim().toLowerCase() === 'off') ||
+    flashAttnVal.toLowerCase() === 'off';
+
   if (!hasExtraAttn) {
     if (explicitAttnType) {
       const guardedAttn = sanitizeAttnTypeExpr(explicitAttnType, input.gpu, attnWarnings);
@@ -221,9 +229,17 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
           }
         }
       }
-    } else if (flashAttnVal) {
-      if (ADVANCED_ATTN_TOKEN_RE.test(flashAttnVal)) {
-        const guardedAttn = sanitizeAttnTypeExpr(flashAttnVal, input.gpu, attnWarnings);
+    } else if (flashExplicitlyOff) {
+      const attnTypeFlag = probe && probe.ok ? pickFlag(probe, ['--attn-type']) : null;
+      if (attnTypeFlag) {
+        g.push([attnTypeFlag, 'off']);
+      } else {
+        const modernFlag = pickFlag(probe, ['--flash-attn']);
+        if (modernFlag) g.push([modernFlag, 'off']);
+      }
+    } else if (explicitFlashMode) {
+      if (ADVANCED_ATTN_TOKEN_RE.test(explicitFlashMode)) {
+        const guardedAttn = sanitizeAttnTypeExpr(explicitFlashMode, input.gpu, attnWarnings);
         if (input.gpu?.backend === 'cpu' && ADVANCED_ATTN_TOKEN_RE.test(guardedAttn)) {
           if (guardedAttn.toLowerCase() !== 'sage') {
             attnWarnings.push(
@@ -243,9 +259,41 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
       } else {
         const modernFlag = pickFlag(probe, ['--flash-attn']);
         if (modernFlag) {
-          g.push([modernFlag, flashAttnVal]);
-        } else if (flashAttnVal.toLowerCase() !== 'off') {
+          g.push([modernFlag, explicitFlashMode]);
+        } else if (explicitFlashMode.toLowerCase() !== 'off') {
           add(['--diffusion-fa', '--fa']);
+        }
+      }
+    } else if (flashAttnVal) {
+      if (ADVANCED_ATTN_TOKEN_RE.test(flashAttnVal)) {
+        const guardedAttn = sanitizeAttnTypeExpr(flashAttnVal, input.gpu, attnWarnings);
+        if (input.gpu?.backend === 'cpu' && ADVANCED_ATTN_TOKEN_RE.test(guardedAttn)) {
+          if (guardedAttn.toLowerCase() !== 'sage') {
+            attnWarnings.push(
+              `CPU 환경에서는 ${guardedAttn} 어텐션을 사용할 수 없어 기본 어텐션으로 폴백했습니다.`
+            );
+          }
+        } else {
+          const attnTypeFlag = probe && probe.ok ? pickFlag(probe, ['--attn-type']) : '--attn-type';
+          if (attnTypeFlag) {
+            g.push([attnTypeFlag, guardedAttn]);
+          } else {
+            const modernFlag = pickFlag(probe, ['--flash-attn']);
+            if (modernFlag) g.push([modernFlag, 'off,diffusion=on,vae=on']);
+            else add(['--diffusion-fa', '--fa']);
+          }
+        }
+      } else if (input.gpu?.backend !== 'cpu') {
+        const attnTypeFlag = probe && probe.ok ? pickFlag(probe, ['--attn-type']) : '--attn-type';
+        if (attnTypeFlag) {
+          g.push([attnTypeFlag, 'sage']);
+        } else {
+          const modernFlag = pickFlag(probe, ['--flash-attn']);
+          if (modernFlag) {
+            g.push([modernFlag, flashAttnVal]);
+          } else if (flashAttnVal.toLowerCase() !== 'off') {
+            add(['--diffusion-fa', '--fa']);
+          }
         }
       }
     }

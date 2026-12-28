@@ -336,8 +336,12 @@ export interface LlmEngineRoutingDecision {
  */
 export function resolveLlmEngineForModel(opts: {
   mode?: LlmEngineMode | null;
-  model: Pick<ModelEntry, 'filename' | 'displayName' | 'absolutePath' | 'gguf'>;
+  model: Pick<ModelEntry, 'filename' | 'displayName' | 'absolutePath' | 'gguf'> & { sizeBytes?: number };
   bmoeAvailable: boolean;
+  gpuVramTotalMb?: number;
+  hostTotalRamMb?: number;
+  modelSizeBytes?: number;
+  llamaSupportsMoeCache?: boolean;
 }): LlmEngineRoutingDecision {
   const mode: LlmEngineMode =
     opts.mode === 'llama' || opts.mode === 'bmoe' || opts.mode === 'auto' ? opts.mode : 'auto';
@@ -378,6 +382,34 @@ export function resolveLlmEngineForModel(opts: {
 
   // mode === 'auto'
   if (gguf.isMoe) {
+    const vramMb = typeof opts.gpuVramTotalMb === 'number' && Number.isFinite(opts.gpuVramTotalMb) ? opts.gpuVramTotalMb : 0;
+    const ramMb = typeof opts.hostTotalRamMb === 'number' && Number.isFinite(opts.hostTotalRamMb) ? opts.hostTotalRamMb : 0;
+    const modelBytes =
+      typeof opts.modelSizeBytes === 'number' && opts.modelSizeBytes > 0
+        ? opts.modelSizeBytes
+        : typeof opts.model.sizeBytes === 'number' && opts.model.sizeBytes > 0
+          ? opts.model.sizeBytes
+          : 0;
+    // 8~12GB VRAM GPU에서 시스템 RAM에 상주 가능한 중대형 MoE 모델(예: 26B-A4B Q5_K_M)은
+    // llama-server --cpu-moe --moe-cache-mib 경로가 bmoe-server 대비 +1.5 GiB 더 큰 GPU 전문가 캐시와
+    // 무중단 MTP를 제공해 실측 45~52+ tok/s로 더 빠르므로 자동 우선 라우팅합니다.
+    // (RAM을 초과해 SSD 스트리밍이 필요한 초대형 MoE는 기존대로 BigMoeOnEdge 사용)
+    const exceedsVram = vramMb > 0 && vramMb <= 12288 && modelBytes >= vramMb * 1024 * 1024 * 1.15;
+    const fitsInSystemRam = ramMb > 0 && modelBytes <= ramMb * 1024 * 1024 * 0.78;
+    if (opts.llamaSupportsMoeCache === true && exceedsVram && fitsInSystemRam) {
+      const detail =
+        gguf.expertCount > 0
+          ? `자동 감지: RAM 상주 MoE 모델(expert_count=${gguf.expertCount}) → llama.cpp GPU 전문가 캐시 고속 경로`
+          : '자동 감지: RAM 상주 MoE 모델 → llama.cpp GPU 전문가 캐시 고속 경로';
+      return {
+        mode,
+        activeEngine: 'llama',
+        isMoe: true,
+        gguf,
+        reason: detail,
+      };
+    }
+
     if (opts.bmoeAvailable) {
       const detail =
         gguf.expertCount > 0

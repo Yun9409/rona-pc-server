@@ -15,6 +15,7 @@ import {
   runLocalStt,
   runLocalTts,
   startAudioArtifactInstall,
+  uninstallAudioArtifact,
 } from './audioRuntime';
 import {
   cancelEmbeddingInstall,
@@ -2136,6 +2137,93 @@ async function route(
   }
   if (method === 'POST' && audioPath === '/api/audio/install/cancel') {
     sendJson(res, 200, { ok: true, ...cancelAudioInstall() });
+    return;
+  }
+  const audioModelDeleteMatch =
+    method === 'DELETE' ? audioPath.match(/^\/api\/audio\/models\/([^/]+)$/) : null;
+  if (audioModelDeleteMatch || (method === 'POST' && audioPath === '/api/audio/uninstall')) {
+    let targetIds: string[] = [];
+    if (audioModelDeleteMatch) {
+      targetIds = [decodeURIComponent(audioModelDeleteMatch[1])];
+    } else {
+      const body = await readJson(req);
+      if (Array.isArray(body.ids)) {
+        targetIds = body.ids.filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+      } else if (typeof body.id === 'string' && body.id.trim()) {
+        targetIds = [body.id.trim()];
+      } else if (typeof body.modelId === 'string' && body.modelId.trim()) {
+        targetIds = [body.modelId.trim()];
+      }
+    }
+    if (targetIds.length === 0) {
+      sendError(res, 400, '삭제할 음성 모델 ID가 필요합니다.');
+      return;
+    }
+    const env = { gpu: ctx.gpu, cpu: ctx.cpu, cuda: ctx.runtime.cuda };
+    const results = [];
+    let totalFreedBytes = 0;
+    const removedAll: string[] = [];
+    let anyFailed = false;
+    let firstError = '';
+    for (const id of targetIds) {
+      const r = await uninstallAudioArtifact(ctx.config, id, env);
+      results.push({ id: r.id, ok: r.ok, deleted: r.deleted, freedBytes: r.freedBytes, error: r.error });
+      totalFreedBytes += r.freedBytes;
+      removedAll.push(...r.removedPaths);
+      if (!r.ok && !anyFailed) {
+        anyFailed = true;
+        firstError = r.error || '음성 모델 삭제에 실패했습니다.';
+      }
+    }
+    if (removedAll.length > 0) {
+      runtimeDirSizeCache.delete(ctx.config.runtime_dir);
+      const prevAudio = sanitizeAudioConfig(ctx.config.audio, defaultAudioConfig());
+      const nextAudio = { ...prevAudio };
+      let audioChanged = false;
+      for (const key of [
+        'zonosBinaryDir',
+        'zonosModelDir',
+        'sherpaBinaryDir',
+        'supertonicModelDir',
+        'sttModelDir',
+        'sileroVadModelPath',
+        'whisperModelPath',
+      ] as const) {
+        if (nextAudio[key] && !existsSync(nextAudio[key])) {
+          nextAudio[key] = '';
+          audioChanged = true;
+        }
+      }
+      if (audioChanged) {
+        ctx.applyConfig({ audio: nextAudio });
+      }
+    }
+    const status = getAudioStatus(ctx.config, env);
+    const catalog = getAudioCatalog(ctx.config);
+    if (anyFailed && results.length === 1) {
+      sendJson(res, 400, {
+        ok: false,
+        id: results[0].id,
+        deleted: results[0].deleted,
+        freedBytes: totalFreedBytes,
+        removedPaths: removedAll,
+        error: firstError,
+        status,
+        catalog,
+      });
+      return;
+    }
+    sendJson(res, 200, {
+      ok: !anyFailed,
+      id: results.length === 1 ? results[0].id : undefined,
+      deleted: removedAll.length > 0,
+      freedBytes: totalFreedBytes,
+      removedPaths: removedAll,
+      results,
+      ...(firstError ? { error: firstError } : {}),
+      status,
+      catalog,
+    });
     return;
   }
   if (method === 'GET' && audioPath === '/api/audio/voices') {
