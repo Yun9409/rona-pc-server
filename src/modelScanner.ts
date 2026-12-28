@@ -305,7 +305,34 @@ export function resolveModelRef(
   const pool = catalog.models.filter((m) => categories.includes(m.category));
   const byId = pool.find((m) => m.id === value);
   if (byId) return byId;
-  if (!isSafeRelativePath(value)) return null;
+  const stripExt = (p: string) => p.replace(/\.[^/.]+$/, '');
+  if (!isSafeRelativePath(value)) {
+    const rawNorm = value.replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/+$/, '');
+    const segments = rawNorm.split('/');
+    const isAbsoluteRef = rawNorm.startsWith('/') || /^[a-zA-Z]:\//.test(rawNorm);
+    if (!isAbsoluteRef || segments.some((seg) => seg === '..')) return null;
+    const loraPool = pool.filter((m) => m.category === 'loras');
+    if (loraPool.length === 0) return null;
+    const baseRaw = segments[segments.length - 1] || '';
+    if (!baseRaw || baseRaw === '.' || baseRaw === '..' || !isSafeRelativePath(baseRaw)) return null;
+    const baseLower = baseRaw.toLowerCase();
+    const baseStem = stripExt(baseLower);
+    const rawNormLower = rawNorm.toLowerCase();
+    const byFile = loraPool.filter((m) => m.filename.toLowerCase() === baseLower);
+    if (byFile.length === 1) return byFile[0];
+    if (byFile.length > 1) {
+      const bySuffix = byFile.find((m) => rawNormLower.endsWith(`/${m.relativePath.toLowerCase()}`));
+      return bySuffix || byFile[0];
+    }
+    const byStem = loraPool.filter(
+      (m) =>
+        stripExt(m.filename).toLowerCase() === baseStem ||
+        m.displayName.toLowerCase() === baseLower ||
+        m.displayName.toLowerCase() === baseStem
+    );
+    if (byStem.length >= 1) return byStem[0];
+    return null;
+  }
   const norm = value
     .replace(/\\/g, '/')
     .replace(/^(?:\.\/)+/, '')
@@ -313,15 +340,21 @@ export function resolveModelRef(
     .replace(/\/+$/, '')
     .toLowerCase();
   if (!norm) return null;
-  const stripExt = (p: string) => p.replace(/\.[^/.]+$/, '');
   const byRel = pool.find((m) => m.relativePath.toLowerCase() === norm);
   if (byRel) return byRel;
   const byRelStem = pool.find((m) => stripExt(m.relativePath).toLowerCase() === norm);
   if (byRelStem) return byRelStem;
   const base = norm.split('/').pop() || norm;
+  const baseStem = stripExt(base);
   const byFile = pool.filter((m) => m.filename.toLowerCase() === base);
   if (byFile.length === 1) return byFile[0];
-  const byDisplay = pool.filter((m) => m.displayName.toLowerCase() === norm || m.displayName.toLowerCase() === base);
+  const byDisplay = pool.filter(
+    (m) =>
+      m.displayName.toLowerCase() === norm ||
+      m.displayName.toLowerCase() === base ||
+      m.displayName.toLowerCase() === baseStem ||
+      stripExt(m.filename).toLowerCase() === baseStem
+  );
   if (byDisplay.length >= 1) return byDisplay[0];
   return null;
 }

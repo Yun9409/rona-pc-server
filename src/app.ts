@@ -21,7 +21,7 @@ import type { CpuInfo, GpuInfo, ModelCatalog, PresetStore, ServerConfig } from '
 import { ServerUpdater, type UpdaterOptions } from './updater';
 import { VramManager } from './vramManager';
 
-export const SERVER_VERSION = '1.0.69';
+export const SERVER_VERSION = '1.0.70';
 
 export interface AppContext {
   appVersion: string;

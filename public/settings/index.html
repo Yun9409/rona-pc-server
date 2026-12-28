@@ -287,8 +287,7 @@
   ];
   var SD_SECTIONS = [
     { title: '메모리 · 속도 · 호환성', fields: [
-      { k: 'flash_attn', label: 'Flash Attention 사용', type: 'bool', hint: '켜면 기본적으로 확산 모델과 VAE에 적용합니다.' },
-      { k: 'flash_attn_mode', label: 'Flash Attention 세부 모드', type: 'select', opts: [['', '기본 설정 따름'], ['off,diffusion=on,vae=on', '확산 + VAE'], ['off,diffusion=on', '확산만'], ['on', '전체 켜기'], ['auto', '자동'], ['off', '끄기']] },
+      { k: 'attn_type', label: '어텐션 가속 · 이미지 생성 전용', type: 'select', opts: [['sage', 'SageAttention · sage'], ['sage2', 'SageAttention 2 · sage2'], ['sage2++', 'SageAttention 2++ · sage2++'], ['int8', 'INT8 Attention · int8'], ['off', '사용 안 함 · off']], hint: '이미지 생성 전용 가속 설정입니다. GPU 환경에서는 SageAttention 계열이 기본 적용되며 미지원 환경에서는 안전하게 자동 전환됩니다.' },
       { k: 'lora_apply_mode', label: 'LoRA 적용 방식', type: 'select', opts: [['auto', '자동'], ['immediately', '가중치 병합'], ['at_runtime', '실행 시 적용']], hint: '양자화 모델에서는 자동 모드가 화질 저하를 방지합니다.' },
       { k: 'offload_to_cpu', label: '가중치 CPU 오프로드', type: 'bool' },
       { k: 'clip_on_cpu', label: '텍스트 인코더 CPU 유지', type: 'bool' },
@@ -687,7 +686,10 @@
   function currentSdPreset() {
     var p = state.presets; var sel = state.sdSel;
     var src = sel === '__default__' ? p.sd_default : (p.sd[sel] || p.sd_default);
-    return JSON.parse(JSON.stringify(src));
+    var copy = JSON.parse(JSON.stringify(src));
+    var rawAttn = typeof copy.attn_type === 'string' ? copy.attn_type.trim() : '';
+    if (!rawAttn) copy.attn_type = copy.flash_attn === false ? 'off' : 'sage';
+    return copy;
   }
   function renderSd() {
     var root = $('#tab-sd'); root.textContent = ''; if (!state.presets) return;
@@ -702,7 +704,12 @@
       el('div', { class: 'field' }, [el('label', { text: '적용 대상 모델' }), sel])
     ]));
     var formBox = el('div', { class: 'card' });
-    renderSections(formBox, SD_SECTIONS, state.sd, state.presets.cpu, function () {});
+    renderSections(formBox, SD_SECTIONS, state.sd, state.presets.cpu, function (k) {
+      if (k === 'attn_type') {
+        state.sd.flash_attn = state.sd.attn_type !== 'off';
+        state.sd.flash_attn_mode = '';
+      }
+    });
     root.appendChild(formBox);
     root.appendChild(el('div', { class: 'row' }, [
       el('button', { class: 'btn', text: '현재 GPU 권장 프리셋 적용', onclick: function () { state.sd = JSON.parse(JSON.stringify(state.presets.recommended.sd)); renderSd(); toast('현재 PC 환경에 맞는 권장값을 채웠습니다. 저장해야 적용됩니다.'); } }),
