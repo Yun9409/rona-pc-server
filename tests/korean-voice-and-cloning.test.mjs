@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -353,5 +354,223 @@ describe('신규 /api/audio/* 라우트 및 보이스 뱅크·ElevenLabs Pull �
 
     const indexJson = readFileSync(path.join(tmpHome, 'voices', 'index.json'), 'utf8');
     assert.ok(!indexJson.includes('sk_test_secret_key'));
+  });
+});
+
+describe('ZONOS3-Mini 서버 클로닝 기동 설정 및 단일 보이스 소스 배타 전송', () => {
+  it('buildZonosServerConfigPayload, buildZonosServerArgs 및 ensureZonosServerRunning이 task=clon, mode=offline, path 키로 서버를 기동함', async () => {
+    const backbonePath = 'C:\\models\\ZONOS3-Mini-GGUF\\backbone-ptq.gguf';
+    const voicesDirPath = 'C:\\server-data\\voices';
+    const configPath = 'C:\\tmp\\rona-zonos3-server.json';
+
+    const cfgPayload = lib.buildZonosServerConfigPayload({ backbonePath, backend: 'cpu' });
+    assert.equal(cfgPayload.models.length, 1);
+    const modelCfg = cfgPayload.models[0];
+    assert.equal(modelCfg.id, 'zonos3');
+    assert.equal(modelCfg.family, 'zonos3');
+    assert.equal(modelCfg.path, backbonePath);
+    assert.equal('model' in modelCfg, false);
+    assert.equal(modelCfg.task, 'clon');
+    assert.equal(modelCfg.mode, 'offline');
+    assert.equal(modelCfg.backend, 'cpu');
+    assert.deepEqual(modelCfg.session_options, {
+      'zonos3.voice_cache_slots': 8,
+      'zonos3.encoder_backend': 'cpu',
+    });
+
+    const args = lib.buildZonosServerArgs({
+      backbonePath,
+      backend: 'cpu',
+      port: 12345,
+      voicesDirPath,
+      configPath,
+    });
+    const readFlagValue = (flag) => {
+      const idx = args.indexOf(flag);
+      assert.ok(idx >= 0 && idx + 1 < args.length, `인자 누락: ${flag}`);
+      return args[idx + 1];
+    };
+    assert.equal(readFlagValue('--task'), 'clon');
+    assert.equal(readFlagValue('--mode'), 'offline');
+    assert.equal(readFlagValue('--model'), backbonePath);
+    assert.equal(readFlagValue('--family'), 'zonos3');
+    assert.equal(readFlagValue('--config'), configPath);
+    assert.equal(readFlagValue('--voice-dir'), voicesDirPath);
+
+    const tmpVoicesDir = mkdtempSync(path.join(os.tmpdir(), 'rona-zonos-cfg-test-'));
+    const healthServer = http.createServer((req, res) => {
+      if (req.method === 'GET' && req.url === '/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true}');
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    let capturedArgs = null;
+    let capturedConfigPath = '';
+    let capturedConfigJson = null;
+
+    try {
+      await new Promise((resolve) => healthServer.listen(0, '127.0.0.1', resolve));
+      const mockPort = healthServer.address().port;
+
+      const baseUrl = await lib.ensureZonosServerRunning({
+        serverBinaryPath: 'C:\\runtime\\audiocpp_server.exe',
+        backbonePath,
+        backend: 'cpu',
+        port: mockPort,
+        voicesDirPath: tmpVoicesDir,
+        spawnImpl: (_bin, spawnArgs) => {
+          capturedArgs = spawnArgs;
+          const cfgIdx = spawnArgs.indexOf('--config');
+          assert.ok(cfgIdx >= 0 && cfgIdx + 1 < spawnArgs.length);
+          capturedConfigPath = spawnArgs[cfgIdx + 1];
+          capturedConfigJson = JSON.parse(readFileSync(capturedConfigPath, 'utf8'));
+
+          const fakeChild = Object.assign(new EventEmitter(), {
+            exitCode: null,
+            killed: false,
+            kill() {
+              if (!this.killed) {
+                this.killed = true;
+                this.exitCode = 0;
+                queueMicrotask(() => this.emit('exit', 0, 'SIGTERM'));
+              }
+              return true;
+            },
+          });
+          return fakeChild;
+        },
+      });
+
+      assert.equal(baseUrl, `http://127.0.0.1:${mockPort}`);
+      assert.ok(Array.isArray(capturedArgs));
+      assert.equal(capturedArgs[capturedArgs.indexOf('--task') + 1], 'clon');
+      assert.equal(capturedArgs[capturedArgs.indexOf('--mode') + 1], 'offline');
+      assert.equal(capturedArgs[capturedArgs.indexOf('--config') + 1], capturedConfigPath);
+      assert.equal(capturedConfigJson.models[0].path, backbonePath);
+      assert.equal(capturedConfigJson.models[0].task, 'clon');
+      assert.equal(capturedConfigJson.models[0].mode, 'offline');
+      assert.equal('model' in capturedConfigJson.models[0], false);
+
+      await lib.stopZonosServer();
+      assert.equal(existsSync(capturedConfigPath), false);
+    } finally {
+      await lib.stopZonosServer();
+      await new Promise((resolve) => healthServer.close(resolve));
+      rmSync(tmpVoicesDir, { recursive: true, force: true });
+    }
+  });
+
+  it('buildZonosServerSpeechPayload 및 synthesizeZonosChunkViaServer가 단일 보이스 소스 배타 우선순위와 boolean text_normalization을 지킴', async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'rona-zonos-payload-test-'));
+    const embeddingPath = path.join(tmpDir, 'ellie.embedding.npy');
+    const voiceRefPath = path.join(tmpDir, 'ellie.wav');
+    const missingEmbeddingPath = path.join(tmpDir, 'missing.embedding.npy');
+    const missingVoiceRefPath = path.join(tmpDir, 'missing.wav');
+    const dummyWav = lib.encodeWav16BitMono(makeToneSamples(0.2, 44100, 340, 0.2), 44100);
+    writeFileSync(embeddingPath, Buffer.alloc(192 * 4, 0));
+    writeFileSync(voiceRefPath, dummyWav);
+
+    const receivedBodies = [];
+    const mockServer = http.createServer((req, res) => {
+      if (req.method === 'POST' && req.url === '/v1/audio/speech') {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          const voiceSources = [
+            'voice' in body ? 'voice' : null,
+            'voice_ref' in body ? 'voice_ref' : null,
+            body.options && 'speaker_embedding_file' in body.options ? 'speaker_embedding_file' : null,
+          ].filter(Boolean);
+          if (voiceSources.length > 1) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: `zonos3: give one voice source (${voiceSources.join(', ')})` }));
+            return;
+          }
+          receivedBodies.push(body);
+          res.writeHead(200, { 'Content-Type': 'audio/wav' });
+          res.end(dummyWav);
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    try {
+      await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+      const baseUrl = `http://127.0.0.1:${mockServer.address().port}`;
+
+      // 1) embeddingPath 존재 -> options.speaker_embedding_file만 전송
+      const p1 = lib.buildZonosServerSpeechPayload({
+        chunk: '테스트 문장 1',
+        voiceId: 'v_ellie_test',
+        voiceRefPath,
+        embeddingPath,
+        language: 'ko',
+        textNormalization: true,
+      });
+      assert.equal(p1.options.speaker_embedding_file, embeddingPath);
+      assert.equal('voice' in p1, false);
+      assert.equal('voice_ref' in p1, false);
+      assert.equal(typeof p1.options.text_normalization, 'boolean');
+      assert.equal(p1.options.text_normalization, true);
+
+      await lib.synthesizeZonosChunkViaServer({
+        baseUrl,
+        chunk: '테스트 문장 1',
+        voiceId: 'v_ellie_test',
+        voiceRefPath,
+        embeddingPath,
+        language: 'ko',
+        textNormalization: true,
+      });
+
+      // 2) embeddingPath 없음/미존재 + voiceRefPath 존재 -> voice_ref만 전송
+      await lib.synthesizeZonosChunkViaServer({
+        baseUrl,
+        chunk: '테스트 문장 2',
+        voiceId: 'v_ellie_test',
+        voiceRefPath,
+        embeddingPath: missingEmbeddingPath,
+        language: 'ko',
+        textNormalization: false,
+      });
+
+      // 3) 둘 다 미존재 + voiceId만 존재 -> voice만 전송
+      await lib.synthesizeZonosChunkViaServer({
+        baseUrl,
+        chunk: '테스트 문장 3',
+        voiceId: 'v_ellie_test',
+        voiceRefPath: missingVoiceRefPath,
+        embeddingPath: missingEmbeddingPath,
+        language: 'ko',
+        textNormalization: true,
+      });
+
+      assert.equal(receivedBodies.length, 3);
+
+      assert.equal(receivedBodies[0].options.speaker_embedding_file, embeddingPath);
+      assert.equal('voice' in receivedBodies[0], false);
+      assert.equal('voice_ref' in receivedBodies[0], false);
+      assert.strictEqual(receivedBodies[0].options.text_normalization, true);
+
+      assert.equal(receivedBodies[1].voice_ref, voiceRefPath);
+      assert.equal('voice' in receivedBodies[1], false);
+      assert.equal('speaker_embedding_file' in receivedBodies[1].options, false);
+      assert.strictEqual(receivedBodies[1].options.text_normalization, false);
+
+      assert.equal(receivedBodies[2].voice, 'v_ellie_test');
+      assert.equal('voice_ref' in receivedBodies[2], false);
+      assert.equal('speaker_embedding_file' in receivedBodies[2].options, false);
+      assert.strictEqual(receivedBodies[2].options.text_normalization, true);
+    } finally {
+      await new Promise((resolve) => mockServer.close(resolve));
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

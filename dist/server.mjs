@@ -13359,7 +13359,7 @@ ${this.tail(proc)}`);
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.66";
+var SERVER_VERSION = "1.0.67";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path13.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path13.dirname(fileURLToPath(import.meta.url));
@@ -15190,6 +15190,49 @@ async function waitForZonosHealth(baseUrl, child, timeoutMs = 25e3) {
   }
   return false;
 }
+function buildZonosServerConfigPayload(params) {
+  return {
+    models: [
+      {
+        id: "zonos3",
+        family: "zonos3",
+        path: params.backbonePath,
+        task: "clon",
+        mode: "offline",
+        backend: params.backend,
+        session_options: {
+          "zonos3.voice_cache_slots": 8,
+          "zonos3.encoder_backend": "cpu"
+        }
+      }
+    ]
+  };
+}
+function buildZonosServerArgs(params) {
+  return [
+    "--host",
+    "127.0.0.1",
+    "--port",
+    String(params.port),
+    "--no-ui",
+    "--backend",
+    params.backend,
+    "--threads",
+    "6",
+    "--voice-dir",
+    params.voicesDirPath,
+    "--model",
+    params.backbonePath,
+    "--family",
+    "zonos3",
+    "--task",
+    "clon",
+    "--mode",
+    "offline",
+    "--config",
+    params.configPath
+  ];
+}
 async function ensureZonosServerRunning(params) {
   const baseUrl = `http://127.0.0.1:${params.port}`;
   if (activeZonosServer && activeZonosServer.child.exitCode === null && !activeZonosServer.child.killed && activeZonosServer.port === params.port && activeZonosServer.backend === params.backend && activeZonosServer.modelPath === params.backbonePath) {
@@ -15204,41 +15247,19 @@ async function ensureZonosServerRunning(params) {
     await stopZonosServer();
     mkdirSync11(params.voicesDirPath, { recursive: true });
     const cfgPath = path15.join(os7.tmpdir(), `rona-zonos3-server-${params.port}.json`);
-    const serverConfigPayload = {
-      models: [
-        {
-          id: "zonos3",
-          family: "zonos3",
-          model: params.backbonePath,
-          backend: params.backend,
-          session_options: {
-            "zonos3.voice_cache_slots": 8,
-            "zonos3.encoder_backend": "cpu"
-          }
-        }
-      ]
-    };
+    const serverConfigPayload = buildZonosServerConfigPayload({
+      backbonePath: params.backbonePath,
+      backend: params.backend
+    });
     writeFileSync8(cfgPath, JSON.stringify(serverConfigPayload, null, 2), "utf8");
-    const args = [
-      "--host",
-      "127.0.0.1",
-      "--port",
-      String(params.port),
-      "--no-ui",
-      "--backend",
-      params.backend,
-      "--threads",
-      "6",
-      "--voice-dir",
-      params.voicesDirPath,
-      "--model",
-      params.backbonePath,
-      "--family",
-      "zonos3",
-      "--config",
-      cfgPath
-    ];
-    const child = spawn5(params.serverBinaryPath, args, {
+    const args = buildZonosServerArgs({
+      backbonePath: params.backbonePath,
+      backend: params.backend,
+      port: params.port,
+      voicesDirPath: params.voicesDirPath,
+      configPath: cfgPath
+    });
+    const child = (params.spawnImpl ?? spawn5)(params.serverBinaryPath, args, {
       cwd: path15.dirname(params.serverBinaryPath),
       env: buildBinaryEnv(params.serverBinaryPath),
       windowsHide: true,
@@ -15956,24 +15977,33 @@ async function runLocalStt(serverCfg, body) {
     rmSync9(tmpDir, { recursive: true, force: true });
   }
 }
-async function synthesizeZonosChunkViaServer(params) {
+function buildZonosServerSpeechPayload(params) {
   const options = {
     language: params.language || "ko",
-    text_normalization: params.textNormalization ? "true" : "false"
+    text_normalization: Boolean(params.textNormalization)
   };
-  if (params.embeddingPath && existsSync15(params.embeddingPath)) {
-    options.speaker_embedding_file = params.embeddingPath;
-  }
+  const hasEmbedding = Boolean(params.embeddingPath && existsSync15(params.embeddingPath));
+  const hasVoiceRef = !hasEmbedding && Boolean(params.voiceRefPath && existsSync15(params.voiceRefPath));
+  const trimmedVoiceId = params.voiceId?.trim() || "";
   const payload = {
     model: "zonos3",
     input: params.chunk,
     text: params.chunk,
     response_format: "wav",
-    ...params.voiceId ? { voice: params.voiceId } : {},
-    ...params.voiceRefPath ? { voice_ref: params.voiceRefPath } : {},
     ...typeof params.speed === "number" ? { speed: params.speed } : {},
     options
   };
+  if (hasEmbedding && params.embeddingPath) {
+    options.speaker_embedding_file = params.embeddingPath;
+  } else if (hasVoiceRef && params.voiceRefPath) {
+    payload.voice_ref = params.voiceRefPath;
+  } else if (trimmedVoiceId) {
+    payload.voice = trimmedVoiceId;
+  }
+  return payload;
+}
+async function synthesizeZonosChunkViaServer(params) {
+  const payload = buildZonosServerSpeechPayload(params);
   let res = await fetch(`${params.baseUrl}/v1/audio/speech`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -16240,7 +16270,12 @@ async function runLocalTts(serverCfg, body) {
             chunkWavs.push(wav);
           }
         } catch (serverErr) {
-          if (!zonosBins.cliPath) throw serverErr;
+          const reason = serverErr instanceof Error ? serverErr.message : String(serverErr);
+          if (!zonosBins.cliPath) {
+            console.warn(`[audioRuntime] ZONOS3-Mini \uC11C\uBC84 \uD569\uC131 \uC2E4\uD328 (CLI \uD3F4\uBC31 \uC5C6\uC74C): ${reason}`);
+            throw serverErr;
+          }
+          console.warn(`[audioRuntime] ZONOS3-Mini \uC11C\uBC84 \uD569\uC131 \uC2E4\uD328, zonos3_cli\uB85C \uD3F4\uBC31\uD569\uB2C8\uB2E4: ${reason}`);
           chunkWavs.length = 0;
           usedEngine = "zonos3_cli";
         }

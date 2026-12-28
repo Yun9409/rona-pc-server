@@ -861,12 +861,67 @@ async function waitForZonosHealth(baseUrl: string, child: ChildProcess, timeoutM
   return false;
 }
 
-async function ensureZonosServerRunning(params: {
+export function buildZonosServerConfigPayload(params: {
+  backbonePath: string;
+  backend: ZonosBackend;
+}) {
+  return {
+    models: [
+      {
+        id: 'zonos3',
+        family: 'zonos3',
+        path: params.backbonePath,
+        task: 'clon',
+        mode: 'offline',
+        backend: params.backend,
+        session_options: {
+          'zonos3.voice_cache_slots': 8,
+          'zonos3.encoder_backend': 'cpu',
+        },
+      },
+    ],
+  };
+}
+
+export function buildZonosServerArgs(params: {
+  backbonePath: string;
+  backend: ZonosBackend;
+  port: number;
+  voicesDirPath: string;
+  configPath: string;
+}): string[] {
+  return [
+    '--host',
+    '127.0.0.1',
+    '--port',
+    String(params.port),
+    '--no-ui',
+    '--backend',
+    params.backend,
+    '--threads',
+    '6',
+    '--voice-dir',
+    params.voicesDirPath,
+    '--model',
+    params.backbonePath,
+    '--family',
+    'zonos3',
+    '--task',
+    'clon',
+    '--mode',
+    'offline',
+    '--config',
+    params.configPath,
+  ];
+}
+
+export async function ensureZonosServerRunning(params: {
   serverBinaryPath: string;
   backbonePath: string;
   backend: ZonosBackend;
   port: number;
   voicesDirPath: string;
+  spawnImpl?: typeof spawn;
 }): Promise<string> {
   const baseUrl = `http://127.0.0.1:${params.port}`;
   if (
@@ -891,43 +946,21 @@ async function ensureZonosServerRunning(params: {
     await stopZonosServer();
     mkdirSync(params.voicesDirPath, { recursive: true });
     const cfgPath = path.join(os.tmpdir(), `rona-zonos3-server-${params.port}.json`);
-    const serverConfigPayload = {
-      models: [
-        {
-          id: 'zonos3',
-          family: 'zonos3',
-          model: params.backbonePath,
-          backend: params.backend,
-          session_options: {
-            'zonos3.voice_cache_slots': 8,
-            'zonos3.encoder_backend': 'cpu',
-          },
-        },
-      ],
-    };
+    const serverConfigPayload = buildZonosServerConfigPayload({
+      backbonePath: params.backbonePath,
+      backend: params.backend,
+    });
     writeFileSync(cfgPath, JSON.stringify(serverConfigPayload, null, 2), 'utf8');
 
-    const args = [
-      '--host',
-      '127.0.0.1',
-      '--port',
-      String(params.port),
-      '--no-ui',
-      '--backend',
-      params.backend,
-      '--threads',
-      '6',
-      '--voice-dir',
-      params.voicesDirPath,
-      '--model',
-      params.backbonePath,
-      '--family',
-      'zonos3',
-      '--config',
-      cfgPath,
-    ];
+    const args = buildZonosServerArgs({
+      backbonePath: params.backbonePath,
+      backend: params.backend,
+      port: params.port,
+      voicesDirPath: params.voicesDirPath,
+      configPath: cfgPath,
+    });
 
-    const child = spawn(params.serverBinaryPath, args, {
+    const child = (params.spawnImpl ?? spawn)(params.serverBinaryPath, args, {
       cwd: path.dirname(params.serverBinaryPath),
       env: buildBinaryEnv(params.serverBinaryPath),
       windowsHide: true,
@@ -1814,7 +1847,45 @@ export async function runLocalStt(
 
 // ───────────────────── 멀티 엔진 한국어 TTS & 클로닝 실행 ─────────────────────
 
-async function synthesizeZonosChunkViaServer(params: {
+export function buildZonosServerSpeechPayload(params: {
+  chunk: string;
+  voiceId?: string;
+  voiceRefPath?: string;
+  embeddingPath?: string;
+  language: string;
+  textNormalization: boolean;
+  speed?: number;
+}): Record<string, unknown> {
+  const options: Record<string, string | boolean> = {
+    language: params.language || 'ko',
+    text_normalization: Boolean(params.textNormalization),
+  };
+
+  const hasEmbedding = Boolean(params.embeddingPath && existsSync(params.embeddingPath));
+  const hasVoiceRef = !hasEmbedding && Boolean(params.voiceRefPath && existsSync(params.voiceRefPath));
+  const trimmedVoiceId = params.voiceId?.trim() || '';
+
+  const payload: Record<string, unknown> = {
+    model: 'zonos3',
+    input: params.chunk,
+    text: params.chunk,
+    response_format: 'wav',
+    ...(typeof params.speed === 'number' ? { speed: params.speed } : {}),
+    options,
+  };
+
+  if (hasEmbedding && params.embeddingPath) {
+    options.speaker_embedding_file = params.embeddingPath;
+  } else if (hasVoiceRef && params.voiceRefPath) {
+    payload.voice_ref = params.voiceRefPath;
+  } else if (trimmedVoiceId) {
+    payload.voice = trimmedVoiceId;
+  }
+
+  return payload;
+}
+
+export async function synthesizeZonosChunkViaServer(params: {
   baseUrl: string;
   chunk: string;
   voiceId?: string;
@@ -1824,24 +1895,7 @@ async function synthesizeZonosChunkViaServer(params: {
   textNormalization: boolean;
   speed?: number;
 }): Promise<Buffer> {
-  const options: Record<string, string> = {
-    language: params.language || 'ko',
-    text_normalization: params.textNormalization ? 'true' : 'false',
-  };
-  if (params.embeddingPath && existsSync(params.embeddingPath)) {
-    options.speaker_embedding_file = params.embeddingPath;
-  }
-
-  const payload: Record<string, unknown> = {
-    model: 'zonos3',
-    input: params.chunk,
-    text: params.chunk,
-    response_format: 'wav',
-    ...(params.voiceId ? { voice: params.voiceId } : {}),
-    ...(params.voiceRefPath ? { voice_ref: params.voiceRefPath } : {}),
-    ...(typeof params.speed === 'number' ? { speed: params.speed } : {}),
-    options,
-  };
+  const payload = buildZonosServerSpeechPayload(params);
 
   let res = await fetch(`${params.baseUrl}/v1/audio/speech`, {
     method: 'POST',
@@ -2155,7 +2209,12 @@ export async function runLocalTts(
             chunkWavs.push(wav);
           }
         } catch (serverErr) {
-          if (!zonosBins.cliPath) throw serverErr;
+          const reason = serverErr instanceof Error ? serverErr.message : String(serverErr);
+          if (!zonosBins.cliPath) {
+            console.warn(`[audioRuntime] ZONOS3-Mini 서버 합성 실패 (CLI 폴백 없음): ${reason}`);
+            throw serverErr;
+          }
+          console.warn(`[audioRuntime] ZONOS3-Mini 서버 합성 실패, zonos3_cli로 폴백합니다: ${reason}`);
           chunkWavs.length = 0;
           usedEngine = 'zonos3_cli';
         }

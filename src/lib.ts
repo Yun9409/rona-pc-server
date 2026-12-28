@@ -146,7 +146,11 @@ export {
 export {
   KOREAN_AUDIO_ARTIFACTS,
   buildOptimalPcAudioConfigForInstalledArtifacts,
+  buildZonosServerArgs,
+  buildZonosServerConfigPayload,
+  buildZonosServerSpeechPayload,
   cancelAudioInstall,
+  ensureZonosServerRunning,
   getAudioCatalog,
   getAudioInstallStatus,
   getAudioStatus,
@@ -158,6 +162,7 @@ export {
   runLocalTts,
   startAudioArtifactInstall,
   stopZonosServer,
+  synthesizeZonosChunkViaServer,
   validateArchiveEntriesSafe,
 } from './audioRuntime';
 export {

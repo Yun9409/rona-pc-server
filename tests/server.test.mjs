@@ -1346,6 +1346,7 @@ describe('경량 온톨로지 카탈로그 · 호환 안내', () => {
     touch('comfy/loras/moss-style-one.safetensors');
     touch('comfy/loras/moss-detail-two.safetensors');
     touch('comfy/text_encoders/qwen3-4b-encoder.gguf');
+    touch('comfy/text_encoders/mock-qwen35-tokenizer.json');
     touch('comfy/vae/moss-vae.safetensors');
     ctx.rescan();
 
@@ -1356,7 +1357,8 @@ describe('경량 온톨로지 카탈로그 · 호환 안내', () => {
     const regLora2 = lib.resolveModelRef(ctx.catalog, 'moss-detail-two.safetensors', ['loras']);
     const qwenEnc = lib.resolveModelRef(ctx.catalog, 'qwen3-4b-encoder.gguf', ['text_encoders']);
     const mossVae = lib.resolveModelRef(ctx.catalog, 'moss-vae.safetensors', ['vae']);
-    assert.ok(mossModel && dmd2Lora && regLora1 && regLora2 && qwenEnc && mossVae);
+    const mockTok = lib.resolveModelRef(ctx.catalog, 'mock-qwen35-tokenizer.json', ['text_encoders']);
+    assert.ok(mossModel && dmd2Lora && regLora1 && regLora2 && qwenEnc && mossVae && mockTok);
 
     const evalRes = lib.evaluateSdGenerationOntology({
       model: mossModel,
@@ -1391,6 +1393,7 @@ describe('경량 온톨로지 카탈로그 · 호환 안내', () => {
           model: mossModel.id,
           vae: mossVae.id,
           llm_encoder: qwenEnc.id,
+          tokenizer: mockTok.id,
           steps: 28,
           cfg_scale: 6.5,
           loras: [
