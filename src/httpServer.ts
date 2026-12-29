@@ -48,6 +48,7 @@ import {
   validateLlmPresetPatch,
   validateSdPresetPatch,
   validateServerEnginePatch,
+  validateServerPassword,
 } from './config';
 import { ensureBmoeRuntimeBinary, ensureRuntimeBinaries, installState, runtimeDirSize } from './cudaRuntime';
 import { applyLlmSafetyGuards } from './flagGuard';
@@ -1085,12 +1086,35 @@ async function route(
   }
   if (p === '/api/config') {
     if (method === 'GET') {
-      sendJson(res, 200, ctx.config);
+      sendJson(res, 200, {
+        ...ctx.config,
+        auth_token_custom: Boolean(ctx.config.auth_token_custom),
+      });
       return;
     }
     if (method === 'PUT' || method === 'PATCH' || method === 'POST') {
       const body = await readJson(req);
-      const out = ctx.applyConfig(body as never);
+      const nextBody: Record<string, unknown> = { ...body };
+      const rawCustomPw =
+        typeof body.server_password === 'string'
+          ? body.server_password
+          : typeof body.auth_token === 'string' && body.auth_token.trim() !== ctx.config.auth_token
+            ? body.auth_token
+            : undefined;
+      if (rawCustomPw !== undefined && rawCustomPw.trim().length > 0) {
+        const check = validateServerPassword(rawCustomPw);
+        if (!check.ok) {
+          throw new HttpError(400, check.error);
+        }
+        nextBody.auth_token = check.value;
+        if (typeof body.auth_token_custom !== 'boolean') {
+          nextBody.auth_token_custom = true;
+        }
+      } else if (typeof body.server_password === 'string' && body.server_password.trim().length === 0) {
+        throw new HttpError(400, '서버 비밀번호는 4자 이상 입력해 주세요.');
+      }
+      delete nextBody.server_password;
+      const out = ctx.applyConfig(nextBody as never);
       if ('llm_engine' in body && body.llm_engine !== undefined && out.config.llm_engine) {
         ctx.applyPresets({
           ...ctx.presets,
@@ -1098,7 +1122,14 @@ async function route(
         });
         ctx.manager.notifyEngineSettingsUpdated({ llmChanged: true });
       }
-      sendJson(res, 200, { config: out.config, restartRequired: out.restartRequired, models: publicCatalog(ctx.catalog).counts });
+      sendJson(res, 200, {
+        config: {
+          ...out.config,
+          auth_token_custom: Boolean(out.config.auth_token_custom),
+        },
+        restartRequired: out.restartRequired,
+        models: publicCatalog(ctx.catalog).counts,
+      });
       return;
     }
   }

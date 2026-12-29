@@ -344,6 +344,7 @@ function defaultConfig() {
     port: 8787,
     auth_enabled: true,
     auth_token: randomBytes(16).toString("hex"),
+    auth_token_custom: false,
     allow_localhost_without_auth: true,
     llm_idle_timeout_sec: 300,
     sd_unload_grace_sec: 0,
@@ -920,14 +921,37 @@ function sanitizeSdPreset(input, base = defaultSdPreset()) {
     extra_args: str(src.extra_args, base.extra_args)
   };
 }
+function validateServerPassword(raw) {
+  if (typeof raw !== "string") {
+    return { ok: false, error: "\uC11C\uBC84 \uBE44\uBC00\uBC88\uD638 \uD615\uC2DD\uC774 \uC62C\uBC14\uB974\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4." };
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length < 4) {
+    return { ok: false, error: "\uC11C\uBC84 \uBE44\uBC00\uBC88\uD638\uB294 4\uC790 \uC774\uC0C1 \uC785\uB825\uD574 \uC8FC\uC138\uC694." };
+  }
+  if (trimmed.length > 128) {
+    return { ok: false, error: "\uC11C\uBC84 \uBE44\uBC00\uBC88\uD638\uB294 128\uC790 \uC774\uD558\uB85C \uC785\uB825\uD574 \uC8FC\uC138\uC694." };
+  }
+  if (/[^\x21-\x7E]/.test(trimmed)) {
+    return {
+      ok: false,
+      error: "\uC11C\uBC84 \uBE44\uBC00\uBC88\uD638\uB294 \uACF5\uBC31\xB7\uC904\uBC14\uAFC8 \uC5C6\uB294 \uC601\uBB38, \uC22B\uC790, \uAE30\uD638\uB9CC \uC0AC\uC6A9\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4."
+    };
+  }
+  return { ok: true, value: trimmed };
+}
 function sanitizeConfig(input, base) {
   const src = input && typeof input === "object" ? input : {};
-  const token = str(src.auth_token, base.auth_token).trim();
+  const hasServerPassword = typeof src.server_password === "string" && src.server_password.trim().length > 0;
+  const rawTokenCandidate = hasServerPassword ? String(src.server_password).trim() : str(src.auth_token, base.auth_token).trim();
+  const safeToken = rawTokenCandidate && !/[^\x21-\x7E]/.test(rawTokenCandidate) ? rawTokenCandidate.slice(0, 128) : base.auth_token;
+  const authTokenCustom = hasServerPassword ? true : typeof src.auth_token_custom === "boolean" ? src.auth_token_custom : Boolean(base.auth_token_custom);
   return {
     host: str(src.host, base.host).trim() || base.host,
     port: Math.round(num(src.port, base.port, 1, 65535)),
     auth_enabled: bool(src.auth_enabled, base.auth_enabled),
-    auth_token: token || base.auth_token,
+    auth_token: safeToken || base.auth_token,
+    auth_token_custom: authTokenCustom,
     allow_localhost_without_auth: bool(src.allow_localhost_without_auth, base.allow_localhost_without_auth),
     llm_idle_timeout_sec: num(src.llm_idle_timeout_sec, base.llm_idle_timeout_sec, -1, 86400),
     sd_unload_grace_sec: num(src.sd_unload_grace_sec, base.sd_unload_grace_sec, 0, 3600),
@@ -984,15 +1008,33 @@ function readRawJsonObject(file) {
     return null;
   }
 }
+function configBackupFilePath() {
+  return path.join(appRoot(), "config.json.bak");
+}
 function loadConfig() {
   const base = defaultConfig();
   const file = configFilePath();
+  const bakFile = configBackupFilePath();
   if (!existsSync(file)) {
+    const bakRaw = readRawJsonObject(bakFile);
+    if (bakRaw && typeof bakRaw.auth_token === "string" && bakRaw.auth_token.trim()) {
+      const recovered = sanitizeConfig(bakRaw, base);
+      atomicWriteJson(file, recovered);
+      return recovered;
+    }
     atomicWriteJson(file, base);
     return base;
   }
   const raw = readRawJsonObject(file);
-  if (!raw) return base;
+  if (!raw) {
+    const bakRaw = readRawJsonObject(bakFile);
+    if (bakRaw && typeof bakRaw.auth_token === "string" && bakRaw.auth_token.trim()) {
+      const recovered = sanitizeConfig(bakRaw, base);
+      atomicWriteJson(file, recovered);
+      return recovered;
+    }
+    return base;
+  }
   return sanitizeConfig(raw, base);
 }
 function saveConfig(cfg, engineDefaults) {
@@ -1005,6 +1047,10 @@ function saveConfig(cfg, engineDefaults) {
   if (engineDefaults?.llm_default) payload.llm_default = engineDefaults.llm_default;
   if (engineDefaults?.sd_default) payload.sd_default = engineDefaults.sd_default;
   atomicWriteJson(file, payload);
+  try {
+    atomicWriteJson(configBackupFilePath(), payload);
+  } catch {
+  }
 }
 function readRawStoredSdDefault() {
   const pFile = presetsFilePath();
@@ -17166,7 +17212,7 @@ ${this.tail(proc)}`);
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.73";
+var SERVER_VERSION = "1.0.74";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path16.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path16.dirname(fileURLToPath(import.meta.url));
@@ -21792,12 +21838,30 @@ async function route(ctx, req, res, sseRegistry) {
   }
   if (p === "/api/config") {
     if (method === "GET") {
-      sendJson(res, 200, ctx.config);
+      sendJson(res, 200, {
+        ...ctx.config,
+        auth_token_custom: Boolean(ctx.config.auth_token_custom)
+      });
       return;
     }
     if (method === "PUT" || method === "PATCH" || method === "POST") {
       const body = await readJson(req);
-      const out = ctx.applyConfig(body);
+      const nextBody = { ...body };
+      const rawCustomPw = typeof body.server_password === "string" ? body.server_password : typeof body.auth_token === "string" && body.auth_token.trim() !== ctx.config.auth_token ? body.auth_token : void 0;
+      if (rawCustomPw !== void 0 && rawCustomPw.trim().length > 0) {
+        const check = validateServerPassword(rawCustomPw);
+        if (!check.ok) {
+          throw new HttpError(400, check.error);
+        }
+        nextBody.auth_token = check.value;
+        if (typeof body.auth_token_custom !== "boolean") {
+          nextBody.auth_token_custom = true;
+        }
+      } else if (typeof body.server_password === "string" && body.server_password.trim().length === 0) {
+        throw new HttpError(400, "\uC11C\uBC84 \uBE44\uBC00\uBC88\uD638\uB294 4\uC790 \uC774\uC0C1 \uC785\uB825\uD574 \uC8FC\uC138\uC694.");
+      }
+      delete nextBody.server_password;
+      const out = ctx.applyConfig(nextBody);
       if ("llm_engine" in body && body.llm_engine !== void 0 && out.config.llm_engine) {
         ctx.applyPresets({
           ...ctx.presets,
@@ -21805,7 +21869,14 @@ async function route(ctx, req, res, sseRegistry) {
         });
         ctx.manager.notifyEngineSettingsUpdated({ llmChanged: true });
       }
-      sendJson(res, 200, { config: out.config, restartRequired: out.restartRequired, models: publicCatalog(ctx.catalog).counts });
+      sendJson(res, 200, {
+        config: {
+          ...out.config,
+          auth_token_custom: Boolean(out.config.auth_token_custom)
+        },
+        restartRequired: out.restartRequired,
+        models: publicCatalog(ctx.catalog).counts
+      });
       return;
     }
   }

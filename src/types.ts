@@ -373,6 +373,8 @@ export interface ServerConfig {
   port: number;
   auth_enabled: boolean;
   auth_token: string;
+  /** true이면 사용자가 직접 지정한 고정 서버 비밀번호(재시작·업데이트 시 영구 유지) */
+  auth_token_custom?: boolean;
   allow_localhost_without_auth: boolean;
   llm_idle_timeout_sec: number;
   sd_unload_grace_sec: number;

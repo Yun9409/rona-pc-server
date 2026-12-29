@@ -728,10 +728,10 @@
   function renderServer() {
     var root = $('#tab-server'); root.textContent = ''; var cfg = state.config; if (!cfg) return;
     var w = JSON.parse(JSON.stringify(cfg));
+    var showPw = false;
     var fields = [
-      { k: 'auth_enabled', label: 'API 토큰 인증 사용', type: 'bool', hint: 'LAN·Tailscale 등 다른 기기에서 접속할 때는 켜 두세요.' },
-      { k: 'auth_token', label: 'API 토큰', type: 'text' },
-      { k: 'allow_localhost_without_auth', label: '이 PC에서는 토큰 없이 허용', type: 'bool' },
+      { k: 'auth_enabled', label: '서버 비밀번호(접속 토큰) 인증 사용', type: 'bool', hint: 'LAN·Tailscale 등 다른 기기에서 접속할 때는 켜 두세요.' },
+      { k: 'allow_localhost_without_auth', label: '이 PC에서는 비밀번호 없이 허용', type: 'bool' },
       { k: 'llm_idle_timeout_sec', label: 'LLM 미사용 종료 시간(초)', type: 'number', min: -1, hint: '기본 300초. 0이면 응답 직후, -1이면 계속 유지합니다.', chips: [['1분', 60], ['5분', 300], ['15분', 900], ['항상 유지', -1]] },
       { k: 'sd_unload_grace_sec', label: '이미지 모델 종료 유예(초)', type: 'number', min: 0, hint: '기본 0초(생성 직후 종료). LoRA를 쓰지 않을 때만 유예가 적용됩니다.' },
       { k: 'host', label: '바인딩 주소', type: 'text', hint: '변경하면 서버를 다시 시작해야 합니다.' },
@@ -742,22 +742,75 @@
       { k: 'sd_binary_path', label: '이미지 생성 엔진 직접 지정 경로', type: 'text' }
     ];
     var box = el('div', { class: 'card' }, [el('h2', { text: '서버 설정' })]);
+    var pwBadge = el('span', {
+      class: 'badge ' + (w.auth_token_custom ? 'ok' : 'idle'),
+      text: w.auth_token_custom ? '사용자 지정 비밀번호 고정 중' : '자동 생성 토큰'
+    });
+    var pwInput = el('input', {
+      type: 'password',
+      value: w.auth_token || '',
+      autocomplete: 'off',
+      spellcheck: 'false',
+      placeholder: '원하는 고정 비밀번호 입력 (영문·숫자·기호 4~128자)',
+      style: 'flex:1;min-width:0'
+    });
+    pwInput.addEventListener('input', function () {
+      w.auth_token = pwInput.value;
+      w.auth_token_custom = true;
+      pwBadge.className = 'badge ok';
+      pwBadge.textContent = '사용자 지정 비밀번호 (저장 필요)';
+    });
+    var pwToggleBtn = el('button', {
+      class: 'btn',
+      text: '보기',
+      onclick: function () {
+        showPw = !showPw;
+        pwInput.type = showPw ? 'text' : 'password';
+        pwToggleBtn.textContent = showPw ? '숨기기' : '보기';
+      }
+    });
+    var pwCopyBtn = el('button', {
+      class: 'btn',
+      text: '복사',
+      onclick: function () {
+        if (!pwInput.value) return;
+        navigator.clipboard.writeText(pwInput.value).then(function () {
+          toast('서버 비밀번호를 복사했습니다.');
+        }).catch(function () {});
+      }
+    });
+    var pwBox = el('div', { class: 'field', style: 'margin-bottom:12px' }, [
+      el('div', { class: 'row', style: 'justify-content:space-between;align-items:center' }, [
+        el('label', { text: '고정 서버 비밀번호 (접속 토큰)' }),
+        pwBadge
+      ]),
+      el('div', { class: 'row', style: 'gap:6px' }, [pwInput, pwToggleBtn, pwCopyBtn]),
+      el('div', { class: 'hint', text: '직접 원하는 비밀번호를 입력해 저장하면 서버 재시작·업데이트 후에도 랜덤 토큰으로 바뀌지 않고 영구 유지됩니다.' })
+    ]);
+    box.appendChild(pwBox);
     var grid = el('div', { class: 'grid' });
     fields.forEach(function (f) { grid.appendChild(renderField(f, w, null, function () {})); });
     box.appendChild(grid);
     box.appendChild(el('div', { class: 'row', style: 'margin-top:10px' }, [
       el('button', { class: 'btn primary', text: '저장', onclick: function () {
+        var trimmedPw = String(w.auth_token || '').trim();
+        if (trimmedPw.length < 4) {
+          toast('서버 비밀번호는 4자 이상 입력해 주세요.', 'err');
+          return;
+        }
+        w.auth_token = trimmedPw;
         api('/api/config', { method: 'PUT', body: w }).then(function (r) {
           state.config = r.config;
           if (r.config.auth_token) localStorage.setItem(TOKEN_KEY, r.config.auth_token);
-          toast(r.restartRequired ? '저장했습니다. 주소 또는 포트 변경은 서버를 다시 시작해야 적용됩니다.' : '저장했습니다.', r.restartRequired ? 'warn' : 'ok');
+          toast(r.restartRequired ? '저장했습니다. 주소 또는 포트 변경은 서버를 다시 시작해야 적용됩니다.' : '서버 설정과 비밀번호를 저장했습니다.', r.restartRequired ? 'warn' : 'ok');
           renderServer();
           loadStatus();
         }).catch(function (e) { toast(e.message, 'err'); });
       } }),
-      el('button', { class: 'btn', text: '새 토큰 만들기', onclick: function () {
+      el('button', { class: 'btn', text: '랜덤 토큰 생성', onclick: function () {
         var a = new Uint8Array(16); crypto.getRandomValues(a);
         w.auth_token = Array.prototype.map.call(a, function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
+        w.auth_token_custom = false;
         renderServerWith(w);
       } })
     ]));

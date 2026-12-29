@@ -401,6 +401,7 @@ export {
   defaultSdPreset,
   defaultSyncConfig,
   isValidSdFlashAttnExpr,
+  configBackupFilePath,
   loadConfig,
   loadDesktopSettings,
   loadPresets,
@@ -422,4 +423,5 @@ export {
   validateLlmPresetPatch,
   validateSdPresetPatch,
   validateServerEnginePatch,
+  validateServerPassword,
 } from './config';

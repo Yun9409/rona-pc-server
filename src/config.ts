@@ -354,6 +354,7 @@ export function defaultConfig(): ServerConfig {
     port: 8787,
     auth_enabled: true,
     auth_token: randomBytes(16).toString('hex'),
+    auth_token_custom: false,
     allow_localhost_without_auth: true,
     llm_idle_timeout_sec: 300,
     sd_unload_grace_sec: 0,
@@ -1054,14 +1055,47 @@ export function sanitizeSdPreset(input: unknown, base: SdPreset = defaultSdPrese
   };
 }
 
+export function validateServerPassword(raw: unknown): { ok: true; value: string } | { ok: false; error: string } {
+  if (typeof raw !== 'string') {
+    return { ok: false, error: '서버 비밀번호 형식이 올바르지 않습니다.' };
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length < 4) {
+    return { ok: false, error: '서버 비밀번호는 4자 이상 입력해 주세요.' };
+  }
+  if (trimmed.length > 128) {
+    return { ok: false, error: '서버 비밀번호는 128자 이하로 입력해 주세요.' };
+  }
+  if (/[^\x21-\x7E]/.test(trimmed)) {
+    return {
+      ok: false,
+      error: '서버 비밀번호는 공백·줄바꿈 없는 영문, 숫자, 기호만 사용할 수 있습니다.',
+    };
+  }
+  return { ok: true, value: trimmed };
+}
+
 export function sanitizeConfig(input: unknown, base: ServerConfig): ServerConfig {
   const src = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
-  const token = str(src.auth_token, base.auth_token).trim();
+  const hasServerPassword = typeof src.server_password === 'string' && src.server_password.trim().length > 0;
+  const rawTokenCandidate = hasServerPassword
+    ? String(src.server_password).trim()
+    : str(src.auth_token, base.auth_token).trim();
+  const safeToken =
+    rawTokenCandidate && !/[^\x21-\x7E]/.test(rawTokenCandidate)
+      ? rawTokenCandidate.slice(0, 128)
+      : base.auth_token;
+  const authTokenCustom = hasServerPassword
+    ? true
+    : typeof src.auth_token_custom === 'boolean'
+      ? src.auth_token_custom
+      : Boolean(base.auth_token_custom);
   return {
     host: str(src.host, base.host).trim() || base.host,
     port: Math.round(num(src.port, base.port, 1, 65535)),
     auth_enabled: bool(src.auth_enabled, base.auth_enabled),
-    auth_token: token || base.auth_token,
+    auth_token: safeToken || base.auth_token,
+    auth_token_custom: authTokenCustom,
     allow_localhost_without_auth: bool(src.allow_localhost_without_auth, base.allow_localhost_without_auth),
     llm_idle_timeout_sec: num(src.llm_idle_timeout_sec, base.llm_idle_timeout_sec, -1, 86400),
     sd_unload_grace_sec: num(src.sd_unload_grace_sec, base.sd_unload_grace_sec, 0, 3600),
@@ -1123,16 +1157,35 @@ function readRawJsonObject(file: string): Record<string, unknown> | null {
   }
 }
 
+export function configBackupFilePath(): string {
+  return path.join(appRoot(), 'config.json.bak');
+}
+
 export function loadConfig(): ServerConfig {
   const base = defaultConfig();
   const file = configFilePath();
+  const bakFile = configBackupFilePath();
   if (!existsSync(file)) {
+    const bakRaw = readRawJsonObject(bakFile);
+    if (bakRaw && typeof bakRaw.auth_token === 'string' && bakRaw.auth_token.trim()) {
+      const recovered = sanitizeConfig(bakRaw, base);
+      atomicWriteJson(file, recovered);
+      return recovered;
+    }
     atomicWriteJson(file, base);
     return base;
   }
   const raw = readRawJsonObject(file);
-  if (!raw) return base;
-  // 기존 사용자의 config.json 값은 조회·업그레이드 시 임의로 덮어쓰지 않습니다.
+  if (!raw) {
+    const bakRaw = readRawJsonObject(bakFile);
+    if (bakRaw && typeof bakRaw.auth_token === 'string' && bakRaw.auth_token.trim()) {
+      const recovered = sanitizeConfig(bakRaw, base);
+      atomicWriteJson(file, recovered);
+      return recovered;
+    }
+    return base;
+  }
+  // 기존 사용자의 config.json 값(특히 사용자 지정 고정 비밀번호)은 재시작·업데이트 시 절대 랜덤 토큰으로 덮어쓰지 않습니다.
   return sanitizeConfig(raw, base);
 }
 
@@ -1149,6 +1202,11 @@ export function saveConfig(
   if (engineDefaults?.llm_default) payload.llm_default = engineDefaults.llm_default;
   if (engineDefaults?.sd_default) payload.sd_default = engineDefaults.sd_default;
   atomicWriteJson(file, payload);
+  try {
+    atomicWriteJson(configBackupFilePath(), payload);
+  } catch {
+    // 백업 기록 실패는 무시하고 주 config.json 저장을 유지합니다.
+  }
 }
 
 export function loadDesktopSettings(): DesktopSettings {
