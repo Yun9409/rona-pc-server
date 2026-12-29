@@ -105,7 +105,7 @@ export interface OntologyEvaluationInput {
     >
   >;
   sdPreset?: Partial<SdPreset>;
-  gpu?: Pick<GpuInfo, 'backend' | 'deviceName' | 'vramTotalMb'> | null;
+  gpu?: (Pick<GpuInfo, 'backend' | 'deviceName' | 'vramTotalMb'> & Partial<Pick<GpuInfo, 'vramFreeMb'>>) | null;
   /** false일 때 권장 설정 알림·제안 로직을 비활성화합니다(기본값 true). */
   enabled?: boolean;
 }
@@ -454,13 +454,24 @@ export function evaluateSdGenerationOntology(input: OntologyEvaluationInput): On
     const currentTiling = input.sdPreset?.vae_tiling === true;
     const currentClipCpu = input.sdPreset?.clip_on_cpu === true;
     const currentVaeCpu = input.sdPreset?.vae_on_cpu === true;
+    const canKeepVaeOnGpu = vramTotalMb >= 6500;
+    const freeVramMb =
+      typeof input.gpu?.vramFreeMb === 'number' && Number.isFinite(input.gpu.vramFreeMb) && input.gpu.vramFreeMb > 0
+        ? input.gpu.vramFreeMb
+        : Math.max(0, vramTotalMb - 768);
+    const totalEncoderMb =
+      encoders.reduce((sum, enc) => sum + Math.max(0, Number(enc.sizeBytes) || 0), 0) / (1024 * 1024);
+    const teSafetyMarginMb = 1024;
+    const needsClipOnCpu =
+      !canKeepVaeOnGpu ||
+      (totalEncoderMb > 0 ? totalEncoderMb + teSafetyMarginMb > freeVramMb : freeVramMb < 5500);
 
     recommendedSdPreset = {
       vae_tiling: true,
       vae_tile_size: tileSize,
       vae_tile_overlap: overlap,
-      clip_on_cpu: true,
-      ...(currentVaeCpu ? { vae_on_cpu: true } : {}),
+      clip_on_cpu: needsClipOnCpu,
+      vae_on_cpu: canKeepVaeOnGpu ? false : currentVaeCpu,
     };
 
     const encDesc =
@@ -475,15 +486,15 @@ export function evaluateSdGenerationOntology(input: OntologyEvaluationInput): On
         severity: 'warn',
         relation: 'recommendsPreset',
         title: `8GB 이하 VRAM 환경에서는 VAE 타일링(겹침 ${overlap})을 권장합니다`,
-        message: `${encDesc}와 ${vramGb}GB VRAM 조합에서는 메모리 부족을 막기 위해 VAE 타일링(타일 ${tileSize}, 겹침 ${overlap}) 활성화를 권장합니다.${!currentClipCpu ? ' 필요 시 텍스트 인코더 CPU 유지 또는 VAE CPU 유지 옵션도 함께 고려해 주세요.' : ''}`,
+        message: `${encDesc}와 ${vramGb}GB VRAM 조합에서는 메모리 부족을 막기 위해 VAE 타일링(타일 ${tileSize}, 겹침 ${overlap}) 활성화를 권장합니다.${needsClipOnCpu && !currentClipCpu ? ' 여유 VRAM이 부족한 경우 텍스트 인코더 CPU 유지 옵션도 함께 고려해 주세요.' : ''}`,
       });
-    } else if (!currentClipCpu && !currentVaeCpu) {
+    } else if (needsClipOnCpu && !currentClipCpu) {
       pushAdvisory({
         code: 'low_vram_cpu_offload',
         severity: 'info',
         relation: 'recommendsPreset',
         title: '8GB 이하 VRAM 여유 확보: CPU 유지 옵션',
-        message: `${encDesc}와 ${vramGb}GB VRAM 조합에서 메모리 부족이 발생하면 텍스트 인코더 CPU 유지 또는 VAE CPU 유지 옵션을 선택적으로 켜 보세요.`,
+        message: `${encDesc}와 ${vramGb}GB VRAM 조합에서 여유 메모리가 부족하면 텍스트 인코더 CPU 유지 옵션을 선택적으로 켜 보세요.`,
       });
     }
   }

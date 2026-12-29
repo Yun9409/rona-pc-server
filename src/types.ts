@@ -39,6 +39,7 @@ export interface GgufMoeInfo {
   expertUsedCount: number;
   detectionSource: 'gguf_metadata' | 'filename' | 'none';
   isDraftOrMtpCompanion?: boolean;
+  hasMtpHead?: boolean;
 }
 
 export interface ModelEntry {
@@ -405,6 +406,7 @@ export interface ServerConfig {
   llm_load_timeout_sec: number;
   sd_load_timeout_sec: number;
   sd_attn_default_migrated?: boolean;
+  sd_vae_gpu_default_migrated?: boolean;
   desktop?: DesktopSettings;
   mobileNode?: MobileNodeConfig;
   auxiliary?: AuxiliaryConfig;

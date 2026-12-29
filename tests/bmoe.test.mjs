@@ -118,10 +118,31 @@ describe('BigMoeOnEdge (Windows CUDA bmoe-server) 통합 검증', () => {
     assert.ok(res.args.includes('--models-dir'));
     assert.ok(res.args.includes('--cache-mb'));
     assert.ok(res.args.includes('4096'));
-    assert.ok(res.args.includes('--prefill-device'));
+    assert.equal(res.args.includes('--prefill-device'), false);
     assert.ok(res.args.includes('cpu'));
     assert.ok(res.args.includes('--devices'));
     assert.equal(res.args.includes('--chat-only'), false);
+
+    // n_gpu_layers !== 0일 때는 --prefill-device cpu가 정상 전달된다
+    const gpuPreset = sanitizeLlmPreset({
+      llm_engine: 'bmoe',
+      ctx_size: 16384,
+      bmoe_cache_mb: 4096,
+      bmoe_prefill_device: 'cpu',
+      bmoe_auto_plan: true,
+      n_gpu_layers: 'auto',
+    });
+    const gpuRes = buildBmoeArgs({
+      modelPath: 'C:\\models\\Gemma-4-26B-A4B-Q4_K_M.gguf',
+      host: '127.0.0.1',
+      port: 18765,
+      dataDir: 'C:\\runtime\\bmoe-data',
+      modelsDir: 'C:\\models',
+      preset: gpuPreset,
+      probe: null,
+    });
+    assert.ok(gpuRes.args.includes('--prefill-device'));
+    assert.equal(gpuRes.args[gpuRes.args.indexOf('--prefill-device') + 1], 'cpu');
   });
 
   it('pickBmoeAssets가 Windows x64 CUDA일 때 코어 아카이브와 CUDA 팩을 모두 선택한다', () => {

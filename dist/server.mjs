@@ -384,6 +384,7 @@ function defaultConfig() {
     llm_load_timeout_sec: 600,
     sd_load_timeout_sec: 600,
     sd_attn_default_migrated: false,
+    sd_vae_gpu_default_migrated: false,
     desktop: defaultDesktopSettings(),
     mobileNode: defaultMobileNodeConfig(),
     auxiliary: defaultAuxiliaryConfig(),
@@ -1009,6 +1010,7 @@ function sanitizeConfig(input, base) {
     llm_load_timeout_sec: Math.round(num(src.llm_load_timeout_sec, base.llm_load_timeout_sec, 10, 7200)),
     sd_load_timeout_sec: Math.round(num(src.sd_load_timeout_sec, base.sd_load_timeout_sec, 10, 7200)),
     sd_attn_default_migrated: bool(src.sd_attn_default_migrated, Boolean(base.sd_attn_default_migrated)),
+    sd_vae_gpu_default_migrated: bool(src.sd_vae_gpu_default_migrated, Boolean(base.sd_vae_gpu_default_migrated)),
     desktop: sanitizeDesktopSettings(src.desktop, base.desktop ?? defaultDesktopSettings()),
     mobileNode: sanitizeMobileNodeConfig(src.mobileNode, base.mobileNode ?? defaultMobileNodeConfig()),
     auxiliary: sanitizeAuxiliaryConfig(src.auxiliary, base.auxiliary ?? defaultAuxiliaryConfig()),
@@ -1137,6 +1139,29 @@ function migrateLegacySdAttentionDefault(cfg, presets, rawSdDefault, gpuBackend)
     config: { ...cfg, sd_attn_default_migrated: true },
     presets,
     migrated: false,
+    flagUpdated: true
+  };
+}
+function migrateLegacySdVaeOnCpuDefault(cfg, presets, gpu) {
+  if (cfg.sd_vae_gpu_default_migrated) {
+    return { config: cfg, presets, migrated: false, flagUpdated: false };
+  }
+  if (!gpu || gpu.backend === "cpu" || (gpu.vramTotalMb || 0) < 6500) {
+    return { config: cfg, presets, migrated: false, flagUpdated: false };
+  }
+  let changed = false;
+  const nextDefault = presets.sd_default.vae_on_cpu ? (changed = true, { ...presets.sd_default, vae_on_cpu: false }) : presets.sd_default;
+  const nextSdModels = { ...presets.sd };
+  for (const [id, sdPreset] of Object.entries(presets.sd)) {
+    if (sdPreset && sdPreset.vae_on_cpu) {
+      nextSdModels[id] = { ...sdPreset, vae_on_cpu: false };
+      changed = true;
+    }
+  }
+  return {
+    config: { ...cfg, sd_vae_gpu_default_migrated: true },
+    presets: changed ? { ...presets, sd_default: nextDefault, sd: nextSdModels } : presets,
+    migrated: changed,
     flagUpdated: true
   };
 }
@@ -2080,14 +2105,29 @@ function recommendedSdPreset(cpu, gpu, opts) {
   const highVram = !isCpuOnly && vramMb >= 15500;
   const midHighVram = !isCpuOnly && vramMb >= 10500 && vramMb < 15500;
   const estModelMb = typeof opts?.estimatedModelBytes === "number" && Number.isFinite(opts.estimatedModelBytes) && opts.estimatedModelBytes > 0 ? opts.estimatedModelBytes / (1024 * 1024) : 0;
+  const estTeMb = typeof opts?.estimatedTextEncoderBytes === "number" && Number.isFinite(opts.estimatedTextEncoderBytes) && opts.estimatedTextEncoderBytes > 0 ? opts.estimatedTextEncoderBytes / (1024 * 1024) : 0;
   const midHighNeedsOffload = midHighVram && (estModelMb > 0 && estModelMb > vramMb * 0.65 || freeVramMb > 0 && freeVramMb < 8500);
   const gpuCanKeepTeAndVae = highVram || midHighVram && !midHighNeedsOffload;
+  const effectiveFreeVramMb = freeVramMb > 0 ? freeVramMb : Math.max(0, vramMb - 768);
+  const teSafetyMarginMb = 1024;
+  let clipOnCpu;
+  if (lowVram) {
+    clipOnCpu = true;
+  } else if (estTeMb > 0) {
+    clipOnCpu = estTeMb + teSafetyMarginMb > effectiveFreeVramMb;
+  } else if (gpuCanKeepTeAndVae) {
+    clipOnCpu = false;
+  } else if (midHighVram) {
+    clipOnCpu = midHighNeedsOffload;
+  } else {
+    clipOnCpu = freeVramMb > 0 ? freeVramMb < 5500 : effectiveFreeVramMb < 5500;
+  }
   return {
     ...defaultSdPreset(),
     flash_attn: !isCpuOnly,
     attn_type: isCpuOnly ? "off" : "sage",
     offload_to_cpu: !highVram && !midHighVram,
-    clip_on_cpu: !gpuCanKeepTeAndVae,
+    clip_on_cpu: clipOnCpu,
     vae_on_cpu: lowVram,
     vae_tiling: !gpuCanKeepTeAndVae,
     vae_tile_size: lowVram ? 256 : 512,
@@ -2376,13 +2416,15 @@ function inspectGgufMoeMetadata(filePath, fallbackName) {
     const archLower = architecture.toLowerCase();
     const isMoe = expertCount > 0 || archLower.includes("moe");
     const isDraftOrMtpCompanion = archLower.endsWith("-assistant") || archLower === "dflash" || archLower.endsWith("dflash") || hasTargetLayers || blockCount > 0 && nextnPredictLayers >= blockCount || isCompanionByFilename;
+    const hasMtpHead = nextnPredictLayers > 0;
     return {
       isMoe,
       architecture,
       expertCount,
       expertUsedCount,
       detectionSource: "gguf_metadata",
-      isDraftOrMtpCompanion
+      isDraftOrMtpCompanion,
+      hasMtpHead
     };
   } catch {
     return fallbackResult();
@@ -3038,12 +3080,17 @@ function evaluateSdGenerationOntology(input) {
     const currentTiling = input.sdPreset?.vae_tiling === true;
     const currentClipCpu = input.sdPreset?.clip_on_cpu === true;
     const currentVaeCpu = input.sdPreset?.vae_on_cpu === true;
+    const canKeepVaeOnGpu = vramTotalMb >= 6500;
+    const freeVramMb = typeof input.gpu?.vramFreeMb === "number" && Number.isFinite(input.gpu.vramFreeMb) && input.gpu.vramFreeMb > 0 ? input.gpu.vramFreeMb : Math.max(0, vramTotalMb - 768);
+    const totalEncoderMb = encoders.reduce((sum, enc) => sum + Math.max(0, Number(enc.sizeBytes) || 0), 0) / (1024 * 1024);
+    const teSafetyMarginMb = 1024;
+    const needsClipOnCpu = !canKeepVaeOnGpu || (totalEncoderMb > 0 ? totalEncoderMb + teSafetyMarginMb > freeVramMb : freeVramMb < 5500);
     recommendedSdPreset2 = {
       vae_tiling: true,
       vae_tile_size: tileSize,
       vae_tile_overlap: overlap,
-      clip_on_cpu: true,
-      ...currentVaeCpu ? { vae_on_cpu: true } : {}
+      clip_on_cpu: needsClipOnCpu,
+      vae_on_cpu: canKeepVaeOnGpu ? false : currentVaeCpu
     };
     const encDesc = largeEncoders.length > 0 ? `\uB300\uC6A9\uB7C9 \uD14D\uC2A4\uD2B8 \uC778\uCF54\uB354(${largeEncoders.map((e) => e.displayName).join(", ")})` : `${modelMeta.architectureLabel || input.model.displayName} \uB300\uC6A9\uB7C9 \uBAA8\uB378`;
     const vramGb = (vramTotalMb / 1024).toFixed(1);
@@ -3053,15 +3100,15 @@ function evaluateSdGenerationOntology(input) {
         severity: "warn",
         relation: "recommendsPreset",
         title: `8GB \uC774\uD558 VRAM \uD658\uACBD\uC5D0\uC11C\uB294 VAE \uD0C0\uC77C\uB9C1(\uACB9\uCE68 ${overlap})\uC744 \uAD8C\uC7A5\uD569\uB2C8\uB2E4`,
-        message: `${encDesc}\uC640 ${vramGb}GB VRAM \uC870\uD569\uC5D0\uC11C\uB294 \uBA54\uBAA8\uB9AC \uBD80\uC871\uC744 \uB9C9\uAE30 \uC704\uD574 VAE \uD0C0\uC77C\uB9C1(\uD0C0\uC77C ${tileSize}, \uACB9\uCE68 ${overlap}) \uD65C\uC131\uD654\uB97C \uAD8C\uC7A5\uD569\uB2C8\uB2E4.${!currentClipCpu ? " \uD544\uC694 \uC2DC \uD14D\uC2A4\uD2B8 \uC778\uCF54\uB354 CPU \uC720\uC9C0 \uB610\uB294 VAE CPU \uC720\uC9C0 \uC635\uC158\uB3C4 \uD568\uAED8 \uACE0\uB824\uD574 \uC8FC\uC138\uC694." : ""}`
+        message: `${encDesc}\uC640 ${vramGb}GB VRAM \uC870\uD569\uC5D0\uC11C\uB294 \uBA54\uBAA8\uB9AC \uBD80\uC871\uC744 \uB9C9\uAE30 \uC704\uD574 VAE \uD0C0\uC77C\uB9C1(\uD0C0\uC77C ${tileSize}, \uACB9\uCE68 ${overlap}) \uD65C\uC131\uD654\uB97C \uAD8C\uC7A5\uD569\uB2C8\uB2E4.${needsClipOnCpu && !currentClipCpu ? " \uC5EC\uC720 VRAM\uC774 \uBD80\uC871\uD55C \uACBD\uC6B0 \uD14D\uC2A4\uD2B8 \uC778\uCF54\uB354 CPU \uC720\uC9C0 \uC635\uC158\uB3C4 \uD568\uAED8 \uACE0\uB824\uD574 \uC8FC\uC138\uC694." : ""}`
       });
-    } else if (!currentClipCpu && !currentVaeCpu) {
+    } else if (needsClipOnCpu && !currentClipCpu) {
       pushAdvisory({
         code: "low_vram_cpu_offload",
         severity: "info",
         relation: "recommendsPreset",
         title: "8GB \uC774\uD558 VRAM \uC5EC\uC720 \uD655\uBCF4: CPU \uC720\uC9C0 \uC635\uC158",
-        message: `${encDesc}\uC640 ${vramGb}GB VRAM \uC870\uD569\uC5D0\uC11C \uBA54\uBAA8\uB9AC \uBD80\uC871\uC774 \uBC1C\uC0DD\uD558\uBA74 \uD14D\uC2A4\uD2B8 \uC778\uCF54\uB354 CPU \uC720\uC9C0 \uB610\uB294 VAE CPU \uC720\uC9C0 \uC635\uC158\uC744 \uC120\uD0DD\uC801\uC73C\uB85C \uCF1C \uBCF4\uC138\uC694.`
+        message: `${encDesc}\uC640 ${vramGb}GB VRAM \uC870\uD569\uC5D0\uC11C \uC5EC\uC720 \uBA54\uBAA8\uB9AC\uAC00 \uBD80\uC871\uD558\uBA74 \uD14D\uC2A4\uD2B8 \uC778\uCF54\uB354 CPU \uC720\uC9C0 \uC635\uC158\uC744 \uC120\uD0DD\uC801\uC73C\uB85C \uCF1C \uBCF4\uC138\uC694.`
       });
     }
   }
@@ -10698,7 +10745,9 @@ function buildQwen3TtsServerConfigPayload(params) {
         mode: "offline",
         backend: params.backend,
         session_options: {
-          "qwen3_tts.voice_prompt_cache_slots": params.modelId === "qwen3_tts_base" ? 4 : 0
+          // 요청 간 음성 프롬프트/토커 상태 잔류를 차단해 이전 문장 오염과 억양 드리프트를 방지
+          "qwen3_tts.voice_prompt_cache_slots": 0,
+          "qwen3_tts.mem_saver": true
         }
       }
     ]
@@ -10923,13 +10972,37 @@ async function acquireAudioCppServerLease(params) {
   };
   return { baseUrl, release };
 }
+var qwen3RequestIsolationQueue = Promise.resolve();
+function runIsolatedQwen3Request(fn) {
+  const prev = qwen3RequestIsolationQueue;
+  let release;
+  qwen3RequestIsolationQueue = new Promise((resolve) => {
+    release = resolve;
+  });
+  return prev.then(fn, fn).finally(() => release());
+}
 async function withAudioCppServerLease(params, fn) {
-  const lease = await acquireAudioCppServerLease(params);
-  try {
-    return await fn(lease.baseUrl);
-  } finally {
-    lease.release();
+  const execLease = async () => {
+    const lease = await acquireAudioCppServerLease(params);
+    let failedNonAbort = false;
+    try {
+      return await fn(lease.baseUrl);
+    } catch (err) {
+      if (params.family === "qwen3_tts" && !isAbortError(err, params.signal)) {
+        failedNonAbort = true;
+      }
+      throw err;
+    } finally {
+      lease.release();
+      if (failedNonAbort) {
+        await stopAudioCppServer().catch(() => void 0);
+      }
+    }
+  };
+  if (params.family === "qwen3_tts") {
+    return runIsolatedQwen3Request(execLease);
   }
+  return execLease();
 }
 var audioInstallState = {
   running: false,
@@ -11969,12 +12042,104 @@ function ensure24kMonoWav(wavBuffer) {
   const durationSec = Number((samples24k.length / QWEN3_TTS_SAMPLE_RATE).toFixed(2));
   return { wav, durationSec, sampleRate: QWEN3_TTS_SAMPLE_RATE };
 }
+var QWEN3_TTS_LANGUAGE_ALIASES = {
+  ko: "korean",
+  kor: "korean",
+  korean: "korean",
+  \uD55C\uAD6D\uC5B4: "korean",
+  \uD55C\uAE00: "korean",
+  en: "english",
+  eng: "english",
+  english: "english",
+  ja: "japanese",
+  jp: "japanese",
+  jpn: "japanese",
+  japanese: "japanese",
+  zh: "chinese",
+  zho: "chinese",
+  cn: "chinese",
+  chinese: "chinese",
+  de: "german",
+  deu: "german",
+  german: "german",
+  fr: "french",
+  fra: "french",
+  french: "french",
+  ru: "russian",
+  rus: "russian",
+  russian: "russian",
+  pt: "portuguese",
+  por: "portuguese",
+  portuguese: "portuguese",
+  es: "spanish",
+  spa: "spanish",
+  spanish: "spanish",
+  it: "italian",
+  ita: "italian",
+  italian: "italian"
+};
+function normalizeQwen3TtsLanguage(raw) {
+  const trimmed = String(raw || "").trim().toLowerCase();
+  if (!trimmed) return "korean";
+  if (QWEN3_TTS_LANGUAGE_ALIASES[trimmed]) return QWEN3_TTS_LANGUAGE_ALIASES[trimmed];
+  const base = trimmed.split(/[-_\s]/)[0] || "";
+  if (QWEN3_TTS_LANGUAGE_ALIASES[base]) return QWEN3_TTS_LANGUAGE_ALIASES[base];
+  return "korean";
+}
+var UNCERTAIN_REF_TEXT_PLACEHOLDER_RE = /^(?:sample|test|voice|ref|reference|audio|clip|default|untitled|테스트|샘플|기본|음성|목소리|참조)(?:[\s_-]*\d+)?$/i;
+function isReliableQwen3ReferenceText(raw, verified) {
+  if (verified === false) return false;
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return false;
+  if (/\.(?:wav|mp3|m4a|ogg|flac|aac|webm)$/i.test(trimmed)) return false;
+  if (UNCERTAIN_REF_TEXT_PLACEHOLDER_RE.test(trimmed)) return false;
+  const meaningful = trimmed.replace(/[\s\p{P}\p{S}]+/gu, "");
+  return meaningful.length >= 4;
+}
+function validateQwen3TtsWavOutput(wavBuffer, textLength) {
+  const parsed = parseWavBufferDetailed(wavBuffer);
+  if (!parsed.ok || parsed.audio.samples.length === 0 || parsed.audio.sampleRate <= 0) {
+    return { ok: false, reason: "\uC720\uD6A8\uD55C WAV PCM \uC624\uB514\uC624 \uB370\uC774\uD130\uAC00 \uC544\uB2D9\uB2C8\uB2E4." };
+  }
+  const { samples, sampleRate } = parsed.audio;
+  const durationSec = samples.length / sampleRate;
+  if (!Number.isFinite(durationSec) || durationSec < 0.08) {
+    return { ok: false, reason: `\uD569\uC131 \uC624\uB514\uC624 \uAE38\uC774\uAC00 \uB108\uBB34 \uC9E7\uC2B5\uB2C8\uB2E4 (${durationSec.toFixed(2)}\uCD08).` };
+  }
+  const maxReasonableSec = Math.max(30, Math.min(180, Math.max(1, textLength) * 0.75 + 15));
+  if (durationSec > maxReasonableSec) {
+    return {
+      ok: false,
+      reason: `\uD569\uC131 \uC624\uB514\uC624 \uAE38\uC774\uAC00 \uBE44\uC815\uC0C1\uC801\uC73C\uB85C \uAE41\uB2C8\uB2E4 (${durationSec.toFixed(1)}\uCD08 > ${maxReasonableSec.toFixed(0)}\uCD08).`
+    };
+  }
+  let peak = 0;
+  let sumSq = 0;
+  for (let i = 0; i < samples.length; i += 1) {
+    const s = samples[i];
+    if (!Number.isFinite(s)) {
+      return { ok: false, reason: "\uD569\uC131 \uC624\uB514\uC624\uC5D0 \uBE44\uC815\uC0C1 \uC0D8\uD50C(NaN/Inf)\uC774 \uD3EC\uD568\uB418\uC5C8\uC2B5\uB2C8\uB2E4." };
+    }
+    const a = Math.abs(s);
+    if (a > peak) peak = a;
+    sumSq += s * s;
+  }
+  const rms = Math.sqrt(sumSq / samples.length);
+  if (peak < 0.015 || rms < 2e-3) {
+    return {
+      ok: false,
+      reason: `\uD569\uC131 \uC624\uB514\uC624\uAC00 \uBB34\uC74C \uC218\uC900\uC785\uB2C8\uB2E4 (peak=${peak.toFixed(4)}, rms=${rms.toFixed(4)}).`
+    };
+  }
+  return { ok: true, durationSec, rms, peak };
+}
 function buildQwen3TtsBaseSpeechPayload(params) {
-  const lang = params.language || "ko";
-  const refText = (params.referenceText || "").trim();
+  const lang = normalizeQwen3TtsLanguage(params.language);
+  const rawRefText = (params.referenceText || "").trim();
+  const useIcl = isReliableQwen3ReferenceText(rawRefText, params.referenceTextVerified);
   const options = {
     language: lang,
-    ...refText ? { reference_text: refText } : { x_vector_only_mode: true }
+    ...useIcl ? { reference_text: rawRefText } : { x_vector_only_mode: true, text_conditioning_mode: "incremental" }
   };
   return {
     model: "qwen3_tts_base",
@@ -11982,12 +12147,12 @@ function buildQwen3TtsBaseSpeechPayload(params) {
     language: lang,
     response_format: "wav",
     ...params.voiceRefPath ? { voice_ref: params.voiceRefPath } : {},
-    ...refText ? { reference_text: refText } : {},
+    ...useIcl ? { reference_text: rawRefText } : {},
     options
   };
 }
 function buildQwen3TtsVoiceDesignSpeechPayload(params) {
-  const lang = params.language || "ko";
+  const lang = normalizeQwen3TtsLanguage(params.language);
   const instruct = params.description.trim();
   return {
     model: "qwen3_tts_voicedesign",
@@ -12001,7 +12166,7 @@ function buildQwen3TtsVoiceDesignSpeechPayload(params) {
   };
 }
 function buildQwen3TtsCustomVoiceSpeechPayload(params) {
-  const lang = params.language || "ko";
+  const lang = normalizeQwen3TtsLanguage(params.language);
   const instruct = (params.instruction || "").trim();
   return {
     model: "qwen3_tts_customvoice",
@@ -12017,6 +12182,7 @@ function buildQwen3TtsCustomVoiceSpeechPayload(params) {
 }
 function buildQwen3TtsCliArgs(params) {
   const task = params.variant === "base" ? "clon" : params.variant === "voicedesign" ? "vdes" : "tts";
+  const lang = normalizeQwen3TtsLanguage(params.language);
   const args = [
     "--task",
     task,
@@ -12029,7 +12195,7 @@ function buildQwen3TtsCliArgs(params) {
     "--text",
     params.chunk,
     "--language",
-    params.language || "ko",
+    lang,
     "--out-format",
     "pcm16",
     "--out-dir",
@@ -12042,10 +12208,15 @@ function buildQwen3TtsCliArgs(params) {
     }
     args.push("--voice-ref", refPath);
     const refText = (params.referenceText || "").trim();
-    if (refText) {
+    if (isReliableQwen3ReferenceText(refText, params.referenceTextVerified)) {
       args.push("--reference-text", refText);
     } else {
-      args.push("--request-option", "x_vector_only_mode=true");
+      args.push(
+        "--request-option",
+        "x_vector_only_mode=true",
+        "--request-option",
+        "text_conditioning_mode=incremental"
+      );
     }
   } else if (params.variant === "voicedesign") {
     const instruct = (params.description || "").trim();
@@ -12067,12 +12238,18 @@ async function synthesizeQwen3TtsViaServer(params) {
   const fetchFn = params.fetchImpl ?? fetch;
   const totalBudget = typeof params.timeoutMs === "number" && Number.isFinite(params.timeoutMs) && params.timeoutMs > 0 ? Math.floor(params.timeoutMs) : QWEN3_TTS_TOTAL_TIMEOUT_MS;
   const deadline = Date.now() + totalBudget;
+  const requestId = `qwen3-${Date.now()}-${randomBytes3(4).toString("hex")}`;
+  const reqHeaders = {
+    "Content-Type": "application/json",
+    "X-Request-Id": requestId,
+    Connection: "close"
+  };
   const firstSignal = buildBoundedAbortSignal(Math.max(1e3, deadline - Date.now()), params.signal);
   let res;
   try {
     res = await fetchFn(`${params.baseUrl}/v1/audio/speech`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: reqHeaders,
       body: JSON.stringify(params.payload),
       signal: firstSignal.signal
     });
@@ -12088,7 +12265,7 @@ async function synthesizeQwen3TtsViaServer(params) {
     try {
       res = await fetchFn(`${params.baseUrl}/synthesize`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: reqHeaders,
         body: JSON.stringify(params.payload),
         signal: retrySignal.signal
       });
@@ -12228,6 +12405,10 @@ async function runVoiceDesign(serverCfg, body, signal) {
                 signal,
                 timeoutMs: rem
               });
+              const check = validateQwen3TtsWavOutput(wav, chunk.length);
+              if (!check.ok) {
+                throw new Error(`Qwen3-TTS \uBCF4\uC774\uC2A4 \uB514\uC790\uC778 \uBE44\uC815\uC0C1 \uCD9C\uB825 \uAC10\uC9C0: ${check.reason}`);
+              }
               chunkWavs.push(compressExcessiveWavSilence(wav));
             }
           }
@@ -12399,6 +12580,10 @@ async function runCustomVoice(serverCfg, body, signal) {
                 signal,
                 timeoutMs: rem
               });
+              const check = validateQwen3TtsWavOutput(wav, chunk.length);
+              if (!check.ok) {
+                throw new Error(`Qwen3-TTS \uCEE4\uC2A4\uD140 \uBCF4\uC774\uC2A4 \uBE44\uC815\uC0C1 \uCD9C\uB825 \uAC10\uC9C0: ${check.reason}`);
+              }
               chunkWavs.push(compressExcessiveWavSilence(wav));
             }
           }
@@ -12833,6 +13018,10 @@ async function runLocalTts(serverCfg, body, signal) {
                   signal,
                   timeoutMs: rem
                 });
+                const check = validateQwen3TtsWavOutput(wav, chunk.length);
+                if (!check.ok) {
+                  throw new Error(`Qwen3-TTS \uC11C\uBC84 \uBE44\uC815\uC0C1 \uCD9C\uB825 \uAC10\uC9C0: ${check.reason}`);
+                }
                 chunkWavs.push(compressExcessiveWavSilence(wav));
               }
             }
@@ -13752,7 +13941,7 @@ function resolveAutoLlmThreads(cpu) {
 }
 function isSwaOrHybridModelPath(modelPath) {
   const name = path14.basename(modelPath || "").toLowerCase();
-  return /gemma[-_.\s]?[234]|\bring\b|ring\d|\bswa\b|mamba|rwkv|jamba|qwen[-_.\s]?3\.5|qwen[-_.\s]?4|hybrid/.test(name);
+  return /gemma[-_.\s]?[234]|\bring\b|ring\d|\bswa\b|mamba|rwkv|jamba|qwen[-_.\s]?3\.[56]|qwen[-_.\s]?4|hybrid/.test(name);
 }
 function resolveAdaptiveLlamaCtxCheckpoints(ctxSize) {
   if (ctxSize >= 262144) return 4;
@@ -13815,7 +14004,12 @@ function planLlamaMoeGpuCache(opts) {
   if (!opts.probe?.ok || !opts.probe.flags.has("--moe-cache-mib")) return fallback;
   if (p.n_gpu_layers === 0) return fallback;
   if (opts.hasExplicitMoeFlags) return fallback;
-  if (p.n_cpu_moe > 0 || (p.moe_cache_mb ?? 0) > 0 || Array.isArray(p.override_tensor) && p.override_tensor.length > 0) {
+  const hasMultiGpuTs = Boolean(opts.hasExplicitTensorSplit) || groupExtraArgs(p.extra_args).some((grp) => {
+    const f = (grp[0] || "").toLowerCase();
+    return f === "--ts" || f === "-ts" || f === "--tensor-split" || f.startsWith("--ts=") || f.startsWith("-ts=") || f.startsWith("--tensor-split=");
+  });
+  if (hasMultiGpuTs) return fallback;
+  if (p.cpu_moe || p.n_cpu_moe > 0 || (p.moe_cache_mb ?? 0) > 0 || Array.isArray(p.override_tensor) && p.override_tensor.length > 0) {
     return fallback;
   }
   const totalVramMb = typeof opts.gpuVramTotalMb === "number" && Number.isFinite(opts.gpuVramTotalMb) ? opts.gpuVramTotalMb : 0;
@@ -13972,11 +14166,10 @@ function buildBmoeArgs(input) {
       add(["--row-stream"]);
     }
   }
-  if (p.bmoe_prefill_device === "cpu") {
-    add(["--prefill-device"], "cpu");
-  }
   if (p.n_gpu_layers === 0) {
     add(["--devices"], "cpu");
+  } else if (p.bmoe_prefill_device === "cpu") {
+    add(["--prefill-device"], "cpu");
   }
   if (probe?.ok && probe.flags.has("--parent-pid") && !hasExtraBmoeFlag(["--parent-pid"])) {
     add(["--parent-pid"], process.pid);
@@ -14013,37 +14206,43 @@ function buildBmoeArgs(input) {
       add(["--mtp-p-min"], clampedPMin);
     }
   };
+  const computeBmoeSpecLowVramGuard = (specPath, explicitSizeBytes) => {
+    const hasFreeVramTelemetry = typeof input.gpuVramFreeMb === "number" && Number.isFinite(input.gpuVramFreeMb) && input.gpuVramFreeMb > 0;
+    if (hasFreeVramTelemetry) {
+      const modelMb = modelBytes / (1024 * 1024);
+      const estDenseMb = modelMb > 0 ? Math.min(3584, Math.max(1200, Math.round(modelMb * 0.14))) : 1536;
+      const kvPer1k = (kvBytesPer1kTokensMb(p.cache_type_k) + kvBytesPer1kTokensMb(p.cache_type_v)) / 2;
+      const estKvMb = Math.round(Math.max(1024, p.ctx_size) / 1024 * kvPer1k);
+      const estSpecMb = estimateBmoeMtpHeadMb(specPath, explicitSizeBytes, modelBytes);
+      const requiredFreeMb = estDenseMb + estKvMb + estSpecMb + 1536;
+      const totalTooSmall = typeof input.gpuVramTotalMb === "number" && input.gpuVramTotalMb > 0 && input.gpuVramTotalMb < 6e3;
+      return totalTooSmall || input.gpuVramFreeMb < requiredFreeMb;
+    }
+    return typeof input.gpuVramTotalMb === "number" && input.gpuVramTotalMb > 0 && input.gpuVramTotalMb <= 9e3 && modelBytes > input.gpuVramTotalMb * 1024 * 1024;
+  };
   if (mtpEnabled) {
-    if (!hasExplicitSpecMode) {
-      add(["--mtp"]);
-    }
     const externalMtpPath = (input.specMtpModelPath || input.draftModelPath || "").trim();
-    if (externalMtpPath) {
-      if (!hasExtraBmoeFlag(["--mtp-head"])) {
-        add(["--mtp-head"], externalMtpPath);
+    const missingBuiltinMtpHead = !externalMtpPath && input.modelHasMtpHead === false;
+    if (missingBuiltinMtpHead) {
+      warnings.push("\uBAA8\uB378 \uBA54\uD0C0\uB370\uC774\uD130\uC5D0\uC11C MTP \uD5E4\uB4DC \uD150\uC11C\uAC00 \uD655\uC778\uB418\uC9C0 \uC54A\uC544 --mtp \uC790\uB3D9 \uD65C\uC131\uD654\uB97C \uAC74\uB108\uB6F0\uC5C8\uC2B5\uB2C8\uB2E4.");
+    } else {
+      if (!hasExplicitSpecMode) {
+        add(["--mtp"]);
       }
-      const hasFreeVramTelemetry = typeof input.gpuVramFreeMb === "number" && Number.isFinite(input.gpuVramFreeMb) && input.gpuVramFreeMb > 0;
-      let lowVramGuard;
-      if (hasFreeVramTelemetry) {
-        const modelMb = modelBytes / (1024 * 1024);
-        const estDenseMb = modelMb > 0 ? Math.min(3584, Math.max(1200, Math.round(modelMb * 0.14))) : 1536;
-        const kvPer1k = (kvBytesPer1kTokensMb(p.cache_type_k) + kvBytesPer1kTokensMb(p.cache_type_v)) / 2;
-        const estKvMb = Math.round(Math.max(1024, p.ctx_size) / 1024 * kvPer1k);
-        const estMtpMb = estimateBmoeMtpHeadMb(externalMtpPath, input.mtpHeadSizeBytes, modelBytes);
-        const requiredFreeForMtpMb = estDenseMb + estKvMb + estMtpMb + 1536;
-        const totalTooSmall = typeof input.gpuVramTotalMb === "number" && input.gpuVramTotalMb > 0 && input.gpuVramTotalMb < 6e3;
-        lowVramGuard = totalTooSmall || input.gpuVramFreeMb < requiredFreeForMtpMb;
-      } else {
-        lowVramGuard = typeof input.gpuVramTotalMb === "number" && input.gpuVramTotalMb > 0 && input.gpuVramTotalMb <= 9e3 && modelBytes > input.gpuVramTotalMb * 1024 * 1024;
+      if (externalMtpPath) {
+        if (!hasExtraBmoeFlag(["--mtp-head"])) {
+          add(["--mtp-head"], externalMtpPath);
+        }
+        const lowVramGuard = computeBmoeSpecLowVramGuard(externalMtpPath, input.mtpHeadSizeBytes);
+        if (input.cudaAvailable === true && !lowVramGuard && p.n_gpu_layers !== 0 && (!probe || !probe.ok || probe.flags.has("--mtp-head-on-devices")) && !hasExtraBmoeFlag(["--mtp-head-on-devices", "--no-mtp-head-on-devices"])) {
+          add(["--mtp-head-on-devices"]);
+        } else if (lowVramGuard && probe?.ok && probe.flags.has("--no-mtp-head-on-devices") && !hasExtraBmoeFlag(["--mtp-head-on-devices", "--no-mtp-head-on-devices"])) {
+          add(["--no-mtp-head-on-devices"]);
+        }
       }
-      if (input.cudaAvailable === true && !lowVramGuard && p.n_gpu_layers !== 0 && (!probe || !probe.ok || probe.flags.has("--mtp-head-on-devices")) && !hasExtraBmoeFlag(["--mtp-head-on-devices", "--no-mtp-head-on-devices"])) {
-        add(["--mtp-head-on-devices"]);
-      } else if (lowVramGuard && probe?.ok && probe.flags.has("--no-mtp-head-on-devices") && !hasExtraBmoeFlag(["--mtp-head-on-devices", "--no-mtp-head-on-devices"])) {
-        add(["--no-mtp-head-on-devices"]);
-      }
+      addBmoeDraftWidth(true);
+      addBmoePMin();
     }
-    addBmoeDraftWidth(true);
-    addBmoePMin();
   } else if (p.speculative_mode === "draft-model") {
     const drafterPath = (input.draftModelPath || "").trim();
     if (drafterPath) {
@@ -14053,21 +14252,34 @@ function buildBmoeArgs(input) {
       if (!hasExtraBmoeFlag(["--drafter-file"])) {
         add(["--drafter-file"], drafterPath);
       }
-      if (input.cudaAvailable === true && p.n_gpu_layers !== 0 && (!probe || !probe.ok || probe.flags.has("--drafter-on-devices")) && !hasExtraBmoeFlag(["--drafter-on-devices", "--no-drafter-on-devices"])) {
+      const lowVramGuard = computeBmoeSpecLowVramGuard(drafterPath);
+      if (input.cudaAvailable === true && !lowVramGuard && p.n_gpu_layers !== 0 && (!probe || !probe.ok || probe.flags.has("--drafter-on-devices")) && !hasExtraBmoeFlag(["--drafter-on-devices", "--no-drafter-on-devices"])) {
         add(["--drafter-on-devices"]);
+      } else if (lowVramGuard && probe?.ok && probe.flags.has("--no-drafter-on-devices") && !hasExtraBmoeFlag(["--drafter-on-devices", "--no-drafter-on-devices"])) {
+        add(["--no-drafter-on-devices"]);
       }
       addBmoeDraftWidth(false);
       addBmoePMin();
     }
   }
+  const strippedHexagon = [];
   for (const group of extraGroups) {
     const flag = (group[0] || "").toLowerCase();
+    const joined = group.join(" ").toLowerCase();
     if (flag === "--host" || flag === "--port" || flag === "-m" || flag === "--model") continue;
+    const isHexagonOnly = flag.includes("hexagon") || flag.includes("htp") || flag === "--cdsp" || (flag === "--device" || flag === "-dev" || flag === "--backend") && /hexagon|htp|cdsp/.test(joined);
+    if (isHexagonOnly) {
+      strippedHexagon.push(group[0]);
+      continue;
+    }
     g.push(group);
   }
   const filtered = filterArgsByHelp(g, probe);
-  const droppedFlags = [...unsupported, ...filtered.droppedFlags];
-  const uniqueDropped = [...new Set(droppedFlags)];
+  const droppedFlags = [...unsupported, ...filtered.droppedFlags, ...strippedHexagon];
+  if (strippedHexagon.length > 0) {
+    warnings.push(`PC CUDA \uACBD\uB85C\uC5D0\uC11C Android Hexagon \uC804\uC6A9 \uC635\uC158\uC744 \uC81C\uC678\uD588\uC2B5\uB2C8\uB2E4: ${[...new Set(strippedHexagon)].join(", ")}`);
+  }
+  const uniqueDropped = [.../* @__PURE__ */ new Set([...unsupported, ...filtered.droppedFlags])];
   if (uniqueDropped.length > 0) {
     warnings.push(`\uD604\uC7AC bmoe-server\uAC00 \uC9C0\uC6D0\uD558\uC9C0 \uC54A\uC544 \uC81C\uC678\uD55C \uC635\uC158: ${uniqueDropped.join(", ")}`);
   }
@@ -14096,6 +14308,7 @@ function buildLlamaArgs(input) {
   const autoThreads = resolveAutoLlmThreads(input.cpu);
   const mtpEnabledForPlan = input.specMtpEnabled !== void 0 ? Boolean(input.specMtpEnabled) : p.specMtpEnabled === true || p.speculative_mode === "draft-mtp";
   const hasExplicitMoeFlags = hasExtraFlag(["--cpu-moe", "-cmoe", "--n-cpu-moe", "-ncmoe", "--moe-cache-mib", "--override-tensor", "-ot"]);
+  const hasExplicitTensorSplit = hasExtraFlag(["--ts", "-ts", "--tensor-split"]);
   const moeAutoPlan = planLlamaMoeGpuCache({
     preset: p,
     probe,
@@ -14104,7 +14317,8 @@ function buildLlamaArgs(input) {
     gpuVramTotalMb: input.gpuVramTotalMb,
     gpuVramFreeMb: input.gpuVramFreeMb,
     mtpEnabled: mtpEnabledForPlan,
-    hasExplicitMoeFlags
+    hasExplicitMoeFlags,
+    hasExplicitTensorSplit
   });
   g.push(["-m", input.modelPath]);
   g.push(["--host", input.host]);
@@ -14197,11 +14411,14 @@ function buildLlamaArgs(input) {
   const mtpEnabled = input.specMtpEnabled !== void 0 ? Boolean(input.specMtpEnabled) : p.specMtpEnabled === true || p.speculative_mode === "draft-mtp";
   const mtpCaps = probeLlamaMtpCapabilities(probe);
   if (mtpEnabled) {
-    if (mtpCaps.mtpSupported && mtpCaps.bestMtpSpecType) {
+    const externalMtpPath = (input.specMtpModelPath || input.draftModelPath || "").trim();
+    const missingBuiltinMtpHead = !externalMtpPath && input.modelHasMtpHead === false;
+    if (missingBuiltinMtpHead) {
+      warnings.push("\uBAA8\uB378 \uBA54\uD0C0\uB370\uC774\uD130\uC5D0\uC11C MTP \uD5E4\uB4DC \uD150\uC11C\uAC00 \uD655\uC778\uB418\uC9C0 \uC54A\uC544 --mtp \uC790\uB3D9 \uD65C\uC131\uD654\uB97C \uAC74\uB108\uB6F0\uC5C8\uC2B5\uB2C8\uB2E4.");
+    } else if (mtpCaps.mtpSupported && mtpCaps.bestMtpSpecType) {
       if (!hasExtraFlag(["--spec-type"])) {
         add(["--spec-type"], mtpCaps.bestMtpSpecType);
       }
-      const externalMtpPath = (input.specMtpModelPath || input.draftModelPath || "").trim();
       if (externalMtpPath && !hasExtraFlag(["--spec-draft-model", "--model-draft", "-md"])) {
         add(["--spec-draft-model", "--model-draft", "-md"], externalMtpPath);
       }
@@ -14710,15 +14927,46 @@ function buildSdArgs(input) {
       }
     }
   }
+  const gpuVramMb = input.gpu && input.gpu.backend !== "cpu" ? Math.max(0, Number(input.gpu.vramTotalMb) || 0) : 0;
+  const gpuFreeVramMb = input.gpu && input.gpu.backend !== "cpu" && typeof input.gpu.vramFreeMb === "number" && Number.isFinite(input.gpu.vramFreeMb) && input.gpu.vramFreeMb > 0 ? input.gpu.vramFreeMb : 0;
+  const isVideoReq = Boolean(input.isVideo || input.highNoiseDiffusionModelPath || input.clipVisionPath);
+  const teMb = typeof input.textEncoderBytes === "number" && Number.isFinite(input.textEncoderBytes) && input.textEncoderBytes > 0 ? input.textEncoderBytes / (1024 * 1024) : 0;
+  const effectiveFreeVramMb = gpuFreeVramMb > 0 ? gpuFreeVramMb : Math.max(0, gpuVramMb - 768);
+  const teSafetyMarginMb = 1024;
+  let effectiveClipOnCpu = p.clip_on_cpu;
+  if (gpuVramMb >= 6500 && teMb > 0 && !extraFlags.has("--clip-on-cpu")) {
+    const teFitsOnGpu = teMb + teSafetyMarginMb <= effectiveFreeVramMb;
+    if (!p.clip_on_cpu && !teFitsOnGpu) {
+      effectiveClipOnCpu = true;
+      attnWarnings.push(
+        `\uC5EC\uC720 VRAM(${Math.round(effectiveFreeVramMb)} MiB)\uC774 \uD14D\uC2A4\uD2B8 \uC778\uCF54\uB354(${Math.round(teMb)} MiB)\uC640 \uC548\uC804 \uB9C8\uC9C4\uC744 \uC218\uC6A9\uD558\uAE30 \uBD80\uC871\uD574 --clip-on-cpu\uB85C \uC790\uB3D9 \uC804\uD658\uD588\uC2B5\uB2C8\uB2E4.`
+      );
+    } else if (p.clip_on_cpu && !input.forceClipOnCpu && teFitsOnGpu) {
+      effectiveClipOnCpu = false;
+    }
+  }
+  let effectiveVaeOnCpu = p.vae_on_cpu;
+  if (p.vae_on_cpu && gpuVramMb >= 6500 && !input.forceVaeOnCpu && !extraFlags.has("--vae-on-cpu")) {
+    effectiveVaeOnCpu = false;
+    attnWarnings.push(
+      `VRAM ${Math.round(gpuVramMb)} MiB \uD658\uACBD\uC5D0\uC11C\uB294 VAE CPU \uAC15\uC81C \uC624\uD504\uB85C\uB4DC(--vae-on-cpu)\uB97C \uC790\uB3D9 \uD574\uC81C\uD574 GPU \uB514\uCF54\uB529\uC744 \uC6B0\uC120 \uC0AC\uC6A9\uD569\uB2C8\uB2E4.`
+    );
+  }
   if (p.offload_to_cpu) add(["--offload-to-cpu"]);
-  if (p.clip_on_cpu) add(["--clip-on-cpu"]);
-  if (p.vae_on_cpu) add(["--vae-on-cpu"]);
+  if (effectiveClipOnCpu) add(["--clip-on-cpu"]);
+  if (effectiveVaeOnCpu) add(["--vae-on-cpu"]);
   if (p.vae_tiling) {
-    add(["--vae-tiling"]);
-    if (p.vae_tile_size > 0) add(["--vae-tile-size"], `${p.vae_tile_size}x${p.vae_tile_size}`);
-    if (!extraFlags.has("--vae-tile-overlap")) {
-      const overlap = typeof p.vae_tile_overlap === "number" && Number.isFinite(p.vae_tile_overlap) ? p.vae_tile_overlap : 0.125;
-      addOptional(["--vae-tile-overlap"], overlap);
+    if (isVideoReq) {
+      attnWarnings.push(
+        "\uBE44\uB514\uC624 \uC0DD\uC131 \uC548\uC815\uC131(stable-diffusion.cpp #1284)\uC744 \uC704\uD574 --vae-tiling \uC635\uC158\uC744 \uC790\uB3D9\uC73C\uB85C \uC81C\uC678\uD588\uC2B5\uB2C8\uB2E4."
+      );
+    } else {
+      add(["--vae-tiling"]);
+      if (p.vae_tile_size > 0) add(["--vae-tile-size"], `${p.vae_tile_size}x${p.vae_tile_size}`);
+      if (!extraFlags.has("--vae-tile-overlap")) {
+        const overlap = typeof p.vae_tile_overlap === "number" && Number.isFinite(p.vae_tile_overlap) ? p.vae_tile_overlap : 0.125;
+        addOptional(["--vae-tile-overlap"], overlap);
+      }
     }
   }
   if (p.weight_type) add(["--type"], p.weight_type);
@@ -14750,13 +14998,19 @@ function buildSdArgs(input) {
   }
   if (p.threads > 0) {
     add(["--threads", "-t"], p.threads);
-  } else if ((p.clip_on_cpu || p.vae_on_cpu || p.offload_to_cpu) && !extraFlags.has("--threads") && !extraFlags.has("-t")) {
+  } else if ((effectiveClipOnCpu || effectiveVaeOnCpu || p.offload_to_cpu) && !extraFlags.has("--threads") && !extraFlags.has("-t")) {
     addOptional(["--threads", "-t"], resolveAutoSdThreads(input.cpu));
   }
   const strippedHexagon = [];
   for (const group of extraGroups) {
     const flag = (group[0] || "").toLowerCase();
     const joined = group.join(" ").toLowerCase();
+    if (isVideoReq && (flag === "--vae-tiling" || flag === "--vae-tile-size" || flag === "--vae-tile-overlap")) {
+      attnWarnings.push(
+        `\uBE44\uB514\uC624 \uC0DD\uC131 \uC548\uC815\uC131(stable-diffusion.cpp #1284)\uC744 \uC704\uD574 \uCD94\uAC00 \uC778\uC790 ${group[0]}\uB97C \uC81C\uC678\uD588\uC2B5\uB2C8\uB2E4.`
+      );
+      continue;
+    }
     const isHexagonOnly = flag.includes("hexagon") || flag.includes("htp") || flag === "--cdsp" || (flag === "--backend" || flag === "--device" || flag === "-dev") && /hexagon|htp|cdsp/.test(joined);
     if (isHexagonOnly) {
       strippedHexagon.push(group[0]);
@@ -15159,6 +15413,72 @@ function buildSdcppGuidance(opts) {
     guidanceObj.distilled_guidance = opts.guidance;
   }
   return guidanceObj;
+}
+function detectImageBufferExt(buf) {
+  if (buf.length >= 8 && buf[0] === 137 && buf[1] === 80 && buf[2] === 78 && buf[3] === 71) {
+    return "png";
+  }
+  if (buf.length >= 3 && buf[0] === 255 && buf[1] === 216 && buf[2] === 255) {
+    return "jpg";
+  }
+  if (buf.length >= 12 && buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WEBP") {
+    return "webp";
+  }
+  return "png";
+}
+function readImageBufferDimensions(buf) {
+  if (!buf || buf.length < 16) return null;
+  if (buf.length >= 24 && buf[0] === 137 && buf[1] === 80 && buf[2] === 78 && buf[3] === 71 && buf.toString("ascii", 12, 16) === "IHDR") {
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+  if (buf.length >= 4 && buf[0] === 255 && buf[1] === 216) {
+    let offset = 2;
+    while (offset + 8 < buf.length) {
+      if (buf[offset] !== 255) {
+        offset += 1;
+        continue;
+      }
+      const marker = buf[offset + 1];
+      if (marker === 216 || marker === 217 || marker === 1 || marker >= 208 && marker <= 215) {
+        offset += 2;
+        continue;
+      }
+      const segLen = buf.readUInt16BE(offset + 2);
+      if (segLen < 2 || offset + 2 + segLen > buf.length) break;
+      if (marker >= 192 && marker <= 195 || marker >= 197 && marker <= 199 || marker >= 201 && marker <= 203 || marker >= 205 && marker <= 207) {
+        if (offset + 9 <= buf.length) {
+          const height = buf.readUInt16BE(offset + 5);
+          const width = buf.readUInt16BE(offset + 7);
+          return width > 0 && height > 0 ? { width, height } : null;
+        }
+        break;
+      }
+      offset += 2 + segLen;
+    }
+    return null;
+  }
+  if (buf.length >= 30 && buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WEBP") {
+    const chunk = buf.toString("ascii", 12, 16);
+    if (chunk === "VP8X" && buf.length >= 30) {
+      const width = 1 + (buf[24] | buf[25] << 8 | buf[26] << 16);
+      const height = 1 + (buf[27] | buf[28] << 8 | buf[29] << 16);
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+    if (chunk === "VP8 " && buf.length >= 30) {
+      const width = buf.readUInt16LE(26) & 16383;
+      const height = buf.readUInt16LE(28) & 16383;
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+    if (chunk === "VP8L" && buf.length >= 25) {
+      const bits = buf.readUInt32LE(21);
+      const width = (bits & 16383) + 1;
+      const height = (bits >> 14 & 16383) + 1;
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+  }
+  return null;
 }
 var HttpError = class extends Error {
   status;
@@ -16145,6 +16465,42 @@ ${this.tail(proc)}`);
     }
     return { binary, prefix: cfg.sd_binary_prefix_args, env: buildRuntimeEnv(process.env, rt, binary) };
   }
+  sdCliBinary() {
+    const cfg = this.deps.getConfig();
+    const rt = this.deps.getRuntime();
+    const explicit = (cfg.sd_cli_binary_path || "").trim();
+    if (explicit && existsSync15(explicit)) {
+      return {
+        binary: explicit,
+        prefix: cfg.sd_cli_binary_prefix_args ?? [],
+        env: buildRuntimeEnv(process.env, rt, explicit)
+      };
+    }
+    if (rt.sdCliPath && existsSync15(rt.sdCliPath)) {
+      return {
+        binary: rt.sdCliPath,
+        prefix: [],
+        env: buildRuntimeEnv(process.env, rt, rt.sdCliPath)
+      };
+    }
+    const sdServerPath = (cfg.sd_binary_path || rt.sdServerPath || "").trim();
+    if (sdServerPath && existsSync15(sdServerPath)) {
+      const siblingDir = path16.dirname(sdServerPath);
+      const exeExt = process.platform === "win32" ? ".exe" : "";
+      const candidates = [`sd-cli${exeExt}`, `sd${exeExt}`];
+      for (const name of candidates) {
+        const candidate = path16.join(siblingDir, name);
+        if (existsSync15(candidate) && path16.resolve(candidate).toLowerCase() !== path16.resolve(sdServerPath).toLowerCase()) {
+          return {
+            binary: candidate,
+            prefix: [],
+            env: buildRuntimeEnv(process.env, rt, candidate)
+          };
+        }
+      }
+    }
+    return null;
+  }
   // ───────────── LLM ─────────────
   resolveLlmModel(ref) {
     const catalog = this.deps.getCatalog();
@@ -16661,6 +17017,7 @@ ${this.tail(proc)}`);
     }
     const specMtpDraftMax = mtpRequested && preset.specMtpEnabled && preset.specMtpDraftMax !== void 0 && preset.spec_draft_n_max === 16 ? Math.max(1, Math.min(4, Math.round(preset.specMtpDraftMax))) : void 0;
     const bmoeSpecMtpDraftMax = mtpRequested && preset.spec_draft_n_max === 16 ? Math.max(1, Math.min(8, Math.round(preset.specMtpDraftMax ?? 4))) : void 0;
+    const modelHasMtpHead = model.gguf?.detectionSource === "gguf_metadata" ? Boolean(model.gguf.hasMtpHead) : void 0;
     if (decision.activeEngine === "bmoe" && bmoe) {
       const probe2 = await probeSupportedFlags(bmoe.binary, bmoe.prefix, bmoe.env);
       const dataDir = bmoeDataDirFor(cfg.runtime_dir);
@@ -16673,6 +17030,7 @@ ${this.tail(proc)}`);
         specMtpEnabled: mtpRequested,
         specMtpModelPath,
         specMtpDraftMax: bmoeSpecMtpDraftMax,
+        modelHasMtpHead,
         cudaAvailable: bmoeCudaAvailable,
         host: "127.0.0.1",
         port: 0,
@@ -16682,7 +17040,8 @@ ${this.tail(proc)}`);
         probe: probe2,
         hostTotalRamMb,
         modelSizeBytes: model.sizeBytes,
-        gpuVramTotalMb
+        gpuVramTotalMb,
+        gpuVramFreeMb
       });
       const key2 = createHash6("sha1").update(`bmoe:${JSON.stringify(probeArgs2.args)}`).digest("hex");
       const bmoeCoreKey = computeBmoeCoreRuntimeKey(probeArgs2.args);
@@ -16872,6 +17231,7 @@ ${this.tail(proc)}`);
       specMtpEnabled: mtpRequested,
       specMtpModelPath,
       specMtpDraftMax,
+      modelHasMtpHead,
       slotSaveDir,
       host: "127.0.0.1",
       port: 0,
@@ -18070,6 +18430,12 @@ ${this.tail(proc)}`);
       job.warnings.push(...lora.warnings);
       const isCheckpoint = rec.model.category === "checkpoints";
       const gpuInfo = this.deps.getGpu?.() ?? null;
+      const textEncoderBytes = [rec.clipL, rec.clipG, rec.t5xxl, rec.llmEncoder].reduce(
+        (sum, entry) => sum + Math.max(0, Number(entry?.sizeBytes) || 0),
+        0
+      );
+      const explicitVaeOnCpu = rec.req.sd?.vae_on_cpu === true || Boolean(cfg.sd_vae_gpu_default_migrated && preset.vae_on_cpu);
+      const explicitClipOnCpu = rec.req.sd?.clip_on_cpu === true;
       const reqCfgScale = typeof rec.req.cfg_scale === "number" && Number.isFinite(rec.req.cfg_scale) ? rec.req.cfg_scale : void 0;
       const buildArgInput = (forceBatchedCfgOff) => ({
         host: "127.0.0.1",
@@ -18090,6 +18456,9 @@ ${this.tail(proc)}`);
         gpu: gpuInfo,
         cfgScale: reqCfgScale,
         forceBatchedCfgOff,
+        textEncoderBytes: textEncoderBytes > 0 ? textEncoderBytes : void 0,
+        forceVaeOnCpu: explicitVaeOnCpu,
+        forceClipOnCpu: explicitClipOnCpu,
         preset,
         probe
       });
@@ -19098,7 +19467,8 @@ ${this.tail(sdProc)}`);
       const lowVram = Boolean(gpu && gpu.vramTotalMb > 0 && gpu.vramTotalMb <= 12288);
       const videoPreset = {
         ...basePreset,
-        vae_tiling: true,
+        // stable-diffusion.cpp #1284: 비디오 생성 시 --vae-tiling은 GGML_ASSERT 크래시를 유발하므로 자동 제외
+        vae_tiling: false,
         offload_to_cpu: basePreset.offload_to_cpu || lowVram,
         clip_on_cpu: basePreset.clip_on_cpu || lowVram
       };
@@ -19114,6 +19484,8 @@ ${this.tail(sdProc)}`);
         t5xxlPath: rec.t5xxl?.absolutePath,
         llmEncoderPath: rec.llmEncoder?.absolutePath,
         clipVisionPath: rec.clipVision?.absolutePath,
+        gpu: gpu ?? null,
+        isVideo: true,
         preset: videoPreset,
         probe
       });
@@ -19331,12 +19703,17 @@ ${this.tail(proc)}`);
       }
     }
   }
-  /** PC CUDA sd-server를 통해 이미지를 업스케일합니다 (POST /sdcpp/v1/upscale). */
+  /** PC CUDA sd-cli(-M upscale) 우선 경로로 이미지를 실제 배율(2x·4x) 업스케일합니다. */
   async upscaleImage(req, outerSignal) {
     const rawImg = (req.image || "").trim();
     if (!rawImg) throw new HttpError(400, "\uC5C5\uC2A4\uCF00\uC77C\uD560 \uC6D0\uBCF8 \uC774\uBBF8\uC9C0(image)\uAC00 \uD544\uC694\uD569\uB2C8\uB2E4.");
     const commaIdx = rawImg.indexOf(",");
-    const imgB64 = commaIdx >= 0 ? rawImg.slice(commaIdx + 1) : rawImg;
+    const imgB64 = (commaIdx >= 0 ? rawImg.slice(commaIdx + 1) : rawImg).trim();
+    const imgBuf = Buffer.from(imgB64, "base64");
+    if (imgBuf.length < 16) {
+      throw new HttpError(400, "\uC5C5\uC2A4\uCF00\uC77C\uD560 \uC774\uBBF8\uC9C0 \uB370\uC774\uD130\uAC00 \uC62C\uBC14\uB974\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.");
+    }
+    const inDims = readImageBufferDimensions(imgBuf);
     this.abortPreloadIfActive();
     const release = await this.acquire();
     const ac = new AbortController();
@@ -19346,6 +19723,8 @@ ${this.tail(proc)}`);
     let reusedExistingSd = false;
     let builtWarnings = [];
     let stagedUpscalersDir = null;
+    let cliTmpDir = null;
+    let activeCliProc = null;
     try {
       if (outerSignal) {
         if (outerSignal.aborted) ac.abort();
@@ -19356,14 +19735,184 @@ ${this.tail(proc)}`);
       const upscalerEntry = upscalerRef ? resolveModelRef(catalog, upscalerRef, ["upscalers"]) : catalog.models.find((m) => m.category === "upscalers") ?? null;
       const upscalerMount = await this.prepareHiresUpscalersDir(catalog, cfg.runtime_dir);
       stagedUpscalersDir = upscalerMount.stagedDir;
-      this.current = { kind: "sd", abort: () => ac.abort() };
+      this.current = {
+        kind: "sd",
+        abort: () => {
+          ac.abort();
+          if (activeCliProc && activeCliProc.exitCode === null) {
+            try {
+              activeCliProc.kill("SIGTERM");
+            } catch {
+            }
+          }
+        }
+      };
       if (this.llm) {
         await this.unloadLlmForMediaSwitch();
       }
+      await this.releaseGpuAudioForVram("\uC774\uBBF8\uC9C0 \uC5C5\uC2A4\uCF00\uC77C");
       if (ac.signal.aborted) throw new DOMException("Aborted", "AbortError");
       const wantStem = upscalerEntry ? stripFileExt(upscalerEntry.filename) : upscalerRef ? stripFileExt(upscalerRef) : "";
       const wantFile = upscalerEntry?.filename || upscalerRef;
       let resolvedUpscalerName = wantStem || wantFile;
+      const requestedFactor = typeof req.upscale_factor === "number" && Number.isFinite(req.upscale_factor) && req.upscale_factor > 0 ? req.upscale_factor : 2;
+      const nativeScale = inferUpscalerNativeScale(resolvedUpscalerName || wantFile);
+      const repeats = typeof req.repeats === "number" && Number.isFinite(req.repeats) ? Math.max(1, Math.min(4, Math.round(req.repeats))) : nativeScale === 2 && requestedFactor >= 4 ? Math.max(1, Math.min(4, Math.round(requestedFactor / 2))) : 1;
+      const requestedTileSize = typeof req.tile_size === "number" && Number.isFinite(req.tile_size) && req.tile_size > 0 ? Math.max(64, Math.min(512, Math.round(req.tile_size))) : 256;
+      const sdCli = this.sdCliBinary();
+      if (sdCli) {
+        if (!upscalerEntry || !existsSync15(upscalerEntry.absolutePath)) {
+          throw new HttpError(
+            404,
+            upscalerRef ? `\uC694\uCCAD\uD55C \uC5C5\uC2A4\uCF00\uC77C \uBAA8\uB378\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4: ${upscalerRef}` : "\uC0AC\uC6A9\uD560 \uC218 \uC788\uB294 \uC5C5\uC2A4\uCF00\uC77C \uBAA8\uB378(RealESRGAN \uB4F1)\uC774 \uC124\uCE58\uB418\uC5B4 \uC788\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4."
+          );
+        }
+        const gpu = this.deps.getGpu?.() ?? null;
+        const vramTotalMb = gpu && gpu.backend !== "cpu" ? gpu.vramTotalMb : 0;
+        const vramFreeMb = gpu && gpu.backend !== "cpu" ? gpu.vramFreeMb : 0;
+        if (this.sd && !this.sd.exited) {
+          const loadedModel = catalog.models.find((m) => m.id === this.sd?.modelId);
+          const loadedBytes = loadedModel?.sizeBytes ?? 0;
+          const shouldUnloadResidentSd = loadedBytes >= 2.5 * 1024 * 1024 * 1024 || vramTotalMb > 0 && vramTotalMb <= 12288 || vramFreeMb > 0 && vramFreeMb < 4096;
+          if (shouldUnloadResidentSd) {
+            this.log(
+              `\uC5C5\uC2A4\uCF00\uC77C OOM \uBC29\uC9C0\uB97C \uC704\uD574 \uC0C1\uC8FC \uC774\uBBF8\uC9C0 \uBAA8\uB378(${this.sd.modelName})\uC744 \uBA3C\uC800 \uD574\uC81C\uD569\uB2C8\uB2E4.`
+            );
+            this.clearSdTimer();
+            this.setState("UNLOADING");
+            const oldSd = this.sd;
+            this.sd = null;
+            await this.stopProc(oldSd);
+          }
+        }
+        if (ac.signal.aborted) throw new DOMException("Aborted", "AbortError");
+        this.setState("SD_GENERATING");
+        cliTmpDir = await fsp.mkdtemp(path16.join(os10.tmpdir(), "rona-sd-upscale-"));
+        const inExt = detectImageBufferExt(imgBuf);
+        const inPath = path16.join(cliTmpDir, `input.${inExt}`);
+        const outPath = path16.join(cliTmpDir, "output.png");
+        await fsp.writeFile(inPath, imgBuf);
+        const initialTileSize = vramTotalMb > 0 && vramTotalMb <= 9e3 && requestedFactor >= 4 ? Math.min(requestedTileSize, 128) : requestedTileSize;
+        const runCliUpscaleOnce = async (tileSz) => {
+          const cliArgs = [
+            ...sdCli.prefix,
+            "-M",
+            "upscale",
+            "--upscale-model",
+            normalizeFsPath(upscalerEntry.absolutePath),
+            "-i",
+            inPath,
+            "-o",
+            outPath,
+            "--upscale-repeats",
+            String(repeats),
+            "--upscale-tile-size",
+            String(tileSz)
+          ];
+          this.log(`sd-cli \uC5C5\uC2A4\uCF00\uC77C \uC2E4\uD589: ${sdCli.binary} ${cliArgs.join(" ")}`);
+          return await new Promise((resolve, reject) => {
+            const child = spawn5(sdCli.binary, cliArgs, {
+              cwd: path16.dirname(sdCli.binary),
+              env: sdCli.env,
+              windowsHide: true,
+              stdio: ["ignore", "pipe", "pipe"]
+            });
+            activeCliProc = child;
+            let stdout = "";
+            let stderr = "";
+            const timer = setTimeout(() => {
+              try {
+                child.kill("SIGTERM");
+              } catch {
+              }
+            }, 3e5);
+            const onAbort = () => {
+              try {
+                child.kill("SIGTERM");
+              } catch {
+              }
+            };
+            ac.signal.addEventListener("abort", onAbort, { once: true });
+            child.stdout?.on("data", (chunk) => {
+              if (stdout.length < 16384) stdout += String(chunk);
+            });
+            child.stderr?.on("data", (chunk) => {
+              if (stderr.length < 16384) stderr += String(chunk);
+            });
+            child.on("error", (err) => {
+              clearTimeout(timer);
+              ac.signal.removeEventListener("abort", onAbort);
+              if (activeCliProc === child) activeCliProc = null;
+              reject(err);
+            });
+            child.on("close", (code) => {
+              clearTimeout(timer);
+              ac.signal.removeEventListener("abort", onAbort);
+              if (activeCliProc === child) activeCliProc = null;
+              resolve({ code: code ?? 1, stderr, stdout });
+            });
+          });
+        };
+        let cliRun = await runCliUpscaleOnce(initialTileSize);
+        if (ac.signal.aborted) throw new DOMException("Aborted", "AbortError");
+        if (cliRun.code !== 0) {
+          const combinedErr = `${cliRun.stderr}
+${cliRun.stdout}`;
+          if (OOM_ERROR_RE.test(combinedErr) || initialTileSize > 64) {
+            if (this.sd && !this.sd.exited) {
+              this.clearSdTimer();
+              const oldSd = this.sd;
+              this.sd = null;
+              await this.stopProc(oldSd);
+            }
+            const retryTile = Math.min(64, initialTileSize);
+            this.log(`sd-cli \uC5C5\uC2A4\uCF00\uC77C \uC7AC\uC2DC\uB3C4(\uC800\uBA54\uBAA8\uB9AC \uD0C0\uC77C ${retryTile}): ${combinedErr.trim().slice(0, 180)}`);
+            await fsp.rm(outPath, { force: true }).catch(() => void 0);
+            cliRun = await runCliUpscaleOnce(retryTile);
+            if (ac.signal.aborted) throw new DOMException("Aborted", "AbortError");
+          }
+        }
+        if (cliRun.code !== 0 || !existsSync15(outPath)) {
+          const detail = (cliRun.stderr || cliRun.stdout || "").trim().slice(0, 260);
+          throw new HttpError(
+            502,
+            detail ? `PC \uC5C5\uC2A4\uCF00\uC77C(sd-cli) \uC2E4\uD589\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4 (\uC885\uB8CC \uCF54\uB4DC ${cliRun.code}): ${detail}` : `PC \uC5C5\uC2A4\uCF00\uC77C(sd-cli) \uC2E4\uD589\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4 (\uC885\uB8CC \uCF54\uB4DC ${cliRun.code}).`
+          );
+        }
+        const outBuf2 = await fsp.readFile(outPath);
+        if (outBuf2.length < 32) {
+          throw new HttpError(502, "\uC5C5\uC2A4\uCF00\uC77C \uCD9C\uB825 \uC774\uBBF8\uC9C0 \uD30C\uC77C\uC774 \uBE44\uC5B4 \uC788\uC2B5\uB2C8\uB2E4.");
+        }
+        const outDims = readImageBufferDimensions(outBuf2);
+        if (!outDims || outDims.width <= 0 || outDims.height <= 0) {
+          throw new HttpError(502, "\uC5C5\uC2A4\uCF00\uC77C \uCD9C\uB825 \uC774\uBBF8\uC9C0\uC758 \uD574\uC0C1\uB3C4\uB97C \uD655\uC778\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+        }
+        if (inDims && inDims.width > 0 && inDims.height > 0) {
+          const minExpectedW = Math.max(inDims.width + 1, Math.round(inDims.width * requestedFactor * 0.98));
+          const minExpectedH = Math.max(inDims.height + 1, Math.round(inDims.height * requestedFactor * 0.98));
+          if (outDims.width < minExpectedW || outDims.height < minExpectedH) {
+            throw new HttpError(
+              502,
+              `\uC5C5\uC2A4\uCF00\uC77C \uACB0\uACFC \uD574\uC0C1\uB3C4(${outDims.width}\xD7${outDims.height})\uAC00 \uC694\uCCAD \uBC30\uC728(\xD7${requestedFactor}, \uC608\uC0C1 \uCD5C\uC18C ${minExpectedW}\xD7${minExpectedH})\uACFC \uC77C\uCE58\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.`
+            );
+          }
+        }
+        const outB64 = outBuf2.toString("base64");
+        this.log(
+          `sd-cli \uC5C5\uC2A4\uCF00\uC77C \uC644\uB8CC: ${inDims ? `${inDims.width}\xD7${inDims.height} \u2192 ` : ""}${outDims.width}\xD7${outDims.height} (${upscalerEntry.displayName})`
+        );
+        return {
+          ok: true,
+          b64_json: outB64,
+          dataUrl: `data:image/png;base64,${outB64}`,
+          mimeType: "image/png",
+          width: outDims.width,
+          height: outDims.height,
+          model: upscalerEntry.displayName,
+          elapsedMs: Date.now() - startedAt,
+          warnings: builtWarnings
+        };
+      }
       if (this.sd && !this.sd.exited) {
         let capsUpscalers = [];
         try {
@@ -19471,15 +20020,11 @@ ${this.tail(proc)}`);
       }
       const sdProc = this.sd;
       this.setState("SD_GENERATING");
-      const requestedFactor = typeof req.upscale_factor === "number" && Number.isFinite(req.upscale_factor) && req.upscale_factor > 0 ? req.upscale_factor : 2;
-      const nativeScale = inferUpscalerNativeScale(resolvedUpscalerName || wantFile);
-      const repeats = typeof req.repeats === "number" && Number.isFinite(req.repeats) ? Math.max(1, Math.min(4, Math.round(req.repeats))) : nativeScale === 2 && requestedFactor >= 4 ? Math.max(1, Math.min(4, Math.round(requestedFactor / 2))) : 1;
-      const tileSize = typeof req.tile_size === "number" && Number.isFinite(req.tile_size) && req.tile_size > 0 ? Math.round(req.tile_size) : 256;
       const payload = {
         image: imgB64,
         upscaler: resolvedUpscalerName || "",
         repeats,
-        tile_size: tileSize,
+        tile_size: requestedTileSize,
         output_format: "png",
         output_compression: SD_FAST_LOSSLESS_PNG_COMPRESSION,
         upscale_factor: requestedFactor
@@ -19530,13 +20075,27 @@ ${this.tail(proc)}`);
       if (!b64) {
         throw new HttpError(502, "\uC5C5\uC2A4\uCF00\uC77C \uACB0\uACFC \uC774\uBBF8\uC9C0 \uB370\uC774\uD130\uB97C \uBC1B\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.");
       }
+      const outBuf = Buffer.from(b64, "base64");
+      const actualOutDims = readImageBufferDimensions(outBuf);
+      const outW = actualOutDims?.width ?? (typeof parsed.width === "number" ? parsed.width : void 0);
+      const outH = actualOutDims?.height ?? (typeof parsed.height === "number" ? parsed.height : void 0);
+      if (inDims && inDims.width > 0 && inDims.height > 0 && outW && outH) {
+        const minExpectedW = Math.max(inDims.width + 1, Math.round(inDims.width * requestedFactor * 0.98));
+        const minExpectedH = Math.max(inDims.height + 1, Math.round(inDims.height * requestedFactor * 0.98));
+        if (outW < minExpectedW || outH < minExpectedH) {
+          throw new HttpError(
+            502,
+            `\uC5C5\uC2A4\uCF00\uC77C \uACB0\uACFC \uD574\uC0C1\uB3C4(${outW}\xD7${outH})\uAC00 \uC694\uCCAD \uBC30\uC728(\xD7${requestedFactor}, \uC608\uC0C1 \uCD5C\uC18C ${minExpectedW}\xD7${minExpectedH})\uACFC \uC77C\uCE58\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.`
+          );
+        }
+      }
       return {
         ok: true,
         b64_json: b64,
         dataUrl: `data:image/png;base64,${b64}`,
         mimeType: "image/png",
-        width: typeof parsed.width === "number" ? parsed.width : void 0,
-        height: typeof parsed.height === "number" ? parsed.height : void 0,
+        width: outW,
+        height: outH,
         model: upscalerEntry?.displayName || upscalerRef || "sd-server-upscale",
         elapsedMs: Date.now() - startedAt,
         warnings: builtWarnings
@@ -19544,6 +20103,9 @@ ${this.tail(proc)}`);
     } finally {
       try {
         outerSignal?.removeEventListener("abort", onOuterAbort);
+        if (cliTmpDir) {
+          await fsp.rm(cliTmpDir, { recursive: true, force: true }).catch(() => void 0);
+        }
         if (this.sd && cfg.sd_unload_grace_sec <= 0 && !reusedExistingSd) {
           const proc = this.sd;
           this.sd = null;
@@ -19807,7 +20369,7 @@ ${this.tail(proc)}`);
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.77";
+var SERVER_VERSION = "1.0.78";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path17.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path17.dirname(fileURLToPath(import.meta.url));
@@ -19845,6 +20407,16 @@ async function createContext(opts = {}) {
     if (attnMigration.migrated) {
       savePresets(presets);
       logger("[config] \uAE30\uC874 \uC124\uC815\uC758 \uC774\uBBF8\uC9C0 \uC5B4\uD150\uC158 \uAE30\uBCF8\uAC12\uC744 SageAttention(sage)\uC73C\uB85C \uB9C8\uC774\uADF8\uB808\uC774\uC158\uD588\uC2B5\uB2C8\uB2E4.");
+    }
+  }
+  const vaeMigration = migrateLegacySdVaeOnCpuDefault(config, presets, gpu);
+  if (vaeMigration.flagUpdated || vaeMigration.migrated) {
+    config = vaeMigration.config;
+    presets = vaeMigration.presets;
+    saveConfig(config, vaeMigration.migrated ? { sd_default: presets.sd_default } : void 0);
+    if (vaeMigration.migrated) {
+      savePresets(presets);
+      logger("[config] 6.5GB+ VRAM GPU \uD658\uACBD\uC5D0 \uB9DE\uCDB0 \uAE30\uC874 \uD504\uB9AC\uC14B\uC758 vae_on_cpu\uB97C false\uB85C \uBCF4\uC815\uD588\uC2B5\uB2C8\uB2E4.");
     }
   }
   const cpu = detectCpu();

@@ -306,7 +306,7 @@ export function recommendedLlmPreset(cpu: CpuInfo, gpu?: Pick<GpuInfo, 'backend'
 export function recommendedSdPreset(
   cpu: CpuInfo,
   gpu?: Pick<GpuInfo, 'backend' | 'vramTotalMb'> & Partial<Pick<GpuInfo, 'vramFreeMb'>>,
-  opts?: { estimatedModelBytes?: number }
+  opts?: { estimatedModelBytes?: number; estimatedTextEncoderBytes?: number }
 ): SdPreset {
   const vramMb = gpu && gpu.backend !== 'cpu' ? Math.max(0, Number(gpu.vramTotalMb) || 0) : 0;
   const freeVramMb =
@@ -321,16 +321,40 @@ export function recommendedSdPreset(
     typeof opts?.estimatedModelBytes === 'number' && Number.isFinite(opts.estimatedModelBytes) && opts.estimatedModelBytes > 0
       ? opts.estimatedModelBytes / (1024 * 1024)
       : 0;
+  const estTeMb =
+    typeof opts?.estimatedTextEncoderBytes === 'number' &&
+    Number.isFinite(opts.estimatedTextEncoderBytes) &&
+    opts.estimatedTextEncoderBytes > 0
+      ? opts.estimatedTextEncoderBytes / (1024 * 1024)
+      : 0;
   const midHighNeedsOffload =
     midHighVram &&
     ((estModelMb > 0 && estModelMb > vramMb * 0.65) || (freeVramMb > 0 && freeVramMb < 8500));
   const gpuCanKeepTeAndVae = highVram || (midHighVram && !midHighNeedsOffload);
+
+  // 8GB+ GPU(vramTotalMb >= 6500)에서 DGL 순차 실행 시 여유 VRAM이 텍스트 인코더와 안전 마진을 수용할 수 있으면 GPU 우선
+  const effectiveFreeVramMb = freeVramMb > 0 ? freeVramMb : Math.max(0, vramMb - 768);
+  const teSafetyMarginMb = 1024;
+  let clipOnCpu: boolean;
+  if (lowVram) {
+    clipOnCpu = true;
+  } else if (estTeMb > 0) {
+    clipOnCpu = estTeMb + teSafetyMarginMb > effectiveFreeVramMb;
+  } else if (gpuCanKeepTeAndVae) {
+    clipOnCpu = false;
+  } else if (midHighVram) {
+    clipOnCpu = midHighNeedsOffload;
+  } else {
+    // 8GB급 GPU(6500~10499MB): DGL 순차 실행 기준 여유 VRAM이 충분하면 GPU 실행 우선, 실제 부족 시에만 CPU 폴백
+    clipOnCpu = freeVramMb > 0 ? freeVramMb < 5500 : effectiveFreeVramMb < 5500;
+  }
+
   return {
     ...defaultSdPreset(),
     flash_attn: !isCpuOnly,
     attn_type: isCpuOnly ? 'off' : 'sage',
     offload_to_cpu: !highVram && !midHighVram,
-    clip_on_cpu: !gpuCanKeepTeAndVae,
+    clip_on_cpu: clipOnCpu,
     vae_on_cpu: lowVram,
     vae_tiling: !gpuCanKeepTeAndVae,
     vae_tile_size: lowVram ? 256 : 512,

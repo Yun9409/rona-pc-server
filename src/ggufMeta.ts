@@ -306,6 +306,7 @@ export function inspectGgufMoeMetadata(filePath: string, fallbackName?: string):
       hasTargetLayers ||
       (blockCount > 0 && nextnPredictLayers >= blockCount) ||
       isCompanionByFilename;
+    const hasMtpHead = nextnPredictLayers > 0;
     return {
       isMoe,
       architecture,
@@ -313,6 +314,7 @@ export function inspectGgufMoeMetadata(filePath: string, fallbackName?: string):
       expertUsedCount,
       detectionSource: 'gguf_metadata',
       isDraftOrMtpCompanion,
+      hasMtpHead,
     };
   } catch {
     return fallbackResult();

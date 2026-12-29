@@ -13,6 +13,7 @@ import {
   type EmbeddingPooling,
   type EngineSettingsServerFields,
   type ExternalCloneApiFormat,
+  type GpuInfo,
   type KvCacheType,
   type LlmEngineKind,
   type LlmPreset,
@@ -395,6 +396,7 @@ export function defaultConfig(): ServerConfig {
     llm_load_timeout_sec: 600,
     sd_load_timeout_sec: 600,
     sd_attn_default_migrated: false,
+    sd_vae_gpu_default_migrated: false,
     desktop: defaultDesktopSettings(),
     mobileNode: defaultMobileNodeConfig(),
     auxiliary: defaultAuxiliaryConfig(),
@@ -1159,6 +1161,7 @@ export function sanitizeConfig(input: unknown, base: ServerConfig): ServerConfig
     llm_load_timeout_sec: Math.round(num(src.llm_load_timeout_sec, base.llm_load_timeout_sec, 10, 7200)),
     sd_load_timeout_sec: Math.round(num(src.sd_load_timeout_sec, base.sd_load_timeout_sec, 10, 7200)),
     sd_attn_default_migrated: bool(src.sd_attn_default_migrated, Boolean(base.sd_attn_default_migrated)),
+    sd_vae_gpu_default_migrated: bool(src.sd_vae_gpu_default_migrated, Boolean(base.sd_vae_gpu_default_migrated)),
     desktop: sanitizeDesktopSettings(src.desktop, base.desktop ?? defaultDesktopSettings()),
     mobileNode: sanitizeMobileNodeConfig(src.mobileNode, base.mobileNode ?? defaultMobileNodeConfig()),
     auxiliary: sanitizeAuxiliaryConfig(src.auxiliary, base.auxiliary ?? defaultAuxiliaryConfig()),
@@ -1331,6 +1334,37 @@ export function migrateLegacySdAttentionDefault(
     config: { ...cfg, sd_attn_default_migrated: true },
     presets,
     migrated: false,
+    flagUpdated: true,
+  };
+}
+
+/** 8GB 이상(vramTotalMb >= 6500) GPU에서 기존 저장 프리셋에 의도치 않게 남은 vae_on_cpu: true를 1회 보정합니다. */
+export function migrateLegacySdVaeOnCpuDefault(
+  cfg: ServerConfig,
+  presets: PresetStore,
+  gpu: Pick<GpuInfo, 'backend' | 'vramTotalMb'>
+): { config: ServerConfig; presets: PresetStore; migrated: boolean; flagUpdated: boolean } {
+  if (cfg.sd_vae_gpu_default_migrated) {
+    return { config: cfg, presets, migrated: false, flagUpdated: false };
+  }
+  if (!gpu || gpu.backend === 'cpu' || (gpu.vramTotalMb || 0) < 6500) {
+    return { config: cfg, presets, migrated: false, flagUpdated: false };
+  }
+  let changed = false;
+  const nextDefault = presets.sd_default.vae_on_cpu
+    ? ((changed = true), { ...presets.sd_default, vae_on_cpu: false })
+    : presets.sd_default;
+  const nextSdModels: Record<string, SdPreset> = { ...presets.sd };
+  for (const [id, sdPreset] of Object.entries(presets.sd)) {
+    if (sdPreset && sdPreset.vae_on_cpu) {
+      nextSdModels[id] = { ...sdPreset, vae_on_cpu: false };
+      changed = true;
+    }
+  }
+  return {
+    config: { ...cfg, sd_vae_gpu_default_migrated: true },
+    presets: changed ? { ...presets, sd_default: nextDefault, sd: nextSdModels } : presets,
+    migrated: changed,
     flagUpdated: true,
   };
 }

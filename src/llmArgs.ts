@@ -30,7 +30,7 @@ function resolveAutoLlmThreads(cpu?: Partial<CpuInfo>): { threads: number; threa
 
 function isSwaOrHybridModelPath(modelPath: string): boolean {
   const name = path.basename(modelPath || '').toLowerCase();
-  return /gemma[-_.\s]?[234]|\bring\b|ring\d|\bswa\b|mamba|rwkv|jamba|qwen[-_.\s]?3\.5|qwen[-_.\s]?4|hybrid/.test(name);
+  return /gemma[-_.\s]?[234]|\bring\b|ring\d|\bswa\b|mamba|rwkv|jamba|qwen[-_.\s]?3\.[56]|qwen[-_.\s]?4|hybrid/.test(name);
 }
 
 function resolveAdaptiveLlamaCtxCheckpoints(ctxSize: number): number {
@@ -85,6 +85,7 @@ export interface LlamaArgsInput {
   specMtpEnabled?: boolean;
   specMtpModelPath?: string;
   specMtpDraftMax?: number;
+  modelHasMtpHead?: boolean;
   slotSaveDir?: string;
   host: string;
   port: number;
@@ -131,6 +132,7 @@ export function planLlamaMoeGpuCache(opts: {
   gpuVramFreeMb?: number;
   mtpEnabled?: boolean;
   hasExplicitMoeFlags?: boolean;
+  hasExplicitTensorSplit?: boolean;
 }): LlamaMoeAutoPlan {
   const p = opts.preset;
   const fallback: LlamaMoeAutoPlan = {
@@ -145,7 +147,21 @@ export function planLlamaMoeGpuCache(opts: {
   if (!opts.probe?.ok || !opts.probe.flags.has('--moe-cache-mib')) return fallback;
   if (p.n_gpu_layers === 0) return fallback;
   if (opts.hasExplicitMoeFlags) return fallback;
-  if (p.n_cpu_moe > 0 || (p.moe_cache_mb ?? 0) > 0 || (Array.isArray(p.override_tensor) && p.override_tensor.length > 0)) {
+  const hasMultiGpuTs =
+    Boolean(opts.hasExplicitTensorSplit) ||
+    groupExtraArgs(p.extra_args).some((grp) => {
+      const f = (grp[0] || '').toLowerCase();
+      return (
+        f === '--ts' ||
+        f === '-ts' ||
+        f === '--tensor-split' ||
+        f.startsWith('--ts=') ||
+        f.startsWith('-ts=') ||
+        f.startsWith('--tensor-split=')
+      );
+    });
+  if (hasMultiGpuTs) return fallback;
+  if (p.cpu_moe || p.n_cpu_moe > 0 || (p.moe_cache_mb ?? 0) > 0 || (Array.isArray(p.override_tensor) && p.override_tensor.length > 0)) {
     return fallback;
   }
   const totalVramMb = typeof opts.gpuVramTotalMb === 'number' && Number.isFinite(opts.gpuVramTotalMb) ? opts.gpuVramTotalMb : 0;
@@ -226,6 +242,7 @@ export interface BmoeArgsInput {
   specMtpModelPath?: string;
   specMtpDraftMax?: number;
   mtpHeadSizeBytes?: number;
+  modelHasMtpHead?: boolean;
   cudaAvailable?: boolean;
   host: string;
   port: number;
@@ -396,11 +413,11 @@ export function buildBmoeArgs(input: BmoeArgsInput): LlamaArgsResult {
   }
 
   // bmoe_prefill_device === 'gpu' is treated as 'auto' (never pass unsupported '--prefill-device gpu')
-  if (p.bmoe_prefill_device === 'cpu') {
-    add(['--prefill-device'], 'cpu');
-  }
+  // n_gpu_layers === 0일 때는 --devices cpu만 전달하고 중복 --prefill-device cpu 전달을 생략
   if (p.n_gpu_layers === 0) {
     add(['--devices'], 'cpu');
+  } else if (p.bmoe_prefill_device === 'cpu') {
+    add(['--prefill-device'], 'cpu');
   }
 
   if (probe?.ok && probe.flags.has('--parent-pid') && !hasExtraBmoeFlag(['--parent-pid'])) {
@@ -465,54 +482,62 @@ export function buildBmoeArgs(input: BmoeArgsInput): LlamaArgsResult {
     }
   };
 
+  const computeBmoeSpecLowVramGuard = (specPath: string, explicitSizeBytes?: number): boolean => {
+    const hasFreeVramTelemetry =
+      typeof input.gpuVramFreeMb === 'number' && Number.isFinite(input.gpuVramFreeMb) && input.gpuVramFreeMb > 0;
+    if (hasFreeVramTelemetry) {
+      const modelMb = modelBytes / (1024 * 1024);
+      const estDenseMb = modelMb > 0 ? Math.min(3584, Math.max(1200, Math.round(modelMb * 0.14))) : 1536;
+      const kvPer1k = (kvBytesPer1kTokensMb(p.cache_type_k) + kvBytesPer1kTokensMb(p.cache_type_v)) / 2;
+      const estKvMb = Math.round((Math.max(1024, p.ctx_size) / 1024) * kvPer1k);
+      const estSpecMb = estimateBmoeMtpHeadMb(specPath, explicitSizeBytes, modelBytes);
+      const requiredFreeMb = estDenseMb + estKvMb + estSpecMb + 1536;
+      const totalTooSmall =
+        typeof input.gpuVramTotalMb === 'number' && input.gpuVramTotalMb > 0 && input.gpuVramTotalMb < 6000;
+      return totalTooSmall || input.gpuVramFreeMb! < requiredFreeMb;
+    }
+    return (
+      typeof input.gpuVramTotalMb === 'number' &&
+      input.gpuVramTotalMb > 0 &&
+      input.gpuVramTotalMb <= 9000 &&
+      modelBytes > input.gpuVramTotalMb * 1024 * 1024
+    );
+  };
+
   if (mtpEnabled) {
-    if (!hasExplicitSpecMode) {
-      add(['--mtp']);
-    }
     const externalMtpPath = (input.specMtpModelPath || input.draftModelPath || '').trim();
-    if (externalMtpPath) {
-      if (!hasExtraBmoeFlag(['--mtp-head'])) {
-        add(['--mtp-head'], externalMtpPath);
+    const missingBuiltinMtpHead = !externalMtpPath && input.modelHasMtpHead === false;
+    if (missingBuiltinMtpHead) {
+      warnings.push('모델 메타데이터에서 MTP 헤드 텐서가 확인되지 않아 --mtp 자동 활성화를 건너뛰었습니다.');
+    } else {
+      if (!hasExplicitSpecMode) {
+        add(['--mtp']);
       }
-      const hasFreeVramTelemetry =
-        typeof input.gpuVramFreeMb === 'number' && Number.isFinite(input.gpuVramFreeMb) && input.gpuVramFreeMb > 0;
-      let lowVramGuard: boolean;
-      if (hasFreeVramTelemetry) {
-        const modelMb = modelBytes / (1024 * 1024);
-        const estDenseMb = modelMb > 0 ? Math.min(3584, Math.max(1200, Math.round(modelMb * 0.14))) : 1536;
-        const kvPer1k = (kvBytesPer1kTokensMb(p.cache_type_k) + kvBytesPer1kTokensMb(p.cache_type_v)) / 2;
-        const estKvMb = Math.round((Math.max(1024, p.ctx_size) / 1024) * kvPer1k);
-        const estMtpMb = estimateBmoeMtpHeadMb(externalMtpPath, input.mtpHeadSizeBytes, modelBytes);
-        const requiredFreeForMtpMb = estDenseMb + estKvMb + estMtpMb + 1536;
-        const totalTooSmall =
-          typeof input.gpuVramTotalMb === 'number' && input.gpuVramTotalMb > 0 && input.gpuVramTotalMb < 6000;
-        lowVramGuard = totalTooSmall || input.gpuVramFreeMb! < requiredFreeForMtpMb;
-      } else {
-        lowVramGuard =
-          typeof input.gpuVramTotalMb === 'number' &&
-          input.gpuVramTotalMb > 0 &&
-          input.gpuVramTotalMb <= 9000 &&
-          modelBytes > input.gpuVramTotalMb * 1024 * 1024;
+      if (externalMtpPath) {
+        if (!hasExtraBmoeFlag(['--mtp-head'])) {
+          add(['--mtp-head'], externalMtpPath);
+        }
+        const lowVramGuard = computeBmoeSpecLowVramGuard(externalMtpPath, input.mtpHeadSizeBytes);
+        if (
+          input.cudaAvailable === true &&
+          !lowVramGuard &&
+          p.n_gpu_layers !== 0 &&
+          (!probe || !probe.ok || probe.flags.has('--mtp-head-on-devices')) &&
+          !hasExtraBmoeFlag(['--mtp-head-on-devices', '--no-mtp-head-on-devices'])
+        ) {
+          add(['--mtp-head-on-devices']);
+        } else if (
+          lowVramGuard &&
+          probe?.ok &&
+          probe.flags.has('--no-mtp-head-on-devices') &&
+          !hasExtraBmoeFlag(['--mtp-head-on-devices', '--no-mtp-head-on-devices'])
+        ) {
+          add(['--no-mtp-head-on-devices']);
+        }
       }
-      if (
-        input.cudaAvailable === true &&
-        !lowVramGuard &&
-        p.n_gpu_layers !== 0 &&
-        (!probe || !probe.ok || probe.flags.has('--mtp-head-on-devices')) &&
-        !hasExtraBmoeFlag(['--mtp-head-on-devices', '--no-mtp-head-on-devices'])
-      ) {
-        add(['--mtp-head-on-devices']);
-      } else if (
-        lowVramGuard &&
-        probe?.ok &&
-        probe.flags.has('--no-mtp-head-on-devices') &&
-        !hasExtraBmoeFlag(['--mtp-head-on-devices', '--no-mtp-head-on-devices'])
-      ) {
-        add(['--no-mtp-head-on-devices']);
-      }
+      addBmoeDraftWidth(true);
+      addBmoePMin();
     }
-    addBmoeDraftWidth(true);
-    addBmoePMin();
   } else if (p.speculative_mode === 'draft-model') {
     const drafterPath = (input.draftModelPath || '').trim();
     if (drafterPath) {
@@ -522,28 +547,51 @@ export function buildBmoeArgs(input: BmoeArgsInput): LlamaArgsResult {
       if (!hasExtraBmoeFlag(['--drafter-file'])) {
         add(['--drafter-file'], drafterPath);
       }
+      const lowVramGuard = computeBmoeSpecLowVramGuard(drafterPath);
       if (
         input.cudaAvailable === true &&
+        !lowVramGuard &&
         p.n_gpu_layers !== 0 &&
         (!probe || !probe.ok || probe.flags.has('--drafter-on-devices')) &&
         !hasExtraBmoeFlag(['--drafter-on-devices', '--no-drafter-on-devices'])
       ) {
         add(['--drafter-on-devices']);
+      } else if (
+        lowVramGuard &&
+        probe?.ok &&
+        probe.flags.has('--no-drafter-on-devices') &&
+        !hasExtraBmoeFlag(['--drafter-on-devices', '--no-drafter-on-devices'])
+      ) {
+        add(['--no-drafter-on-devices']);
       }
       addBmoeDraftWidth(false);
       addBmoePMin();
     }
   }
 
+  const strippedHexagon: string[] = [];
   for (const group of extraGroups) {
     const flag = (group[0] || '').toLowerCase();
+    const joined = group.join(' ').toLowerCase();
     if (flag === '--host' || flag === '--port' || flag === '-m' || flag === '--model') continue;
+    const isHexagonOnly =
+      flag.includes('hexagon') ||
+      flag.includes('htp') ||
+      flag === '--cdsp' ||
+      ((flag === '--device' || flag === '-dev' || flag === '--backend') && /hexagon|htp|cdsp/.test(joined));
+    if (isHexagonOnly) {
+      strippedHexagon.push(group[0]);
+      continue;
+    }
     g.push(group);
   }
 
   const filtered = filterArgsByHelp(g, probe);
-  const droppedFlags = [...unsupported, ...filtered.droppedFlags];
-  const uniqueDropped = [...new Set(droppedFlags)];
+  const droppedFlags = [...unsupported, ...filtered.droppedFlags, ...strippedHexagon];
+  if (strippedHexagon.length > 0) {
+    warnings.push(`PC CUDA 경로에서 Android Hexagon 전용 옵션을 제외했습니다: ${[...new Set(strippedHexagon)].join(', ')}`);
+  }
+  const uniqueDropped = [...new Set([...unsupported, ...filtered.droppedFlags])];
   if (uniqueDropped.length > 0) {
     warnings.push(`현재 bmoe-server가 지원하지 않아 제외한 옵션: ${uniqueDropped.join(', ')}`);
   }
@@ -580,6 +628,7 @@ export function buildLlamaArgs(input: LlamaArgsInput): LlamaArgsResult {
       ? Boolean(input.specMtpEnabled)
       : p.specMtpEnabled === true || p.speculative_mode === 'draft-mtp';
   const hasExplicitMoeFlags = hasExtraFlag(['--cpu-moe', '-cmoe', '--n-cpu-moe', '-ncmoe', '--moe-cache-mib', '--override-tensor', '-ot']);
+  const hasExplicitTensorSplit = hasExtraFlag(['--ts', '-ts', '--tensor-split']);
   const moeAutoPlan = planLlamaMoeGpuCache({
     preset: p,
     probe,
@@ -589,6 +638,7 @@ export function buildLlamaArgs(input: LlamaArgsInput): LlamaArgsResult {
     gpuVramFreeMb: input.gpuVramFreeMb,
     mtpEnabled: mtpEnabledForPlan,
     hasExplicitMoeFlags,
+    hasExplicitTensorSplit,
   });
 
   g.push(['-m', input.modelPath]);
@@ -722,11 +772,14 @@ export function buildLlamaArgs(input: LlamaArgsInput): LlamaArgsResult {
       : p.specMtpEnabled === true || p.speculative_mode === 'draft-mtp';
   const mtpCaps = probeLlamaMtpCapabilities(probe);
   if (mtpEnabled) {
-    if (mtpCaps.mtpSupported && mtpCaps.bestMtpSpecType) {
+    const externalMtpPath = (input.specMtpModelPath || input.draftModelPath || '').trim();
+    const missingBuiltinMtpHead = !externalMtpPath && input.modelHasMtpHead === false;
+    if (missingBuiltinMtpHead) {
+      warnings.push('모델 메타데이터에서 MTP 헤드 텐서가 확인되지 않아 --mtp 자동 활성화를 건너뛰었습니다.');
+    } else if (mtpCaps.mtpSupported && mtpCaps.bestMtpSpecType) {
       if (!hasExtraFlag(['--spec-type'])) {
         add(['--spec-type'], mtpCaps.bestMtpSpecType);
       }
-      const externalMtpPath = (input.specMtpModelPath || input.draftModelPath || '').trim();
       if (externalMtpPath && !hasExtraFlag(['--spec-draft-model', '--model-draft', '-md'])) {
         add(['--spec-draft-model', '--model-draft', '-md'], externalMtpPath);
       }

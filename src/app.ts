@@ -6,6 +6,7 @@ import {
   loadConfig,
   loadPresets,
   migrateLegacySdAttentionDefault,
+  migrateLegacySdVaeOnCpuDefault,
   readRawStoredSdDefault,
   saveConfig,
   savePresets,
@@ -21,7 +22,7 @@ import type { CpuInfo, GpuInfo, ModelCatalog, PresetStore, ServerConfig } from '
 import { ServerUpdater, type UpdaterOptions } from './updater';
 import { VramManager } from './vramManager';
 
-export const SERVER_VERSION = '1.0.77';
+export const SERVER_VERSION = '1.0.78';
 
 export interface AppContext {
   appVersion: string;
@@ -100,6 +101,16 @@ export async function createContext(
     if (attnMigration.migrated) {
       savePresets(presets);
       logger('[config] 기존 설정의 이미지 어텐션 기본값을 SageAttention(sage)으로 마이그레이션했습니다.');
+    }
+  }
+  const vaeMigration = migrateLegacySdVaeOnCpuDefault(config, presets, gpu);
+  if (vaeMigration.flagUpdated || vaeMigration.migrated) {
+    config = vaeMigration.config;
+    presets = vaeMigration.presets;
+    saveConfig(config, vaeMigration.migrated ? { sd_default: presets.sd_default } : undefined);
+    if (vaeMigration.migrated) {
+      savePresets(presets);
+      logger('[config] 6.5GB+ VRAM GPU 환경에 맞춰 기존 프리셋의 vae_on_cpu를 false로 보정했습니다.');
     }
   }
   const cpu = detectCpu();

@@ -168,6 +168,8 @@ function scanUpscalers() {
 
 const PNG_1x1 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+const PNG_2x2 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR42mP8z8AARAwMDAwAABMABf6P8a0AAAAASUVORK5CYII=';
 // Minimal EBML WebM header + segment stub for unit testing binary container handling
 const WEBM_STUB_B64 = Buffer.from([
   0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01, 0x42, 0xf7, 0x81, 0x01, 0x42, 0xf2, 0x81,
@@ -334,7 +336,7 @@ setTimeout(() => {
           writeFileSync(`${logDir}/sd-upscale-pid.txt`, String(process.pid));
         }
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ b64_json: PNG_1x1, width: 2, height: 2 }));
+        res.end(JSON.stringify({ b64_json: PNG_2x2, width: 2, height: 2 }));
       });
       return;
     }

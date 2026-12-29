@@ -90,6 +90,97 @@ export function buildSdcppGuidance(opts: {
   return guidanceObj;
 }
 
+export function detectImageBufferExt(buf: Buffer): 'png' | 'jpg' | 'webp' {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return 'png';
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'jpg';
+  }
+  if (
+    buf.length >= 12 &&
+    buf.toString('ascii', 0, 4) === 'RIFF' &&
+    buf.toString('ascii', 8, 12) === 'WEBP'
+  ) {
+    return 'webp';
+  }
+  return 'png';
+}
+
+export function readImageBufferDimensions(buf: Buffer): { width: number; height: number } | null {
+  if (!buf || buf.length < 16) return null;
+  // PNG IHDR: signature(8) + length(4) + 'IHDR'(4) + width(4 BE) + height(4 BE)
+  if (
+    buf.length >= 24 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf.toString('ascii', 12, 16) === 'IHDR'
+  ) {
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+  // JPEG SOF0/SOF1/SOF2/SOF3 markers
+  if (buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 8 < buf.length) {
+      if (buf[offset] !== 0xff) {
+        offset += 1;
+        continue;
+      }
+      const marker = buf[offset + 1];
+      if (marker === 0xd8 || marker === 0xd9 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+        offset += 2;
+        continue;
+      }
+      const segLen = buf.readUInt16BE(offset + 2);
+      if (segLen < 2 || offset + 2 + segLen > buf.length) break;
+      if (
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf)
+      ) {
+        if (offset + 9 <= buf.length) {
+          const height = buf.readUInt16BE(offset + 5);
+          const width = buf.readUInt16BE(offset + 7);
+          return width > 0 && height > 0 ? { width, height } : null;
+        }
+        break;
+      }
+      offset += 2 + segLen;
+    }
+    return null;
+  }
+  // WebP VP8 / VP8L / VP8X
+  if (
+    buf.length >= 30 &&
+    buf.toString('ascii', 0, 4) === 'RIFF' &&
+    buf.toString('ascii', 8, 12) === 'WEBP'
+  ) {
+    const chunk = buf.toString('ascii', 12, 16);
+    if (chunk === 'VP8X' && buf.length >= 30) {
+      const width = 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16));
+      const height = 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16));
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+    if (chunk === 'VP8 ' && buf.length >= 30) {
+      const width = buf.readUInt16LE(26) & 0x3fff;
+      const height = buf.readUInt16LE(28) & 0x3fff;
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+    if (chunk === 'VP8L' && buf.length >= 25) {
+      const bits = buf.readUInt32LE(21);
+      const width = (bits & 0x3fff) + 1;
+      const height = ((bits >> 14) & 0x3fff) + 1;
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+  }
+  return null;
+}
+
 export class HttpError extends Error {
   status: number;
   code?: string;
@@ -1403,6 +1494,43 @@ export class VramManager extends EventEmitter {
     return { binary, prefix: cfg.sd_binary_prefix_args, env: buildRuntimeEnv(process.env, rt, binary) };
   }
 
+  private sdCliBinary(): { binary: string; prefix: string[]; env: NodeJS.ProcessEnv } | null {
+    const cfg = this.deps.getConfig();
+    const rt = this.deps.getRuntime();
+    const explicit = (cfg.sd_cli_binary_path || '').trim();
+    if (explicit && existsSync(explicit)) {
+      return {
+        binary: explicit,
+        prefix: cfg.sd_cli_binary_prefix_args ?? [],
+        env: buildRuntimeEnv(process.env, rt, explicit),
+      };
+    }
+    if (rt.sdCliPath && existsSync(rt.sdCliPath)) {
+      return {
+        binary: rt.sdCliPath,
+        prefix: [],
+        env: buildRuntimeEnv(process.env, rt, rt.sdCliPath),
+      };
+    }
+    const sdServerPath = (cfg.sd_binary_path || rt.sdServerPath || '').trim();
+    if (sdServerPath && existsSync(sdServerPath)) {
+      const siblingDir = path.dirname(sdServerPath);
+      const exeExt = process.platform === 'win32' ? '.exe' : '';
+      const candidates = [`sd-cli${exeExt}`, `sd${exeExt}`];
+      for (const name of candidates) {
+        const candidate = path.join(siblingDir, name);
+        if (existsSync(candidate) && path.resolve(candidate).toLowerCase() !== path.resolve(sdServerPath).toLowerCase()) {
+          return {
+            binary: candidate,
+            prefix: [],
+            env: buildRuntimeEnv(process.env, rt, candidate),
+          };
+        }
+      }
+    }
+    return null;
+  }
+
   // ───────────── LLM ─────────────
 
   resolveLlmModel(ref?: string | null): ModelEntry {
@@ -1998,6 +2126,11 @@ export class VramManager extends EventEmitter {
         ? Math.max(1, Math.min(8, Math.round(preset.specMtpDraftMax ?? 4)))
         : undefined;
 
+    const modelHasMtpHead =
+      model.gguf?.detectionSource === 'gguf_metadata'
+        ? Boolean(model.gguf.hasMtpHead)
+        : undefined;
+
     if (decision.activeEngine === 'bmoe' && bmoe) {
       const probe = await probeSupportedFlags(bmoe.binary, bmoe.prefix, bmoe.env);
       const dataDir = bmoeDataDirFor(cfg.runtime_dir);
@@ -2010,6 +2143,7 @@ export class VramManager extends EventEmitter {
         specMtpEnabled: mtpRequested,
         specMtpModelPath,
         specMtpDraftMax: bmoeSpecMtpDraftMax,
+        modelHasMtpHead,
         cudaAvailable: bmoeCudaAvailable,
         host: '127.0.0.1',
         port: 0,
@@ -2020,6 +2154,7 @@ export class VramManager extends EventEmitter {
         hostTotalRamMb,
         modelSizeBytes: model.sizeBytes,
         gpuVramTotalMb,
+        gpuVramFreeMb,
       });
       const key = createHash('sha1').update(`bmoe:${JSON.stringify(probeArgs.args)}`).digest('hex');
       const bmoeCoreKey = computeBmoeCoreRuntimeKey(probeArgs.args);
@@ -2229,6 +2364,7 @@ export class VramManager extends EventEmitter {
       specMtpEnabled: mtpRequested,
       specMtpModelPath,
       specMtpDraftMax,
+      modelHasMtpHead,
       slotSaveDir,
       host: '127.0.0.1',
       port: 0,
@@ -3591,6 +3727,13 @@ export class VramManager extends EventEmitter {
       job.warnings.push(...lora.warnings);
       const isCheckpoint = rec.model.category === 'checkpoints';
       const gpuInfo = this.deps.getGpu?.() ?? null;
+      const textEncoderBytes = [rec.clipL, rec.clipG, rec.t5xxl, rec.llmEncoder].reduce(
+        (sum, entry) => sum + Math.max(0, Number(entry?.sizeBytes) || 0),
+        0
+      );
+      const explicitVaeOnCpu =
+        rec.req.sd?.vae_on_cpu === true || Boolean(cfg.sd_vae_gpu_default_migrated && preset.vae_on_cpu);
+      const explicitClipOnCpu = rec.req.sd?.clip_on_cpu === true;
       const reqCfgScale =
         typeof rec.req.cfg_scale === 'number' && Number.isFinite(rec.req.cfg_scale)
           ? rec.req.cfg_scale
@@ -3614,6 +3757,9 @@ export class VramManager extends EventEmitter {
         gpu: gpuInfo,
         cfgScale: reqCfgScale,
         forceBatchedCfgOff,
+        textEncoderBytes: textEncoderBytes > 0 ? textEncoderBytes : undefined,
+        forceVaeOnCpu: explicitVaeOnCpu,
+        forceClipOnCpu: explicitClipOnCpu,
         preset,
         probe,
       });
@@ -4865,7 +5011,8 @@ export class VramManager extends EventEmitter {
       const lowVram = Boolean(gpu && gpu.vramTotalMb > 0 && gpu.vramTotalMb <= 12288);
       const videoPreset: SdPreset = {
         ...basePreset,
-        vae_tiling: true,
+        // stable-diffusion.cpp #1284: 비디오 생성 시 --vae-tiling은 GGML_ASSERT 크래시를 유발하므로 자동 제외
+        vae_tiling: false,
         offload_to_cpu: basePreset.offload_to_cpu || lowVram,
         clip_on_cpu: basePreset.clip_on_cpu || lowVram,
       };
@@ -4882,6 +5029,8 @@ export class VramManager extends EventEmitter {
         t5xxlPath: rec.t5xxl?.absolutePath,
         llmEncoderPath: rec.llmEncoder?.absolutePath,
         clipVisionPath: rec.clipVision?.absolutePath,
+        gpu: gpu ?? null,
+        isVideo: true,
         preset: videoPreset,
         probe,
       });
@@ -5125,12 +5274,17 @@ export class VramManager extends EventEmitter {
     }
   }
 
-  /** PC CUDA sd-server를 통해 이미지를 업스케일합니다 (POST /sdcpp/v1/upscale). */
+  /** PC CUDA sd-cli(-M upscale) 우선 경로로 이미지를 실제 배율(2x·4x) 업스케일합니다. */
   async upscaleImage(req: SdUpscaleRequest, outerSignal?: AbortSignal): Promise<SdUpscaleResult> {
     const rawImg = (req.image || '').trim();
     if (!rawImg) throw new HttpError(400, '업스케일할 원본 이미지(image)가 필요합니다.');
     const commaIdx = rawImg.indexOf(',');
-    const imgB64 = commaIdx >= 0 ? rawImg.slice(commaIdx + 1) : rawImg;
+    const imgB64 = (commaIdx >= 0 ? rawImg.slice(commaIdx + 1) : rawImg).trim();
+    const imgBuf = Buffer.from(imgB64, 'base64');
+    if (imgBuf.length < 16) {
+      throw new HttpError(400, '업스케일할 이미지 데이터가 올바르지 않습니다.');
+    }
+    const inDims = readImageBufferDimensions(imgBuf);
 
     this.abortPreloadIfActive();
     const release = await this.acquire();
@@ -5141,6 +5295,8 @@ export class VramManager extends EventEmitter {
     let reusedExistingSd = false;
     let builtWarnings: string[] = [];
     let stagedUpscalersDir: string | null = null;
+    let cliTmpDir: string | null = null;
+    let activeCliProc: ChildProcess | null = null;
 
     try {
       if (outerSignal) {
@@ -5155,10 +5311,23 @@ export class VramManager extends EventEmitter {
       const upscalerMount = await this.prepareHiresUpscalersDir(catalog, cfg.runtime_dir);
       stagedUpscalersDir = upscalerMount.stagedDir;
 
-      this.current = { kind: 'sd', abort: () => ac.abort() };
+      this.current = {
+        kind: 'sd',
+        abort: () => {
+          ac.abort();
+          if (activeCliProc && activeCliProc.exitCode === null) {
+            try {
+              activeCliProc.kill('SIGTERM');
+            } catch {
+              /* ignore */
+            }
+          }
+        },
+      };
       if (this.llm) {
         await this.unloadLlmForMediaSwitch();
       }
+      await this.releaseGpuAudioForVram('이미지 업스케일');
       if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError');
 
       const wantStem = upscalerEntry
@@ -5168,8 +5337,202 @@ export class VramManager extends EventEmitter {
           : '';
       const wantFile = upscalerEntry?.filename || upscalerRef;
       let resolvedUpscalerName = wantStem || wantFile;
+      const requestedFactor =
+        typeof req.upscale_factor === 'number' && Number.isFinite(req.upscale_factor) && req.upscale_factor > 0
+          ? req.upscale_factor
+          : 2;
+      const nativeScale = inferUpscalerNativeScale(resolvedUpscalerName || wantFile);
+      const repeats =
+        typeof req.repeats === 'number' && Number.isFinite(req.repeats)
+          ? Math.max(1, Math.min(4, Math.round(req.repeats)))
+          : nativeScale === 2 && requestedFactor >= 4
+            ? Math.max(1, Math.min(4, Math.round(requestedFactor / 2)))
+            : 1;
+      const requestedTileSize =
+        typeof req.tile_size === 'number' && Number.isFinite(req.tile_size) && req.tile_size > 0
+          ? Math.max(64, Math.min(512, Math.round(req.tile_size)))
+          : 256;
 
-      // 이미 실행 중인 DiT sd-server에 해당 업스케일러가 마운트되어 있으면 프로세스를 죽이지 않고 즉시 재사용
+      // 1) 원본 stable-diffusion.cpp sd-server는 단독 /sdcpp/v1/upscale 및 --upscale-model을 지원하지 않거나 무시하므로
+      //    같은 디렉터리의 sd-cli -M upscale --upscale-model <모델경로> 경로를 최우선 실행합니다.
+      const sdCli = this.sdCliBinary();
+      if (sdCli) {
+        if (!upscalerEntry || !existsSync(upscalerEntry.absolutePath)) {
+          throw new HttpError(
+            404,
+            upscalerRef
+              ? `요청한 업스케일 모델을 찾을 수 없습니다: ${upscalerRef}`
+              : '사용할 수 있는 업스케일 모델(RealESRGAN 등)이 설치되어 있지 않습니다.'
+          );
+        }
+
+        const gpu = this.deps.getGpu?.() ?? null;
+        const vramTotalMb = gpu && gpu.backend !== 'cpu' ? gpu.vramTotalMb : 0;
+        const vramFreeMb = gpu && gpu.backend !== 'cpu' ? gpu.vramFreeMb : 0;
+
+        // 9.7GB급 DiT 등 대형 이미지 모델이 VRAM을 점유 중이면 업스케일 OOM 방지를 위해 안전하게 해제
+        if (this.sd && !this.sd.exited) {
+          const loadedModel = catalog.models.find((m) => m.id === this.sd?.modelId);
+          const loadedBytes = loadedModel?.sizeBytes ?? 0;
+          const shouldUnloadResidentSd =
+            loadedBytes >= 2.5 * 1024 * 1024 * 1024 ||
+            (vramTotalMb > 0 && vramTotalMb <= 12288) ||
+            (vramFreeMb > 0 && vramFreeMb < 4096);
+          if (shouldUnloadResidentSd) {
+            this.log(
+              `업스케일 OOM 방지를 위해 상주 이미지 모델(${this.sd.modelName})을 먼저 해제합니다.`
+            );
+            this.clearSdTimer();
+            this.setState('UNLOADING');
+            const oldSd = this.sd;
+            this.sd = null;
+            await this.stopProc(oldSd);
+          }
+        }
+
+        if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        this.setState('SD_GENERATING');
+
+        cliTmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'rona-sd-upscale-'));
+        const inExt = detectImageBufferExt(imgBuf);
+        const inPath = path.join(cliTmpDir, `input.${inExt}`);
+        const outPath = path.join(cliTmpDir, 'output.png');
+        await fsp.writeFile(inPath, imgBuf);
+
+        const initialTileSize =
+          vramTotalMb > 0 && vramTotalMb <= 9000 && requestedFactor >= 4
+            ? Math.min(requestedTileSize, 128)
+            : requestedTileSize;
+
+        const runCliUpscaleOnce = async (tileSz: number): Promise<{ code: number; stderr: string; stdout: string }> => {
+          const cliArgs = [
+            ...sdCli.prefix,
+            '-M',
+            'upscale',
+            '--upscale-model',
+            normalizeFsPath(upscalerEntry.absolutePath),
+            '-i',
+            inPath,
+            '-o',
+            outPath,
+            '--upscale-repeats',
+            String(repeats),
+            '--upscale-tile-size',
+            String(tileSz),
+          ];
+          this.log(`sd-cli 업스케일 실행: ${sdCli.binary} ${cliArgs.join(' ')}`);
+          return await new Promise((resolve, reject) => {
+            const child = spawn(sdCli.binary, cliArgs, {
+              cwd: path.dirname(sdCli.binary),
+              env: sdCli.env,
+              windowsHide: true,
+              stdio: ['ignore', 'pipe', 'pipe'],
+            });
+            activeCliProc = child;
+            let stdout = '';
+            let stderr = '';
+            const timer = setTimeout(() => {
+              try {
+                child.kill('SIGTERM');
+              } catch {
+                /* ignore */
+              }
+            }, 300_000);
+            const onAbort = () => {
+              try {
+                child.kill('SIGTERM');
+              } catch {
+                /* ignore */
+              }
+            };
+            ac.signal.addEventListener('abort', onAbort, { once: true });
+            child.stdout?.on('data', (chunk: Buffer | string) => {
+              if (stdout.length < 16384) stdout += String(chunk);
+            });
+            child.stderr?.on('data', (chunk: Buffer | string) => {
+              if (stderr.length < 16384) stderr += String(chunk);
+            });
+            child.on('error', (err) => {
+              clearTimeout(timer);
+              ac.signal.removeEventListener('abort', onAbort);
+              if (activeCliProc === child) activeCliProc = null;
+              reject(err);
+            });
+            child.on('close', (code) => {
+              clearTimeout(timer);
+              ac.signal.removeEventListener('abort', onAbort);
+              if (activeCliProc === child) activeCliProc = null;
+              resolve({ code: code ?? 1, stderr, stdout });
+            });
+          });
+        };
+
+        let cliRun = await runCliUpscaleOnce(initialTileSize);
+        if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        if (cliRun.code !== 0) {
+          const combinedErr = `${cliRun.stderr}\n${cliRun.stdout}`;
+          if (OOM_ERROR_RE.test(combinedErr) || initialTileSize > 64) {
+            if (this.sd && !this.sd.exited) {
+              this.clearSdTimer();
+              const oldSd = this.sd;
+              this.sd = null;
+              await this.stopProc(oldSd);
+            }
+            const retryTile = Math.min(64, initialTileSize);
+            this.log(`sd-cli 업스케일 재시도(저메모리 타일 ${retryTile}): ${combinedErr.trim().slice(0, 180)}`);
+            await fsp.rm(outPath, { force: true }).catch(() => undefined);
+            cliRun = await runCliUpscaleOnce(retryTile);
+            if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+          }
+        }
+
+        if (cliRun.code !== 0 || !existsSync(outPath)) {
+          const detail = (cliRun.stderr || cliRun.stdout || '').trim().slice(0, 260);
+          throw new HttpError(
+            502,
+            detail
+              ? `PC 업스케일(sd-cli) 실행에 실패했습니다 (종료 코드 ${cliRun.code}): ${detail}`
+              : `PC 업스케일(sd-cli) 실행에 실패했습니다 (종료 코드 ${cliRun.code}).`
+          );
+        }
+
+        const outBuf = await fsp.readFile(outPath);
+        if (outBuf.length < 32) {
+          throw new HttpError(502, '업스케일 출력 이미지 파일이 비어 있습니다.');
+        }
+        const outDims = readImageBufferDimensions(outBuf);
+        if (!outDims || outDims.width <= 0 || outDims.height <= 0) {
+          throw new HttpError(502, '업스케일 출력 이미지의 해상도를 확인할 수 없습니다.');
+        }
+        if (inDims && inDims.width > 0 && inDims.height > 0) {
+          const minExpectedW = Math.max(inDims.width + 1, Math.round(inDims.width * requestedFactor * 0.98));
+          const minExpectedH = Math.max(inDims.height + 1, Math.round(inDims.height * requestedFactor * 0.98));
+          if (outDims.width < minExpectedW || outDims.height < minExpectedH) {
+            throw new HttpError(
+              502,
+              `업스케일 결과 해상도(${outDims.width}×${outDims.height})가 요청 배율(×${requestedFactor}, 예상 최소 ${minExpectedW}×${minExpectedH})과 일치하지 않습니다.`
+            );
+          }
+        }
+
+        const outB64 = outBuf.toString('base64');
+        this.log(
+          `sd-cli 업스케일 완료: ${inDims ? `${inDims.width}×${inDims.height} → ` : ''}${outDims.width}×${outDims.height} (${upscalerEntry.displayName})`
+        );
+        return {
+          ok: true,
+          b64_json: outB64,
+          dataUrl: `data:image/png;base64,${outB64}`,
+          mimeType: 'image/png',
+          width: outDims.width,
+          height: outDims.height,
+          model: upscalerEntry.displayName,
+          elapsedMs: Date.now() - startedAt,
+          warnings: builtWarnings,
+        };
+      }
+
+      // 2) sd-cli가 없는 환경(사용자 지정 서버·테스트 모의 환경)에서만 기존 sd-server /sdcpp/v1/upscale 폴백 사용
       if (this.sd && !this.sd.exited) {
         let capsUpscalers: Array<{ name: string; model?: boolean }> = [];
         try {
@@ -5302,26 +5665,11 @@ export class VramManager extends EventEmitter {
 
       const sdProc = this.sd as ManagedProc;
       this.setState('SD_GENERATING');
-      const requestedFactor =
-        typeof req.upscale_factor === 'number' && Number.isFinite(req.upscale_factor) && req.upscale_factor > 0
-          ? req.upscale_factor
-          : 2;
-      const nativeScale = inferUpscalerNativeScale(resolvedUpscalerName || wantFile);
-      const repeats =
-        typeof req.repeats === 'number' && Number.isFinite(req.repeats)
-          ? Math.max(1, Math.min(4, Math.round(req.repeats)))
-          : nativeScale === 2 && requestedFactor >= 4
-            ? Math.max(1, Math.min(4, Math.round(requestedFactor / 2)))
-            : 1;
-      const tileSize =
-        typeof req.tile_size === 'number' && Number.isFinite(req.tile_size) && req.tile_size > 0
-          ? Math.round(req.tile_size)
-          : 256;
       const payload: Record<string, unknown> = {
         image: imgB64,
         upscaler: resolvedUpscalerName || '',
         repeats,
-        tile_size: tileSize,
+        tile_size: requestedTileSize,
         output_format: 'png',
         output_compression: SD_FAST_LOSSLESS_PNG_COMPRESSION,
         upscale_factor: requestedFactor,
@@ -5381,13 +5729,28 @@ export class VramManager extends EventEmitter {
         throw new HttpError(502, '업스케일 결과 이미지 데이터를 받지 못했습니다.');
       }
 
+      const outBuf = Buffer.from(b64, 'base64');
+      const actualOutDims = readImageBufferDimensions(outBuf);
+      const outW = actualOutDims?.width ?? (typeof parsed.width === 'number' ? parsed.width : undefined);
+      const outH = actualOutDims?.height ?? (typeof parsed.height === 'number' ? parsed.height : undefined);
+      if (inDims && inDims.width > 0 && inDims.height > 0 && outW && outH) {
+        const minExpectedW = Math.max(inDims.width + 1, Math.round(inDims.width * requestedFactor * 0.98));
+        const minExpectedH = Math.max(inDims.height + 1, Math.round(inDims.height * requestedFactor * 0.98));
+        if (outW < minExpectedW || outH < minExpectedH) {
+          throw new HttpError(
+            502,
+            `업스케일 결과 해상도(${outW}×${outH})가 요청 배율(×${requestedFactor}, 예상 최소 ${minExpectedW}×${minExpectedH})과 일치하지 않습니다.`
+          );
+        }
+      }
+
       return {
         ok: true,
         b64_json: b64,
         dataUrl: `data:image/png;base64,${b64}`,
         mimeType: 'image/png',
-        width: typeof parsed.width === 'number' ? parsed.width : undefined,
-        height: typeof parsed.height === 'number' ? parsed.height : undefined,
+        width: outW,
+        height: outH,
         model: upscalerEntry?.displayName || upscalerRef || 'sd-server-upscale',
         elapsedMs: Date.now() - startedAt,
         warnings: builtWarnings,
@@ -5395,6 +5758,9 @@ export class VramManager extends EventEmitter {
     } finally {
       try {
         outerSignal?.removeEventListener('abort', onOuterAbort);
+        if (cliTmpDir) {
+          await fsp.rm(cliTmpDir, { recursive: true, force: true }).catch(() => undefined);
+        }
         if (this.sd && cfg.sd_unload_grace_sec <= 0 && !reusedExistingSd) {
           const proc = this.sd;
           this.sd = null;

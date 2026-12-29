@@ -39,6 +39,10 @@ export interface SdArgsInput {
   cpu?: Partial<CpuInfo>;
   cfgScale?: number;
   forceBatchedCfgOff?: boolean;
+  isVideo?: boolean;
+  textEncoderBytes?: number;
+  forceVaeOnCpu?: boolean;
+  forceClipOnCpu?: boolean;
   preset: SdPreset;
   probe: HelpProbe | null;
 }
@@ -403,15 +407,64 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
     }
   }
 
+  const gpuVramMb =
+    input.gpu && input.gpu.backend !== 'cpu'
+      ? Math.max(0, Number(input.gpu.vramTotalMb) || 0)
+      : 0;
+  const gpuFreeVramMb =
+    input.gpu &&
+    input.gpu.backend !== 'cpu' &&
+    typeof input.gpu.vramFreeMb === 'number' &&
+    Number.isFinite(input.gpu.vramFreeMb) &&
+    input.gpu.vramFreeMb > 0
+      ? input.gpu.vramFreeMb
+      : 0;
+  const isVideoReq = Boolean(input.isVideo || input.highNoiseDiffusionModelPath || input.clipVisionPath);
+  const teMb =
+    typeof input.textEncoderBytes === 'number' &&
+    Number.isFinite(input.textEncoderBytes) &&
+    input.textEncoderBytes > 0
+      ? input.textEncoderBytes / (1024 * 1024)
+      : 0;
+  const effectiveFreeVramMb = gpuFreeVramMb > 0 ? gpuFreeVramMb : Math.max(0, gpuVramMb - 768);
+  const teSafetyMarginMb = 1024;
+
+  let effectiveClipOnCpu = p.clip_on_cpu;
+  if (gpuVramMb >= 6500 && teMb > 0 && !extraFlags.has('--clip-on-cpu')) {
+    const teFitsOnGpu = teMb + teSafetyMarginMb <= effectiveFreeVramMb;
+    if (!p.clip_on_cpu && !teFitsOnGpu) {
+      effectiveClipOnCpu = true;
+      attnWarnings.push(
+        `여유 VRAM(${Math.round(effectiveFreeVramMb)} MiB)이 텍스트 인코더(${Math.round(teMb)} MiB)와 안전 마진을 수용하기 부족해 --clip-on-cpu로 자동 전환했습니다.`
+      );
+    } else if (p.clip_on_cpu && !input.forceClipOnCpu && teFitsOnGpu) {
+      effectiveClipOnCpu = false;
+    }
+  }
+
+  let effectiveVaeOnCpu = p.vae_on_cpu;
+  if (p.vae_on_cpu && gpuVramMb >= 6500 && !input.forceVaeOnCpu && !extraFlags.has('--vae-on-cpu')) {
+    effectiveVaeOnCpu = false;
+    attnWarnings.push(
+      `VRAM ${Math.round(gpuVramMb)} MiB 환경에서는 VAE CPU 강제 오프로드(--vae-on-cpu)를 자동 해제해 GPU 디코딩을 우선 사용합니다.`
+    );
+  }
+
   if (p.offload_to_cpu) add(['--offload-to-cpu']);
-  if (p.clip_on_cpu) add(['--clip-on-cpu']);
-  if (p.vae_on_cpu) add(['--vae-on-cpu']);
+  if (effectiveClipOnCpu) add(['--clip-on-cpu']);
+  if (effectiveVaeOnCpu) add(['--vae-on-cpu']);
   if (p.vae_tiling) {
-    add(['--vae-tiling']);
-    if (p.vae_tile_size > 0) add(['--vae-tile-size'], `${p.vae_tile_size}x${p.vae_tile_size}`);
-    if (!extraFlags.has('--vae-tile-overlap')) {
-      const overlap = typeof p.vae_tile_overlap === 'number' && Number.isFinite(p.vae_tile_overlap) ? p.vae_tile_overlap : 0.125;
-      addOptional(['--vae-tile-overlap'], overlap);
+    if (isVideoReq) {
+      attnWarnings.push(
+        '비디오 생성 안정성(stable-diffusion.cpp #1284)을 위해 --vae-tiling 옵션을 자동으로 제외했습니다.'
+      );
+    } else {
+      add(['--vae-tiling']);
+      if (p.vae_tile_size > 0) add(['--vae-tile-size'], `${p.vae_tile_size}x${p.vae_tile_size}`);
+      if (!extraFlags.has('--vae-tile-overlap')) {
+        const overlap = typeof p.vae_tile_overlap === 'number' && Number.isFinite(p.vae_tile_overlap) ? p.vae_tile_overlap : 0.125;
+        addOptional(['--vae-tile-overlap'], overlap);
+      }
     }
   }
   if (p.weight_type) add(['--type'], p.weight_type);
@@ -450,7 +503,7 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
   if (p.threads > 0) {
     add(['--threads', '-t'], p.threads);
   } else if (
-    (p.clip_on_cpu || p.vae_on_cpu || p.offload_to_cpu) &&
+    (effectiveClipOnCpu || effectiveVaeOnCpu || p.offload_to_cpu) &&
     !extraFlags.has('--threads') &&
     !extraFlags.has('-t')
   ) {
@@ -461,6 +514,12 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
   for (const group of extraGroups) {
     const flag = (group[0] || '').toLowerCase();
     const joined = group.join(' ').toLowerCase();
+    if (isVideoReq && (flag === '--vae-tiling' || flag === '--vae-tile-size' || flag === '--vae-tile-overlap')) {
+      attnWarnings.push(
+        `비디오 생성 안정성(stable-diffusion.cpp #1284)을 위해 추가 인자 ${group[0]}를 제외했습니다.`
+      );
+      continue;
+    }
     const isHexagonOnly =
       flag.includes('hexagon') ||
       flag.includes('htp') ||

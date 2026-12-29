@@ -1224,7 +1224,9 @@ export function buildQwen3TtsServerConfigPayload(params: {
         mode: 'offline',
         backend: params.backend,
         session_options: {
-          'qwen3_tts.voice_prompt_cache_slots': params.modelId === 'qwen3_tts_base' ? 4 : 0,
+          // 요청 간 음성 프롬프트/토커 상태 잔류를 차단해 이전 문장 오염과 억양 드리프트를 방지
+          'qwen3_tts.voice_prompt_cache_slots': 0,
+          'qwen3_tts.mem_saver': true,
         },
       },
     ],
@@ -1507,16 +1509,43 @@ export async function acquireAudioCppServerLease(
   return { baseUrl, release };
 }
 
+let qwen3RequestIsolationQueue: Promise<void> = Promise.resolve();
+
+function runIsolatedQwen3Request<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = qwen3RequestIsolationQueue;
+  let release!: () => void;
+  qwen3RequestIsolationQueue = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return prev.then(fn, fn).finally(() => release());
+}
+
 export async function withAudioCppServerLease<T>(
   params: AudioCppServerParams,
   fn: (baseUrl: string) => Promise<T>
 ): Promise<T> {
-  const lease = await acquireAudioCppServerLease(params);
-  try {
-    return await fn(lease.baseUrl);
-  } finally {
-    lease.release();
+  const execLease = async (): Promise<T> => {
+    const lease = await acquireAudioCppServerLease(params);
+    let failedNonAbort = false;
+    try {
+      return await fn(lease.baseUrl);
+    } catch (err) {
+      if (params.family === 'qwen3_tts' && !isAbortError(err, params.signal)) {
+        failedNonAbort = true;
+      }
+      throw err;
+    } finally {
+      lease.release();
+      if (failedNonAbort) {
+        // 합성 실패나 비정상 출력 감지 시 상주 프로세스를 즉시 종료해 다음 요청에서 깨끗한 세션으로 재시작
+        await stopAudioCppServer().catch(() => undefined);
+      }
+    }
+  };
+  if (params.family === 'qwen3_tts') {
+    return runIsolatedQwen3Request(execLease);
   }
+  return execLease();
 }
 
 export async function ensureAudioCppServerRunning(params: AudioCppServerParams): Promise<string> {
@@ -2860,17 +2889,125 @@ export function ensure24kMonoWav(wavBuffer: Buffer): { wav: Buffer; durationSec:
   return { wav, durationSec, sampleRate: QWEN3_TTS_SAMPLE_RATE };
 }
 
+const QWEN3_TTS_LANGUAGE_ALIASES: Record<string, string> = {
+  ko: 'korean',
+  kor: 'korean',
+  korean: 'korean',
+  한국어: 'korean',
+  한글: 'korean',
+  en: 'english',
+  eng: 'english',
+  english: 'english',
+  ja: 'japanese',
+  jp: 'japanese',
+  jpn: 'japanese',
+  japanese: 'japanese',
+  zh: 'chinese',
+  zho: 'chinese',
+  cn: 'chinese',
+  chinese: 'chinese',
+  de: 'german',
+  deu: 'german',
+  german: 'german',
+  fr: 'french',
+  fra: 'french',
+  french: 'french',
+  ru: 'russian',
+  rus: 'russian',
+  russian: 'russian',
+  pt: 'portuguese',
+  por: 'portuguese',
+  portuguese: 'portuguese',
+  es: 'spanish',
+  spa: 'spanish',
+  spanish: 'spanish',
+  it: 'italian',
+  ita: 'italian',
+  italian: 'italian',
+};
+
+/** audio.cpp Qwen3-TTS(talker.cpp codec_language_id) 규격에 맞게 언어 지시 값을 정규화합니다. */
+export function normalizeQwen3TtsLanguage(raw?: string): string {
+  const trimmed = String(raw || '').trim().toLowerCase();
+  if (!trimmed) return 'korean';
+  if (QWEN3_TTS_LANGUAGE_ALIASES[trimmed]) return QWEN3_TTS_LANGUAGE_ALIASES[trimmed];
+  const base = trimmed.split(/[-_\s]/)[0] || '';
+  if (QWEN3_TTS_LANGUAGE_ALIASES[base]) return QWEN3_TTS_LANGUAGE_ALIASES[base];
+  return 'korean';
+}
+
+const UNCERTAIN_REF_TEXT_PLACEHOLDER_RE =
+  /^(?:sample|test|voice|ref|reference|audio|clip|default|untitled|테스트|샘플|기본|음성|목소리|참조)(?:[\s_-]*\d+)?$/i;
+
+/** 참조 전사문이 Qwen3-TTS ICL 모드에 안전하게 사용할 수 있을 만큼 확실한지 판별합니다. */
+export function isReliableQwen3ReferenceText(raw?: string, verified?: boolean): boolean {
+  if (verified === false) return false;
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return false;
+  if (/\.(?:wav|mp3|m4a|ogg|flac|aac|webm)$/i.test(trimmed)) return false;
+  if (UNCERTAIN_REF_TEXT_PLACEHOLDER_RE.test(trimmed)) return false;
+  const meaningful = trimmed.replace(/[\s\p{P}\p{S}]+/gu, '');
+  return meaningful.length >= 4;
+}
+
+/** 합성된 Qwen3-TTS WAV의 무음·손상·폭주 여부를 RMS/Peak/길이로 검증합니다. */
+export function validateQwen3TtsWavOutput(
+  wavBuffer: Buffer,
+  textLength: number
+): { ok: true; durationSec: number; rms: number; peak: number } | { ok: false; reason: string } {
+  const parsed = parseWavBufferDetailed(wavBuffer);
+  if (!parsed.ok || parsed.audio.samples.length === 0 || parsed.audio.sampleRate <= 0) {
+    return { ok: false, reason: '유효한 WAV PCM 오디오 데이터가 아닙니다.' };
+  }
+  const { samples, sampleRate } = parsed.audio;
+  const durationSec = samples.length / sampleRate;
+  if (!Number.isFinite(durationSec) || durationSec < 0.08) {
+    return { ok: false, reason: `합성 오디오 길이가 너무 짧습니다 (${durationSec.toFixed(2)}초).` };
+  }
+  const maxReasonableSec = Math.max(30, Math.min(180, Math.max(1, textLength) * 0.75 + 15));
+  if (durationSec > maxReasonableSec) {
+    return {
+      ok: false,
+      reason: `합성 오디오 길이가 비정상적으로 깁니다 (${durationSec.toFixed(1)}초 > ${maxReasonableSec.toFixed(0)}초).`,
+    };
+  }
+  let peak = 0;
+  let sumSq = 0;
+  for (let i = 0; i < samples.length; i += 1) {
+    const s = samples[i];
+    if (!Number.isFinite(s)) {
+      return { ok: false, reason: '합성 오디오에 비정상 샘플(NaN/Inf)이 포함되었습니다.' };
+    }
+    const a = Math.abs(s);
+    if (a > peak) peak = a;
+    sumSq += s * s;
+  }
+  const rms = Math.sqrt(sumSq / samples.length);
+  if (peak < 0.015 || rms < 0.002) {
+    return {
+      ok: false,
+      reason: `합성 오디오가 무음 수준입니다 (peak=${peak.toFixed(4)}, rms=${rms.toFixed(4)}).`,
+    };
+  }
+  return { ok: true, durationSec, rms, peak };
+}
+
 export function buildQwen3TtsBaseSpeechPayload(params: {
   chunk: string;
   voiceRefPath?: string;
   referenceText?: string;
+  referenceTextVerified?: boolean;
   language: string;
+  sessionId?: string;
 }): Record<string, unknown> {
-  const lang = params.language || 'ko';
-  const refText = (params.referenceText || '').trim();
+  const lang = normalizeQwen3TtsLanguage(params.language);
+  const rawRefText = (params.referenceText || '').trim();
+  const useIcl = isReliableQwen3ReferenceText(rawRefText, params.referenceTextVerified);
   const options: Record<string, string | boolean> = {
     language: lang,
-    ...(refText ? { reference_text: refText } : { x_vector_only_mode: true }),
+    ...(useIcl
+      ? { reference_text: rawRefText }
+      : { x_vector_only_mode: true, text_conditioning_mode: 'incremental' }),
   };
   return {
     model: 'qwen3_tts_base',
@@ -2878,7 +3015,7 @@ export function buildQwen3TtsBaseSpeechPayload(params: {
     language: lang,
     response_format: 'wav',
     ...(params.voiceRefPath ? { voice_ref: params.voiceRefPath } : {}),
-    ...(refText ? { reference_text: refText } : {}),
+    ...(useIcl ? { reference_text: rawRefText } : {}),
     options,
   };
 }
@@ -2888,7 +3025,7 @@ export function buildQwen3TtsVoiceDesignSpeechPayload(params: {
   description: string;
   language: string;
 }): Record<string, unknown> {
-  const lang = params.language || 'ko';
+  const lang = normalizeQwen3TtsLanguage(params.language);
   const instruct = params.description.trim();
   return {
     model: 'qwen3_tts_voicedesign',
@@ -2908,7 +3045,7 @@ export function buildQwen3TtsCustomVoiceSpeechPayload(params: {
   instruction?: string;
   language: string;
 }): Record<string, unknown> {
-  const lang = params.language || 'ko';
+  const lang = normalizeQwen3TtsLanguage(params.language);
   const instruct = (params.instruction || '').trim();
   return {
     model: 'qwen3_tts_customvoice',
@@ -2932,12 +3069,14 @@ export function buildQwen3TtsCliArgs(params: {
   outDir: string;
   voiceRefPath?: string;
   referenceText?: string;
+  referenceTextVerified?: boolean;
   description?: string;
   speakerApiId?: string;
   instruction?: string;
 }): string[] {
   const task =
     params.variant === 'base' ? 'clon' : params.variant === 'voicedesign' ? 'vdes' : 'tts';
+  const lang = normalizeQwen3TtsLanguage(params.language);
   const args = [
     '--task',
     task,
@@ -2950,7 +3089,7 @@ export function buildQwen3TtsCliArgs(params: {
     '--text',
     params.chunk,
     '--language',
-    params.language || 'ko',
+    lang,
     '--out-format',
     'pcm16',
     '--out-dir',
@@ -2963,10 +3102,15 @@ export function buildQwen3TtsCliArgs(params: {
     }
     args.push('--voice-ref', refPath);
     const refText = (params.referenceText || '').trim();
-    if (refText) {
+    if (isReliableQwen3ReferenceText(refText, params.referenceTextVerified)) {
       args.push('--reference-text', refText);
     } else {
-      args.push('--request-option', 'x_vector_only_mode=true');
+      args.push(
+        '--request-option',
+        'x_vector_only_mode=true',
+        '--request-option',
+        'text_conditioning_mode=incremental'
+      );
     }
   } else if (params.variant === 'voicedesign') {
     const instruct = (params.description || '').trim();
@@ -2998,13 +3142,19 @@ export async function synthesizeQwen3TtsViaServer(params: {
       ? Math.floor(params.timeoutMs)
       : QWEN3_TTS_TOTAL_TIMEOUT_MS;
   const deadline = Date.now() + totalBudget;
+  const requestId = `qwen3-${Date.now()}-${randomBytes(4).toString('hex')}`;
+  const reqHeaders = {
+    'Content-Type': 'application/json',
+    'X-Request-Id': requestId,
+    Connection: 'close',
+  };
 
   const firstSignal = buildBoundedAbortSignal(Math.max(1000, deadline - Date.now()), params.signal);
   let res: Response;
   try {
     res = await fetchFn(`${params.baseUrl}/v1/audio/speech`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: reqHeaders,
       body: JSON.stringify(params.payload),
       signal: firstSignal.signal,
     });
@@ -3021,7 +3171,7 @@ export async function synthesizeQwen3TtsViaServer(params: {
     try {
       res = await fetchFn(`${params.baseUrl}/synthesize`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: reqHeaders,
         body: JSON.stringify(params.payload),
         signal: retrySignal.signal,
       });
@@ -3197,6 +3347,10 @@ export async function runVoiceDesign(
                 signal,
                 timeoutMs: rem,
               });
+              const check = validateQwen3TtsWavOutput(wav, chunk.length);
+              if (!check.ok) {
+                throw new Error(`Qwen3-TTS 보이스 디자인 비정상 출력 감지: ${check.reason}`);
+              }
               chunkWavs.push(compressExcessiveWavSilence(wav));
             }
           }
@@ -3386,6 +3540,10 @@ export async function runCustomVoice(
                 signal,
                 timeoutMs: rem,
               });
+              const check = validateQwen3TtsWavOutput(wav, chunk.length);
+              if (!check.ok) {
+                throw new Error(`Qwen3-TTS 커스텀 보이스 비정상 출력 감지: ${check.reason}`);
+              }
               chunkWavs.push(compressExcessiveWavSilence(wav));
             }
           }
@@ -3922,6 +4080,10 @@ export async function runLocalTts(
                   signal,
                   timeoutMs: rem,
                 });
+                const check = validateQwen3TtsWavOutput(wav, chunk.length);
+                if (!check.ok) {
+                  throw new Error(`Qwen3-TTS 서버 비정상 출력 감지: ${check.reason}`);
+                }
                 chunkWavs.push(compressExcessiveWavSilence(wav));
               }
             }
