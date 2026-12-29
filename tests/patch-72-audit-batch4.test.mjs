@@ -22,7 +22,7 @@ import {
 } from '../dist/lib.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const readSrc = (rel) => readFileSync(path.join(repoRoot, rel), 'utf8');
+const readSrc = (rel) => readFileSync(path.join(repoRoot, rel), 'utf8').replace(/\r\n/g, '\n');
 
 function rawHttpRequest(port, method, reqPath, headers = {}) {
   return new Promise((resolve, reject) => {
@@ -330,7 +330,7 @@ describe('Patch v1.0.72 Audit Batch 4 — Security, SyncStore Integrity, VRAM/Au
     const audioSrc = readSrc('src/audioRuntime.ts');
     assert.ok(audioSrc.includes('stopZonosServer({ keepStartLock: true })'));
     assert.ok(audioSrc.includes("execFileAsync('tar', ['-tvf', archivePath]"));
-    assert.ok(audioSrc.includes("'--',\n          chunks[i]"));
+    assert.match(audioSrc, /'--',\s*chunks\[i\]/);
 
     const indexSrc = readSrc('src/index.ts');
     assert.ok(indexSrc.includes('ctx.sdConverter.cancelConversion()'));
