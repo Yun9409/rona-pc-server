@@ -139,9 +139,9 @@ describe('하드웨어·CUDA 런타임', () => {
     assert.equal(gpu.smArch, 'sm_89');
   });
 
-  it('실제 PC GPU 감지', async () => {
+  it('실제 PC GPU 감지', async (t) => {
     const gpu = await lib.detectGpu();
-    console.log(`  감지된 장치: ${gpu.deviceName} · ${gpu.backend} · ${gpu.vramTotalMb}MB`);
+    t.diagnostic(`감지된 장치: ${gpu.deviceName} · ${gpu.backend} · ${gpu.vramTotalMb}MB`);
     if (process.env.RONA_EXPECT_GPU) {
       assert.equal(gpu.backend, 'cuda');
       assert.ok(gpu.deviceName.includes(process.env.RONA_EXPECT_GPU), `장치 이름에 ${process.env.RONA_EXPECT_GPU} 포함 필요: ${gpu.deviceName}`);
