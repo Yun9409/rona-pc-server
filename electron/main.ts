@@ -178,6 +178,12 @@ let serverRestartInFlight: Promise<DesktopServerInfo> | null = null;
 let embeddedServerWatchdogTimer: NodeJS.Timeout | null = null;
 let watchdogConsecutiveFailures = 0;
 const EMBEDDED_WATCHDOG_INTERVAL_MS = 15_000;
+const RENDERER_RECOVERY_WINDOW_MS = 30_000;
+const RENDERER_RECOVERY_MAX_ATTEMPTS = 3;
+const UNRESPONSIVE_RELOAD_GRACE_MS = 8_000;
+const rendererRecoveryTimestamps: number[] = [];
+let rendererRecoveryTimer: NodeJS.Timeout | null = null;
+let childProcessGoneListenerRegistered = false;
 
 const WEB_OTA_COMPONENTS_URL =
   'https://github.com/Yun9409/RONA-AI/releases/download/kora-latest/kora-components.json';
@@ -770,6 +776,62 @@ function isExternalHttpUrl(rawUrl: string): boolean {
   }
 }
 
+function resolveMainWindowEntryUrl(): string {
+  const desktopIndex = path.join(resolvePublicDirForDesktop(), 'desktop', 'index.html');
+  return existsSync(desktopIndex) ? `${APP_ORIGIN}/` : `${getLocalBaseUrl()}/`;
+}
+
+function scheduleMainWindowRecovery(win: BrowserWindow, cause: string): void {
+  if (isQuitting || win.isDestroyed()) return;
+  const now = Date.now();
+  while (
+    rendererRecoveryTimestamps.length > 0 &&
+    now - rendererRecoveryTimestamps[0] > RENDERER_RECOVERY_WINDOW_MS
+  ) {
+    rendererRecoveryTimestamps.shift();
+  }
+  if (rendererRecoveryTimestamps.length >= RENDERER_RECOVERY_MAX_ATTEMPTS) {
+    logDesktopDiag(
+      'renderer-recovery',
+      `자동 복구 한도(${RENDERER_RECOVERY_MAX_ATTEMPTS}회/${RENDERER_RECOVERY_WINDOW_MS / 1000}초) 초과로 무한 재시작을 중단합니다 (${cause})`,
+      'error'
+    );
+    return;
+  }
+  if (rendererRecoveryTimer) {
+    clearTimeout(rendererRecoveryTimer);
+    rendererRecoveryTimer = null;
+  }
+  rendererRecoveryTimestamps.push(now);
+  const attempt = rendererRecoveryTimestamps.length;
+  logDesktopDiag(
+    'renderer-recovery',
+    `화면 비정상 종료(${cause}) 감지 — ${attempt}/${RENDERER_RECOVERY_MAX_ATTEMPTS}차 안전 리로드를 예약합니다.`,
+    'warn'
+  );
+  rendererRecoveryTimer = setTimeout(() => {
+    rendererRecoveryTimer = null;
+    if (isQuitting || win.isDestroyed()) return;
+    try {
+      const targetUrl = resolveMainWindowEntryUrl();
+      logDesktopDiag('renderer-recovery', `메인 창 안전 리로드 실행: ${targetUrl} (${cause})`, 'warn');
+      void win.loadURL(targetUrl).catch((err) => {
+        logDesktopDiag(
+          'renderer-recovery',
+          `안전 리로드 실패: ${err instanceof Error ? err.message : String(err)}`,
+          'error'
+        );
+      });
+    } catch (err) {
+      logDesktopDiag(
+        'renderer-recovery',
+        `안전 리로드 중 예외: ${err instanceof Error ? err.message : String(err)}`,
+        'error'
+      );
+    }
+  }, 500);
+}
+
 function createMainWindow(forceShow = false): BrowserWindow {
   const initialBounds = resolveInitialWindowBounds();
   const startHidden = !forceShow && (desktopSettings.startMinimizedToTray || process.argv.includes('--minimized'));
@@ -795,6 +857,71 @@ function createMainWindow(forceShow = false): BrowserWindow {
       spellcheck: false,
     },
   });
+
+  let unresponsiveReloadTimer: NodeJS.Timeout | null = null;
+  const clearUnresponsiveTimer = () => {
+    if (unresponsiveReloadTimer) {
+      clearTimeout(unresponsiveReloadTimer);
+      unresponsiveReloadTimer = null;
+    }
+  };
+
+  win.webContents.on('render-process-gone', (_event, details) => {
+    clearUnresponsiveTimer();
+    const reason = details?.reason || 'unknown';
+    const exitCode = typeof details?.exitCode === 'number' ? details.exitCode : -1;
+    logDesktopDiag(
+      'render-process-gone',
+      `렌더러 프로세스 종료 감지 (reason=${reason}, exitCode=${exitCode})`,
+      reason === 'clean-exit' ? 'info' : 'error'
+    );
+    if (reason === 'clean-exit' || isQuitting) return;
+    scheduleMainWindowRecovery(win, `render-process-gone:${reason}`);
+  });
+
+  win.on('unresponsive', () => {
+    logDesktopDiag(
+      'window-unresponsive',
+      `메인 창 응답 없음 감지 — ${UNRESPONSIVE_RELOAD_GRACE_MS / 1000}초 내 미복구 시 자동 리로드합니다.`,
+      'warn'
+    );
+    clearUnresponsiveTimer();
+    unresponsiveReloadTimer = setTimeout(() => {
+      unresponsiveReloadTimer = null;
+      if (isQuitting || win.isDestroyed()) return;
+      scheduleMainWindowRecovery(win, 'window-unresponsive');
+    }, UNRESPONSIVE_RELOAD_GRACE_MS);
+  });
+
+  win.on('responsive', () => {
+    if (unresponsiveReloadTimer) {
+      clearUnresponsiveTimer();
+      logDesktopDiag('window-unresponsive', '메인 창 응답이 정상 복구되어 자동 리로드를 취소했습니다.', 'info');
+    }
+  });
+
+  if (!childProcessGoneListenerRegistered) {
+    childProcessGoneListenerRegistered = true;
+    app.on('child-process-gone', (_event, details) => {
+      const procType = details?.type || 'unknown';
+      const reason = details?.reason || 'unknown';
+      const exitCode = typeof details?.exitCode === 'number' ? details.exitCode : -1;
+      const serviceName = details?.serviceName ? `, service=${details.serviceName}` : '';
+      logDesktopDiag(
+        'child-process-gone',
+        `하위 프로세스 종료 감지 (type=${procType}, reason=${reason}, exitCode=${exitCode}${serviceName})`,
+        reason === 'clean-exit' ? 'info' : 'error'
+      );
+      if (reason === 'clean-exit' || isQuitting) return;
+      if (
+        (procType === 'GPU' || procType === 'Utility') &&
+        mainWindow &&
+        !mainWindow.isDestroyed()
+      ) {
+        scheduleMainWindowRecovery(mainWindow, `child-process-gone:${procType}:${reason}`);
+      }
+    });
+  }
 
   Menu.setApplicationMenu(null);
 
@@ -835,6 +962,7 @@ function createMainWindow(forceShow = false): BrowserWindow {
   });
 
   win.on('closed', () => {
+    clearUnresponsiveTimer();
     if (mainWindow === win) mainWindow = null;
   });
 
@@ -855,12 +983,7 @@ function createMainWindow(forceShow = false): BrowserWindow {
 
   mainWindow = win;
 
-  const desktopIndex = path.join(resolvePublicDirForDesktop(), 'desktop', 'index.html');
-  if (existsSync(desktopIndex)) {
-    void win.loadURL(`${APP_ORIGIN}/`);
-  } else {
-    void win.loadURL(`${getLocalBaseUrl()}/`);
-  }
+  void win.loadURL(resolveMainWindowEntryUrl());
 
   return win;
 }

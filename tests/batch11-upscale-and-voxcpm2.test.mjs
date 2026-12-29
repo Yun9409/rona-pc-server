@@ -366,7 +366,22 @@ process.exit(1);
     assert.equal(cloneWithText.options.retry_badcase_ratio_threshold, 6);
     assert.equal(cloneWithText.options.chunk_strategy, 'continuation');
     assert.equal(cloneWithText.options.ultimate_clone, true);
-    assert.equal(cloneWithText.options.reference_text, '안녕하세요 반갑습니다 테스트 문장입니다.');
+    assert.equal(
+      'reference_text' in cloneWithText.options,
+      false,
+      'options.reference_text는 audio.cpp docs/tts.md 규격에 없으므로 최상위 reference_text만 전송해야 합니다.'
+    );
+
+    // referenceTextVerified: false 전달 시 ultimate_clone 비활성화 및 최상위 reference_text 생략
+    const cloneUnverified = lib.buildVoxCpm2SpeechPayload({
+      chunk: '안녕하세요.',
+      voiceRefPath: 'C:\\tmp\\ref_padded.wav',
+      referenceText: '충분히 긴 검증되지 않은 전사 문장입니다.',
+      referenceTextVerified: false,
+    });
+    assert.equal(cloneUnverified.options.ultimate_clone, false);
+    assert.equal('reference_text' in cloneUnverified, false);
+    assert.equal('reference_text' in cloneUnverified.options, false);
 
     // 클로닝 - 전사문 없음/불확실 -> ultimate_clone: false + reference_text 미전달
     const cloneRefOnly = lib.buildVoxCpm2SpeechPayload({
@@ -501,6 +516,115 @@ process.exit(1);
     } finally {
       await lib.stopAudioCppServer();
       await new Promise((r) => mockServer.close(r));
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('7. VramManager.upscaleImage: blob:/http(s):// 주소 및 손상 Base64 입력 시 sd-cli 미실행 400 차단 검증', async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'rona-upscale-guard-b11b-'));
+    try {
+      const mockScript = path.join(tmpDir, 'never-run-sd-cli.mjs');
+      const callsLog = path.join(tmpDir, 'calls.log');
+      writeFileSync(
+        mockScript,
+        `import { appendFileSync } from 'node:fs'; appendFileSync(${JSON.stringify(callsLog)}, 'EXECUTED\\n'); process.exit(1);\n`,
+        'utf8'
+      );
+      writeFileSync(callsLog, '', 'utf8');
+
+      const cfg = {
+        ...lib.defaultConfig(),
+        sd_cli_binary_path: process.execPath,
+        sd_cli_binary_prefix_args: [mockScript],
+      };
+      const mgr = new lib.VramManager({
+        getConfig: () => cfg,
+        getCatalog: () => ({ scannedAt: new Date().toISOString(), models: [] }),
+        getPresets: () => ({ llm: {}, sd: {} }),
+        getRuntime: () => ({
+          llamaServerPath: '',
+          sdServerPath: '',
+          sdCliPath: '',
+          cudaAvailable: true,
+          backend: 'cuda',
+          cuda: { source: 'none', version: '', path: '' },
+        }),
+        getGpu: () => ({
+          vendor: 'nvidia',
+          name: 'RTX 4070 Laptop GPU',
+          vramTotalMb: 8188,
+          vramFreeMb: 3200,
+          backend: 'cuda',
+        }),
+        log: () => {},
+      });
+
+      const invalidInputs = [
+        'blob:http://127.0.0.1:48720/a1b2c3d4-0000-0000-0000-000000000000',
+        'http://127.0.0.1:48720/image.png',
+        'https://example.com/image.png',
+        'data:image/png;base64,' + Buffer.from('not-a-valid-image-header-at-all-1234567890').toString('base64'),
+        Buffer.from('corrupted-raw-bytes-without-magic-signature').toString('base64'),
+      ];
+
+      for (const badImage of invalidInputs) {
+        await assert.rejects(
+          () => mgr.upscaleImage({ image: badImage, upscale_factor: 2 }),
+          (err) => {
+            assert.equal(err?.status, 400, `expected HttpError(400) for ${badImage.slice(0, 32)}, got status=${err?.status}`);
+            return true;
+          }
+        );
+      }
+      assert.equal(
+        readFileSync(callsLog, 'utf8').trim(),
+        '',
+        '잘못된 업스케일 입력 시 sd-cli가 한 번도 실행되면 안 됩니다.'
+      );
+    } finally {
+      lib.clearProbeCache();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('8. runLocalTts: voice_ref 없는 voxcpm2_tts 일반 복제 요청은 기본 음성 폴백 대신 404로 차단되고 Electron 복구 리스너가 등록됨', async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'rona-voxcpm2-404-'));
+    try {
+      const modelsDir = path.join(tmpDir, 'models', 'audio', 'VoxCPM2');
+      const runtimeDir = path.join(tmpDir, 'runtime', 'audiocpp');
+      mkdirSync(modelsDir, { recursive: true });
+      mkdirSync(runtimeDir, { recursive: true });
+      writeFileSync(path.join(modelsDir, 'voxcpm2-q8_0.gguf'), Buffer.alloc(64, 1));
+      const exeName = process.platform === 'win32' ? 'audiocpp_server.exe' : 'audiocpp_server';
+      writeFileSync(path.join(runtimeDir, exeName), Buffer.alloc(16, 1));
+
+      const cfg = {
+        ...lib.defaultConfig(),
+        models_dir: path.join(tmpDir, 'models'),
+        runtime_dir: path.join(tmpDir, 'runtime'),
+        audio: {
+          ...lib.defaultConfig().audio,
+          ttsProvider: 'voxcpm2_tts',
+        },
+      };
+
+      const res = await lib.runLocalTts(cfg, {
+        text: '안녕하세요 테스트 발화입니다.',
+        provider: 'voxcpm2_tts',
+      });
+      assert.equal(res.ok, false);
+      assert.equal(res.statusCode, 404);
+      assert.equal(res.provider, 'voxcpm2_tts');
+
+      const electronMainSrc = readFileSync(
+        path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '../electron/main.ts'),
+        'utf8'
+      ).replace(/\r\n/g, '\n');
+      assert.match(electronMainSrc, /win\.webContents\.on\('render-process-gone'/);
+      assert.match(electronMainSrc, /win\.on\('unresponsive'/);
+      assert.match(electronMainSrc, /app\.on\('child-process-gone'/);
+      assert.match(electronMainSrc, /RENDERER_RECOVERY_MAX_ATTEMPTS/);
+    } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });

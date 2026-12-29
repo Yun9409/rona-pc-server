@@ -12283,7 +12283,7 @@ function buildVoxCpm2SpeechPayload(params) {
     retry_badcase_max_times: 3,
     retry_badcase_ratio_threshold: 6,
     chunk_strategy: "continuation",
-    ...hasVoiceRef ? useUltimateClone ? { ultimate_clone: true, reference_text: rawRefText } : { ultimate_clone: false } : {}
+    ...hasVoiceRef ? { ultimate_clone: useUltimateClone } : {}
   };
   return {
     model: "voxcpm2",
@@ -13351,7 +13351,16 @@ async function runLocalTts(serverCfg, body, signal) {
     };
   }
   const hasVoiceRef = Boolean(voiceEntry || hasInlineRef);
+  const hasStyleInstruction = Boolean((body.customInstruction || "").trim());
   const normalizedReqProvider = body.provider === "zonos3_clone" || body.provider === "supertonic3_ko" ? status.engines.tts[body.provider]?.available ? body.provider : "qwen3_tts_clone" : body.provider;
+  if (normalizedReqProvider === "voxcpm2_tts" && !hasVoiceRef && !hasStyleInstruction) {
+    return {
+      ok: false,
+      statusCode: 404,
+      provider: "voxcpm2_tts",
+      message: "\uC120\uD0DD\uD55C \uC74C\uC131 \uB808\uD37C\uB7F0\uC2A4\uB97C PC \uC11C\uBC84\uC5D0\uC11C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4."
+    };
+  }
   let effectiveProvider = "browser_fallback";
   if (normalizedReqProvider && normalizedReqProvider !== "browser_fallback" && status.engines.tts[normalizedReqProvider]?.available) {
     effectiveProvider = normalizedReqProvider;
@@ -13454,7 +13463,16 @@ async function runLocalTts(serverCfg, body, signal) {
         writeFileSync6(paddedRefWavPath, paddedRefBuf);
       }
       const referenceText = (body.promptText || voiceEntry?.promptText || "").trim();
+      const referenceTextVerified = typeof body.referenceTextVerified === "boolean" ? body.referenceTextVerified : void 0;
       const styleDescription = (body.customInstruction || "").trim() || void 0;
+      if (!styleDescription && !paddedRefWavPath) {
+        return {
+          ok: false,
+          statusCode: 404,
+          provider: "voxcpm2_tts",
+          message: "\uC120\uD0DD\uD55C \uC74C\uC131 \uB808\uD37C\uB7F0\uC2A4\uB97C PC \uC11C\uBC84\uC5D0\uC11C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4."
+        };
+      }
       const deadlineMs = Date.now() + QWEN3_TTS_TOTAL_TIMEOUT_MS;
       const remainingBudgetMs = () => deadlineMs - Date.now();
       const chunkWavs = [];
@@ -13490,6 +13508,7 @@ async function runLocalTts(serverCfg, body, signal) {
                   chunk,
                   voiceRefPath: paddedRefWavPath || void 0,
                   referenceText,
+                  ...referenceTextVerified !== void 0 ? { referenceTextVerified } : {},
                   styleDescription: paddedRefWavPath ? void 0 : styleDescription
                 });
                 const wav = await synthesizeQwen3TtsViaServer({
@@ -13541,6 +13560,7 @@ async function runLocalTts(serverCfg, body, signal) {
             chunkIndex: i,
             voiceRefPath: paddedRefWavPath || void 0,
             referenceText,
+            ...referenceTextVerified !== void 0 ? { referenceTextVerified } : {},
             styleDescription: paddedRefWavPath ? void 0 : styleDescription,
             signal,
             timeoutMs: rem
@@ -20406,15 +20426,44 @@ ${this.tail(proc)}`);
       }
     }
   }
+  /** PNG, JPEG, WebP, BMP, GIF 매직 바이트 사전 검증 */
+  isSupportedImageMagicBytes(buf) {
+    if (buf.length < 12) return false;
+    if (buf[0] === 137 && buf[1] === 80 && buf[2] === 78 && buf[3] === 71 && buf[4] === 13 && buf[5] === 10 && buf[6] === 26 && buf[7] === 10) {
+      return true;
+    }
+    if (buf[0] === 255 && buf[1] === 216 && buf[2] === 255) {
+      return true;
+    }
+    if (buf[0] === 82 && buf[1] === 73 && buf[2] === 70 && buf[3] === 70 && buf[8] === 87 && buf[9] === 69 && buf[10] === 66 && buf[11] === 80) {
+      return true;
+    }
+    if (buf[0] === 66 && buf[1] === 77) {
+      return true;
+    }
+    if (buf[0] === 71 && buf[1] === 73 && buf[2] === 70 && buf[3] === 56 && (buf[4] === 55 || buf[4] === 57) && buf[5] === 97) {
+      return true;
+    }
+    return false;
+  }
   /** PC CUDA sd-cli(-M upscale) 우선 경로로 이미지를 실제 배율(2x·4x) 업스케일합니다. */
   async upscaleImage(req, outerSignal) {
     const rawImg = (req.image || "").trim();
     if (!rawImg) throw new HttpError(400, "\uC5C5\uC2A4\uCF00\uC77C\uD560 \uC6D0\uBCF8 \uC774\uBBF8\uC9C0(image)\uAC00 \uD544\uC694\uD569\uB2C8\uB2E4.");
+    if (/^(?:blob:|https?:\/\/)/i.test(rawImg)) {
+      throw new HttpError(
+        400,
+        "\uC5C5\uC2A4\uCF00\uC77C \uC785\uB825\uC740 blob: \uB610\uB294 http(s):// \uC8FC\uC18C\uAC00 \uC544\uB2C8\uB77C data:image/... \uB610\uB294 Base64 \uC774\uBBF8\uC9C0 \uB370\uC774\uD130\uC5EC\uC57C \uD569\uB2C8\uB2E4."
+      );
+    }
     const commaIdx = rawImg.indexOf(",");
     const imgB64 = (commaIdx >= 0 ? rawImg.slice(commaIdx + 1) : rawImg).trim();
     const imgBuf = Buffer.from(imgB64, "base64");
-    if (imgBuf.length < 16) {
-      throw new HttpError(400, "\uC5C5\uC2A4\uCF00\uC77C\uD560 \uC774\uBBF8\uC9C0 \uB370\uC774\uD130\uAC00 \uC62C\uBC14\uB974\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.");
+    if (imgBuf.length < 16 || !this.isSupportedImageMagicBytes(imgBuf)) {
+      throw new HttpError(
+        400,
+        "\uC5C5\uC2A4\uCF00\uC77C\uD560 \uC774\uBBF8\uC9C0 \uB370\uC774\uD130\uAC00 \uC62C\uBC14\uB974\uC9C0 \uC54A\uAC70\uB098 \uC9C0\uC6D0\uD558\uC9C0 \uC54A\uB294 \uC774\uBBF8\uC9C0 \uD615\uC2DD(PNG/JPEG/WebP/BMP/GIF)\uC785\uB2C8\uB2E4."
+      );
     }
     const inDims = readImageBufferDimensions(imgBuf);
     this.abortPreloadIfActive();
@@ -21097,7 +21146,7 @@ ${capturedErrorLines.join("\n")}` : stderrTail;
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.79";
+var SERVER_VERSION = "1.0.80";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path17.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path17.dirname(fileURLToPath(import.meta.url));
@@ -27508,6 +27557,7 @@ data: ${JSON.stringify(ev)}
         voiceId: pickString(body, "voiceId"),
         referenceAudioBase64: pickString(body, "referenceAudioBase64"),
         promptText: pickString(body, "promptText"),
+        referenceTextVerified: pickBool(body, "referenceTextVerified"),
         provider: pickString(body, "provider"),
         rate: pickNumber(body, "rate"),
         speed: pickNumber(body, "speed"),

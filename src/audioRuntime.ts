@@ -415,6 +415,7 @@ export interface TtsRequestBody {
   voiceId?: string;
   referenceAudioBase64?: string;
   promptText?: string;
+  referenceTextVerified?: boolean;
   provider?: TtsProvider;
   rate?: number;
   speed?: number;
@@ -3147,9 +3148,7 @@ export function buildVoxCpm2SpeechPayload(params: {
     retry_badcase_ratio_threshold: 6,
     chunk_strategy: 'continuation',
     ...(hasVoiceRef
-      ? useUltimateClone
-        ? { ultimate_clone: true, reference_text: rawRefText }
-        : { ultimate_clone: false }
+      ? { ultimate_clone: useUltimateClone }
       : {}),
   };
   return {
@@ -4448,6 +4447,7 @@ export async function runLocalTts(
     };
   }
   const hasVoiceRef = Boolean(voiceEntry || hasInlineRef);
+  const hasStyleInstruction = Boolean((body.customInstruction || '').trim());
 
   // 요청 provider 우선(구 zonos3_clone/supertonic3_ko 요청은 qwen3_tts_clone으로 안전 폴백)
   const normalizedReqProvider: TtsProvider | undefined =
@@ -4456,6 +4456,15 @@ export async function runLocalTts(
         ? body.provider
         : 'qwen3_tts_clone'
       : body.provider;
+
+  if (normalizedReqProvider === 'voxcpm2_tts' && !hasVoiceRef && !hasStyleInstruction) {
+    return {
+      ok: false,
+      statusCode: 404,
+      provider: 'voxcpm2_tts',
+      message: '선택한 음성 레퍼런스를 PC 서버에서 찾을 수 없습니다.',
+    };
+  }
 
   let effectiveProvider: TtsProvider = 'browser_fallback';
   if (
@@ -4591,7 +4600,17 @@ export async function runLocalTts(
       }
 
       const referenceText = (body.promptText || voiceEntry?.promptText || '').trim();
+      const referenceTextVerified =
+        typeof body.referenceTextVerified === 'boolean' ? body.referenceTextVerified : undefined;
       const styleDescription = (body.customInstruction || '').trim() || undefined;
+      if (!styleDescription && !paddedRefWavPath) {
+        return {
+          ok: false,
+          statusCode: 404,
+          provider: 'voxcpm2_tts',
+          message: '선택한 음성 레퍼런스를 PC 서버에서 찾을 수 없습니다.',
+        };
+      }
       const deadlineMs = Date.now() + QWEN3_TTS_TOTAL_TIMEOUT_MS;
       const remainingBudgetMs = () => deadlineMs - Date.now();
       const chunkWavs: Buffer[] = [];
@@ -4628,6 +4647,7 @@ export async function runLocalTts(
                   chunk,
                   voiceRefPath: paddedRefWavPath || undefined,
                   referenceText,
+                  ...(referenceTextVerified !== undefined ? { referenceTextVerified } : {}),
                   styleDescription: paddedRefWavPath ? undefined : styleDescription,
                 });
                 const wav = await synthesizeQwen3TtsViaServer({
@@ -4680,6 +4700,7 @@ export async function runLocalTts(
             chunkIndex: i,
             voiceRefPath: paddedRefWavPath || undefined,
             referenceText,
+            ...(referenceTextVerified !== undefined ? { referenceTextVerified } : {}),
             styleDescription: paddedRefWavPath ? undefined : styleDescription,
             signal,
             timeoutMs: rem,

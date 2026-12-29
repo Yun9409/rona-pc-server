@@ -2714,6 +2714,7 @@ async function route(
         voiceId: pickString(body, 'voiceId'),
         referenceAudioBase64: pickString(body, 'referenceAudioBase64'),
         promptText: pickString(body, 'promptText'),
+        referenceTextVerified: pickBool(body, 'referenceTextVerified'),
         provider: pickString(body, 'provider') as Parameters<typeof runLocalTts>[1]['provider'],
         rate: pickNumber(body, 'rate'),
         speed: pickNumber(body, 'speed'),
