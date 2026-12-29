@@ -17,7 +17,6 @@ export interface ModelHubDownloadRequest {
   category?: ModelCategory | string;
   authToken?: string;
   authProvider?: 'huggingface' | 'civitai' | '';
-  hfMirrorBaseUrl?: string;
   autoConvertGguf?: boolean;
   convertWeightType?: string;
   deleteSourceAfterConvert?: boolean;
@@ -119,7 +118,7 @@ function isLoopbackHost(hostname: string): boolean {
   return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
 }
 
-export function isTrustedModelHubDownloadUrl(rawUrl: string, hfMirrorBaseUrl?: string): boolean {
+export function isTrustedModelHubDownloadUrl(rawUrl: string): boolean {
   let u: URL;
   try {
     u = new URL(rawUrl);
@@ -139,8 +138,6 @@ export function isTrustedModelHubDownloadUrl(rawUrl: string, hfMirrorBaseUrl?: s
     host.endsWith('.huggingface.co') ||
     host === 'hf.co' ||
     host.endsWith('.hf.co') ||
-    host === 'hf-mirror.com' ||
-    host.endsWith('.hf-mirror.com') ||
     host === 'civitai.com' ||
     host.endsWith('.civitai.com') ||
     host === 'github.com' ||
@@ -149,16 +146,6 @@ export function isTrustedModelHubDownloadUrl(rawUrl: string, hfMirrorBaseUrl?: s
     host === 'github-releases.githubusercontent.com'
   ) {
     return true;
-  }
-  if (hfMirrorBaseUrl) {
-    try {
-      const m = new URL(hfMirrorBaseUrl);
-      if (m.protocol === 'https:' && m.hostname.toLowerCase() === host) {
-        return true;
-      }
-    } catch {
-      // ignore invalid mirror
-    }
   }
   return false;
 }
@@ -175,8 +162,19 @@ function isRedirectUrlSafe(rawUrl: string): boolean {
     return allowLoopback && isLoopbackHost(u.hostname);
   }
   if (u.protocol !== 'https:') return false;
-  const h = u.hostname.toLowerCase();
-  if (!allowLoopback && (isLoopbackHost(h) || /^10\.|^192\.168\.|^172\.(1[6-9]|2\d|3[01])\.|^169\.254\./.test(h))) {
+  const h = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (!h) return false;
+  if (
+    !allowLoopback &&
+    (isLoopbackHost(h) ||
+      h === '::' ||
+      h.endsWith('.local') ||
+      h.endsWith('.internal') ||
+      /^0\.|^10\.|^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|^127\.|^192\.168\.|^172\.(1[6-9]|2\d|3[01])\.|^169\.254\./.test(h) ||
+      /^::ffff:/i.test(h) ||
+      /^f[cd][0-9a-f]{2}:/i.test(h) ||
+      /^fe[89ab][0-9a-f]?:/i.test(h))
+  ) {
     return false;
   }
   return true;
@@ -278,8 +276,8 @@ export class ModelHubDownloadManager {
       throw new Error('이미 다른 모델을 다운로드하는 중입니다.');
     }
     const rawUrl = String(req.url || '').trim();
-    if (!rawUrl || !isTrustedModelHubDownloadUrl(rawUrl, req.hfMirrorBaseUrl)) {
-      throw new Error('허용된 모델 허브(HTTPS) 다운로드 주소가 아닙니다.');
+    if (!rawUrl || !isTrustedModelHubDownloadUrl(rawUrl)) {
+      throw new Error('허용된 공식 모델 허브(HTTPS) 다운로드 주소가 아닙니다.');
     }
     const fileName = sanitizeDownloadFileName(req.fileName || '');
     const category = normalizeDownloadCategory(req.category);
@@ -427,6 +425,9 @@ export class ModelHubDownloadManager {
 
       if (ac.signal.aborted) {
         throw new DOMException('Aborted', 'AbortError');
+      }
+      if (job.totalBytes > 0 && job.downloadedBytes < job.totalBytes) {
+        throw new Error(`다운로드가 완료되지 않았습니다 (${job.downloadedBytes} / ${job.totalBytes} bytes).`);
       }
 
       if (existsSync(finalPath)) {

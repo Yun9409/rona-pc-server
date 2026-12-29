@@ -670,11 +670,16 @@ export class ServerUpdater {
       const totalBytes = headerTotal > 0 ? headerTotal : this.state.assetSize || 0;
       const hasher = createHash('sha256');
       const ws = createWriteStream(partFile);
+      let wsErr: Error | null = null;
+      ws.on('error', (err) => {
+        wsErr = err;
+      });
       let downloaded = 0;
 
       try {
         const reader = res.body.getReader();
         for (;;) {
+          if (wsErr) throw wsErr;
           const { done, value } = await reader.read();
           if (done) break;
           const chunk = Buffer.from(value);
@@ -682,8 +687,16 @@ export class ServerUpdater {
           downloaded += chunk.length;
           if (!ws.write(chunk)) {
             await new Promise<void>((resolve, reject) => {
-              ws.once('drain', resolve);
-              ws.once('error', reject);
+              const onDrain = () => {
+                ws.off('error', onErr);
+                resolve();
+              };
+              const onErr = (err: Error) => {
+                ws.off('drain', onDrain);
+                reject(err);
+              };
+              ws.once('drain', onDrain);
+              ws.once('error', onErr);
             });
           }
           const pct = totalBytes > 0 ? Math.min(99, Math.round((downloaded / totalBytes) * 100)) : 0;
@@ -819,6 +832,9 @@ export class ServerUpdater {
               detached: true,
               stdio: 'ignore',
               windowsHide: false,
+            });
+            child.on('error', (err) => {
+              this.logger(`설치 프로그램 프로세스 오류: ${err.message}`);
             });
             child.unref();
           }

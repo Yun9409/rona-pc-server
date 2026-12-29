@@ -195,6 +195,18 @@ export function selectDesktopReleaseAssets(release: DesktopReleasePayload): {
   };
 }
 
+export function compareDesktopVersions(a: string, b: string): number {
+  const pa = normalizeDesktopVersion(a).split('-')[0].split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = normalizeDesktopVersion(b).split('-')[0].split('.').map((n) => parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    const va = pa[i] ?? 0;
+    const vb = pb[i] ?? 0;
+    if (va !== vb) return va > vb ? 1 : -1;
+  }
+  return 0;
+}
+
 export function evaluateDesktopUpdate(input: {
   currentVersion: string;
   currentBuiltAt: string;
@@ -204,8 +216,14 @@ export function evaluateDesktopUpdate(input: {
 }): { hasUpdate: boolean; reason: 'version' | 'timestamp' | 'up_to_date' } {
   const curVer = normalizeDesktopVersion(input.currentVersion);
   const latVer = normalizeDesktopVersion(input.latestVersion);
-  if (latVer && curVer && latVer !== curVer) {
-    return { hasUpdate: true, reason: 'version' };
+  if (latVer && curVer) {
+    const cmp = compareDesktopVersions(latVer, curVer);
+    if (cmp > 0) {
+      return { hasUpdate: true, reason: 'version' };
+    }
+    if (cmp < 0) {
+      return { hasUpdate: false, reason: 'up_to_date' };
+    }
   }
 
   const skewMs =
@@ -629,16 +647,32 @@ export async function downloadAndVerifyDesktopInstaller(opts: {
     let lastEmitAt = 0;
 
     const writer = createWriteStream(destPath);
+    let writerErr: Error | null = null;
+    writer.on('error', (err) => {
+      writerErr = err;
+    });
     const reader = res.body.getReader();
 
     try {
       while (true) {
+        if (writerErr) throw writerErr;
         const { done, value } = await reader.read();
         if (done) break;
         if (value && value.byteLength > 0) {
           receivedBytes += value.byteLength;
           if (!writer.write(Buffer.from(value))) {
-            await new Promise<void>((resolve) => writer.once('drain', resolve));
+            await new Promise<void>((resolve, reject) => {
+              const onDrain = () => {
+                writer.off('error', onErr);
+                resolve();
+              };
+              const onErr = (err: Error) => {
+                writer.off('drain', onDrain);
+                reject(err);
+              };
+              writer.once('drain', onDrain);
+              writer.once('error', onErr);
+            });
           }
           const now = Date.now();
           if (now - lastEmitAt >= 120 || (totalBytes > 0 && receivedBytes >= totalBytes)) {

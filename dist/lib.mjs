@@ -5254,7 +5254,7 @@ function isLoopbackHost(hostname) {
   const h = hostname.toLowerCase();
   return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
 }
-function isTrustedModelHubDownloadUrl(rawUrl, hfMirrorBaseUrl) {
+function isTrustedModelHubDownloadUrl(rawUrl) {
   let u;
   try {
     u = new URL(rawUrl);
@@ -5268,17 +5268,8 @@ function isTrustedModelHubDownloadUrl(rawUrl, hfMirrorBaseUrl) {
   if (u.protocol !== "https:") return false;
   const host = u.hostname.toLowerCase();
   if (allowLoopback && isLoopbackHost(host)) return true;
-  if (host === "huggingface.co" || host.endsWith(".huggingface.co") || host === "hf.co" || host.endsWith(".hf.co") || host === "hf-mirror.com" || host.endsWith(".hf-mirror.com") || host === "civitai.com" || host.endsWith(".civitai.com") || host === "github.com" || host === "objects.githubusercontent.com" || host === "release-assets.githubusercontent.com" || host === "github-releases.githubusercontent.com") {
+  if (host === "huggingface.co" || host.endsWith(".huggingface.co") || host === "hf.co" || host.endsWith(".hf.co") || host === "civitai.com" || host.endsWith(".civitai.com") || host === "github.com" || host === "objects.githubusercontent.com" || host === "release-assets.githubusercontent.com" || host === "github-releases.githubusercontent.com") {
     return true;
-  }
-  if (hfMirrorBaseUrl) {
-    try {
-      const m = new URL(hfMirrorBaseUrl);
-      if (m.protocol === "https:" && m.hostname.toLowerCase() === host) {
-        return true;
-      }
-    } catch {
-    }
   }
   return false;
 }
@@ -5294,8 +5285,9 @@ function isRedirectUrlSafe(rawUrl) {
     return allowLoopback && isLoopbackHost(u.hostname);
   }
   if (u.protocol !== "https:") return false;
-  const h = u.hostname.toLowerCase();
-  if (!allowLoopback && (isLoopbackHost(h) || /^10\.|^192\.168\.|^172\.(1[6-9]|2\d|3[01])\.|^169\.254\./.test(h))) {
+  const h = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (!h) return false;
+  if (!allowLoopback && (isLoopbackHost(h) || h === "::" || h.endsWith(".local") || h.endsWith(".internal") || /^0\.|^10\.|^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|^127\.|^192\.168\.|^172\.(1[6-9]|2\d|3[01])\.|^169\.254\./.test(h) || /^::ffff:/i.test(h) || /^f[cd][0-9a-f]{2}:/i.test(h) || /^fe[89ab][0-9a-f]?:/i.test(h))) {
     return false;
   }
   return true;
@@ -5379,8 +5371,8 @@ var ModelHubDownloadManager = class {
       throw new Error("\uC774\uBBF8 \uB2E4\uB978 \uBAA8\uB378\uC744 \uB2E4\uC6B4\uB85C\uB4DC\uD558\uB294 \uC911\uC785\uB2C8\uB2E4.");
     }
     const rawUrl = String(req.url || "").trim();
-    if (!rawUrl || !isTrustedModelHubDownloadUrl(rawUrl, req.hfMirrorBaseUrl)) {
-      throw new Error("\uD5C8\uC6A9\uB41C \uBAA8\uB378 \uD5C8\uBE0C(HTTPS) \uB2E4\uC6B4\uB85C\uB4DC \uC8FC\uC18C\uAC00 \uC544\uB2D9\uB2C8\uB2E4.");
+    if (!rawUrl || !isTrustedModelHubDownloadUrl(rawUrl)) {
+      throw new Error("\uD5C8\uC6A9\uB41C \uACF5\uC2DD \uBAA8\uB378 \uD5C8\uBE0C(HTTPS) \uB2E4\uC6B4\uB85C\uB4DC \uC8FC\uC18C\uAC00 \uC544\uB2D9\uB2C8\uB2E4.");
     }
     const fileName = sanitizeDownloadFileName(req.fileName || "");
     const category = normalizeDownloadCategory(req.category);
@@ -5504,6 +5496,9 @@ var ModelHubDownloadManager = class {
       if (ac.signal.aborted) {
         throw new DOMException("Aborted", "AbortError");
       }
+      if (job.totalBytes > 0 && job.downloadedBytes < job.totalBytes) {
+        throw new Error(`\uB2E4\uC6B4\uB85C\uB4DC\uAC00 \uC644\uB8CC\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4 (${job.downloadedBytes} / ${job.totalBytes} bytes).`);
+      }
       if (existsSync7(finalPath)) {
         rmSync3(finalPath, { force: true });
       }
@@ -5580,6 +5575,7 @@ var ModelHubDownloadManager = class {
 // src/syncStore.ts
 import { createHash as createHash3 } from "node:crypto";
 import {
+  copyFileSync,
   createReadStream as createReadStream2,
   createWriteStream as createWriteStream3,
   existsSync as existsSync8,
@@ -5596,15 +5592,19 @@ var SHA256_RE = /^[a-f0-9]{64}$/;
 function isPlainObj(v) {
   return Boolean(v) && typeof v === "object" && !Array.isArray(v);
 }
+var FORBIDDEN_RECORD_IDS = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
+function createNullBucket() {
+  return /* @__PURE__ */ Object.create(null);
+}
 function emptyRecordsMap() {
   return {
-    characters: {},
-    chats: {},
-    ltm: {},
-    presets: {},
-    galleryMeta: {},
-    risuData: {},
-    secrets: {}
+    characters: createNullBucket(),
+    chats: createNullBucket(),
+    ltm: createNullBucket(),
+    presets: createNullBucket(),
+    galleryMeta: createNullBucket(),
+    risuData: createNullBucket(),
+    secrets: createNullBucket()
   };
 }
 function mergeSecretsPayload(existingPayload, incomingPayload, existingUpdatedAt, incomingUpdatedAt) {
@@ -5817,9 +5817,17 @@ function mergeChatPayload(existingPayload, incomingPayload, existingUpdatedAt, i
   let orderCounter = 0;
   const ingest = (list) => {
     if (!list) return;
+    let anonIndex = 0;
     for (const raw of list) {
       if (!isPlainObj(raw)) continue;
-      const id = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : `anon-${orderCounter}`;
+      let id = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : "";
+      if (!id) {
+        const rolePart = typeof raw.role === "string" ? raw.role.trim() : "msg";
+        const tsPart = messageTimestamp(raw, 0);
+        const textPart = typeof raw.text === "string" ? raw.text.slice(0, 48) : typeof raw.content === "string" ? raw.content.slice(0, 48) : "";
+        const digest = createHash3("sha1").update(`${rolePart}|${tsPart}|${textPart}`).digest("hex").slice(0, 12);
+        id = `anon-${digest}-${anonIndex++}`;
+      }
       const prev = byId.get(id);
       if (!prev) {
         byId.set(id, { msg: { ...raw, id }, order: orderCounter++ });
@@ -6003,6 +6011,7 @@ function isUnmodifiedDefaultPlaceholderRecord(namespace, id, payload) {
       return isDefaultSkillData(id, data);
     }
     if (kind === "agentBindings" || id === "agent-bindings:active") {
+      if (payload.explicit === true) return false;
       return !strField(payload, "activeChatAgentId") && !strField(payload, "activeWorkshopAgentId");
     }
   }
@@ -6011,6 +6020,7 @@ function isUnmodifiedDefaultPlaceholderRecord(namespace, id, payload) {
       return isDefaultHypaPresetData(id, data);
     }
     if (kind === "hypaActive" || id === "hypa-settings:active") {
+      if (payload.explicit === true) return false;
       const activeId = strField(payload, "activeHypaPresetId");
       return !activeId || activeId === "hypa-balanced";
     }
@@ -6023,12 +6033,14 @@ function isValidSyncNamespace(v) {
 function isValidBlobHash(sha256) {
   return SHA256_RE.test((sha256 || "").trim().toLowerCase());
 }
-var SyncStore = class {
+var SyncStore = class _SyncStore {
   syncDir;
   stateFile;
   blobsDir;
   state;
   listeners = /* @__PURE__ */ new Set();
+  static MAX_PAYLOAD_JSON_CACHE_ENTRIES = 512;
+  static MAX_PAYLOAD_JSON_CACHE_CHARS = 256 * 1024;
   payloadJsonCache = /* @__PURE__ */ new Map();
   cacheKey(ns, id) {
     return `${ns}:${id}`;
@@ -6036,13 +6048,30 @@ var SyncStore = class {
   getCachedPayloadJson(ns, id, payload) {
     const key = this.cacheKey(ns, id);
     const cached = this.payloadJsonCache.get(key);
-    if (cached !== void 0) return cached;
+    if (cached !== void 0) {
+      this.payloadJsonCache.delete(key);
+      this.payloadJsonCache.set(key, cached);
+      return cached;
+    }
     const serialized = JSON.stringify(payload);
-    this.payloadJsonCache.set(key, serialized);
+    this.setCachedPayloadJson(ns, id, serialized);
     return serialized;
   }
   setCachedPayloadJson(ns, id, serialized) {
-    this.payloadJsonCache.set(this.cacheKey(ns, id), serialized);
+    const key = this.cacheKey(ns, id);
+    if (serialized.length > _SyncStore.MAX_PAYLOAD_JSON_CACHE_CHARS) {
+      this.payloadJsonCache.delete(key);
+      return;
+    }
+    if (this.payloadJsonCache.has(key)) {
+      this.payloadJsonCache.delete(key);
+    } else if (this.payloadJsonCache.size >= _SyncStore.MAX_PAYLOAD_JSON_CACHE_ENTRIES) {
+      const oldestKey = this.payloadJsonCache.keys().next().value;
+      if (oldestKey !== void 0) {
+        this.payloadJsonCache.delete(oldestKey);
+      }
+    }
+    this.payloadJsonCache.set(key, serialized);
   }
   clearCachedPayloadJson(ns, id) {
     this.payloadJsonCache.delete(this.cacheKey(ns, id));
@@ -6072,7 +6101,7 @@ var SyncStore = class {
           const bucket = parsed.records[ns];
           if (isPlainObj(bucket)) {
             for (const [id, rec] of Object.entries(bucket)) {
-              if (!isPlainObj(rec)) continue;
+              if (!id || FORBIDDEN_RECORD_IDS.has(id) || !isPlainObj(rec)) continue;
               const deletedAtVal = typeof rec.deletedAt === "number" && rec.deletedAt > 0 ? rec.deletedAt : rec.deleted === true ? typeof rec.updatedAt === "number" && rec.updatedAt > 0 ? rec.updatedAt : 1 : void 0;
               records[ns][id] = {
                 id,
@@ -6094,6 +6123,13 @@ var SyncStore = class {
         records
       };
     } catch {
+      try {
+        if (existsSync8(this.stateFile)) {
+          const backupPath = `${this.stateFile}.corrupt.${Date.now()}.bak`;
+          copyFileSync(this.stateFile, backupPath);
+        }
+      } catch {
+      }
       return {
         schemaVersion: 1,
         cursor: 0,
@@ -6201,7 +6237,7 @@ var SyncStore = class {
         continue;
       }
       const id = typeof raw.id === "string" ? raw.id.trim() : "";
-      if (!id || id.length > 256) {
+      if (!id || id.length > 256 || FORBIDDEN_RECORD_IDS.has(id)) {
         skipped += 1;
         continue;
       }
@@ -6677,11 +6713,28 @@ function selectDesktopReleaseAssets(release) {
     latestVersion
   };
 }
+function compareDesktopVersions(a, b) {
+  const pa = normalizeDesktopVersion(a).split("-")[0].split(".").map((n) => parseInt(n, 10) || 0);
+  const pb = normalizeDesktopVersion(b).split("-")[0].split(".").map((n) => parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    const va = pa[i] ?? 0;
+    const vb = pb[i] ?? 0;
+    if (va !== vb) return va > vb ? 1 : -1;
+  }
+  return 0;
+}
 function evaluateDesktopUpdate(input) {
   const curVer = normalizeDesktopVersion(input.currentVersion);
   const latVer = normalizeDesktopVersion(input.latestVersion);
-  if (latVer && curVer && latVer !== curVer) {
-    return { hasUpdate: true, reason: "version" };
+  if (latVer && curVer) {
+    const cmp = compareDesktopVersions(latVer, curVer);
+    if (cmp > 0) {
+      return { hasUpdate: true, reason: "version" };
+    }
+    if (cmp < 0) {
+      return { hasUpdate: false, reason: "up_to_date" };
+    }
   }
   const skewMs = typeof input.skewMs === "number" && Number.isFinite(input.skewMs) && input.skewMs >= 0 ? input.skewMs : DESKTOP_UPDATE_SKEW_MS;
   const curMs = Date.parse(input.currentBuiltAt || "");
@@ -7018,15 +7071,31 @@ async function downloadAndVerifyDesktopInstaller(opts) {
     let receivedBytes = 0;
     let lastEmitAt = 0;
     const writer = createWriteStream4(destPath);
+    let writerErr = null;
+    writer.on("error", (err) => {
+      writerErr = err;
+    });
     const reader = res.body.getReader();
     try {
       while (true) {
+        if (writerErr) throw writerErr;
         const { done, value } = await reader.read();
         if (done) break;
         if (value && value.byteLength > 0) {
           receivedBytes += value.byteLength;
           if (!writer.write(Buffer.from(value))) {
-            await new Promise((resolve) => writer.once("drain", resolve));
+            await new Promise((resolve, reject) => {
+              const onDrain = () => {
+                writer.off("error", onErr);
+                resolve();
+              };
+              const onErr = (err) => {
+                writer.off("drain", onDrain);
+                reject(err);
+              };
+              writer.once("drain", onDrain);
+              writer.once("error", onErr);
+            });
           }
           const now = Date.now();
           if (now - lastEmitAt >= 120 || totalBytes > 0 && receivedBytes >= totalBytes) {
@@ -8056,10 +8125,15 @@ var ServerUpdater = class {
       const totalBytes = headerTotal > 0 ? headerTotal : this.state.assetSize || 0;
       const hasher = createHash5("sha256");
       const ws = createWriteStream5(partFile);
+      let wsErr = null;
+      ws.on("error", (err) => {
+        wsErr = err;
+      });
       let downloaded = 0;
       try {
         const reader = res.body.getReader();
         for (; ; ) {
+          if (wsErr) throw wsErr;
           const { done, value } = await reader.read();
           if (done) break;
           const chunk = Buffer.from(value);
@@ -8067,8 +8141,16 @@ var ServerUpdater = class {
           downloaded += chunk.length;
           if (!ws.write(chunk)) {
             await new Promise((resolve, reject) => {
-              ws.once("drain", resolve);
-              ws.once("error", reject);
+              const onDrain = () => {
+                ws.off("error", onErr);
+                resolve();
+              };
+              const onErr = (err) => {
+                ws.off("drain", onDrain);
+                reject(err);
+              };
+              ws.once("drain", onDrain);
+              ws.once("error", onErr);
             });
           }
           const pct = totalBytes > 0 ? Math.min(99, Math.round(downloaded / totalBytes * 100)) : 0;
@@ -8192,6 +8274,9 @@ var ServerUpdater = class {
               stdio: "ignore",
               windowsHide: false
             });
+            child.on("error", (err) => {
+              this.logger(`\uC124\uCE58 \uD504\uB85C\uADF8\uB7A8 \uD504\uB85C\uC138\uC2A4 \uC624\uB958: ${err.message}`);
+            });
             child.unref();
           }
         } catch (err) {
@@ -8213,7 +8298,7 @@ var ServerUpdater = class {
 import { execFile as execFile7, spawn as spawn5 } from "node:child_process";
 import { createHash as createHash6, randomBytes as randomBytes3, randomInt } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { copyFileSync as copyFileSync2, existsSync as existsSync15, linkSync, mkdirSync as mkdirSync10, readdirSync as readdirSync6, rmSync as rmSync9, statSync as statSync12, writeFileSync as writeFileSync8 } from "node:fs";
+import { copyFileSync as copyFileSync3, existsSync as existsSync15, linkSync, mkdirSync as mkdirSync10, readdirSync as readdirSync6, rmSync as rmSync9, statSync as statSync12, writeFileSync as writeFileSync8 } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import os7 from "node:os";
@@ -8454,7 +8539,7 @@ function filterKoreanSttHallucinations(transcript) {
 import { execFile as execFile4 } from "node:child_process";
 import { randomBytes as randomBytes2 } from "node:crypto";
 import {
-  copyFileSync,
+  copyFileSync as copyFileSync2,
   existsSync as existsSync11,
   mkdirSync as mkdirSync7,
   mkdtempSync,
@@ -9164,7 +9249,7 @@ var VoiceBankStore = class {
           const dstWav = path11.join(this.dir, dstWavName);
           if (existsSync11(srcWav) && !existsSync11(dstWav)) {
             try {
-              copyFileSync(srcWav, dstWav);
+              copyFileSync2(srcWav, dstWav);
             } catch {
             }
           }
@@ -9173,7 +9258,7 @@ var VoiceBankStore = class {
           const dst16k = path11.join(this.dir, dst16kName);
           if (existsSync11(src16k) && !existsSync11(dst16k)) {
             try {
-              copyFileSync(src16k, dst16k);
+              copyFileSync2(src16k, dst16k);
             } catch {
             }
           }
@@ -9181,7 +9266,7 @@ var VoiceBankStore = class {
           const dstEmb = path11.join(this.dir, `${entry.id}.embedding.npy`);
           if (existsSync11(srcEmb) && !existsSync11(dstEmb)) {
             try {
-              copyFileSync(srcEmb, dstEmb);
+              copyFileSync2(srcEmb, dstEmb);
             } catch {
             }
           }
@@ -9393,7 +9478,7 @@ async function extractZonosSpeakerEmbeddingWithCli(params) {
     }
     if (!source) return false;
     mkdirSync7(path11.dirname(params.targetEmbeddingPath), { recursive: true });
-    copyFileSync(source, params.targetEmbeddingPath);
+    copyFileSync2(source, params.targetEmbeddingPath);
     return existsSync11(params.targetEmbeddingPath);
   } finally {
     rmSync6(tmpOutDir, { recursive: true, force: true });
@@ -10022,11 +10107,13 @@ function getActiveZonosServerBackend() {
   if (!isZonosServerRunning() || !activeZonosServer) return null;
   return activeZonosServer.backend;
 }
-async function stopZonosServer() {
+async function stopZonosServer(opts) {
   clearZonosIdleTimer();
   const cur = activeZonosServer;
   activeZonosServer = null;
-  zonosStartPromise = null;
+  if (!opts?.keepStartLock) {
+    zonosStartPromise = null;
+  }
   if (!cur) return;
   try {
     if (cur.child.exitCode === null && !cur.child.killed) {
@@ -10140,7 +10227,7 @@ async function ensureZonosServerRunning(params) {
   }
   if (zonosStartPromise) return zonosStartPromise;
   zonosStartPromise = (async () => {
-    await stopZonosServer();
+    await stopZonosServer({ keepStartLock: true });
     mkdirSync8(params.voicesDirPath, { recursive: true });
     const cfgPath = path12.join(os6.tmpdir(), `rona-zonos3-server-${params.port}.json`);
     const serverConfigPayload = buildZonosServerConfigPayload({
@@ -10161,6 +10248,13 @@ async function ensureZonosServerRunning(params) {
       windowsHide: true,
       stdio: "ignore"
     });
+    const spawnErrBox = { error: null };
+    child.on("error", (err) => {
+      spawnErrBox.error = err;
+      if (activeZonosServer?.child === child) {
+        activeZonosServer = null;
+      }
+    });
     activeZonosServer = {
       child,
       port: params.port,
@@ -10175,10 +10269,12 @@ async function ensureZonosServerRunning(params) {
       }
       rmSync7(cfgPath, { force: true });
     });
-    const healthy = await waitForZonosHealth(baseUrl, child, 25e3);
+    const healthy = spawnErrBox.error ? false : await waitForZonosHealth(baseUrl, child, 25e3);
     if (!healthy) {
-      await stopZonosServer();
-      throw new Error("ZONOS3-Mini \uC74C\uC131 \uC11C\uBC84\uAC00 \uC900\uBE44 \uC2DC\uAC04 \uB0B4\uC5D0 \uC751\uB2F5\uD558\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4.");
+      await stopZonosServer({ keepStartLock: true });
+      throw new Error(
+        spawnErrBox.error ? `ZONOS3-Mini \uC74C\uC131 \uC11C\uBC84\uB97C \uC2E4\uD589\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4: ${spawnErrBox.error.message}` : "ZONOS3-Mini \uC74C\uC131 \uC11C\uBC84\uAC00 \uC900\uBE44 \uC2DC\uAC04 \uB0B4\uC5D0 \uC751\uB2F5\uD558\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4."
+      );
     }
     touchZonosActivity();
     return baseUrl;
@@ -10225,14 +10321,25 @@ function isSafeArchiveEntryPath(entryPath) {
   return true;
 }
 async function validateArchiveEntriesSafe(archivePath) {
-  const { stdout } = await execFileAsync2("tar", ["-tf", archivePath], {
+  const { stdout: listOut } = await execFileAsync2("tar", ["-tf", archivePath], {
     windowsHide: true,
     maxBuffer: 16 * 1024 * 1024
   });
-  const lines = stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const lines = listOut.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   for (const entry of lines) {
     if (!isSafeArchiveEntryPath(entry)) {
       throw new Error(`\uC555\uCD95 \uD30C\uC77C\uC5D0 \uC548\uC804\uD558\uC9C0 \uC54A\uC740 \uACBD\uB85C\uAC00 \uD3EC\uD568\uB418\uC5B4 \uC788\uC2B5\uB2C8\uB2E4: ${entry}`);
+    }
+  }
+  const { stdout: verboseOut } = await execFileAsync2("tar", ["-tvf", archivePath], {
+    windowsHide: true,
+    maxBuffer: 16 * 1024 * 1024
+  });
+  for (const rawLine of verboseOut.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/^[lh]/i.test(line) || /\s+->\s+/.test(line) || /\s+link to\s+/i.test(line)) {
+      throw new Error(`\uC555\uCD95 \uD30C\uC77C\uC5D0 \uD5C8\uC6A9\uB418\uC9C0 \uC54A\uC740 \uB9C1\uD06C \uD56D\uBAA9\uC774 \uD3EC\uD568\uB418\uC5B4 \uC788\uC2B5\uB2C8\uB2E4: ${line.slice(0, 120)}`);
     }
   }
 }
@@ -11361,6 +11468,7 @@ async function runLocalTts(serverCfg, body) {
           `--num-steps=${steps}`,
           `--speed=${speed}`,
           `--output-filename=${outWav2}`,
+          "--",
           chunks[i]
         ];
         await execFileAsync2(bin, args, {
@@ -11421,8 +11529,24 @@ async function runLocalTts(serverCfg, body) {
     const legacyBin = status.engines.tts.local_tts.binaryPath;
     if (legacyBin) {
       const args = ["--output_file", outWav];
-      if (body.voice || audio.ttsVoice) {
-        args.push("--model", (body.voice || audio.ttsVoice).trim());
+      const requestedModel = (body.voice || audio.ttsVoice || "").trim();
+      if (requestedModel) {
+        if (requestedModel.includes("\0") || requestedModel.startsWith("-")) {
+          throw new Error("\uD5C8\uC6A9\uB418\uC9C0 \uC54A\uC740 \uB85C\uCEEC TTS \uBAA8\uB378 \uACBD\uB85C\uC785\uB2C8\uB2E4.");
+        }
+        const resolvedModel = path12.resolve(requestedModel);
+        const allowedRoots = [
+          path12.resolve(serverCfg.runtime_dir),
+          path12.resolve(voicesDir()),
+          path12.resolve(path12.dirname(legacyBin))
+        ].map((r) => IS_WIN2 ? r.toLowerCase() : r);
+        const normModel = IS_WIN2 ? resolvedModel.toLowerCase() : resolvedModel;
+        const isAllowedPath = allowedRoots.some((r) => normModel === r || normModel.startsWith(r + path12.sep));
+        const isSafeSimpleName = /^[A-Za-z0-9._-]+$/.test(requestedModel) && !requestedModel.includes("..");
+        if (!isSafeSimpleName && (!isAllowedPath || !/\.(onnx|json)$/i.test(resolvedModel))) {
+          throw new Error("\uD5C8\uC6A9\uB41C \uBAA8\uB378 \uD3F4\uB354 \uC678\uBD80\uC758 \uB85C\uCEEC TTS \uBAA8\uB378 \uACBD\uB85C\uB294 \uC0AC\uC6A9\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+        }
+        args.push("--model", isSafeSimpleName ? requestedModel : resolvedModel);
       }
       await new Promise((resolve, reject) => {
         const child = execFile5(
@@ -15189,7 +15313,7 @@ ${this.tail(proc)}`);
           ok = true;
         } catch {
           try {
-            copyFileSync2(entry.absolutePath, dest);
+            copyFileSync3(entry.absolutePath, dest);
             ok = true;
           } catch (err) {
             const msg = `LoRA \uD30C\uC77C \uC900\uBE44\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4: ${entry.relativePath} (${err instanceof Error ? err.message : String(err)})`;
@@ -15291,7 +15415,7 @@ ${this.tail(proc)}`);
           ok = true;
         } catch {
           try {
-            copyFileSync2(entry.absolutePath, dest);
+            copyFileSync3(entry.absolutePath, dest);
             ok = true;
           } catch {
             ok = false;
@@ -16037,27 +16161,30 @@ ${this.tail(sdProc)}`);
       } catch (e) {
         this.log(`SD \uC815\uB9AC \uC911 \uC624\uB958: ${e instanceof Error ? e.message : String(e)}`);
       }
-      if (stagedLoraDir) {
-        const activeLoraDir = this.sd?.stagedLoraDir || null;
-        if (activeLoraDir !== stagedLoraDir) {
+      try {
+        if (stagedLoraDir) {
+          const activeLoraDir = this.sd?.stagedLoraDir || null;
+          if (activeLoraDir !== stagedLoraDir) {
+            this.pruneStagedPoolDirs(cfg.runtime_dir, 8);
+          }
+        } else {
           this.pruneStagedPoolDirs(cfg.runtime_dir, 8);
         }
-      } else {
-        this.pruneStagedPoolDirs(cfg.runtime_dir, 8);
+        job.status = outcome;
+        job.finishedAt = Date.now();
+        if (job.startedAt) job.elapsedMs = job.finishedAt - job.startedAt;
+        if (outcome === "done") this.setStage(rec, "done", 100);
+        else if (outcome === "error") this.setStage(rec, "error", job.percent);
+        else this.setStage(rec, "cancelled", job.percent);
+        this.current = null;
+        if (this.llm && !this.llm.exited) this.setState("LLM_READY");
+        else this.setState("IDLE");
+        if (this.parkedBmoe && !this.parkedBmoe.exited) {
+          this.scheduleParkedBmoeIdle();
+        }
+      } finally {
+        release();
       }
-      job.status = outcome;
-      job.finishedAt = Date.now();
-      if (job.startedAt) job.elapsedMs = job.finishedAt - job.startedAt;
-      if (outcome === "done") this.setStage(rec, "done", 100);
-      else if (outcome === "error") this.setStage(rec, "error", job.percent);
-      else this.setStage(rec, "cancelled", job.percent);
-      this.current = null;
-      if (this.llm && !this.llm.exited) this.setState("LLM_READY");
-      else this.setState("IDLE");
-      if (this.parkedBmoe && !this.parkedBmoe.exited) {
-        this.scheduleParkedBmoeIdle();
-      }
-      release();
     }
   }
   async sdGraceUnload() {
@@ -16583,18 +16710,21 @@ ${this.tail(proc)}`);
       } catch (e) {
         this.log(`\uC601\uC0C1 \uD504\uB85C\uC138\uC2A4 \uC815\uB9AC \uC911 \uC624\uB958: ${e instanceof Error ? e.message : String(e)}`);
       }
-      job.status = outcome;
-      job.finishedAt = Date.now();
-      if (job.startedAt) job.elapsedMs = job.finishedAt - job.startedAt;
-      if (outcome === "done") this.setVideoStage(rec, "done", 100);
-      else if (outcome === "error") this.setVideoStage(rec, "error", job.percent);
-      else this.setVideoStage(rec, "cancelled", job.percent);
-      this.current = null;
-      this.setState("IDLE");
-      if (this.parkedBmoe && !this.parkedBmoe.exited) {
-        this.scheduleParkedBmoeIdle();
+      try {
+        job.status = outcome;
+        job.finishedAt = Date.now();
+        if (job.startedAt) job.elapsedMs = job.finishedAt - job.startedAt;
+        if (outcome === "done") this.setVideoStage(rec, "done", 100);
+        else if (outcome === "error") this.setVideoStage(rec, "error", job.percent);
+        else this.setVideoStage(rec, "cancelled", job.percent);
+        this.current = null;
+        this.setState("IDLE");
+        if (this.parkedBmoe && !this.parkedBmoe.exited) {
+          this.scheduleParkedBmoeIdle();
+        }
+      } finally {
+        release();
       }
-      release();
     }
   }
   /** PC CUDA sd-server를 통해 이미지를 업스케일합니다 (POST /sdcpp/v1/upscale). */
@@ -16607,19 +16737,19 @@ ${this.tail(proc)}`);
     const release = await this.acquire();
     const ac = new AbortController();
     const onOuterAbort = () => ac.abort();
-    if (outerSignal) {
-      if (outerSignal.aborted) ac.abort();
-      else outerSignal.addEventListener("abort", onOuterAbort, { once: true });
-    }
     const startedAt = Date.now();
     const cfg = this.deps.getConfig();
-    const catalog = this.deps.getCatalog();
-    const upscalerRef = (req.upscaler_model || "").trim();
-    const upscalerEntry = upscalerRef ? resolveModelRef(catalog, upscalerRef, ["upscalers"]) : catalog.models.find((m) => m.category === "upscalers") ?? null;
-    const upscalerMount = this.prepareHiresUpscalersDir(catalog, cfg.runtime_dir);
     let reusedExistingSd = false;
     let builtWarnings = [];
     try {
+      if (outerSignal) {
+        if (outerSignal.aborted) ac.abort();
+        else outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+      }
+      const catalog = this.deps.getCatalog();
+      const upscalerRef = (req.upscaler_model || "").trim();
+      const upscalerEntry = upscalerRef ? resolveModelRef(catalog, upscalerRef, ["upscalers"]) : catalog.models.find((m) => m.category === "upscalers") ?? null;
+      const upscalerMount = this.prepareHiresUpscalersDir(catalog, cfg.runtime_dir);
       this.current = { kind: "sd", abort: () => ac.abort() };
       if (this.llm) {
         await this.unloadLlmForMediaSwitch();
@@ -16806,23 +16936,26 @@ ${this.tail(proc)}`);
         warnings: builtWarnings
       };
     } finally {
-      outerSignal?.removeEventListener("abort", onOuterAbort);
-      if (this.sd && cfg.sd_unload_grace_sec <= 0 && !reusedExistingSd) {
-        const proc = this.sd;
-        this.sd = null;
-        await this.stopProc(proc).catch(() => void 0);
-      } else if (this.sd && cfg.sd_unload_grace_sec > 0) {
-        this.clearSdTimer();
-        this.sdResidentUntil = Date.now() + cfg.sd_unload_grace_sec * 1e3;
-        this.sdTimer = setTimeout(() => void this.sdGraceUnload(), cfg.sd_unload_grace_sec * 1e3);
+      try {
+        outerSignal?.removeEventListener("abort", onOuterAbort);
+        if (this.sd && cfg.sd_unload_grace_sec <= 0 && !reusedExistingSd) {
+          const proc = this.sd;
+          this.sd = null;
+          await this.stopProc(proc).catch(() => void 0);
+        } else if (this.sd && cfg.sd_unload_grace_sec > 0) {
+          this.clearSdTimer();
+          this.sdResidentUntil = Date.now() + cfg.sd_unload_grace_sec * 1e3;
+          this.sdTimer = setTimeout(() => void this.sdGraceUnload(), cfg.sd_unload_grace_sec * 1e3);
+        }
+        this.pruneStagedPoolDirs(cfg.runtime_dir, 8);
+        this.current = null;
+        this.setState("IDLE");
+        if (this.parkedBmoe && !this.parkedBmoe.exited) {
+          this.scheduleParkedBmoeIdle();
+        }
+      } finally {
+        release();
       }
-      this.pruneStagedPoolDirs(cfg.runtime_dir, 8);
-      this.current = null;
-      this.setState("IDLE");
-      if (this.parkedBmoe && !this.parkedBmoe.exited) {
-        this.scheduleParkedBmoeIdle();
-      }
-      release();
     }
   }
   // ───────────── 수동 제어 / 상태 ─────────────
@@ -17066,7 +17199,7 @@ ${this.tail(proc)}`);
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.71";
+var SERVER_VERSION = "1.0.72";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path16.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path16.dirname(fileURLToPath(import.meta.url));
@@ -17768,6 +17901,10 @@ async function downloadBundleToFile(bundleUrl, destFile, allowLoopback) {
   mkdirSync12(path17.dirname(destFile), { recursive: true });
   const hash = createHash7("sha256");
   const ws = createWriteStream7(destFile);
+  let wsErr = null;
+  ws.on("error", (err) => {
+    wsErr = err;
+  });
   let downloaded = 0;
   try {
     if (!res.body) {
@@ -17781,6 +17918,7 @@ async function downloadBundleToFile(bundleUrl, destFile, allowLoopback) {
     } else {
       const reader = res.body.getReader();
       while (true) {
+        if (wsErr) throw wsErr;
         const { done, value } = await reader.read();
         if (done) break;
         if (!value || value.byteLength === 0) continue;
@@ -17792,7 +17930,18 @@ async function downloadBundleToFile(bundleUrl, destFile, allowLoopback) {
         const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
         hash.update(chunk);
         if (!ws.write(chunk)) {
-          await new Promise((resolve) => ws.once("drain", resolve));
+          await new Promise((resolve, reject) => {
+            const onDrain = () => {
+              ws.off("error", onErr);
+              resolve();
+            };
+            const onErr = (err) => {
+              ws.off("drain", onDrain);
+              reject(err);
+            };
+            ws.once("drain", onDrain);
+            ws.once("error", onErr);
+          });
         }
         const pct = expectedTotal > 0 ? Math.min(84, Math.max(5, Math.round(5 + downloaded / expectedTotal * 79))) : Math.min(80, Math.max(10, Math.round(10 + downloaded / (58 * 1024 * 1024) * 70)));
         const mbDone = (downloaded / (1024 * 1024)).toFixed(1);
@@ -17991,7 +18140,7 @@ import http3 from "node:http";
 import path19 from "node:path";
 
 // src/embeddingRuntime.ts
-import { spawn as spawn6 } from "node:child_process";
+import { execFile as execFile9, spawn as spawn6 } from "node:child_process";
 import {
   createWriteStream as createWriteStream8,
   existsSync as existsSync18,
@@ -18249,6 +18398,12 @@ async function stopEmbeddingServer() {
   if (!current) return;
   const child = current.child;
   if (child.exitCode !== null || child.killed) return;
+  if (process.platform === "win32" && child.pid) {
+    await new Promise((resolve) => {
+      execFile9("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, () => resolve());
+    });
+    if (child.exitCode !== null || child.killed) return;
+  }
   await new Promise((resolve) => {
     let settled = false;
     const finish = () => {
@@ -18343,6 +18498,12 @@ async function ensureEmbeddingServer(serverCfg, runtime, model, logger) {
       env,
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"]
+    });
+    child.on("error", (err) => {
+      stderrTail.push(`spawn error: ${err.message}`);
+      if (activeEmbeddingServer?.child === child) {
+        activeEmbeddingServer = null;
+      }
     });
     const stderrTail = [];
     const collect = (chunk) => {
@@ -18798,37 +18959,46 @@ function incrementHexCode(baseHex, offset) {
   const val = parseInt(clean, 16) + offset;
   return val.toString(16).toUpperCase().padStart(clean.length, "0");
 }
+var MAX_CMAP_TOTAL_ENTRIES = 65536;
 function parseToUnicodeCMap(cmapText) {
   const cmap = createEmptyCMap();
+  let totalAdded = 0;
   const bfCharRe = /beginbfchar([\s\S]*?)endbfchar/g;
   let match;
-  while ((match = bfCharRe.exec(cmapText)) !== null) {
+  while ((match = bfCharRe.exec(cmapText)) !== null && totalAdded < MAX_CMAP_TOTAL_ENTRIES) {
     const body = match[1];
     const pairRe = /<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>/g;
     let p;
-    while ((p = pairRe.exec(body)) !== null) {
+    while ((p = pairRe.exec(body)) !== null && totalAdded < MAX_CMAP_TOTAL_ENTRIES) {
       const dst = decodeUtf16BeHex(p[2]);
-      if (dst) addCMapEntry(cmap, p[1], dst);
+      if (dst) {
+        addCMapEntry(cmap, p[1], dst);
+        totalAdded += 1;
+      }
     }
   }
   const bfRangeRe = /beginbfrange([\s\S]*?)endbfrange/g;
-  while ((match = bfRangeRe.exec(cmapText)) !== null) {
+  while ((match = bfRangeRe.exec(cmapText)) !== null && totalAdded < MAX_CMAP_TOTAL_ENTRIES) {
     const body = match[1];
     const entryRe = /<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>\s*(?:\[([\s\S]*?)\]|<([0-9A-Fa-f\s]+)>)/g;
     let r;
-    while ((r = entryRe.exec(body)) !== null) {
+    while ((r = entryRe.exec(body)) !== null && totalAdded < MAX_CMAP_TOTAL_ENTRIES) {
       const startHex = r[1].replace(/\s+/g, "").toUpperCase();
       const endHex = r[2].replace(/\s+/g, "").toUpperCase();
       const startCode = parseInt(startHex, 16);
       const endCode = parseInt(endHex, 16);
       if (!Number.isFinite(startCode) || !Number.isFinite(endCode) || endCode < startCode) continue;
-      const count = Math.min(endCode - startCode + 1, 65536);
+      const remaining = MAX_CMAP_TOTAL_ENTRIES - totalAdded;
+      const count = Math.min(endCode - startCode + 1, remaining, 65536);
       if (r[3] !== void 0) {
         const arrItems = [...r[3].matchAll(/<([0-9A-Fa-f\s]+)>/g)];
         for (let i = 0; i < Math.min(count, arrItems.length); i++) {
           const srcKey = (startCode + i).toString(16).toUpperCase().padStart(startHex.length, "0");
           const dst = decodeUtf16BeHex(arrItems[i][1]);
-          if (dst) addCMapEntry(cmap, srcKey, dst);
+          if (dst) {
+            addCMapEntry(cmap, srcKey, dst);
+            totalAdded += 1;
+          }
         }
       } else if (r[4] !== void 0) {
         const dstBaseHex = r[4].replace(/\s+/g, "").toUpperCase();
@@ -18836,7 +19006,10 @@ function parseToUnicodeCMap(cmapText) {
           const srcKey = (startCode + i).toString(16).toUpperCase().padStart(startHex.length, "0");
           const dstHex = incrementHexCode(dstBaseHex, i);
           const dst = decodeUtf16BeHex(dstHex);
-          if (dst) addCMapEntry(cmap, srcKey, dst);
+          if (dst) {
+            addCMapEntry(cmap, srcKey, dst);
+            totalAdded += 1;
+          }
         }
       }
     }
@@ -18988,7 +19161,8 @@ function tokenizePdfContentStream(src) {
       }
     }
   };
-  const readOne = () => {
+  const MAX_PDF_ARRAY_DEPTH = 64;
+  const readOne = (arrayDepth = 0) => {
     skipWsAndComments();
     if (i >= len) return null;
     const c = src[i];
@@ -19042,6 +19216,15 @@ function tokenizePdfContentStream(src) {
     }
     if (c === "[") {
       i += 1;
+      if (arrayDepth >= MAX_PDF_ARRAY_DEPTH) {
+        let skipped = 1;
+        while (i < len && skipped > 0) {
+          if (src[i] === "[") skipped += 1;
+          else if (src[i] === "]") skipped -= 1;
+          i += 1;
+        }
+        return { kind: "array", items: [] };
+      }
       const items = [];
       while (i < len) {
         skipWsAndComments();
@@ -19050,7 +19233,7 @@ function tokenizePdfContentStream(src) {
           i += 1;
           break;
         }
-        const item = readOne();
+        const item = readOne(arrayDepth + 1);
         if (!item) break;
         items.push(item);
       }
@@ -19766,6 +19949,10 @@ function rawRequest(baseUrl, token, method, reqPath, opts = {}) {
       headers["Content-Type"] = "application/json; charset=utf-8";
       headers["Content-Length"] = String(payload.length);
     }
+    if (opts.signal?.aborted) {
+      reject(new DOMException("Aborted", "AbortError"));
+      return;
+    }
     const req = transport.request(
       fullUrl,
       {
@@ -19787,13 +19974,6 @@ function rawRequest(baseUrl, token, method, reqPath, opts = {}) {
       }
     );
     const onAbort = () => req.destroy(new DOMException("Aborted", "AbortError"));
-    if (opts.signal) {
-      if (opts.signal.aborted) {
-        req.destroy(new DOMException("Aborted", "AbortError"));
-        return;
-      }
-      opts.signal.addEventListener("abort", onAbort, { once: true });
-    }
     req.on("timeout", () => {
       req.destroy(new HttpError(504, "\uBAA8\uBC14\uC77C \uB178\uB4DC \uC751\uB2F5 \uC2DC\uAC04\uC774 \uCD08\uACFC\uB418\uC5C8\uC2B5\uB2C8\uB2E4."));
     });
@@ -19812,6 +19992,9 @@ function rawRequest(baseUrl, token, method, reqPath, opts = {}) {
     req.on("close", () => {
       if (opts.signal) opts.signal.removeEventListener("abort", onAbort);
     });
+    if (opts.signal) {
+      opts.signal.addEventListener("abort", onAbort, { once: true });
+    }
     if (payload) req.write(payload);
     req.end();
   });
@@ -19986,6 +20169,18 @@ async function proxyMobileNodeLlmChat(cfg, body, res, signal) {
       upReq.destroy(new DOMException("Aborted", "AbortError"));
       void cancelMobileNode(cfg).catch(() => void 0);
     };
+    upReq.on("timeout", () => upReq.destroy(new HttpError(504, "\uBAA8\uBC14\uC77C LLM \uC751\uB2F5 \uC2DC\uAC04\uC774 \uCD08\uACFC\uB418\uC5C8\uC2B5\uB2C8\uB2E4.")));
+    upReq.on("error", (err) => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      if (err instanceof DOMException && err.name === "AbortError") {
+        reject(err);
+        return;
+      }
+      reject(err instanceof HttpError ? err : new HttpError(502, `\uBAA8\uBC14\uC77C LLM \uC5F0\uACB0 \uC2E4\uD328: ${err.message}`));
+    });
+    upReq.on("close", () => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+    });
     if (signal) {
       if (signal.aborted) {
         onAbort();
@@ -19993,14 +20188,6 @@ async function proxyMobileNodeLlmChat(cfg, body, res, signal) {
       }
       signal.addEventListener("abort", onAbort, { once: true });
     }
-    upReq.on("timeout", () => upReq.destroy(new HttpError(504, "\uBAA8\uBC14\uC77C LLM \uC751\uB2F5 \uC2DC\uAC04\uC774 \uCD08\uACFC\uB418\uC5C8\uC2B5\uB2C8\uB2E4.")));
-    upReq.on("error", (err) => {
-      if (signal) signal.removeEventListener("abort", onAbort);
-      reject(err instanceof HttpError ? err : new HttpError(502, `\uBAA8\uBC14\uC77C LLM \uC5F0\uACB0 \uC2E4\uD328: ${err.message}`));
-    });
-    upReq.on("close", () => {
-      if (signal) signal.removeEventListener("abort", onAbort);
-    });
     upReq.write(payload);
     upReq.end();
   });
@@ -20021,23 +20208,39 @@ var ALLOWED_EXTERNAL_PROXY_DOMAINS = [
   "novelai.net",
   "elevenlabs.io"
 ];
+function isPrivateIpv4(ip) {
+  const parts = ip.split(".").map((p) => Number(p));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  if (parts[0] === 127 || parts[0] === 10 || parts[0] === 0) return true;
+  if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
+  if (parts[0] === 169 && parts[1] === 254) return true;
+  if (parts[0] === 192 && parts[1] === 168) return true;
+  if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+  return false;
+}
 function isPrivateOrBlockedIp(hostname) {
   const clean = hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  if (clean === "localhost" || clean === "::1" || clean.endsWith(".local") || clean.endsWith(".internal")) {
+  if (!clean || clean === "localhost" || clean === "::1" || clean === "::" || clean.endsWith(".local") || clean.endsWith(".internal")) {
     return true;
   }
   const ipVer = net3.isIP(clean);
   if (ipVer === 4) {
-    const parts = clean.split(".").map((p) => Number(p));
-    if (parts[0] === 127 || parts[0] === 10 || parts[0] === 0) return true;
-    if (parts[0] === 169 && parts[1] === 254) return true;
-    if (parts[0] === 192 && parts[1] === 168) return true;
-    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
-    return false;
+    return isPrivateIpv4(clean);
   }
   if (ipVer === 6) {
-    if (clean === "::1" || clean.startsWith("fc") || clean.startsWith("fd") || clean.startsWith("fe80:")) {
+    if (clean === "::1" || clean === "::" || /^0+:0+:0+:0+:0+:0+:0+:[01]$/.test(clean) || clean.startsWith("fc") || clean.startsWith("fd") || /^fe[89ab][0-9a-f]?:/i.test(clean)) {
       return true;
+    }
+    const v4MappedDotted = clean.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
+    if (v4MappedDotted) {
+      return isPrivateIpv4(v4MappedDotted[1]);
+    }
+    const v4MappedHex = clean.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
+    if (v4MappedHex) {
+      const hi = parseInt(v4MappedHex[1], 16);
+      const lo = parseInt(v4MappedHex[2], 16);
+      const ipv4 = `${hi >> 8 & 255}.${hi & 255}.${lo >> 8 & 255}.${lo & 255}`;
+      return isPrivateIpv4(ipv4);
     }
   }
   return false;
@@ -20081,6 +20284,54 @@ function sanitizeOutgoingHeaders(rawHeaders) {
   return out;
 }
 var MAX_PROXY_RESPONSE_BYTES = 24 * 1024 * 1024;
+var SENSITIVE_REDIRECT_HEADERS = /* @__PURE__ */ new Set([
+  "authorization",
+  "proxy-authorization",
+  "x-api-key",
+  "xi-api-key",
+  "x-goog-api-key",
+  "cookie"
+]);
+async function readResponseWithByteLimit(response, maxBytes) {
+  const declaredLen = Number(response.headers.get("content-length") || "0");
+  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+    try {
+      await response.body?.cancel();
+    } catch {
+    }
+    return { ok: false };
+  }
+  if (!response.body) {
+    const rawBuf = Buffer.from(await response.arrayBuffer());
+    if (rawBuf.byteLength > maxBytes) return { ok: false };
+    return { ok: true, buf: rawBuf };
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try {
+          await reader.cancel();
+        } catch {
+        }
+        return { ok: false };
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+    return { ok: true, buf: Buffer.concat(chunks, total) };
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+    }
+  }
+}
 async function executeExternalHttpFetch(req, fetchImpl = fetch) {
   const check = isAllowedExternalProxyUrl(req.url);
   if (!check.ok || !check.parsed) {
@@ -20104,8 +20355,8 @@ async function executeExternalHttpFetch(req, fetchImpl = fetch) {
     let currentUrl = check.parsed.toString();
     let response = null;
     for (let hop = 0; hop <= 5; hop += 1) {
-      const hopParsed = new URL(currentUrl);
-      if (hopParsed.protocol !== "https:" || isPrivateOrBlockedIp(hopParsed.hostname)) {
+      const hopCheck = isAllowedExternalProxyUrl(currentUrl);
+      if (!hopCheck.ok || !hopCheck.parsed) {
         return {
           ok: false,
           status: 403,
@@ -20116,8 +20367,9 @@ async function executeExternalHttpFetch(req, fetchImpl = fetch) {
           error: "\uB9AC\uB2E4\uC774\uB809\uD2B8 \uB300\uC0C1\uC774 \uC548\uC804\uD558\uC9C0 \uC54A\uC544 \uC694\uCCAD\uC744 \uC911\uB2E8\uD588\uC2B5\uB2C8\uB2E4."
         };
       }
-      const hopHeaders = hop > 0 && hopParsed.hostname.toLowerCase() !== check.parsed.hostname.toLowerCase() ? Object.fromEntries(
-        Object.entries(headers).filter(([k]) => k.toLowerCase() !== "authorization")
+      const hopParsed = hopCheck.parsed;
+      const hopHeaders = hop > 0 && hopParsed.origin.toLowerCase() !== check.parsed.origin.toLowerCase() ? Object.fromEntries(
+        Object.entries(headers).filter(([k]) => !SENSITIVE_REDIRECT_HEADERS.has(k.toLowerCase()))
       ) : headers;
       response = await fetchImpl(currentUrl, {
         method,
@@ -20128,6 +20380,10 @@ async function executeExternalHttpFetch(req, fetchImpl = fetch) {
       });
       if (response.status >= 300 && response.status < 400) {
         const loc = response.headers.get("location");
+        try {
+          await response.body?.cancel();
+        } catch {
+        }
         if (!loc) break;
         currentUrl = new URL(loc, currentUrl).toString();
         continue;
@@ -20162,8 +20418,8 @@ async function executeExternalHttpFetch(req, fetchImpl = fetch) {
         text: ""
       };
     }
-    const rawBuf = Buffer.from(await response.arrayBuffer());
-    if (rawBuf.byteLength > MAX_PROXY_RESPONSE_BYTES) {
+    const readResult = await readResponseWithByteLimit(response, MAX_PROXY_RESPONSE_BYTES);
+    if (!readResult.ok) {
       return {
         ok: false,
         status: 413,
@@ -20174,6 +20430,7 @@ async function executeExternalHttpFetch(req, fetchImpl = fetch) {
         error: "\uC678\uBD80 \uC751\uB2F5 \uD06C\uAE30\uAC00 \uD5C8\uC6A9 \uD55C\uB3C4\uB97C \uCD08\uACFC\uD588\uC2B5\uB2C8\uB2E4."
       };
     }
+    const rawBuf = readResult.buf;
     if (isBinary) {
       return {
         ok: response.ok,
@@ -20843,10 +21100,75 @@ async function executeWebSearch(input) {
     cleanup();
   }
 }
+var STRIP_BLOCK_TAGS = [
+  "script",
+  "style",
+  "noscript",
+  "svg",
+  "nav",
+  "footer",
+  "header",
+  "aside",
+  "iframe"
+];
+function stripHtmlBlockTagsLinear(html) {
+  let out = "";
+  let pos = 0;
+  const len = html.length;
+  while (pos < len) {
+    const start = html.indexOf("<!--", pos);
+    if (start < 0) {
+      out += html.slice(pos);
+      break;
+    }
+    out += html.slice(pos, start) + " ";
+    const end = html.indexOf("-->", start + 4);
+    if (end < 0) break;
+    pos = end + 3;
+  }
+  let cur = out;
+  for (const tag of STRIP_BLOCK_TAGS) {
+    const lower = cur.toLowerCase();
+    const openNeedle = `<${tag}`;
+    const closeNeedle = `</${tag}`;
+    let next = "";
+    let i = 0;
+    while (i < cur.length) {
+      const openIdx = lower.indexOf(openNeedle, i);
+      if (openIdx < 0) {
+        next += cur.slice(i);
+        break;
+      }
+      const afterName = lower[openIdx + openNeedle.length] || "";
+      if (afterName && !/[\s/>]/.test(afterName)) {
+        next += cur.slice(i, openIdx + openNeedle.length);
+        i = openIdx + openNeedle.length;
+        continue;
+      }
+      next += cur.slice(i, openIdx) + " ";
+      const openEnd = cur.indexOf(">", openIdx + openNeedle.length);
+      if (openEnd < 0) break;
+      const selfClosed = cur.slice(openIdx, openEnd).trimEnd().endsWith("/");
+      if (selfClosed) {
+        i = openEnd + 1;
+        continue;
+      }
+      const closeIdx = lower.indexOf(closeNeedle, openEnd + 1);
+      if (closeIdx < 0) {
+        i = openEnd + 1;
+        continue;
+      }
+      const closeEnd = cur.indexOf(">", closeIdx + closeNeedle.length);
+      i = closeEnd >= 0 ? closeEnd + 1 : cur.length;
+    }
+    cur = next;
+  }
+  return cur;
+}
 function extractCleanTextFromHtml(html) {
   const titleMatch = html.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
   const title = titleMatch ? stripTagsAndNormalize(titleMatch[1]) : "";
-  let cleaned = html.replace(/<!--[\s\S]*?-->/g, " ").replace(/<(script|style|noscript|svg|nav|footer|header|aside|iframe)\b[^>]*>[\s\S]*?<\/\1>/gi, " ").replace(/<(script|style|noscript|svg|nav|footer|header|aside|iframe)\b[^>]*\/\s*>/gi, " ");
+  let cleaned = stripHtmlBlockTagsLinear(html);
   cleaned = cleaned.replace(
     /<\/?(?:p|br|li|h[1-6]|tr|div|section|article|blockquote|pre|dt|dd)\b[^>]*>/gi,
     "\n"
@@ -20916,6 +21238,7 @@ async function executeWebRead(input) {
 
 // src/httpServer.ts
 var MAX_BODY = 128 * 1024 * 1024;
+var SYNC_MAX_JSON_BODY = 200 * 1024 * 1024;
 var DEFAULT_BODY_IDLE_TIMEOUT_MS = 3e4;
 var STREAM_BODY_IDLE_TIMEOUT_MS = 12e4;
 var DEFAULT_SHORT_REQUEST_TIMEOUT_MS = 3e4;
@@ -20982,7 +21305,7 @@ function getCachedRuntimeDirSize(runtimeDir) {
   return bytes;
 }
 function isLongRunningRoute(pathname) {
-  return pathname === "/v1/chat/completions" || pathname === "/api/sync/events" || pathname.startsWith("/api/sync/blobs/") || pathname.startsWith("/api/sd/jobs/") || pathname.startsWith("/api/sd/upscale") || pathname.startsWith("/api/sd/generate") || pathname.startsWith("/api/sd/convert") || pathname.startsWith("/api/video/") || pathname.startsWith("/api/audio/tts") || pathname.startsWith("/api/audio/stt") || pathname.startsWith("/api/audio/voices/import") || pathname.startsWith("/api/audio/elevenlabs/pull") || pathname.startsWith("/v1/audio/tts") || pathname.startsWith("/v1/audio/stt") || pathname.startsWith("/v1/audio/voices/import") || pathname.startsWith("/v1/audio/elevenlabs/pull") || pathname.startsWith("/api/mobile-node/") || pathname === "/api/auxiliary/generate" || pathname === "/api/miniapps/risu/install" || pathname === "/api/models/rescan" || pathname === "/api/models/download" || pathname === "/api/rag/parse-document" || pathname === "/v1/embeddings" || pathname === "/api/tools/web-search" || pathname === "/api/tools/web-read" || pathname === "/api/image/proxy" || pathname === "/api/hub/proxy" || pathname === "/api/llm/preload" || pathname === "/api/engine/unload" || pathname === "/api/engine/bmoe/reset-plan" || pathname === "/api/bmoe/reset-plan";
+  return pathname === "/v1/chat/completions" || pathname === "/api/sync/events" || pathname === "/api/sync/push" || pathname === "/api/sync/pull" || pathname.startsWith("/api/sync/blobs/") || pathname.startsWith("/api/audio/models/") || pathname === "/api/update/apply" || pathname.startsWith("/api/sd/jobs/") || pathname.startsWith("/api/sd/upscale") || pathname.startsWith("/api/sd/generate") || pathname.startsWith("/api/sd/convert") || pathname.startsWith("/api/video/") || pathname.startsWith("/api/audio/tts") || pathname.startsWith("/api/audio/stt") || pathname.startsWith("/api/audio/voices/import") || pathname.startsWith("/api/audio/elevenlabs/pull") || pathname.startsWith("/v1/audio/tts") || pathname.startsWith("/v1/audio/stt") || pathname.startsWith("/v1/audio/voices/import") || pathname.startsWith("/v1/audio/elevenlabs/pull") || pathname.startsWith("/api/mobile-node/") || pathname === "/api/auxiliary/generate" || pathname === "/api/miniapps/risu/install" || pathname === "/api/models/rescan" || pathname === "/api/models/download" || pathname === "/api/rag/parse-document" || pathname === "/v1/embeddings" || pathname === "/api/tools/web-search" || pathname === "/api/tools/web-read" || pathname === "/api/image/proxy" || pathname === "/api/hub/proxy" || pathname === "/api/llm/preload" || pathname === "/api/engine/unload" || pathname === "/api/engine/bmoe/reset-plan" || pathname === "/api/bmoe/reset-plan";
 }
 var MIME = {
   ".html": "text/html; charset=utf-8",
@@ -21015,8 +21338,41 @@ var MIME = {
   ".txt": "text/plain; charset=utf-8"
 };
 var DEFAULT_CORS_ALLOW_HEADERS = "Authorization, Content-Type, Accept, X-Requested-With, Cache-Control, Pragma, X-Title, HTTP-Referer, x-api-key, anthropic-version";
+var TRUSTED_APP_EXACT_ORIGINS = /* @__PURE__ */ new Set([
+  "rona-desktop://app",
+  "capacitor://localhost",
+  "ionic://localhost"
+]);
+function isAllowedCorsOrigin(rawOrigin, req) {
+  const origin = String(rawOrigin || "").trim();
+  if (!origin || origin === "null") return false;
+  const lower = origin.toLowerCase();
+  if (TRUSTED_APP_EXACT_ORIGINS.has(lower)) return true;
+  let parsed;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  const host = parsed.hostname.toLowerCase();
+  if (host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]") {
+    return true;
+  }
+  const reqHost = typeof req?.headers?.host === "string" ? req.headers.host.trim().toLowerCase() : "";
+  if (reqHost && parsed.host.toLowerCase() === reqHost) {
+    return true;
+  }
+  return false;
+}
 function setCors(res, req) {
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  const rawOrigin = typeof req?.headers?.origin === "string" ? req.headers.origin.trim() : "";
+  const allowedOrigin = rawOrigin && isAllowedCorsOrigin(rawOrigin, req) ? rawOrigin : "";
+  res.setHeader("Vary", "Origin");
+  if (allowedOrigin) {
+    res.setHeader("Access-Control-Allow-Origin", allowedOrigin);
+    res.setHeader("Access-Control-Allow-Private-Network", "true");
+  }
   res.setHeader("Access-Control-Allow-Methods", "GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS");
   const reqHeaders = typeof req?.headers?.["access-control-request-headers"] === "string" ? req.headers["access-control-request-headers"].trim() : "";
   res.setHeader(
@@ -21024,7 +21380,6 @@ function setCors(res, req) {
     reqHeaders ? `${DEFAULT_CORS_ALLOW_HEADERS}, ${reqHeaders}` : DEFAULT_CORS_ALLOW_HEADERS
   );
   res.setHeader("Access-Control-Expose-Headers", "Content-Type, Content-Length");
-  res.setHeader("Access-Control-Allow-Private-Network", "true");
   res.setHeader("Access-Control-Max-Age", "600");
 }
 function sendJson(res, status, body) {
@@ -21098,8 +21453,8 @@ function readBody(req, maxBytes = MAX_BODY, idleTimeoutMs = DEFAULT_BODY_IDLE_TI
     req.on("error", (err) => fail2(err));
   });
 }
-async function readJson(req) {
-  const buf = await readBody(req);
+async function readJson(req, maxBytes = MAX_BODY) {
+  const buf = await readBody(req, maxBytes);
   if (buf.length === 0) return {};
   try {
     const parsed = JSON.parse(buf.toString("utf8"));
@@ -21122,7 +21477,9 @@ function tokenEquals(a, b) {
 function isAuthorized(ctx, req, url) {
   const cfg = ctx.config;
   if (!cfg.auth_enabled) return true;
-  if (cfg.allow_localhost_without_auth && isLocalRequest(req)) return true;
+  const rawOrigin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+  const untrustedCrossOrigin = Boolean(rawOrigin) && !isAllowedCorsOrigin(rawOrigin, req);
+  if (cfg.allow_localhost_without_auth && isLocalRequest(req) && !untrustedCrossOrigin) return true;
   const header = String(req.headers.authorization || "");
   const m = header.match(/^Bearer\s+(.+)$/i);
   const provided = m ? m[1].trim() : url.searchParams.get("token") || "";
@@ -21470,9 +21827,35 @@ function safeJoin(root, rel) {
   if (target !== base && !target.startsWith(base + path19.sep)) return null;
   return target;
 }
+function pipeFileStreamSafely(file, res, req, opts) {
+  const stream = createReadStream4(file, opts);
+  const cleanup = () => {
+    if (!stream.destroyed) stream.destroy();
+  };
+  req?.on("close", cleanup);
+  stream.on("error", () => {
+    cleanup();
+    if (!res.headersSent) {
+      sendError(res, 404, "\uD30C\uC77C\uC744 \uC77D\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.");
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+  });
+  stream.pipe(res);
+}
 function serveFile(res, file, extraHeaders = {}, req) {
   const ext = path19.extname(file).toLowerCase();
-  const st = statSync15(file);
+  let st;
+  try {
+    st = statSync15(file);
+  } catch {
+    sendError(res, 404, "\uD30C\uC77C\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+    return;
+  }
+  if (!st.isFile()) {
+    sendError(res, 404, "\uD30C\uC77C\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+    return;
+  }
   const contentType = MIME[ext] || "application/octet-stream";
   const rangeHeader = req?.headers.range;
   if (typeof rangeHeader === "string" && rangeHeader.startsWith("bytes=")) {
@@ -21490,7 +21873,7 @@ function serveFile(res, file, extraHeaders = {}, req) {
           "Cache-Control": ext === ".html" ? "no-store" : "public, max-age=300",
           ...extraHeaders
         });
-        createReadStream4(file, { start, end }).pipe(res);
+        pipeFileStreamSafely(file, res, req, { start, end });
         return;
       }
     }
@@ -21502,7 +21885,7 @@ function serveFile(res, file, extraHeaders = {}, req) {
     "Cache-Control": ext === ".html" ? "no-store" : "public, max-age=300",
     ...extraHeaders
   });
-  createReadStream4(file).pipe(res);
+  pipeFileStreamSafely(file, res, req);
 }
 var BRIDGE_TAG = '<script src="/bridge/pc-rona-bridge.js"></script>';
 function serveLanaIndex(res, file) {
@@ -21664,7 +22047,6 @@ async function route(ctx, req, res, sseRegistry) {
         category: pickString(body, "category", "targetCategory", "targetRole", "sdCategory"),
         authToken: pickString(body, "authToken"),
         authProvider: pickString(body, "authProvider") || "",
-        hfMirrorBaseUrl: pickString(body, "hfMirrorBaseUrl"),
         autoConvertGguf: pickBool(body, "autoConvertGguf", "autoConvert") === true,
         convertWeightType: pickString(body, "convertWeightType", "weightType"),
         deleteSourceAfterConvert: pickBool(body, "deleteSourceAfterConvert", "deleteSource") === true
@@ -22552,7 +22934,7 @@ async function route(ctx, req, res, sseRegistry) {
     return;
   }
   if (method === "POST" && p === "/api/sync/push") {
-    const body = await readJson(req);
+    const body = await readJson(req, SYNC_MAX_JSON_BODY);
     const deviceId = pickString(body, "deviceId", "device_id") || "unknown";
     const changes = Array.isArray(body.changes) ? body.changes : [];
     const result = ctx.syncStore.push(deviceId, changes);
@@ -22661,7 +23043,7 @@ data: ${JSON.stringify(ev)}
     if (method === "PUT") {
       const rawContentType = String(req.headers["content-type"] || "application/octet-stream").trim();
       if (/^application\/json\b/i.test(rawContentType)) {
-        const rawBuf = await readBody(req, 0, STREAM_BODY_IDLE_TIMEOUT_MS);
+        const rawBuf = await readBody(req, SYNC_MAX_JSON_BODY, STREAM_BODY_IDLE_TIMEOUT_MS);
         let parsed;
         try {
           parsed = JSON.parse(rawBuf.toString("utf8"));
@@ -22854,6 +23236,9 @@ data: ${JSON.stringify(ev)}
       }
       const cmd = process.platform === "win32" ? "explorer.exe" : process.platform === "darwin" ? "open" : "xdg-open";
       const child = spawn7(cmd, [dir], { detached: true, stdio: "ignore" });
+      child.on("error", (err) => {
+        ctx.logger(`\uD3F4\uB354 \uC5F4\uAE30 \uD504\uB85C\uC138\uC2A4 \uC2E4\uD589 \uC2E4\uD328: ${err.message}`);
+      });
       child.unref();
       sendJson(res, 200, { ok: true, folderPath: dir });
     } catch (err) {
@@ -23274,7 +23659,13 @@ data: ${JSON.stringify({
       name = "";
     }
     const full = path19.join(ctx.config.outputs_dir, name);
-    if (!OUTPUT_NAME.test(name) || !existsSync19(full)) {
+    let isRegularFile = false;
+    try {
+      isRegularFile = OUTPUT_NAME.test(name) && existsSync19(full) && statSync15(full).isFile();
+    } catch {
+      isRegularFile = false;
+    }
+    if (!isRegularFile) {
       sendError(res, 404, "\uD30C\uC77C\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
       return;
     }
@@ -23401,6 +23792,7 @@ export {
   checkDesktopReleaseUpdate,
   chunkKoreanDocument,
   clearBmoePlanCache,
+  compareDesktopVersions,
   compareVersions,
   compressExcessiveWavSilence,
   computeAdaptiveDitFlowShift,
@@ -23439,6 +23831,7 @@ export {
   executeImageProxyRequest,
   executeWebRead,
   executeWebSearch,
+  extractCleanTextFromHtml,
   extractQwen35TokenizerFromGguf,
   extractRisuZipSafely,
   extractTextFromPdfBuffer,
@@ -23477,6 +23870,7 @@ export {
   installRisuFromManifest,
   installState,
   invalidateModelScanCache,
+  isAllowedCorsOrigin,
   isAllowedExternalProxyUrl,
   isBlockedIpAddress,
   isConvertibleCheckpointFilename,

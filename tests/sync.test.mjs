@@ -710,12 +710,12 @@ describe('RONA Sync 실시간 양방향 동기화 허브', () => {
     });
     assert.equal(pushMeta.status, 200);
 
-    // Electron Desktop renderer origin 요청 시뮬레이션: 스트리밍 GET + CORS 헤더 + Data URL 복원 검증
+    // Electron Desktop renderer origin 요청 시뮬레이션: 스트리밍 GET + 공식 앱 오리진 CORS 헤더 + Data URL 복원 검증
     const getRes = await req(port, 'GET', `/api/sync/blobs/${sha}`, {
       headers: { ...authHeaders, Origin: 'rona-desktop://app' },
     });
     assert.equal(getRes.status, 200);
-    assert.equal(getRes.headers['access-control-allow-origin'], '*');
+    assert.equal(getRes.headers['access-control-allow-origin'], 'rona-desktop://app');
     assert.ok(
       String(getRes.headers['access-control-expose-headers'] || '').toLowerCase().includes('content-type'),
       'Access-Control-Expose-Headers에 Content-Type이 포함되어야 함'

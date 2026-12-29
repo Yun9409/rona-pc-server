@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import {
+  compareDesktopVersions,
   compressExcessiveWavSilence,
   encodeWav16BitMono,
   normalizeEllipsisForTts,
@@ -52,8 +53,8 @@ function findLongestSilenceMs(samples, sr, threshold = 0.008) {
 }
 
 describe('Patch v1.0.71 TTS ellipsis normalization & WAV silence compression', () => {
-  it('1. Server version is bumped to 1.0.71', () => {
-    assert.equal(SERVER_VERSION, '1.0.71');
+  it('1. Server version is at least 1.0.71', () => {
+    assert.ok(compareDesktopVersions(SERVER_VERSION, '1.0.71') >= 0, `unexpected SERVER_VERSION=${SERVER_VERSION}`);
   });
 
   it('2. Normalizes mid-sentence and trailing ellipses and removes ellipsis from prepared chunks', () => {

@@ -70,6 +70,16 @@ async function main() {
     closing = true;
     console.log(`\n${signal} 수신: 엔진을 종료하고 VRAM을 반환합니다.`);
     try {
+      try {
+        ctx.sdConverter.cancelConversion();
+      } catch {
+        /* ignore */
+      }
+      try {
+        ctx.modelDownloader.cancelDownload();
+      } catch {
+        /* ignore */
+      }
       await stopEmbeddingServer();
       await stopZonosServer();
       await ctx.manager.unloadAll();

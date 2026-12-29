@@ -45,11 +45,24 @@ export interface ImageProxyRequestBody {
   timeoutMs?: number;
 }
 
+function isPrivateIpv4(ip: string): boolean {
+  const parts = ip.split('.').map((p) => Number(p));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  if (parts[0] === 127 || parts[0] === 10 || parts[0] === 0) return true;
+  if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
+  if (parts[0] === 169 && parts[1] === 254) return true;
+  if (parts[0] === 192 && parts[1] === 168) return true;
+  if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+  return false;
+}
+
 function isPrivateOrBlockedIp(hostname: string): boolean {
   const clean = hostname.replace(/^\[|\]$/g, '').toLowerCase();
   if (
+    !clean ||
     clean === 'localhost' ||
     clean === '::1' ||
+    clean === '::' ||
     clean.endsWith('.local') ||
     clean.endsWith('.internal')
   ) {
@@ -57,16 +70,29 @@ function isPrivateOrBlockedIp(hostname: string): boolean {
   }
   const ipVer = net.isIP(clean);
   if (ipVer === 4) {
-    const parts = clean.split('.').map((p) => Number(p));
-    if (parts[0] === 127 || parts[0] === 10 || parts[0] === 0) return true;
-    if (parts[0] === 169 && parts[1] === 254) return true;
-    if (parts[0] === 192 && parts[1] === 168) return true;
-    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
-    return false;
+    return isPrivateIpv4(clean);
   }
   if (ipVer === 6) {
-    if (clean === '::1' || clean.startsWith('fc') || clean.startsWith('fd') || clean.startsWith('fe80:')) {
+    if (
+      clean === '::1' ||
+      clean === '::' ||
+      /^0+:0+:0+:0+:0+:0+:0+:[01]$/.test(clean) ||
+      clean.startsWith('fc') ||
+      clean.startsWith('fd') ||
+      /^fe[89ab][0-9a-f]?:/i.test(clean)
+    ) {
       return true;
+    }
+    const v4MappedDotted = clean.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
+    if (v4MappedDotted) {
+      return isPrivateIpv4(v4MappedDotted[1]);
+    }
+    const v4MappedHex = clean.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
+    if (v4MappedHex) {
+      const hi = parseInt(v4MappedHex[1], 16);
+      const lo = parseInt(v4MappedHex[2], 16);
+      const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+      return isPrivateIpv4(ipv4);
     }
   }
   return false;
@@ -126,6 +152,61 @@ function sanitizeOutgoingHeaders(
 }
 
 const MAX_PROXY_RESPONSE_BYTES = 24 * 1024 * 1024;
+const SENSITIVE_REDIRECT_HEADERS = new Set([
+  'authorization',
+  'proxy-authorization',
+  'x-api-key',
+  'xi-api-key',
+  'x-goog-api-key',
+  'cookie',
+]);
+
+async function readResponseWithByteLimit(
+  response: Response,
+  maxBytes: number
+): Promise<{ ok: true; buf: Buffer } | { ok: false }> {
+  const declaredLen = Number(response.headers.get('content-length') || '0');
+  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+    try {
+      await response.body?.cancel();
+    } catch {
+      /* ignore */
+    }
+    return { ok: false };
+  }
+  if (!response.body) {
+    const rawBuf = Buffer.from(await response.arrayBuffer());
+    if (rawBuf.byteLength > maxBytes) return { ok: false };
+    return { ok: true, buf: rawBuf };
+  }
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try {
+          await reader.cancel();
+        } catch {
+          /* ignore */
+        }
+        return { ok: false };
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+    return { ok: true, buf: Buffer.concat(chunks, total) };
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      /* ignore */
+    }
+  }
+}
 
 export async function executeExternalHttpFetch(
   req: ExternalHttpFetchRequest,
@@ -158,8 +239,8 @@ export async function executeExternalHttpFetch(
     let currentUrl = check.parsed.toString();
     let response: Response | null = null;
     for (let hop = 0; hop <= 5; hop += 1) {
-      const hopParsed = new URL(currentUrl);
-      if (hopParsed.protocol !== 'https:' || isPrivateOrBlockedIp(hopParsed.hostname)) {
+      const hopCheck = isAllowedExternalProxyUrl(currentUrl);
+      if (!hopCheck.ok || !hopCheck.parsed) {
         return {
           ok: false,
           status: 403,
@@ -170,11 +251,12 @@ export async function executeExternalHttpFetch(
           error: '리다이렉트 대상이 안전하지 않아 요청을 중단했습니다.',
         };
       }
-      // Cross-origin 리다이렉트 시 Authorization 헤더 누출 차단
+      const hopParsed = hopCheck.parsed;
+      // Cross-origin 리다이렉트 시 인증·API 키·쿠키 헤더 누출 차단
       const hopHeaders =
-        hop > 0 && hopParsed.hostname.toLowerCase() !== check.parsed.hostname.toLowerCase()
+        hop > 0 && hopParsed.origin.toLowerCase() !== check.parsed.origin.toLowerCase()
           ? Object.fromEntries(
-              Object.entries(headers).filter(([k]) => k.toLowerCase() !== 'authorization')
+              Object.entries(headers).filter(([k]) => !SENSITIVE_REDIRECT_HEADERS.has(k.toLowerCase()))
             )
           : headers;
       response = await fetchImpl(currentUrl, {
@@ -186,6 +268,11 @@ export async function executeExternalHttpFetch(
       });
       if (response.status >= 300 && response.status < 400) {
         const loc = response.headers.get('location');
+        try {
+          await response.body?.cancel();
+        } catch {
+          /* ignore */
+        }
         if (!loc) break;
         currentUrl = new URL(loc, currentUrl).toString();
         continue;
@@ -228,8 +315,8 @@ export async function executeExternalHttpFetch(
       };
     }
 
-    const rawBuf = Buffer.from(await response.arrayBuffer());
-    if (rawBuf.byteLength > MAX_PROXY_RESPONSE_BYTES) {
+    const readResult = await readResponseWithByteLimit(response, MAX_PROXY_RESPONSE_BYTES);
+    if (!readResult.ok) {
       return {
         ok: false,
         status: 413,
@@ -240,6 +327,7 @@ export async function executeExternalHttpFetch(
         error: '외부 응답 크기가 허용 한도를 초과했습니다.',
       };
     }
+    const rawBuf = readResult.buf;
 
     if (isBinary) {
       return {

@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import {
   createWriteStream,
   existsSync,
@@ -446,6 +446,13 @@ export async function stopEmbeddingServer(): Promise<void> {
   const child = current.child;
   if (child.exitCode !== null || child.killed) return;
 
+  if (process.platform === 'win32' && child.pid) {
+    await new Promise<void>((resolve) => {
+      execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }, () => resolve());
+    });
+    if (child.exitCode !== null || child.killed) return;
+  }
+
   await new Promise<void>((resolve) => {
     let settled = false;
     const finish = () => {
@@ -574,6 +581,12 @@ async function ensureEmbeddingServer(
       env,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    child.on('error', (err) => {
+      stderrTail.push(`spawn error: ${err.message}`);
+      if (activeEmbeddingServer?.child === child) {
+        activeEmbeddingServer = null;
+      }
     });
 
     const stderrTail: string[] = [];

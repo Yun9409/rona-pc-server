@@ -836,11 +836,13 @@ export function getActiveZonosServerBackend(): ZonosBackend | null {
   return activeZonosServer.backend;
 }
 
-export async function stopZonosServer(): Promise<void> {
+export async function stopZonosServer(opts?: { keepStartLock?: boolean }): Promise<void> {
   clearZonosIdleTimer();
   const cur = activeZonosServer;
   activeZonosServer = null;
-  zonosStartPromise = null;
+  if (!opts?.keepStartLock) {
+    zonosStartPromise = null;
+  }
   if (!cur) return;
   try {
     if (cur.child.exitCode === null && !cur.child.killed) {
@@ -989,7 +991,7 @@ export async function ensureZonosServerRunning(params: {
   if (zonosStartPromise) return zonosStartPromise;
 
   zonosStartPromise = (async () => {
-    await stopZonosServer();
+    await stopZonosServer({ keepStartLock: true });
     mkdirSync(params.voicesDirPath, { recursive: true });
     const cfgPath = path.join(os.tmpdir(), `rona-zonos3-server-${params.port}.json`);
     const serverConfigPayload = buildZonosServerConfigPayload({
@@ -1012,6 +1014,13 @@ export async function ensureZonosServerRunning(params: {
       windowsHide: true,
       stdio: 'ignore',
     });
+    const spawnErrBox: { error: Error | null } = { error: null };
+    child.on('error', (err) => {
+      spawnErrBox.error = err;
+      if (activeZonosServer?.child === child) {
+        activeZonosServer = null;
+      }
+    });
 
     activeZonosServer = {
       child,
@@ -1029,10 +1038,14 @@ export async function ensureZonosServerRunning(params: {
       rmSync(cfgPath, { force: true });
     });
 
-    const healthy = await waitForZonosHealth(baseUrl, child, 25_000);
+    const healthy = spawnErrBox.error ? false : await waitForZonosHealth(baseUrl, child, 25_000);
     if (!healthy) {
-      await stopZonosServer();
-      throw new Error('ZONOS3-Mini 음성 서버가 준비 시간 내에 응답하지 않았습니다.');
+      await stopZonosServer({ keepStartLock: true });
+      throw new Error(
+        spawnErrBox.error
+          ? `ZONOS3-Mini 음성 서버를 실행하지 못했습니다: ${spawnErrBox.error.message}`
+          : 'ZONOS3-Mini 음성 서버가 준비 시간 내에 응답하지 않았습니다.'
+      );
     }
     touchZonosActivity();
     return baseUrl;
@@ -1088,14 +1101,26 @@ export function isSafeArchiveEntryPath(entryPath: string): boolean {
 }
 
 export async function validateArchiveEntriesSafe(archivePath: string): Promise<void> {
-  const { stdout } = await execFileAsync('tar', ['-tf', archivePath], {
+  const { stdout: listOut } = await execFileAsync('tar', ['-tf', archivePath], {
     windowsHide: true,
     maxBuffer: 16 * 1024 * 1024,
   });
-  const lines = stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const lines = listOut.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   for (const entry of lines) {
     if (!isSafeArchiveEntryPath(entry)) {
       throw new Error(`압축 파일에 안전하지 않은 경로가 포함되어 있습니다: ${entry}`);
+    }
+  }
+  // 심볼릭 링크/하드링크 탈출 차단
+  const { stdout: verboseOut } = await execFileAsync('tar', ['-tvf', archivePath], {
+    windowsHide: true,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  for (const rawLine of verboseOut.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/^[lh]/i.test(line) || /\s+->\s+/.test(line) || /\s+link to\s+/i.test(line)) {
+      throw new Error(`압축 파일에 허용되지 않은 링크 항목이 포함되어 있습니다: ${line.slice(0, 120)}`);
     }
   }
 }
@@ -2504,6 +2529,7 @@ export async function runLocalTts(
           `--num-steps=${steps}`,
           `--speed=${speed}`,
           `--output-filename=${outWav}`,
+          '--',
           chunks[i],
         ];
         await execFileAsync(bin, args, {
@@ -2570,8 +2596,24 @@ export async function runLocalTts(
     const legacyBin = status.engines.tts.local_tts.binaryPath;
     if (legacyBin) {
       const args = ['--output_file', outWav];
-      if (body.voice || audio.ttsVoice) {
-        args.push('--model', (body.voice || audio.ttsVoice).trim());
+      const requestedModel = (body.voice || audio.ttsVoice || '').trim();
+      if (requestedModel) {
+        if (requestedModel.includes('\0') || requestedModel.startsWith('-')) {
+          throw new Error('허용되지 않은 로컬 TTS 모델 경로입니다.');
+        }
+        const resolvedModel = path.resolve(requestedModel);
+        const allowedRoots = [
+          path.resolve(serverCfg.runtime_dir),
+          path.resolve(voicesDir()),
+          path.resolve(path.dirname(legacyBin)),
+        ].map((r) => (IS_WIN ? r.toLowerCase() : r));
+        const normModel = IS_WIN ? resolvedModel.toLowerCase() : resolvedModel;
+        const isAllowedPath = allowedRoots.some((r) => normModel === r || normModel.startsWith(r + path.sep));
+        const isSafeSimpleName = /^[A-Za-z0-9._-]+$/.test(requestedModel) && !requestedModel.includes('..');
+        if (!isSafeSimpleName && (!isAllowedPath || !/\.(onnx|json)$/i.test(resolvedModel))) {
+          throw new Error('허용된 모델 폴더 외부의 로컬 TTS 모델 경로는 사용할 수 없습니다.');
+        }
+        args.push('--model', isSafeSimpleName ? requestedModel : resolvedModel);
       }
       await new Promise<void>((resolve, reject) => {
         const child = execFile(

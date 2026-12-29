@@ -890,15 +890,14 @@ function registerDesktopCorsHeaders(): void {
         }
       }
       const initiator = details.referrer || '';
-      const fromApp =
-        isRendererOrigin(originVal) ||
-        initiator.startsWith(APP_ORIGIN) ||
-        Boolean(details.webContentsId);
+      const fromApp = isRendererOrigin(originVal) || initiator.startsWith(APP_ORIGIN);
 
       if (fromApp) {
         if (trackedRequests.size > 512) trackedRequests.clear();
+        const resolvedOrigin =
+          originVal && originVal !== 'null' && isRendererOrigin(originVal) ? originVal : APP_ORIGIN;
         trackedRequests.set(details.id, {
-          origin: originVal && originVal !== 'null' ? originVal : APP_ORIGIN,
+          origin: resolvedOrigin,
           reqHeaders: acrhVal,
           isOptions: details.method.toUpperCase() === 'OPTIONS',
         });
@@ -920,10 +919,7 @@ function registerDesktopCorsHeaders(): void {
       }
       const meta = trackedRequests.get(details.id);
       trackedRequests.delete(details.id);
-      const fromApp =
-        Boolean(meta) ||
-        (details.referrer || '').startsWith(APP_ORIGIN) ||
-        Boolean(details.webContentsId);
+      const fromApp = Boolean(meta) || (details.referrer || '').startsWith(APP_ORIGIN);
       if (!fromApp) {
         callback({ responseHeaders: details.responseHeaders });
         return;
@@ -950,7 +946,9 @@ function registerDesktopCorsHeaders(): void {
         ? `${defaultAllowHeaders}, ${meta.reqHeaders}`
         : defaultAllowHeaders;
       nextHeaders['Access-Control-Allow-Origin'] = [allowOrigin];
-      nextHeaders['Access-Control-Allow-Credentials'] = ['true'];
+      if (allowOrigin === APP_ORIGIN) {
+        nextHeaders['Access-Control-Allow-Credentials'] = ['true'];
+      }
       nextHeaders['Access-Control-Allow-Methods'] = ['GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS'];
       nextHeaders['Access-Control-Allow-Headers'] = [allowHeaders];
       nextHeaders['Access-Control-Expose-Headers'] = ['*'];
@@ -1507,6 +1505,16 @@ async function stopEmbeddedPcServerOnly(): Promise<void> {
   }
   if (serverCtx) {
     const ctxRef = serverCtx;
+    try {
+      ctxRef.sdConverter?.cancelConversion();
+    } catch {
+      /* ignore */
+    }
+    try {
+      ctxRef.modelDownloader?.cancelDownload();
+    } catch {
+      /* ignore */
+    }
     const res = await runWithTimeout(
       () => ctxRef.manager.unloadAll({ timeoutMs: 4500 }),
       STOP_SUBSYSTEM_TIMEOUT_MS,

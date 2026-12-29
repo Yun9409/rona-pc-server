@@ -76,6 +76,11 @@ function rawRequest(
       headers['Content-Length'] = String(payload.length);
     }
 
+    if (opts.signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+
     const req = transport.request(
       fullUrl,
       {
@@ -98,14 +103,6 @@ function rawRequest(
     );
 
     const onAbort = () => req.destroy(new DOMException('Aborted', 'AbortError'));
-    if (opts.signal) {
-      if (opts.signal.aborted) {
-        req.destroy(new DOMException('Aborted', 'AbortError'));
-        return;
-      }
-      opts.signal.addEventListener('abort', onAbort, { once: true });
-    }
-
     req.on('timeout', () => {
       req.destroy(new HttpError(504, '모바일 노드 응답 시간이 초과되었습니다.'));
     });
@@ -124,6 +121,10 @@ function rawRequest(
     req.on('close', () => {
       if (opts.signal) opts.signal.removeEventListener('abort', onAbort);
     });
+
+    if (opts.signal) {
+      opts.signal.addEventListener('abort', onAbort, { once: true });
+    }
 
     if (payload) req.write(payload);
     req.end();
@@ -343,6 +344,18 @@ export async function proxyMobileNodeLlmChat(
       upReq.destroy(new DOMException('Aborted', 'AbortError'));
       void cancelMobileNode(cfg).catch(() => undefined);
     };
+    upReq.on('timeout', () => upReq.destroy(new HttpError(504, '모바일 LLM 응답 시간이 초과되었습니다.')));
+    upReq.on('error', (err) => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        reject(err);
+        return;
+      }
+      reject(err instanceof HttpError ? err : new HttpError(502, `모바일 LLM 연결 실패: ${err.message}`));
+    });
+    upReq.on('close', () => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+    });
     if (signal) {
       if (signal.aborted) {
         onAbort();
@@ -350,14 +363,6 @@ export async function proxyMobileNodeLlmChat(
       }
       signal.addEventListener('abort', onAbort, { once: true });
     }
-    upReq.on('timeout', () => upReq.destroy(new HttpError(504, '모바일 LLM 응답 시간이 초과되었습니다.')));
-    upReq.on('error', (err) => {
-      if (signal) signal.removeEventListener('abort', onAbort);
-      reject(err instanceof HttpError ? err : new HttpError(502, `모바일 LLM 연결 실패: ${err.message}`));
-    });
-    upReq.on('close', () => {
-      if (signal) signal.removeEventListener('abort', onAbort);
-    });
     upReq.write(payload);
     upReq.end();
   });

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import {
+  copyFileSync,
   createReadStream,
   createWriteStream,
   existsSync,
@@ -59,15 +60,21 @@ function isPlainObj(v: unknown): v is Record<string, unknown> {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 }
 
+const FORBIDDEN_RECORD_IDS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function createNullBucket(): Record<string, SyncRecord> {
+  return Object.create(null) as Record<string, SyncRecord>;
+}
+
 function emptyRecordsMap(): Record<SyncNamespace, Record<string, SyncRecord>> {
   return {
-    characters: {},
-    chats: {},
-    ltm: {},
-    presets: {},
-    galleryMeta: {},
-    risuData: {},
-    secrets: {},
+    characters: createNullBucket(),
+    chats: createNullBucket(),
+    ltm: createNullBucket(),
+    presets: createNullBucket(),
+    galleryMeta: createNullBucket(),
+    risuData: createNullBucket(),
+    secrets: createNullBucket(),
   };
 }
 
@@ -374,9 +381,17 @@ export function mergeChatPayload(
 
   const ingest = (list: unknown[] | null) => {
     if (!list) return;
+    let anonIndex = 0;
     for (const raw of list) {
       if (!isPlainObj(raw)) continue;
-      const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `anon-${orderCounter}`;
+      let id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : '';
+      if (!id) {
+        const rolePart = typeof raw.role === 'string' ? raw.role.trim() : 'msg';
+        const tsPart = messageTimestamp(raw, 0);
+        const textPart = typeof raw.text === 'string' ? raw.text.slice(0, 48) : typeof raw.content === 'string' ? raw.content.slice(0, 48) : '';
+        const digest = createHash('sha1').update(`${rolePart}|${tsPart}|${textPart}`).digest('hex').slice(0, 12);
+        id = `anon-${digest}-${anonIndex++}`;
+      }
       const prev = byId.get(id);
       if (!prev) {
         byId.set(id, { msg: { ...raw, id }, order: orderCounter++ });
@@ -597,6 +612,7 @@ export function isUnmodifiedDefaultPlaceholderRecord(
       return isDefaultSkillData(id, data);
     }
     if (kind === 'agentBindings' || id === 'agent-bindings:active') {
+      if (payload.explicit === true) return false;
       return !strField(payload, 'activeChatAgentId') && !strField(payload, 'activeWorkshopAgentId');
     }
   }
@@ -606,6 +622,7 @@ export function isUnmodifiedDefaultPlaceholderRecord(
       return isDefaultHypaPresetData(id, data);
     }
     if (kind === 'hypaActive' || id === 'hypa-settings:active') {
+      if (payload.explicit === true) return false;
       const activeId = strField(payload, 'activeHypaPresetId');
       return !activeId || activeId === 'hypa-balanced';
     }
@@ -628,6 +645,8 @@ export class SyncStore {
   readonly blobsDir: string;
   private state: SyncDiskState;
   private readonly listeners = new Set<(event: SyncEventPayload) => void>();
+  private static readonly MAX_PAYLOAD_JSON_CACHE_ENTRIES = 512;
+  private static readonly MAX_PAYLOAD_JSON_CACHE_CHARS = 256 * 1024;
   private readonly payloadJsonCache = new Map<string, string>();
 
   private cacheKey(ns: SyncNamespace, id: string): string {
@@ -637,14 +656,31 @@ export class SyncStore {
   private getCachedPayloadJson(ns: SyncNamespace, id: string, payload: unknown): string {
     const key = this.cacheKey(ns, id);
     const cached = this.payloadJsonCache.get(key);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) {
+      this.payloadJsonCache.delete(key);
+      this.payloadJsonCache.set(key, cached);
+      return cached;
+    }
     const serialized = JSON.stringify(payload);
-    this.payloadJsonCache.set(key, serialized);
+    this.setCachedPayloadJson(ns, id, serialized);
     return serialized;
   }
 
   private setCachedPayloadJson(ns: SyncNamespace, id: string, serialized: string): void {
-    this.payloadJsonCache.set(this.cacheKey(ns, id), serialized);
+    const key = this.cacheKey(ns, id);
+    if (serialized.length > SyncStore.MAX_PAYLOAD_JSON_CACHE_CHARS) {
+      this.payloadJsonCache.delete(key);
+      return;
+    }
+    if (this.payloadJsonCache.has(key)) {
+      this.payloadJsonCache.delete(key);
+    } else if (this.payloadJsonCache.size >= SyncStore.MAX_PAYLOAD_JSON_CACHE_ENTRIES) {
+      const oldestKey = this.payloadJsonCache.keys().next().value as string | undefined;
+      if (oldestKey !== undefined) {
+        this.payloadJsonCache.delete(oldestKey);
+      }
+    }
+    this.payloadJsonCache.set(key, serialized);
   }
 
   private clearCachedPayloadJson(ns: SyncNamespace, id: string): void {
@@ -677,7 +713,7 @@ export class SyncStore {
           const bucket = (parsed.records as Record<string, unknown>)[ns];
           if (isPlainObj(bucket)) {
             for (const [id, rec] of Object.entries(bucket)) {
-              if (!isPlainObj(rec)) continue;
+              if (!id || FORBIDDEN_RECORD_IDS.has(id) || !isPlainObj(rec)) continue;
               const deletedAtVal =
                 typeof rec.deletedAt === 'number' && rec.deletedAt > 0
                   ? rec.deletedAt
@@ -704,6 +740,14 @@ export class SyncStore {
         records,
       };
     } catch {
+      try {
+        if (existsSync(this.stateFile)) {
+          const backupPath = `${this.stateFile}.corrupt.${Date.now()}.bak`;
+          copyFileSync(this.stateFile, backupPath);
+        }
+      } catch {
+        /* 백업 실패 시에도 서버 기동 유지 */
+      }
       return {
         schemaVersion: 1,
         cursor: 0,
@@ -832,7 +876,7 @@ export class SyncStore {
         continue;
       }
       const id = typeof raw.id === 'string' ? raw.id.trim() : '';
-      if (!id || id.length > 256) {
+      if (!id || id.length > 256 || FORBIDDEN_RECORD_IDS.has(id)) {
         skipped += 1;
         continue;
       }

@@ -393,6 +393,10 @@ async function downloadBundleToFile(
   mkdirSync(path.dirname(destFile), { recursive: true });
   const hash = createHash('sha256');
   const ws = createWriteStream(destFile);
+  let wsErr: Error | null = null;
+  ws.on('error', (err) => {
+    wsErr = err;
+  });
 
   let downloaded = 0;
   try {
@@ -407,6 +411,7 @@ async function downloadBundleToFile(
     } else {
       const reader = res.body.getReader();
       while (true) {
+        if (wsErr) throw wsErr;
         const { done, value } = await reader.read();
         if (done) break;
         if (!value || value.byteLength === 0) continue;
@@ -418,7 +423,18 @@ async function downloadBundleToFile(
         const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
         hash.update(chunk);
         if (!ws.write(chunk)) {
-          await new Promise<void>((resolve) => ws.once('drain', resolve));
+          await new Promise<void>((resolve, reject) => {
+            const onDrain = () => {
+              ws.off('error', onErr);
+              resolve();
+            };
+            const onErr = (err: Error) => {
+              ws.off('drain', onDrain);
+              reject(err);
+            };
+            ws.once('drain', onDrain);
+            ws.once('error', onErr);
+          });
         }
         const pct =
           expectedTotal > 0

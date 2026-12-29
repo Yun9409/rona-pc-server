@@ -91,6 +91,7 @@ import { UPDATE_PRESERVED_PATHS } from './updater';
 import { HttpError, STATE_LABELS } from './vramManager';
 
 const MAX_BODY = 128 * 1024 * 1024;
+const SYNC_MAX_JSON_BODY = 200 * 1024 * 1024;
 const DEFAULT_BODY_IDLE_TIMEOUT_MS = 30_000;
 const STREAM_BODY_IDLE_TIMEOUT_MS = 120_000;
 const DEFAULT_SHORT_REQUEST_TIMEOUT_MS = 30_000;
@@ -178,7 +179,11 @@ function isLongRunningRoute(pathname: string): boolean {
   return (
     pathname === '/v1/chat/completions' ||
     pathname === '/api/sync/events' ||
+    pathname === '/api/sync/push' ||
+    pathname === '/api/sync/pull' ||
     pathname.startsWith('/api/sync/blobs/') ||
+    pathname.startsWith('/api/audio/models/') ||
+    pathname === '/api/update/apply' ||
     pathname.startsWith('/api/sd/jobs/') ||
     pathname.startsWith('/api/sd/upscale') ||
     pathname.startsWith('/api/sd/generate') ||
@@ -244,8 +249,45 @@ const MIME: Record<string, string> = {
 const DEFAULT_CORS_ALLOW_HEADERS =
   'Authorization, Content-Type, Accept, X-Requested-With, Cache-Control, Pragma, X-Title, HTTP-Referer, x-api-key, anthropic-version';
 
+const TRUSTED_APP_EXACT_ORIGINS = new Set([
+  'rona-desktop://app',
+  'capacitor://localhost',
+  'ionic://localhost',
+]);
+
+export function isAllowedCorsOrigin(rawOrigin: string, req?: IncomingMessage): boolean {
+  const origin = String(rawOrigin || '').trim();
+  if (!origin || origin === 'null') return false;
+  const lower = origin.toLowerCase();
+  if (TRUSTED_APP_EXACT_ORIGINS.has(lower)) return true;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  const host = parsed.hostname.toLowerCase();
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]') {
+    return true;
+  }
+  const reqHost = typeof req?.headers?.host === 'string' ? req.headers.host.trim().toLowerCase() : '';
+  if (reqHost && parsed.host.toLowerCase() === reqHost) {
+    return true;
+  }
+  return false;
+}
+
 function setCors(res: ServerResponse, req?: IncomingMessage) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  const rawOrigin = typeof req?.headers?.origin === 'string' ? req.headers.origin.trim() : '';
+  const allowedOrigin = rawOrigin && isAllowedCorsOrigin(rawOrigin, req) ? rawOrigin : '';
+
+  res.setHeader('Vary', 'Origin');
+  if (allowedOrigin) {
+    res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+    res.setHeader('Access-Control-Allow-Private-Network', 'true');
+  }
   res.setHeader('Access-Control-Allow-Methods', 'GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS');
   const reqHeaders = typeof req?.headers?.['access-control-request-headers'] === 'string'
     ? req.headers['access-control-request-headers'].trim()
@@ -255,7 +297,6 @@ function setCors(res: ServerResponse, req?: IncomingMessage) {
     reqHeaders ? `${DEFAULT_CORS_ALLOW_HEADERS}, ${reqHeaders}` : DEFAULT_CORS_ALLOW_HEADERS
   );
   res.setHeader('Access-Control-Expose-Headers', 'Content-Type, Content-Length');
-  res.setHeader('Access-Control-Allow-Private-Network', 'true');
   res.setHeader('Access-Control-Max-Age', '600');
 }
 
@@ -342,8 +383,8 @@ function readBody(
   });
 }
 
-async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
-  const buf = await readBody(req);
+async function readJson(req: IncomingMessage, maxBytes = MAX_BODY): Promise<Record<string, unknown>> {
+  const buf = await readBody(req, maxBytes);
   if (buf.length === 0) return {};
   try {
     const parsed = JSON.parse(buf.toString('utf8')) as unknown;
@@ -369,7 +410,9 @@ function tokenEquals(a: string, b: string): boolean {
 function isAuthorized(ctx: AppContext, req: IncomingMessage, url: URL): boolean {
   const cfg = ctx.config;
   if (!cfg.auth_enabled) return true;
-  if (cfg.allow_localhost_without_auth && isLocalRequest(req)) return true;
+  const rawOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  const untrustedCrossOrigin = Boolean(rawOrigin) && !isAllowedCorsOrigin(rawOrigin, req);
+  if (cfg.allow_localhost_without_auth && isLocalRequest(req) && !untrustedCrossOrigin) return true;
   const header = String(req.headers.authorization || '');
   const m = header.match(/^Bearer\s+(.+)$/i);
   const provided = m ? m[1].trim() : url.searchParams.get('token') || '';
@@ -750,9 +793,41 @@ function safeJoin(root: string, rel: string): string | null {
   return target;
 }
 
+function pipeFileStreamSafely(
+  file: string,
+  res: ServerResponse,
+  req?: IncomingMessage,
+  opts?: { start?: number; end?: number }
+) {
+  const stream = createReadStream(file, opts);
+  const cleanup = () => {
+    if (!stream.destroyed) stream.destroy();
+  };
+  req?.on('close', cleanup);
+  stream.on('error', () => {
+    cleanup();
+    if (!res.headersSent) {
+      sendError(res, 404, '파일을 읽지 못했습니다.');
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+  });
+  stream.pipe(res);
+}
+
 function serveFile(res: ServerResponse, file: string, extraHeaders: Record<string, string> = {}, req?: IncomingMessage) {
   const ext = path.extname(file).toLowerCase();
-  const st = statSync(file);
+  let st: ReturnType<typeof statSync>;
+  try {
+    st = statSync(file);
+  } catch {
+    sendError(res, 404, '파일을 찾을 수 없습니다.');
+    return;
+  }
+  if (!st.isFile()) {
+    sendError(res, 404, '파일을 찾을 수 없습니다.');
+    return;
+  }
   const contentType = MIME[ext] || 'application/octet-stream';
   const rangeHeader = req?.headers.range;
   if (typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=')) {
@@ -770,7 +845,7 @@ function serveFile(res: ServerResponse, file: string, extraHeaders: Record<strin
           'Cache-Control': ext === '.html' ? 'no-store' : 'public, max-age=300',
           ...extraHeaders,
         });
-        createReadStream(file, { start, end }).pipe(res);
+        pipeFileStreamSafely(file, res, req, { start, end });
         return;
       }
     }
@@ -782,7 +857,7 @@ function serveFile(res: ServerResponse, file: string, extraHeaders: Record<strin
     'Cache-Control': ext === '.html' ? 'no-store' : 'public, max-age=300',
     ...extraHeaders,
   });
-  createReadStream(file).pipe(res);
+  pipeFileStreamSafely(file, res, req);
 }
 
 const BRIDGE_TAG = '<script src="/bridge/pc-rona-bridge.js"></script>';
@@ -969,7 +1044,6 @@ async function route(
         category: pickString(body, 'category', 'targetCategory', 'targetRole', 'sdCategory'),
         authToken: pickString(body, 'authToken'),
         authProvider: (pickString(body, 'authProvider') || '') as 'huggingface' | 'civitai' | '',
-        hfMirrorBaseUrl: pickString(body, 'hfMirrorBaseUrl'),
         autoConvertGguf: pickBool(body, 'autoConvertGguf', 'autoConvert') === true,
         convertWeightType: pickString(body, 'convertWeightType', 'weightType'),
         deleteSourceAfterConvert: pickBool(body, 'deleteSourceAfterConvert', 'deleteSource') === true,
@@ -1942,7 +2016,7 @@ async function route(
     return;
   }
   if (method === 'POST' && p === '/api/sync/push') {
-    const body = await readJson(req);
+    const body = await readJson(req, SYNC_MAX_JSON_BODY);
     const deviceId = pickString(body, 'deviceId', 'device_id') || 'unknown';
     const changes = Array.isArray(body.changes) ? (body.changes as SyncPushChange[]) : [];
     const result = ctx.syncStore.push(deviceId, changes);
@@ -2045,8 +2119,8 @@ async function route(
     if (method === 'PUT') {
       const rawContentType = String(req.headers['content-type'] || 'application/octet-stream').trim();
       if (/^application\/json\b/i.test(rawContentType)) {
-        // Legacy base64 JSON blob upload path (backward compatible, no MAX_BODY cap)
-        const rawBuf = await readBody(req, 0, STREAM_BODY_IDLE_TIMEOUT_MS);
+        // Legacy base64 JSON blob upload path (guarded at 200MB to prevent unbounded OOM)
+        const rawBuf = await readBody(req, SYNC_MAX_JSON_BODY, STREAM_BODY_IDLE_TIMEOUT_MS);
         let parsed: Record<string, unknown>;
         try {
           parsed = JSON.parse(rawBuf.toString('utf8')) as Record<string, unknown>;
@@ -2250,6 +2324,9 @@ async function route(
       }
       const cmd = process.platform === 'win32' ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open';
       const child = spawn(cmd, [dir], { detached: true, stdio: 'ignore' });
+      child.on('error', (err) => {
+        ctx.logger(`폴더 열기 프로세스 실행 실패: ${err.message}`);
+      });
       child.unref();
       sendJson(res, 200, { ok: true, folderPath: dir });
     } catch (err) {
@@ -2681,7 +2758,13 @@ async function route(
       name = '';
     }
     const full = path.join(ctx.config.outputs_dir, name);
-    if (!OUTPUT_NAME.test(name) || !existsSync(full)) {
+    let isRegularFile = false;
+    try {
+      isRegularFile = OUTPUT_NAME.test(name) && existsSync(full) && statSync(full).isFile();
+    } catch {
+      isRegularFile = false;
+    }
+    if (!isRegularFile) {
       sendError(res, 404, '파일을 찾을 수 없습니다.');
       return;
     }

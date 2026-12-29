@@ -147,40 +147,50 @@ function incrementHexCode(baseHex: string, offset: number): string {
   return val.toString(16).toUpperCase().padStart(clean.length, '0');
 }
 
+const MAX_CMAP_TOTAL_ENTRIES = 65_536;
+
 function parseToUnicodeCMap(cmapText: string): ToUnicodeCMap {
   const cmap = createEmptyCMap();
+  let totalAdded = 0;
 
   const bfCharRe = /beginbfchar([\s\S]*?)endbfchar/g;
   let match: RegExpExecArray | null;
-  while ((match = bfCharRe.exec(cmapText)) !== null) {
+  while ((match = bfCharRe.exec(cmapText)) !== null && totalAdded < MAX_CMAP_TOTAL_ENTRIES) {
     const body = match[1];
     const pairRe = /<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>/g;
     let p: RegExpExecArray | null;
-    while ((p = pairRe.exec(body)) !== null) {
+    while ((p = pairRe.exec(body)) !== null && totalAdded < MAX_CMAP_TOTAL_ENTRIES) {
       const dst = decodeUtf16BeHex(p[2]);
-      if (dst) addCMapEntry(cmap, p[1], dst);
+      if (dst) {
+        addCMapEntry(cmap, p[1], dst);
+        totalAdded += 1;
+      }
     }
   }
 
   const bfRangeRe = /beginbfrange([\s\S]*?)endbfrange/g;
-  while ((match = bfRangeRe.exec(cmapText)) !== null) {
+  while ((match = bfRangeRe.exec(cmapText)) !== null && totalAdded < MAX_CMAP_TOTAL_ENTRIES) {
     const body = match[1];
     const entryRe = /<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>\s*(?:\[([\s\S]*?)\]|<([0-9A-Fa-f\s]+)>)/g;
     let r: RegExpExecArray | null;
-    while ((r = entryRe.exec(body)) !== null) {
+    while ((r = entryRe.exec(body)) !== null && totalAdded < MAX_CMAP_TOTAL_ENTRIES) {
       const startHex = r[1].replace(/\s+/g, '').toUpperCase();
       const endHex = r[2].replace(/\s+/g, '').toUpperCase();
       const startCode = parseInt(startHex, 16);
       const endCode = parseInt(endHex, 16);
       if (!Number.isFinite(startCode) || !Number.isFinite(endCode) || endCode < startCode) continue;
-      const count = Math.min(endCode - startCode + 1, 65536);
+      const remaining = MAX_CMAP_TOTAL_ENTRIES - totalAdded;
+      const count = Math.min(endCode - startCode + 1, remaining, 65536);
 
       if (r[3] !== undefined) {
         const arrItems = [...r[3].matchAll(/<([0-9A-Fa-f\s]+)>/g)];
         for (let i = 0; i < Math.min(count, arrItems.length); i++) {
           const srcKey = (startCode + i).toString(16).toUpperCase().padStart(startHex.length, '0');
           const dst = decodeUtf16BeHex(arrItems[i][1]);
-          if (dst) addCMapEntry(cmap, srcKey, dst);
+          if (dst) {
+            addCMapEntry(cmap, srcKey, dst);
+            totalAdded += 1;
+          }
         }
       } else if (r[4] !== undefined) {
         const dstBaseHex = r[4].replace(/\s+/g, '').toUpperCase();
@@ -188,7 +198,10 @@ function parseToUnicodeCMap(cmapText: string): ToUnicodeCMap {
           const srcKey = (startCode + i).toString(16).toUpperCase().padStart(startHex.length, '0');
           const dstHex = incrementHexCode(dstBaseHex, i);
           const dst = decodeUtf16BeHex(dstHex);
-          if (dst) addCMapEntry(cmap, srcKey, dst);
+          if (dst) {
+            addCMapEntry(cmap, srcKey, dst);
+            totalAdded += 1;
+          }
         }
       }
     }
@@ -370,7 +383,9 @@ function tokenizePdfContentStream(src: string): PdfToken[] {
     }
   };
 
-  const readOne = (): PdfToken | null => {
+  const MAX_PDF_ARRAY_DEPTH = 64;
+
+  const readOne = (arrayDepth = 0): PdfToken | null => {
     skipWsAndComments();
     if (i >= len) return null;
     const c = src[i];
@@ -432,6 +447,15 @@ function tokenizePdfContentStream(src: string): PdfToken[] {
     // 배열 [...]
     if (c === '[') {
       i += 1;
+      if (arrayDepth >= MAX_PDF_ARRAY_DEPTH) {
+        let skipped = 1;
+        while (i < len && skipped > 0) {
+          if (src[i] === '[') skipped += 1;
+          else if (src[i] === ']') skipped -= 1;
+          i += 1;
+        }
+        return { kind: 'array', items: [] };
+      }
       const items: PdfToken[] = [];
       while (i < len) {
         skipWsAndComments();
@@ -440,7 +464,7 @@ function tokenizePdfContentStream(src: string): PdfToken[] {
           i += 1;
           break;
         }
-        const item = readOne();
+        const item = readOne(arrayDepth + 1);
         if (!item) break;
         items.push(item);
       }

@@ -133,7 +133,7 @@ export type {
 } from './types';
 export { inspectGgufMoeMetadata, isMoeModelName, resolveLlmEngineForModel } from './ggufMeta';
 export type { LlmEngineRoutingDecision } from './ggufMeta';
-export { createHttpServer } from './httpServer';
+export { createHttpServer, isAllowedCorsOrigin } from './httpServer';
 export { describeHttpStatusKo } from './httpStatusMessage';
 export {
   SyncStore,
@@ -280,6 +280,7 @@ export {
   DESKTOP_VERSION_JSON_URL,
   buildSilentNsisUpdateScript,
   checkDesktopReleaseUpdate,
+  compareDesktopVersions,
   defaultDesktopUpdateLogPath,
   downloadAndVerifyDesktopInstaller,
   evaluateDesktopUpdate,
@@ -319,6 +320,7 @@ export {
   decodeHtmlEntities,
   executeWebRead,
   executeWebSearch,
+  extractCleanTextFromHtml,
   isBlockedIpAddress,
   parseDuckDuckGoHtmlResults,
 } from './webSearchTool';

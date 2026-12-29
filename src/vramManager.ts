@@ -3741,27 +3741,30 @@ export class VramManager extends EventEmitter {
       } catch (e) {
         this.log(`SD 정리 중 오류: ${e instanceof Error ? e.message : String(e)}`);
       }
-      if (stagedLoraDir) {
-        const activeLoraDir = this.sd?.stagedLoraDir || null;
-        if (activeLoraDir !== stagedLoraDir) {
+      try {
+        if (stagedLoraDir) {
+          const activeLoraDir = this.sd?.stagedLoraDir || null;
+          if (activeLoraDir !== stagedLoraDir) {
+            this.pruneStagedPoolDirs(cfg.runtime_dir, 8);
+          }
+        } else {
           this.pruneStagedPoolDirs(cfg.runtime_dir, 8);
         }
-      } else {
-        this.pruneStagedPoolDirs(cfg.runtime_dir, 8);
+        job.status = outcome;
+        job.finishedAt = Date.now();
+        if (job.startedAt) job.elapsedMs = job.finishedAt - job.startedAt;
+        if (outcome === 'done') this.setStage(rec, 'done', 100);
+        else if (outcome === 'error') this.setStage(rec, 'error', job.percent);
+        else this.setStage(rec, 'cancelled', job.percent);
+        this.current = null;
+        if (this.llm && !this.llm.exited) this.setState('LLM_READY');
+        else this.setState('IDLE');
+        if (this.parkedBmoe && !this.parkedBmoe.exited) {
+          this.scheduleParkedBmoeIdle();
+        }
+      } finally {
+        release();
       }
-      job.status = outcome;
-      job.finishedAt = Date.now();
-      if (job.startedAt) job.elapsedMs = job.finishedAt - job.startedAt;
-      if (outcome === 'done') this.setStage(rec, 'done', 100);
-      else if (outcome === 'error') this.setStage(rec, 'error', job.percent);
-      else this.setStage(rec, 'cancelled', job.percent);
-      this.current = null;
-      if (this.llm && !this.llm.exited) this.setState('LLM_READY');
-      else this.setState('IDLE');
-      if (this.parkedBmoe && !this.parkedBmoe.exited) {
-        this.scheduleParkedBmoeIdle();
-      }
-      release();
     }
   }
 
@@ -4356,18 +4359,21 @@ export class VramManager extends EventEmitter {
       } catch (e) {
         this.log(`영상 프로세스 정리 중 오류: ${e instanceof Error ? e.message : String(e)}`);
       }
-      job.status = outcome;
-      job.finishedAt = Date.now();
-      if (job.startedAt) job.elapsedMs = job.finishedAt - job.startedAt;
-      if (outcome === 'done') this.setVideoStage(rec, 'done', 100);
-      else if (outcome === 'error') this.setVideoStage(rec, 'error', job.percent);
-      else this.setVideoStage(rec, 'cancelled', job.percent);
-      this.current = null;
-      this.setState('IDLE');
-      if (this.parkedBmoe && !this.parkedBmoe.exited) {
-        this.scheduleParkedBmoeIdle();
+      try {
+        job.status = outcome;
+        job.finishedAt = Date.now();
+        if (job.startedAt) job.elapsedMs = job.finishedAt - job.startedAt;
+        if (outcome === 'done') this.setVideoStage(rec, 'done', 100);
+        else if (outcome === 'error') this.setVideoStage(rec, 'error', job.percent);
+        else this.setVideoStage(rec, 'cancelled', job.percent);
+        this.current = null;
+        this.setState('IDLE');
+        if (this.parkedBmoe && !this.parkedBmoe.exited) {
+          this.scheduleParkedBmoeIdle();
+        }
+      } finally {
+        release();
       }
-      release();
     }
   }
 
@@ -4382,22 +4388,23 @@ export class VramManager extends EventEmitter {
     const release = await this.acquire();
     const ac = new AbortController();
     const onOuterAbort = () => ac.abort();
-    if (outerSignal) {
-      if (outerSignal.aborted) ac.abort();
-      else outerSignal.addEventListener('abort', onOuterAbort, { once: true });
-    }
     const startedAt = Date.now();
     const cfg = this.deps.getConfig();
-    const catalog = this.deps.getCatalog();
-    const upscalerRef = (req.upscaler_model || '').trim();
-    const upscalerEntry = upscalerRef
-      ? resolveModelRef(catalog, upscalerRef, ['upscalers'])
-      : catalog.models.find((m) => m.category === 'upscalers') ?? null;
-    const upscalerMount = this.prepareHiresUpscalersDir(catalog, cfg.runtime_dir);
     let reusedExistingSd = false;
     let builtWarnings: string[] = [];
 
     try {
+      if (outerSignal) {
+        if (outerSignal.aborted) ac.abort();
+        else outerSignal.addEventListener('abort', onOuterAbort, { once: true });
+      }
+      const catalog = this.deps.getCatalog();
+      const upscalerRef = (req.upscaler_model || '').trim();
+      const upscalerEntry = upscalerRef
+        ? resolveModelRef(catalog, upscalerRef, ['upscalers'])
+        : catalog.models.find((m) => m.category === 'upscalers') ?? null;
+      const upscalerMount = this.prepareHiresUpscalersDir(catalog, cfg.runtime_dir);
+
       this.current = { kind: 'sd', abort: () => ac.abort() };
       if (this.llm) {
         await this.unloadLlmForMediaSwitch();
@@ -4636,23 +4643,26 @@ export class VramManager extends EventEmitter {
         warnings: builtWarnings,
       };
     } finally {
-      outerSignal?.removeEventListener('abort', onOuterAbort);
-      if (this.sd && cfg.sd_unload_grace_sec <= 0 && !reusedExistingSd) {
-        const proc = this.sd;
-        this.sd = null;
-        await this.stopProc(proc).catch(() => undefined);
-      } else if (this.sd && cfg.sd_unload_grace_sec > 0) {
-        this.clearSdTimer();
-        this.sdResidentUntil = Date.now() + cfg.sd_unload_grace_sec * 1000;
-        this.sdTimer = setTimeout(() => void this.sdGraceUnload(), cfg.sd_unload_grace_sec * 1000);
+      try {
+        outerSignal?.removeEventListener('abort', onOuterAbort);
+        if (this.sd && cfg.sd_unload_grace_sec <= 0 && !reusedExistingSd) {
+          const proc = this.sd;
+          this.sd = null;
+          await this.stopProc(proc).catch(() => undefined);
+        } else if (this.sd && cfg.sd_unload_grace_sec > 0) {
+          this.clearSdTimer();
+          this.sdResidentUntil = Date.now() + cfg.sd_unload_grace_sec * 1000;
+          this.sdTimer = setTimeout(() => void this.sdGraceUnload(), cfg.sd_unload_grace_sec * 1000);
+        }
+        this.pruneStagedPoolDirs(cfg.runtime_dir, 8);
+        this.current = null;
+        this.setState('IDLE');
+        if (this.parkedBmoe && !this.parkedBmoe.exited) {
+          this.scheduleParkedBmoeIdle();
+        }
+      } finally {
+        release();
       }
-      this.pruneStagedPoolDirs(cfg.runtime_dir, 8);
-      this.current = null;
-      this.setState('IDLE');
-      if (this.parkedBmoe && !this.parkedBmoe.exited) {
-        this.scheduleParkedBmoeIdle();
-      }
-      release();
     }
   }
 

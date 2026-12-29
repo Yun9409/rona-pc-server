@@ -724,14 +724,81 @@ export async function executeWebSearch(input: WebSearchInput): Promise<WebSearch
   }
 }
 
-function extractCleanTextFromHtml(html: string): { title: string; text: string } {
+const STRIP_BLOCK_TAGS = [
+  'script',
+  'style',
+  'noscript',
+  'svg',
+  'nav',
+  'footer',
+  'header',
+  'aside',
+  'iframe',
+] as const;
+
+function stripHtmlBlockTagsLinear(html: string): string {
+  // 선형 시간 HTML 주석 제거 (중첩/비닫힘 주석 ReDoS 차단)
+  let out = '';
+  let pos = 0;
+  const len = html.length;
+  while (pos < len) {
+    const start = html.indexOf('<!--', pos);
+    if (start < 0) {
+      out += html.slice(pos);
+      break;
+    }
+    out += html.slice(pos, start) + ' ';
+    const end = html.indexOf('-->', start + 4);
+    if (end < 0) break;
+    pos = end + 3;
+  }
+
+  let cur = out;
+  for (const tag of STRIP_BLOCK_TAGS) {
+    const lower = cur.toLowerCase();
+    const openNeedle = `<${tag}`;
+    const closeNeedle = `</${tag}`;
+    let next = '';
+    let i = 0;
+    while (i < cur.length) {
+      const openIdx = lower.indexOf(openNeedle, i);
+      if (openIdx < 0) {
+        next += cur.slice(i);
+        break;
+      }
+      const afterName = lower[openIdx + openNeedle.length] || '';
+      if (afterName && !/[\s/>]/.test(afterName)) {
+        next += cur.slice(i, openIdx + openNeedle.length);
+        i = openIdx + openNeedle.length;
+        continue;
+      }
+      next += cur.slice(i, openIdx) + ' ';
+      const openEnd = cur.indexOf('>', openIdx + openNeedle.length);
+      if (openEnd < 0) break;
+      const selfClosed = cur.slice(openIdx, openEnd).trimEnd().endsWith('/');
+      if (selfClosed) {
+        i = openEnd + 1;
+        continue;
+      }
+      const closeIdx = lower.indexOf(closeNeedle, openEnd + 1);
+      if (closeIdx < 0) {
+        // 비닫힘 태그는 여는 태그만 제거하고 잔여 본문 보존 (O(n))
+        i = openEnd + 1;
+        continue;
+      }
+      const closeEnd = cur.indexOf('>', closeIdx + closeNeedle.length);
+      i = closeEnd >= 0 ? closeEnd + 1 : cur.length;
+    }
+    cur = next;
+  }
+  return cur;
+}
+
+export function extractCleanTextFromHtml(html: string): { title: string; text: string } {
   const titleMatch = html.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
   const title = titleMatch ? stripTagsAndNormalize(titleMatch[1]) : '';
 
-  let cleaned = html
-    .replace(/<!--[\s\S]*?-->/g, ' ')
-    .replace(/<(script|style|noscript|svg|nav|footer|header|aside|iframe)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
-    .replace(/<(script|style|noscript|svg|nav|footer|header|aside|iframe)\b[^>]*\/\s*>/gi, ' ');
+  let cleaned = stripHtmlBlockTagsLinear(html);
 
   // Replace block-level elements with line breaks
   cleaned = cleaned.replace(
