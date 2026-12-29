@@ -220,6 +220,117 @@ const READY_LOG_HINT_RE =
 const OOM_ERROR_RE =
   /out of memory|outofdevicememory|cudaerroroutofmemory|failed to allocate|bad_alloc|\boom\b/i;
 
+const SD_CLI_ERROR_LINE_RE = /\[(?:ERROR|E)\]/i;
+const SD_CLI_PROGRESS_BAR_ONLY_RE = /^\|[=>\s-]*\|\s*\d+\s*\/\s*\d+/;
+const SD_CLI_RETRYABLE_UPSCALE_ERR_RE =
+  /out of memory|outofdevicememory|cudaerroroutofmemory|cuda\s*error|ggml_cuda|cublas|failed to allocate|bad_alloc|\boom\b|cannot make enough memory|device memory|memory precheck|tile|upscal(?:e|er|ing).*fail|esrgan.*fail|sd_upscaler_create failed/i;
+
+function appendRollingTail(prev: string, chunk: string, maxChars = 32768): string {
+  const next = prev + chunk;
+  return next.length > maxChars ? next.slice(next.length - maxChars) : next;
+}
+
+/**
+ * Extracts actionable error details from sd-cli stderr/stdout:
+ * 1) Prioritizes lines containing [ERROR] or [E] (so leading ggml_cuda_init banners never hide failures).
+ * 2) Otherwise returns the last `maxTailChars` (default 400) characters of combined stderr + stdout.
+ */
+export function extractSdCliErrorDetail(
+  stderr: string,
+  stdout: string,
+  maxTailChars = 400
+): string {
+  const limit = Math.max(64, Math.floor(maxTailChars || 400));
+  const normalizeText = (raw: string): string =>
+    String(raw || '')
+      .replace(/\r\n/g, '\n')
+      .replace(/\r/g, '\n');
+  const combinedNorm = [normalizeText(stderr), normalizeText(stdout)].filter(Boolean).join('\n');
+  if (!combinedNorm.trim()) return '';
+
+  const rawLines = combinedNorm
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  const errorLines: string[] = [];
+  for (const line of rawLines) {
+    if (SD_CLI_ERROR_LINE_RE.test(line)) {
+      if (errorLines[errorLines.length - 1] !== line) {
+        errorLines.push(line);
+      }
+    }
+  }
+  if (errorLines.length > 0) {
+    const joined = errorLines.join(' | ');
+    return joined.length > limit ? joined.slice(joined.length - limit) : joined;
+  }
+
+  const meaningfulLines = rawLines.filter((line) => !SD_CLI_PROGRESS_BAR_ONLY_RE.test(line));
+  const fallbackJoined = (meaningfulLines.length > 0 ? meaningfulLines : rawLines).join('\n').trim();
+  return fallbackJoined.length > limit
+    ? fallbackJoined.slice(fallbackJoined.length - limit)
+    : fallbackJoined;
+}
+
+export function isSdCliUpscaleRetryableError(stderr: string, stdout: string): boolean {
+  const combined = `${stderr || ''}\n${stdout || ''}`;
+  return OOM_ERROR_RE.test(combined) || SD_CLI_RETRYABLE_UPSCALE_ERR_RE.test(combined);
+}
+
+export function buildSdCliUpscaleArgs(opts: {
+  prefix?: string[];
+  upscalerModelPath: string;
+  inputPath: string;
+  outputPath: string;
+  repeats: number;
+  tileSize: number;
+  backend?: 'cpu' | 'cuda';
+  supportedFlags?: ReadonlySet<string> | null;
+  helpOk?: boolean;
+}): string[] {
+  const hasProbedFlags = Boolean(opts.helpOk && opts.supportedFlags && opts.supportedFlags.size > 0);
+  const supports = (flag: string): boolean => !hasProbedFlags || Boolean(opts.supportedFlags?.has(flag));
+
+  const args: string[] = [...(opts.prefix ?? [])];
+  if (!hasProbedFlags || opts.supportedFlags!.has('-M')) {
+    args.push('-M', 'upscale');
+  } else if (opts.supportedFlags!.has('--mode')) {
+    args.push('--mode', 'upscale');
+  } else {
+    args.push('-M', 'upscale');
+  }
+
+  args.push('--upscale-model', opts.upscalerModelPath);
+
+  if (!hasProbedFlags || opts.supportedFlags!.has('-i')) {
+    args.push('-i', opts.inputPath);
+  } else if (opts.supportedFlags!.has('--init-img')) {
+    args.push('--init-img', opts.inputPath);
+  } else {
+    args.push('-i', opts.inputPath);
+  }
+
+  if (!hasProbedFlags || opts.supportedFlags!.has('-o')) {
+    args.push('-o', opts.outputPath);
+  } else if (opts.supportedFlags!.has('--output')) {
+    args.push('--output', opts.outputPath);
+  } else {
+    args.push('-o', opts.outputPath);
+  }
+
+  if (supports('--upscale-repeats')) {
+    args.push('--upscale-repeats', String(Math.max(1, Math.round(opts.repeats))));
+  }
+  if (supports('--upscale-tile-size')) {
+    args.push('--upscale-tile-size', String(Math.max(32, Math.round(opts.tileSize))));
+  }
+  if (opts.backend && supports('--backend')) {
+    args.push('--backend', opts.backend);
+  }
+  return args;
+}
+
 export class LogRingBuffer {
   private readonly buf: string[];
   private head = 0;
@@ -5400,26 +5511,31 @@ export class VramManager extends EventEmitter {
         await fsp.writeFile(inPath, imgBuf);
 
         const initialTileSize =
-          vramTotalMb > 0 && vramTotalMb <= 9000 && requestedFactor >= 4
+          (vramTotalMb > 0 && vramTotalMb <= 9000 && requestedFactor >= 4) ||
+          (vramFreeMb > 0 && vramFreeMb < 3500)
             ? Math.min(requestedTileSize, 128)
             : requestedTileSize;
 
-        const runCliUpscaleOnce = async (tileSz: number): Promise<{ code: number; stderr: string; stdout: string }> => {
-          const cliArgs = [
-            ...sdCli.prefix,
-            '-M',
-            'upscale',
-            '--upscale-model',
-            normalizeFsPath(upscalerEntry.absolutePath),
-            '-i',
-            inPath,
-            '-o',
-            outPath,
-            '--upscale-repeats',
-            String(repeats),
-            '--upscale-tile-size',
-            String(tileSz),
-          ];
+        const cliHelpProbe = await probeSupportedFlags(sdCli.binary, sdCli.prefix, sdCli.env).catch(
+          (): HelpProbe => ({ flags: new Set<string>(), text: '', ok: false })
+        );
+        if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+
+        const runCliUpscaleOnce = async (
+          tileSz: number,
+          backendOverride?: 'cpu' | 'cuda'
+        ): Promise<{ code: number; stderr: string; stdout: string }> => {
+          const cliArgs = buildSdCliUpscaleArgs({
+            prefix: sdCli.prefix,
+            upscalerModelPath: normalizeFsPath(upscalerEntry.absolutePath),
+            inputPath: inPath,
+            outputPath: outPath,
+            repeats,
+            tileSize: tileSz,
+            backend: backendOverride,
+            supportedFlags: cliHelpProbe.flags,
+            helpOk: cliHelpProbe.ok,
+          });
           this.log(`sd-cli 업스케일 실행: ${sdCli.binary} ${cliArgs.join(' ')}`);
           return await new Promise((resolve, reject) => {
             const child = spawn(sdCli.binary, cliArgs, {
@@ -5429,8 +5545,19 @@ export class VramManager extends EventEmitter {
               stdio: ['ignore', 'pipe', 'pipe'],
             });
             activeCliProc = child;
-            let stdout = '';
-            let stderr = '';
+            let stdoutTail = '';
+            let stderrTail = '';
+            const capturedErrorLines: string[] = [];
+            const captureErrorLinesFromChunk = (chunkText: string) => {
+              for (const rawLine of chunkText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n')) {
+                const trimmed = rawLine.trim();
+                if (trimmed && SD_CLI_ERROR_LINE_RE.test(trimmed)) {
+                  if (capturedErrorLines.length < 40 && capturedErrorLines[capturedErrorLines.length - 1] !== trimmed) {
+                    capturedErrorLines.push(trimmed);
+                  }
+                }
+              }
+            };
             const timer = setTimeout(() => {
               try {
                 child.kill('SIGTERM');
@@ -5447,10 +5574,14 @@ export class VramManager extends EventEmitter {
             };
             ac.signal.addEventListener('abort', onAbort, { once: true });
             child.stdout?.on('data', (chunk: Buffer | string) => {
-              if (stdout.length < 16384) stdout += String(chunk);
+              const str = String(chunk);
+              captureErrorLinesFromChunk(str);
+              stdoutTail = appendRollingTail(stdoutTail, str);
             });
             child.stderr?.on('data', (chunk: Buffer | string) => {
-              if (stderr.length < 16384) stderr += String(chunk);
+              const str = String(chunk);
+              captureErrorLinesFromChunk(str);
+              stderrTail = appendRollingTail(stderrTail, str);
             });
             child.on('error', (err) => {
               clearTimeout(timer);
@@ -5462,16 +5593,21 @@ export class VramManager extends EventEmitter {
               clearTimeout(timer);
               ac.signal.removeEventListener('abort', onAbort);
               if (activeCliProc === child) activeCliProc = null;
-              resolve({ code: code ?? 1, stderr, stdout });
+              const mergedStderr =
+                capturedErrorLines.length > 0 && !SD_CLI_ERROR_LINE_RE.test(stderrTail)
+                  ? `${stderrTail}\n${capturedErrorLines.join('\n')}`
+                  : stderrTail;
+              resolve({ code: code ?? 1, stderr: mergedStderr, stdout: stdoutTail });
             });
           });
         };
 
         let cliRun = await runCliUpscaleOnce(initialTileSize);
         if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError');
-        if (cliRun.code !== 0) {
-          const combinedErr = `${cliRun.stderr}\n${cliRun.stdout}`;
-          if (OOM_ERROR_RE.test(combinedErr) || initialTileSize > 64) {
+        if (cliRun.code !== 0 || !existsSync(outPath)) {
+          const retryableErr = isSdCliUpscaleRetryableError(cliRun.stderr, cliRun.stdout);
+          const firstBrief = extractSdCliErrorDetail(cliRun.stderr, cliRun.stdout, 240);
+          if (retryableErr || initialTileSize > 64) {
             if (this.sd && !this.sd.exited) {
               this.clearSdTimer();
               const oldSd = this.sd;
@@ -5479,15 +5615,25 @@ export class VramManager extends EventEmitter {
               await this.stopProc(oldSd);
             }
             const retryTile = Math.min(64, initialTileSize);
-            this.log(`sd-cli 업스케일 재시도(저메모리 타일 ${retryTile}): ${combinedErr.trim().slice(0, 180)}`);
+            this.log(`sd-cli 업스케일 재시도(저메모리 타일 ${retryTile}): ${firstBrief}`);
             await fsp.rm(outPath, { force: true }).catch(() => undefined);
             cliRun = await runCliUpscaleOnce(retryTile);
             if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError');
           }
         }
 
+        const canCpuFallback =
+          gpu?.backend !== 'cpu' && (!cliHelpProbe.ok || cliHelpProbe.flags.has('--backend'));
+        if ((cliRun.code !== 0 || !existsSync(outPath)) && canCpuFallback) {
+          const secondBrief = extractSdCliErrorDetail(cliRun.stderr, cliRun.stdout, 240);
+          this.log(`sd-cli CUDA 업스케일 실패 — CPU 안전 폴백(--backend cpu, 타일 64)으로 재시도합니다: ${secondBrief}`);
+          await fsp.rm(outPath, { force: true }).catch(() => undefined);
+          cliRun = await runCliUpscaleOnce(64, 'cpu');
+          if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        }
+
         if (cliRun.code !== 0 || !existsSync(outPath)) {
-          const detail = (cliRun.stderr || cliRun.stdout || '').trim().slice(0, 260);
+          const detail = extractSdCliErrorDetail(cliRun.stderr, cliRun.stdout, 400);
           throw new HttpError(
             502,
             detail

@@ -55,7 +55,7 @@ describe('PC 음성 실행 환경 및 모델 메타데이터 API 검증', () => 
     const mainVisibleModels = status.models.filter((m) => !m.hiddenInUi && m.category !== 'runtime');
     assert.deepEqual(
       mainVisibleModels.map((m) => m.id),
-      ['tts-qwen3-1.7b-base', 'stt-qwen3-asr-0.6b', 'stt-whisper-ko-turbo']
+      ['tts-voxcpm2-q8', 'tts-qwen3-1.7b-base', 'stt-qwen3-asr-0.6b', 'stt-whisper-ko-turbo']
     );
 
     const catalog = getAudioCatalog(cfg);

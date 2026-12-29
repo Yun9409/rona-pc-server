@@ -211,6 +211,7 @@ export const STT_PROVIDERS: readonly SttProvider[] = [
 ];
 
 export const TTS_PROVIDERS: readonly TtsProvider[] = [
+  'voxcpm2_tts',
   'qwen3_tts_clone',
   'zonos3_clone',
   'supertonic3_ko',

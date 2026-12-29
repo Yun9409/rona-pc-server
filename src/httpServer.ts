@@ -2666,6 +2666,7 @@ async function route(
         speed: pickNumber(body, 'speed'),
         pitch: pickNumber(body, 'pitch'),
         language: pickString(body, 'language') || 'ko',
+        provider: pickString(body, 'provider') as Parameters<typeof runVoiceDesign>[1]['provider'],
       },
       clientAbort.signal
     );

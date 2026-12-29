@@ -258,9 +258,10 @@ describe('신규 /api/audio/* 라우트 및 보이스 뱅크·ElevenLabs Pull �
     assert.equal(statusRes.status, 200);
     assert.equal(statusRes.json.ok, true);
     assert.equal(statusRes.json.recommendedStt, 'qwen3_asr_local');
-    assert.equal(statusRes.json.recommendedTts, 'qwen3_tts_clone');
+    assert.equal(statusRes.json.recommendedTts, 'voxcpm2_tts');
     assert.equal(statusRes.json.voiceBankCount, 0);
     assert.ok(statusRes.json.engines.stt.qwen3_asr_local);
+    assert.ok(statusRes.json.engines.tts.voxcpm2_tts);
     assert.ok(statusRes.json.engines.tts.qwen3_tts_clone);
 
     const catRes = await httpReq(port, 'GET', '/api/audio/catalog');
@@ -269,6 +270,7 @@ describe('신규 /api/audio/* 라우트 및 보이스 뱅크·ElevenLabs Pull �
     for (const expectedId of [
       'runtime-audiocpp',
       'runtime-sherpa-onnx',
+      'tts-voxcpm2-q8',
       'tts-qwen3-1.7b-base',
       'tts-qwen3-1.7b-voicedesign',
       'tts-qwen3-1.7b-customvoice',

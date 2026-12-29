@@ -66,6 +66,7 @@ export interface KoreanAudioArtifactSpec {
   id:
     | 'runtime-audiocpp'
     | 'runtime-sherpa-onnx'
+    | 'tts-voxcpm2-q8'
     | 'tts-qwen3-1.7b-base'
     | 'tts-qwen3-1.7b-voicedesign'
     | 'tts-qwen3-1.7b-customvoice'
@@ -144,6 +145,26 @@ export const KOREAN_AUDIO_ARTIFACTS: readonly KoreanAudioArtifactSpec[] = [
     archiveUrl:
       'https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-v2.0.3-win-x64-shared-MT-Release.tar.bz2',
     requiredMarkers: [`sherpa-onnx-offline${EXE}`, `sherpa-onnx-offline-tts${EXE}`],
+  },
+  {
+    id: 'tts-voxcpm2-q8',
+    name: 'VoxCPM2 한국어 자연 음성',
+    category: 'tts',
+    recommended: true,
+    hiddenInUi: false,
+    uiScope: 'main',
+    description: '48 kHz 고음질 한국어 자연 음성과 보이스 클로닝·보이스 디자인을 단일 모델로 지원합니다.',
+    sizeHint: '약 3.0 GB',
+    kind: 'files',
+    targetBase: 'models',
+    targetSubpath: path.join('audio', 'VoxCPM2'),
+    files: [
+      {
+        url: 'https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/main/VoxCPM2-GGUF/voxcpm2-q8_0.gguf',
+        relativeDest: 'voxcpm2-q8_0.gguf',
+      },
+    ],
+    requiredMarkers: ['voxcpm2-q8_0.gguf'],
   },
   {
     id: 'tts-qwen3-1.7b-base',
@@ -324,6 +345,8 @@ export interface AudioRuntimeStatus {
     configuredProvider: TtsProvider;
     available: boolean;
     engine:
+      | 'voxcpm2_server'
+      | 'voxcpm2_cli'
       | 'qwen3_tts_server'
       | 'qwen3_tts_cli'
       | 'qwen3_customvoice_server'
@@ -353,6 +376,12 @@ export interface AudioRuntimeStatus {
   zonosServerRunning: boolean;
   zonosBackend: ZonosBackend;
   activeAudioCppModelId?: string | null;
+  voxcpm2?: {
+    runtimeInstalled: boolean;
+    installed: boolean;
+    modelPath: string;
+    active: boolean;
+  };
   qwen3Tts?: {
     runtimeInstalled: boolean;
     baseInstalled: boolean;
@@ -407,6 +436,7 @@ export interface VoiceDesignRequestBody {
   speed?: number;
   pitch?: number;
   language?: string;
+  provider?: TtsProvider;
 }
 
 export interface VoiceDesignResponse {
@@ -416,7 +446,7 @@ export interface VoiceDesignResponse {
   mimeType?: string;
   durationSec?: number;
   sampleRate?: number;
-  engine?: 'qwen3_voicedesign_server' | 'qwen3_voicedesign_cli';
+  engine?: 'voxcpm2_server' | 'voxcpm2_cli' | 'qwen3_voicedesign_server' | 'qwen3_voicedesign_cli';
   error?: string;
   message?: string;
 }
@@ -638,6 +668,33 @@ function detectZonosBinaries(cfg: AudioConfig, runtimeDir: string): { serverPath
     if (!cliPath) cliPath = findFileRecursive(dir, `audiocpp_cli${EXE}`, 3);
   }
   return { serverPath, cliPath };
+}
+
+function detectVoxCpm2Model(serverCfg: AudioServerCfg): { dir: string; modelPath: string } {
+  const folderNames = ['VoxCPM2', 'VoxCPM2-GGUF'];
+  const preferredFile = 'voxcpm2-q8_0.gguf';
+  const fallbackRe = /^voxcpm2.*\.gguf$/i;
+  const audioRoots = resolveAudioModelsRoots(serverCfg);
+  const dirs: string[] = [];
+  for (const r of audioRoots) {
+    for (const folder of folderNames) {
+      dirs.push(path.join(r, folder));
+    }
+    dirs.push(r);
+  }
+  const uniqueDirs = [...new Set(dirs.map((d) => path.resolve(d)))];
+  for (const dir of uniqueDirs) {
+    if (!existsSync(dir)) continue;
+    const exact = findFileRecursive(dir, preferredFile, 2);
+    if (exact) {
+      return { dir: path.dirname(exact), modelPath: exact };
+    }
+    const matched = findMatchingFileRecursive(dir, (n) => fallbackRe.test(n), 2);
+    if (matched) {
+      return { dir: path.dirname(matched), modelPath: matched };
+    }
+  }
+  return { dir: '', modelPath: '' };
 }
 
 function detectQwen3TtsModel(
@@ -903,6 +960,7 @@ function buildBinaryEnv(binaryPath: string): NodeJS.ProcessEnv {
 // ───────────────────── 상주형 audio.cpp 서버 매니저 (Qwen3-TTS / ZONOS3 단일 점유) ─────────────────────
 
 export type AudioCppManagedModelId =
+  | 'voxcpm2'
   | 'qwen3_tts_base'
   | 'qwen3_tts_voicedesign'
   | 'qwen3_tts_customvoice'
@@ -935,7 +993,7 @@ interface ManagedAudioCppServer {
   child: ChildProcess;
   port: number;
   backend: ZonosBackend;
-  family: 'qwen3_tts' | 'zonos3';
+  family: 'voxcpm2' | 'qwen3_tts' | 'zonos3';
   modelId: AudioCppManagedModelId;
   task: 'clon' | 'vdes' | 'tts';
   modelPath: string;
@@ -947,7 +1005,7 @@ interface ManagedAudioCppServer {
 
 export interface AudioCppServerParams {
   serverBinaryPath: string;
-  family: 'qwen3_tts' | 'zonos3';
+  family: 'voxcpm2' | 'qwen3_tts' | 'zonos3';
   modelId: AudioCppManagedModelId;
   task: 'clon' | 'vdes' | 'tts';
   modelPath: string;
@@ -1208,6 +1266,62 @@ export function buildZonosServerConfigPayload(params: {
   };
 }
 
+export function buildVoxCpm2ServerConfigPayload(params: {
+  modelPath: string;
+  backend: ZonosBackend;
+  task?: 'clon' | 'vdes' | 'tts';
+}) {
+  return {
+    models: [
+      {
+        id: 'voxcpm2',
+        family: 'voxcpm2',
+        path: params.modelPath,
+        task: params.task ?? 'clon',
+        mode: 'offline',
+        backend: params.backend,
+        session_options: {
+          'voxcpm2.mem_saver': true,
+          'voxcpm2.prompt_cache_slots': 0,
+        },
+      },
+    ],
+  };
+}
+
+export function buildVoxCpm2ServerArgs(params: {
+  modelPath: string;
+  backend: ZonosBackend;
+  port: number;
+  voicesDirPath: string;
+  configPath: string;
+  task?: 'clon' | 'vdes' | 'tts';
+}): string[] {
+  return [
+    '--host',
+    '127.0.0.1',
+    '--port',
+    String(params.port),
+    '--no-ui',
+    '--backend',
+    params.backend,
+    '--threads',
+    '6',
+    '--voice-dir',
+    params.voicesDirPath,
+    '--model',
+    params.modelPath,
+    '--family',
+    'voxcpm2',
+    '--task',
+    params.task ?? 'clon',
+    '--mode',
+    'offline',
+    '--config',
+    params.configPath,
+  ];
+}
+
 export function buildQwen3TtsServerConfigPayload(params: {
   modelId: 'qwen3_tts_base' | 'qwen3_tts_voicedesign' | 'qwen3_tts_customvoice';
   modelPath: string;
@@ -1367,12 +1481,18 @@ async function ensureAudioCppServerInternal(
             backbonePath: params.modelPath,
             backend: params.backend,
           })
-        : buildQwen3TtsServerConfigPayload({
-            modelId: params.modelId as 'qwen3_tts_base' | 'qwen3_tts_voicedesign' | 'qwen3_tts_customvoice',
-            modelPath: params.modelPath,
-            task: params.task,
-            backend: params.backend,
-          });
+        : params.family === 'voxcpm2'
+          ? buildVoxCpm2ServerConfigPayload({
+              modelPath: params.modelPath,
+              backend: params.backend,
+              task: params.task,
+            })
+          : buildQwen3TtsServerConfigPayload({
+              modelId: params.modelId as 'qwen3_tts_base' | 'qwen3_tts_voicedesign' | 'qwen3_tts_customvoice',
+              modelPath: params.modelPath,
+              task: params.task,
+              backend: params.backend,
+            });
     writeFileSync(cfgPath, JSON.stringify(serverConfigPayload, null, 2), 'utf8');
 
     const args =
@@ -1384,14 +1504,23 @@ async function ensureAudioCppServerInternal(
             voicesDirPath: params.voicesDirPath,
             configPath: cfgPath,
           })
-        : buildQwen3TtsServerArgs({
-            modelPath: params.modelPath,
-            task: params.task,
-            backend: params.backend,
-            port: params.port,
-            voicesDirPath: params.voicesDirPath,
-            configPath: cfgPath,
-          });
+        : params.family === 'voxcpm2'
+          ? buildVoxCpm2ServerArgs({
+              modelPath: params.modelPath,
+              backend: params.backend,
+              port: params.port,
+              voicesDirPath: params.voicesDirPath,
+              configPath: cfgPath,
+              task: params.task,
+            })
+          : buildQwen3TtsServerArgs({
+              modelPath: params.modelPath,
+              task: params.task,
+              backend: params.backend,
+              port: params.port,
+              voicesDirPath: params.voicesDirPath,
+              configPath: cfgPath,
+            });
 
     const child = (params.spawnImpl ?? spawn)(params.serverBinaryPath, args, {
       cwd: path.dirname(params.serverBinaryPath),
@@ -1463,7 +1592,12 @@ async function ensureAudioCppServerInternal(
         abortErr.name = 'AbortError';
         throw abortErr;
       }
-      const engineLabel = params.family === 'zonos3' ? 'ZONOS3-Mini' : 'Qwen3-TTS';
+      const engineLabel =
+        params.family === 'zonos3'
+          ? 'ZONOS3-Mini'
+          : params.family === 'voxcpm2'
+            ? 'VoxCPM2'
+            : 'Qwen3-TTS';
       const stderrTail = stderrRing.getTail(12) || stdoutRing.getTail(8);
       if (spawnErrBox.error) {
         throw new Error(`${engineLabel} 음성 서버를 실행하지 못했습니다: ${spawnErrBox.error.message}`);
@@ -1530,7 +1664,7 @@ export async function withAudioCppServerLease<T>(
     try {
       return await fn(lease.baseUrl);
     } catch (err) {
-      if (params.family === 'qwen3_tts' && !isAbortError(err, params.signal)) {
+      if ((params.family === 'qwen3_tts' || params.family === 'voxcpm2') && !isAbortError(err, params.signal)) {
         failedNonAbort = true;
       }
       throw err;
@@ -1542,7 +1676,7 @@ export async function withAudioCppServerLease<T>(
       }
     }
   };
-  if (params.family === 'qwen3_tts') {
+  if (params.family === 'qwen3_tts' || params.family === 'voxcpm2') {
     return runIsolatedQwen3Request(execLease);
   }
   return execLease();
@@ -1732,6 +1866,11 @@ function resolveInstalledArtifactInfo(
     if (sOff || sTts) {
       return { installed: true, path: path.dirname(sOff || sTts) };
     }
+  } else if (spec.id === 'tts-voxcpm2-q8') {
+    const v = detectVoxCpm2Model(serverCfg);
+    if (v.modelPath) {
+      return { installed: true, path: v.dir || path.dirname(v.modelPath) };
+    }
   } else if (spec.id === 'tts-qwen3-1.7b-base') {
     const q = detectQwen3TtsModel(serverCfg, 'base');
     if (q.modelPath) {
@@ -1819,7 +1958,10 @@ export function buildOptimalPcAudioConfigForInstalledArtifacts(
   };
   const idSet = new Set(completedIds);
 
-  if (
+  if (idSet.has('tts-voxcpm2-q8')) {
+    next.ttsProvider = 'voxcpm2_tts';
+    next.zonosBackend = currentAudio.zonosBackend || 'cpu';
+  } else if (
     idSet.has('tts-qwen3-1.7b-base') ||
     idSet.has('tts-qwen3-1.7b-voicedesign') ||
     idSet.has('tts-qwen3-1.7b-customvoice') ||
@@ -1840,6 +1982,7 @@ export function buildOptimalPcAudioConfigForInstalledArtifacts(
 }
 
 const QWEN3_TTS_ARTIFACT_IDS = new Set<KoreanAudioArtifactSpec['id']>([
+  'tts-voxcpm2-q8',
   'tts-qwen3-1.7b-base',
   'tts-qwen3-1.7b-voicedesign',
   'tts-qwen3-1.7b-customvoice',
@@ -1999,6 +2142,9 @@ const AUDIO_ARTIFACT_ALIAS_MAP: Record<string, KoreanAudioArtifactSpec['id']> = 
   'audiocpp': 'runtime-audiocpp',
   'runtime-sherpa-onnx': 'runtime-sherpa-onnx',
   'sherpa-onnx': 'runtime-sherpa-onnx',
+  'tts-voxcpm2-q8': 'tts-voxcpm2-q8',
+  'voxcpm2-q8': 'tts-voxcpm2-q8',
+  'voxcpm2': 'tts-voxcpm2-q8',
   'tts-qwen3-1.7b-base': 'tts-qwen3-1.7b-base',
   'qwen3-tts-1.7b-base': 'tts-qwen3-1.7b-base',
   'qwen3-tts-base': 'tts-qwen3-1.7b-base',
@@ -2091,6 +2237,7 @@ export async function uninstallAudioArtifact(
   // 점유 중인 오디오 프로세스 안전 중지
   if (
     spec.id === 'runtime-audiocpp' ||
+    spec.id === 'tts-voxcpm2-q8' ||
     spec.id === 'tts-qwen3-1.7b-base' ||
     spec.id === 'tts-qwen3-1.7b-voicedesign' ||
     spec.id === 'tts-qwen3-1.7b-customvoice'
@@ -2227,6 +2374,7 @@ export function getAudioStatus(
   };
 
   const zonosBins = detectZonosBinaries(audio, runtimeDir);
+  const voxCpm2Model = detectVoxCpm2Model(serverCfg);
   const qwenBaseModel = detectQwen3TtsModel(serverCfg, 'base');
   const qwenVoiceDesignModel = detectQwen3TtsModel(serverCfg, 'voicedesign');
   const qwenCustomVoiceModel = detectQwen3TtsModel(serverCfg, 'customvoice');
@@ -2236,11 +2384,22 @@ export function getAudioStatus(
   const hasExternalUrl = Boolean(audio.externalCloneApiUrl && /^https?:\/\//i.test(audio.externalCloneApiUrl));
   const windowsSapiAvailable = IS_WIN && audio.ttsProvider === 'local_tts';
   const audioCppBin = zonosBins.serverPath || zonosBins.cliPath;
+  const voxCpm2Available = Boolean(audioCppBin && voxCpm2Model.modelPath);
   const qwen3BaseAvailable = Boolean(audioCppBin && qwenBaseModel.modelPath);
   const qwen3VoiceDesignAvailable = Boolean(audioCppBin && qwenVoiceDesignModel.modelPath);
   const qwen3CustomVoiceAvailable = Boolean(audioCppBin && qwenCustomVoiceModel.modelPath);
 
   const ttsEngines: AudioRuntimeStatus['engines']['tts'] = {
+    voxcpm2_tts: {
+      available: voxCpm2Available,
+      binaryPath: audioCppBin,
+      modelPath: voxCpm2Model.modelPath,
+      ...(!audioCppBin
+        ? { reason: 'audio.cpp 실행 엔진이 설치되지 않았습니다.' }
+        : !voxCpm2Model.modelPath
+          ? { reason: 'VoxCPM2 한국어 자연 음성 모델이 설치되지 않았습니다.' }
+          : {}),
+    },
     qwen3_tts_clone: {
       available: Boolean(qwen3BaseAvailable || qwen3CustomVoiceAvailable),
       binaryPath: audioCppBin,
@@ -2301,8 +2460,9 @@ export function getAudioStatus(
   const activeSttInfo = activeStt !== 'browser_fallback' ? sttEngines[activeStt] : null;
   const sttAvailable = Boolean(activeSttInfo?.available);
 
-  // TTS 우선순위 선택 (Qwen3-TTS 최우선)
+  // TTS 우선순위 선택 (VoxCPM2 최우선 -> Qwen3-TTS)
   const ttsOrder: Array<Exclude<TtsProvider, 'browser_fallback'>> = [
+    'voxcpm2_tts',
     'qwen3_tts_clone',
     'zonos3_clone',
     'supertonic3_ko',
@@ -2320,7 +2480,11 @@ export function getAudioStatus(
   let ttsEngine: AudioRuntimeStatus['tts']['engine'] = 'browser_fallback';
   let ttsBinaryPath = '';
   let ttsModelPath = '';
-  if (activeTts === 'qwen3_tts_clone') {
+  if (activeTts === 'voxcpm2_tts') {
+    ttsEngine = zonosBins.serverPath ? 'voxcpm2_server' : 'voxcpm2_cli';
+    ttsBinaryPath = audioCppBin;
+    ttsModelPath = voxCpm2Model.modelPath;
+  } else if (activeTts === 'qwen3_tts_clone') {
     ttsEngine = zonosBins.serverPath ? 'qwen3_tts_server' : 'qwen3_tts_cli';
     ttsBinaryPath = audioCppBin;
     ttsModelPath = qwenBaseModel.modelPath || qwenCustomVoiceModel.modelPath;
@@ -2351,11 +2515,13 @@ export function getAudioStatus(
 
   const recommendedStt: SttProvider = sttOrder.find((p) => sttEngines[p].available) ?? 'qwen3_asr_local';
   const recommendedTts: TtsProvider =
-    ttsEngines.qwen3_tts_clone.available
-      ? 'qwen3_tts_clone'
-      : ttsEngines.zonos3_clone.available
-        ? 'zonos3_clone'
-        : 'qwen3_tts_clone';
+    ttsEngines.voxcpm2_tts.available
+      ? 'voxcpm2_tts'
+      : ttsEngines.qwen3_tts_clone.available
+        ? 'qwen3_tts_clone'
+        : ttsEngines.zonos3_clone.available
+          ? 'zonos3_clone'
+          : 'voxcpm2_tts';
 
   const zonosRunning = isZonosServerRunning();
   const activeModelId = getActiveAudioCppModelId();
@@ -2378,15 +2544,18 @@ export function getAudioStatus(
     const info = resolveInstalledArtifactInfo(serverCfg, spec);
     const targetPath = info.path;
     const installed = info.installed;
+    const isVoxCpm2 = spec.id === 'tts-voxcpm2-q8';
     const isQwenBase = spec.id === 'tts-qwen3-1.7b-base';
     const isQwenVoiceDesign = spec.id === 'tts-qwen3-1.7b-voicedesign';
     const isQwenCustomVoice = spec.id === 'tts-qwen3-1.7b-customvoice';
     const isRunningThis =
       zonosRunning &&
-      ((isQwenBase && activeModelId === 'qwen3_tts_base') ||
+      ((isVoxCpm2 && activeModelId === 'voxcpm2') ||
+        (isQwenBase && activeModelId === 'qwen3_tts_base') ||
         (isQwenVoiceDesign && activeModelId === 'qwen3_tts_voicedesign') ||
         (isQwenCustomVoice && activeModelId === 'qwen3_tts_customvoice'));
     const isActiveModel =
+      (isVoxCpm2 && activeTts === 'voxcpm2_tts') ||
       (isQwenBase && activeTts === 'qwen3_tts_clone') ||
       (isQwenVoiceDesign && activeModelId === 'qwen3_tts_voicedesign') ||
       (isQwenCustomVoice && activeModelId === 'qwen3_tts_customvoice') ||
@@ -2449,6 +2618,12 @@ export function getAudioStatus(
     zonosServerRunning: zonosRunning,
     zonosBackend: audio.zonosBackend,
     activeAudioCppModelId: activeModelId,
+    voxcpm2: {
+      runtimeInstalled: Boolean(audioCppBin),
+      installed: Boolean(voxCpm2Model.modelPath),
+      modelPath: voxCpm2Model.modelPath,
+      active: activeModelId === 'voxcpm2' || activeTts === 'voxcpm2_tts',
+    },
     qwen3Tts: {
       runtimeInstalled: Boolean(audioCppBin),
       baseInstalled: Boolean(qwenBaseModel.modelPath),
@@ -2859,6 +3034,246 @@ export function pitchShiftWav(wavBuffer: Buffer, pitch?: number): Buffer {
   return applySpeedAndPitchToWav(wavBuffer, 1.0, pitch);
 }
 
+export const VOXCPM2_TTS_SAMPLE_RATE = 48000;
+export const VOXCPM2_REF_TRAILING_SILENCE_SEC = 0.75;
+
+/**
+ * OpenBMB/VoxCPM #272 대응: 보이스 클로닝 참조 WAV 끝에 무음(기본 0.75초)을 추가해 앞부분 틱·잡음 누수를 방지합니다.
+ */
+export function appendTrailingSilenceToWav(
+  wavBuffer: Buffer,
+  silenceSec = VOXCPM2_REF_TRAILING_SILENCE_SEC
+): Buffer {
+  const safeSec = Number.isFinite(silenceSec) && silenceSec > 0 ? Math.min(5.0, silenceSec) : 0;
+  if (safeSec <= 0) return wavBuffer;
+  const parsedRes = parseWavBufferDetailed(wavBuffer);
+  if (!parsedRes.ok || parsedRes.audio.samples.length === 0 || parsedRes.audio.sampleRate <= 0) {
+    return wavBuffer;
+  }
+  const { samples, sampleRate } = parsedRes.audio;
+  const padSamples = Math.max(1, Math.round(sampleRate * safeSec));
+  const padded = new Float32Array(samples.length + padSamples);
+  padded.set(samples, 0);
+  return encodeWav16BitMono(padded, sampleRate);
+}
+
+export function ensure48kMonoWav(wavBuffer: Buffer): { wav: Buffer; durationSec: number; sampleRate: number } {
+  const header = inspectWavHeader(wavBuffer);
+  if (!header.ok) {
+    return { wav: wavBuffer, durationSec: 0, sampleRate: VOXCPM2_TTS_SAMPLE_RATE };
+  }
+  if (
+    header.sampleRate === VOXCPM2_TTS_SAMPLE_RATE &&
+    header.channels === 1 &&
+    header.bitsPerSample === 16 &&
+    header.audioFormat === 1 &&
+    header.totalFrames > 0
+  ) {
+    const durationSec = Number((header.totalFrames / VOXCPM2_TTS_SAMPLE_RATE).toFixed(2));
+    return { wav: wavBuffer, durationSec, sampleRate: VOXCPM2_TTS_SAMPLE_RATE };
+  }
+  const parsedRes = parseWavBufferDetailed(wavBuffer);
+  if (!parsedRes.ok || parsedRes.audio.samples.length === 0) {
+    return { wav: wavBuffer, durationSec: 0, sampleRate: VOXCPM2_TTS_SAMPLE_RATE };
+  }
+  const parsed = parsedRes.audio;
+  const samples48k =
+    parsed.sampleRate === VOXCPM2_TTS_SAMPLE_RATE
+      ? parsed.samples
+      : resampleFloat32(parsed.samples, parsed.sampleRate, VOXCPM2_TTS_SAMPLE_RATE);
+  const wav = encodeWav16BitMono(samples48k, VOXCPM2_TTS_SAMPLE_RATE);
+  const durationSec = Number((samples48k.length / VOXCPM2_TTS_SAMPLE_RATE).toFixed(2));
+  return { wav, durationSec, sampleRate: VOXCPM2_TTS_SAMPLE_RATE };
+}
+
+/** VoxCPM2 공식 규격대로 스타일 묘사가 있을 때 "(스타일 묘사)대사 본문" 형식으로 조합합니다. */
+export function formatVoxCpm2VoiceDesignText(styleDescription: string | undefined, text: string): string {
+  const cleanText = String(text || '').trim();
+  const rawStyle = String(styleDescription || '').trim();
+  if (!rawStyle) return cleanText;
+  const unwrappedStyle =
+    rawStyle.startsWith('(') && rawStyle.endsWith(')')
+      ? rawStyle.slice(1, -1).trim()
+      : rawStyle;
+  if (!unwrappedStyle) return cleanText;
+  return `(${unwrappedStyle})${cleanText}`;
+}
+
+/** 합성된 VoxCPM2 48kHz WAV의 헤더·무음·손상·폭주 여부를 검증합니다. */
+export function validateVoxCpm2WavOutput(
+  wavBuffer: Buffer,
+  textLength: number
+): { ok: true; sampleRate: number; durationSec: number; rms: number; peak: number } | { ok: false; reason: string } {
+  const header = inspectWavHeader(wavBuffer);
+  if (!header.ok) {
+    return { ok: false, reason: `유효한 VoxCPM2 48kHz WAV 헤더가 아닙니다: ${header.reason}` };
+  }
+  if (header.sampleRate !== VOXCPM2_TTS_SAMPLE_RATE) {
+    return {
+      ok: false,
+      reason: `VoxCPM2 출력 샘플레이트가 48000Hz가 아닙니다 (${header.sampleRate}Hz).`,
+    };
+  }
+  const baseCheck = validateQwen3TtsWavOutput(wavBuffer, textLength);
+  if (!baseCheck.ok) {
+    return baseCheck;
+  }
+  return {
+    ok: true,
+    sampleRate: header.sampleRate,
+    durationSec: baseCheck.durationSec,
+    rms: baseCheck.rms,
+    peak: baseCheck.peak,
+  };
+}
+
+export function buildVoxCpm2SpeechPayload(params: {
+  chunk: string;
+  voiceRefPath?: string;
+  referenceText?: string;
+  referenceTextVerified?: boolean;
+  styleDescription?: string;
+}): Record<string, unknown> {
+  const inputText = formatVoxCpm2VoiceDesignText(params.styleDescription, params.chunk);
+  const rawRefText = (params.referenceText || '').trim();
+  const hasVoiceRef = Boolean(params.voiceRefPath && params.voiceRefPath.trim());
+  const useUltimateClone =
+    hasVoiceRef && isReliableQwen3ReferenceText(rawRefText, params.referenceTextVerified);
+  const options: Record<string, string | number | boolean> = {
+    guidance_scale: 2.0,
+    num_inference_steps: 10,
+    retry_badcase: true,
+    retry_badcase_max_times: 3,
+    retry_badcase_ratio_threshold: 6,
+    chunk_strategy: 'continuation',
+    ...(hasVoiceRef
+      ? useUltimateClone
+        ? { ultimate_clone: true, reference_text: rawRefText }
+        : { ultimate_clone: false }
+      : {}),
+  };
+  return {
+    model: 'voxcpm2',
+    input: inputText,
+    response_format: 'wav',
+    ...(hasVoiceRef ? { voice_ref: params.voiceRefPath } : {}),
+    ...(useUltimateClone ? { reference_text: rawRefText } : {}),
+    options,
+  };
+}
+
+export function buildVoxCpm2CliArgs(params: {
+  modelPath: string;
+  backend: ZonosBackend;
+  chunk: string;
+  outDir: string;
+  voiceRefPath?: string;
+  referenceText?: string;
+  referenceTextVerified?: boolean;
+  styleDescription?: string;
+}): string[] {
+  const hasVoiceRef = Boolean(params.voiceRefPath && params.voiceRefPath.trim());
+  if (hasVoiceRef && !existsSync(params.voiceRefPath!.trim())) {
+    throw new Error('VoxCPM2 보이스 클로닝에 필요한 참조 음성 파일이 없거나 접근할 수 없습니다.');
+  }
+  const inputText = formatVoxCpm2VoiceDesignText(params.styleDescription, params.chunk);
+  const args = [
+    '--task',
+    hasVoiceRef ? 'clon' : 'tts',
+    '--family',
+    'voxcpm2',
+    '--model',
+    params.modelPath,
+    '--backend',
+    params.backend,
+    '--session-option',
+    'voxcpm2.mem_saver=true',
+    '--session-option',
+    'voxcpm2.prompt_cache_slots=0',
+    '--guidance-scale',
+    '2.0',
+    '--num-inference-steps',
+    '10',
+    '--request-option',
+    'retry_badcase=true',
+    '--request-option',
+    'retry_badcase_max_times=3',
+    '--request-option',
+    'retry_badcase_ratio_threshold=6',
+    '--request-option',
+    'chunk_strategy=continuation',
+    '--text',
+    inputText,
+    '--out-format',
+    'pcm16',
+    '--out-dir',
+    params.outDir,
+  ];
+  if (hasVoiceRef) {
+    args.push('--voice-ref', params.voiceRefPath!.trim());
+    const rawRefText = (params.referenceText || '').trim();
+    const useUltimateClone = isReliableQwen3ReferenceText(rawRefText, params.referenceTextVerified);
+    if (useUltimateClone) {
+      args.push('--request-option', 'ultimate_clone=true', '--reference-text', rawRefText);
+    } else {
+      args.push('--request-option', 'ultimate_clone=false');
+    }
+  }
+  return args;
+}
+
+async function synthesizeVoxCpm2ViaCli(params: {
+  cliBinaryPath: string;
+  modelPath: string;
+  backend: ZonosBackend;
+  chunk: string;
+  tmpDir: string;
+  chunkIndex: number;
+  voiceRefPath?: string;
+  referenceText?: string;
+  referenceTextVerified?: boolean;
+  styleDescription?: string;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}): Promise<Buffer> {
+  if (params.signal?.aborted) {
+    const abortErr = new Error('요청이 취소되었습니다.');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
+  const outDir = path.join(params.tmpDir, `voxcpm2_${params.chunkIndex}`);
+  mkdirSync(outDir, { recursive: true });
+  const args = buildVoxCpm2CliArgs({
+    modelPath: params.modelPath,
+    backend: params.backend,
+    chunk: params.chunk,
+    outDir,
+    voiceRefPath: params.voiceRefPath,
+    referenceText: params.referenceText,
+    referenceTextVerified: params.referenceTextVerified,
+    styleDescription: params.styleDescription,
+  });
+
+  const effectiveTimeout =
+    typeof params.timeoutMs === 'number' && Number.isFinite(params.timeoutMs) && params.timeoutMs > 0
+      ? Math.max(1000, Math.floor(params.timeoutMs))
+      : QWEN3_TTS_TOTAL_TIMEOUT_MS;
+
+  await execFileAsync(params.cliBinaryPath, args, {
+    timeout: effectiveTimeout,
+    windowsHide: true,
+    maxBuffer: 8 * 1024 * 1024,
+    cwd: path.dirname(params.cliBinaryPath),
+    env: buildBinaryEnv(params.cliBinaryPath),
+    ...(params.signal ? { signal: params.signal } : {}),
+  });
+
+  const files = readdirSync(outDir);
+  const wavName = files.find((f) => f.toLowerCase().endsWith('.wav'));
+  if (!wavName) throw new Error('VoxCPM2 CLI가 WAV 출력 파일을 생성하지 않았습니다.');
+  return readFileSync(path.join(outDir, wavName));
+}
+
 export function ensure24kMonoWav(wavBuffer: Buffer): { wav: Buffer; durationSec: number; sampleRate: number } {
   const header = inspectWavHeader(wavBuffer);
   if (!header.ok) {
@@ -3267,21 +3682,26 @@ export async function runVoiceDesign(
 
   const audio = getEffectiveAudioConfig(serverCfg);
   const bins = detectZonosBinaries(audio, serverCfg.runtime_dir);
+  const voxCpm2Model = detectVoxCpm2Model(serverCfg);
   const modelInfo = detectQwen3TtsModel(serverCfg, 'voicedesign');
+  const useVoxCpm2Design =
+    Boolean(voxCpm2Model.modelPath) &&
+    (body.provider === 'voxcpm2_tts' ||
+      (body.provider !== 'qwen3_tts_clone' && (!modelInfo.modelPath || audio.ttsProvider === 'voxcpm2_tts')));
   if (!bins.serverPath && !bins.cliPath) {
     return {
       ok: false,
       statusCode: 400,
-      error: '음성 합성 실행 엔진이 아직 준비되지 않았습니다. 보이스 디자인 모델을 먼저 설치해 주세요.',
+      error: '음성 합성 실행 엔진이 아직 준비되지 않았습니다. 음성 모델을 먼저 설치해 주세요.',
       message: '음성 합성 실행 엔진이 아직 준비되지 않았습니다.',
     };
   }
-  if (!modelInfo.modelPath) {
+  if (!useVoxCpm2Design && !modelInfo.modelPath) {
     return {
       ok: false,
       statusCode: 400,
-      error: 'Qwen3-TTS 1.7B 보이스 디자인 모델이 설치되지 않았습니다.',
-      message: 'Qwen3-TTS 1.7B 보이스 디자인 모델이 설치되지 않았습니다.',
+      error: '보이스 디자인 모델(VoxCPM2 또는 Qwen3-TTS 1.7B 보이스 디자인)이 설치되지 않았습니다.',
+      message: '보이스 디자인 모델이 설치되지 않았습니다.',
     };
   }
 
@@ -3304,6 +3724,137 @@ export async function runVoiceDesign(
   const deadlineMs = Date.now() + QWEN3_TTS_TOTAL_TIMEOUT_MS;
   const remainingBudgetMs = () => deadlineMs - Date.now();
   const voiceStore = new VoiceBankStore();
+  if (useVoxCpm2Design) {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'rona-voxcpm2-vdes-'));
+    try {
+      const chunkWavs: Buffer[] = [];
+      let usedEngine: 'voxcpm2_server' | 'voxcpm2_cli' = 'voxcpm2_cli';
+
+      if (bins.serverPath) {
+        try {
+          await withAudioCppServerLease(
+            {
+              serverBinaryPath: bins.serverPath,
+              family: 'voxcpm2',
+              modelId: 'voxcpm2',
+              task: 'clon',
+              modelPath: voxCpm2Model.modelPath,
+              backend: audio.zonosBackend,
+              port: audio.zonosPort,
+              voicesDirPath: voiceStore.dir,
+              signal,
+              waitTimeoutMs: Math.max(1000, remainingBudgetMs()),
+            },
+            async (baseUrl) => {
+              usedEngine = 'voxcpm2_server';
+              for (const chunk of chunks) {
+                if (signal?.aborted) {
+                  const abortErr = new Error('요청이 취소되었습니다.');
+                  abortErr.name = 'AbortError';
+                  throw abortErr;
+                }
+                const rem = remainingBudgetMs();
+                if (rem <= 0) {
+                  throw new Error('VoxCPM2 음성 합성 제한 시간을 초과했습니다.');
+                }
+                const payload = buildVoxCpm2SpeechPayload({
+                  chunk,
+                  styleDescription: description,
+                });
+                const wav = await synthesizeQwen3TtsViaServer({
+                  baseUrl,
+                  payload,
+                  signal,
+                  timeoutMs: rem,
+                });
+                const check = validateVoxCpm2WavOutput(wav, chunk.length);
+                if (!check.ok) {
+                  throw new Error(`VoxCPM2 보이스 디자인 비정상 출력 감지: ${check.reason}`);
+                }
+                chunkWavs.push(compressExcessiveWavSilence(wav));
+              }
+            }
+          );
+        } catch (serverErr) {
+          if (signal?.aborted || isAbortError(serverErr, signal)) {
+            throw serverErr;
+          }
+          const remForCli = remainingBudgetMs();
+          if (!bins.cliPath || remForCli < QWEN3_TTS_MIN_CLI_FALLBACK_BUDGET_MS) {
+            throw serverErr;
+          }
+          chunkWavs.length = 0;
+          usedEngine = 'voxcpm2_cli';
+        }
+      }
+
+      if (chunkWavs.length === 0 && bins.cliPath) {
+        usedEngine = 'voxcpm2_cli';
+        for (let i = 0; i < chunks.length; i++) {
+          if (signal?.aborted) {
+            const abortErr = new Error('요청이 취소되었습니다.');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+          }
+          const rem = remainingBudgetMs();
+          if (rem < 1000) {
+            throw new Error('VoxCPM2 CLI 합성 제한 시간을 초과했습니다.');
+          }
+          const wav = await synthesizeVoxCpm2ViaCli({
+            cliBinaryPath: bins.cliPath,
+            modelPath: voxCpm2Model.modelPath,
+            backend: audio.zonosBackend,
+            chunk: chunks[i],
+            tmpDir,
+            chunkIndex: i,
+            styleDescription: description,
+            signal,
+            timeoutMs: rem,
+          });
+          const check = validateVoxCpm2WavOutput(wav, chunks[i].length);
+          if (!check.ok) {
+            throw new Error(`VoxCPM2 CLI 보이스 디자인 비정상 출력 감지: ${check.reason}`);
+          }
+          chunkWavs.push(compressExcessiveWavSilence(wav));
+        }
+      }
+
+      const merged = compressExcessiveWavSilence(
+        chunkWavs.length === 1
+          ? chunkWavs[0]
+          : mergeWavBuffersWithSilence(chunkWavs, 120, VOXCPM2_TTS_SAMPLE_RATE)
+      );
+      const adjusted = applySpeedAndPitchToWav(merged, speed, pitch);
+      const normalized = ensure48kMonoWav(adjusted);
+
+      return {
+        ok: true,
+        audioBase64: normalized.wav.toString('base64'),
+        mimeType: 'audio/wav',
+        durationSec: normalized.durationSec,
+        sampleRate: normalized.sampleRate,
+        engine: usedEngine,
+      };
+    } catch (err) {
+      if (signal?.aborted || isAbortError(err, signal)) {
+        return {
+          ok: false,
+          statusCode: 499,
+          error: '요청이 취소되었습니다.',
+          message: '요청이 취소되었습니다.',
+        };
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        statusCode: 500,
+        error: `보이스 디자인 생성에 실패했습니다: ${msg}`,
+        message: `보이스 디자인 생성에 실패했습니다: ${msg}`,
+      };
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'rona-qwen3-vdes-'));
   try {
     const chunkWavs: Buffer[] = [];
@@ -3913,6 +4464,8 @@ export async function runLocalTts(
     status.engines.tts[normalizedReqProvider]?.available
   ) {
     effectiveProvider = normalizedReqProvider;
+  } else if (hasVoiceRef && status.engines.tts.voxcpm2_tts.available) {
+    effectiveProvider = 'voxcpm2_tts';
   } else if (hasVoiceRef && status.engines.tts.qwen3_tts_clone.available) {
     effectiveProvider = 'qwen3_tts_clone';
   } else if (hasVoiceRef && status.engines.tts.zonos3_clone.available) {
@@ -3959,7 +4512,11 @@ export async function runLocalTts(
   const chunks: string[] = [];
   const chunkGapsMs: number[] = [];
   const maxSingleChunkChars =
-    effectiveProvider === 'qwen3_tts_clone' || effectiveProvider === 'zonos3_clone' ? 160 : 200;
+    effectiveProvider === 'voxcpm2_tts' ||
+    effectiveProvider === 'qwen3_tts_clone' ||
+    effectiveProvider === 'zonos3_clone'
+      ? 160
+      : 200;
   if (body.prosodyPause !== false) {
     const prosodySegments = splitPcTextWithProsodyPauses(cleanedRawText, prosodyMod.pauseScale, {
       maxChunkChars: maxSingleChunkChars,
@@ -4000,6 +4557,159 @@ export async function runLocalTts(
 
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'rona-tts-'));
   try {
+    if (effectiveProvider === 'voxcpm2_tts') {
+      const bins = detectZonosBinaries(audio, serverCfg.runtime_dir);
+      const voxCpm2 = detectVoxCpm2Model(serverCfg);
+      if (!voxCpm2.modelPath) {
+        return {
+          ok: false,
+          statusCode: 400,
+          provider: 'voxcpm2_tts',
+          message: 'VoxCPM2 한국어 자연 음성 모델이 설치되지 않았습니다.',
+        };
+      }
+
+      let rawRefWavBuf: Buffer | null = null;
+      const storedRefPath = voiceEntry ? voiceStore.wavPath(voiceEntry.id) : '';
+      if (storedRefPath && existsSync(storedRefPath)) {
+        rawRefWavBuf = readFileSync(storedRefPath);
+      } else if (hasInlineRef && body.referenceAudioBase64) {
+        const refBuf = decodeBase64Payload(body.referenceAudioBase64);
+        const conditioned = await conditionReferenceAudioToWav({
+          buffer: refBuf,
+          runtimeDir: serverCfg.runtime_dir,
+        });
+        rawRefWavBuf = conditioned.wav44k;
+      }
+
+      // OpenBMB/VoxCPM #272 대응: 참조 WAV 끝에 0.75초 무음 패딩 자동 추가
+      let paddedRefWavPath = '';
+      if (rawRefWavBuf) {
+        const paddedRefBuf = appendTrailingSilenceToWav(rawRefWavBuf, VOXCPM2_REF_TRAILING_SILENCE_SEC);
+        paddedRefWavPath = path.join(tmpDir, 'voxcpm2_ref_padded.wav');
+        writeFileSync(paddedRefWavPath, paddedRefBuf);
+      }
+
+      const referenceText = (body.promptText || voiceEntry?.promptText || '').trim();
+      const styleDescription = (body.customInstruction || '').trim() || undefined;
+      const deadlineMs = Date.now() + QWEN3_TTS_TOTAL_TIMEOUT_MS;
+      const remainingBudgetMs = () => deadlineMs - Date.now();
+      const chunkWavs: Buffer[] = [];
+      let usedEngine: 'voxcpm2_server' | 'voxcpm2_cli' = 'voxcpm2_cli';
+
+      if (bins.serverPath) {
+        try {
+          await withAudioCppServerLease(
+            {
+              serverBinaryPath: bins.serverPath,
+              family: 'voxcpm2',
+              modelId: 'voxcpm2',
+              task: 'clon',
+              modelPath: voxCpm2.modelPath,
+              backend: audio.zonosBackend,
+              port: audio.zonosPort,
+              voicesDirPath: voiceStore.dir,
+              signal,
+              waitTimeoutMs: Math.max(1000, remainingBudgetMs()),
+            },
+            async (baseUrl) => {
+              usedEngine = 'voxcpm2_server';
+              for (const chunk of chunks) {
+                if (signal?.aborted) {
+                  const abortErr = new Error('요청이 취소되었습니다.');
+                  abortErr.name = 'AbortError';
+                  throw abortErr;
+                }
+                const rem = remainingBudgetMs();
+                if (rem <= 0) {
+                  throw new Error('VoxCPM2 음성 합성 제한 시간을 초과했습니다.');
+                }
+                const payload = buildVoxCpm2SpeechPayload({
+                  chunk,
+                  voiceRefPath: paddedRefWavPath || undefined,
+                  referenceText,
+                  styleDescription: paddedRefWavPath ? undefined : styleDescription,
+                });
+                const wav = await synthesizeQwen3TtsViaServer({
+                  baseUrl,
+                  payload,
+                  signal,
+                  timeoutMs: rem,
+                });
+                const check = validateVoxCpm2WavOutput(wav, chunk.length);
+                if (!check.ok) {
+                  throw new Error(`VoxCPM2 서버 비정상 출력 감지: ${check.reason}`);
+                }
+                chunkWavs.push(compressExcessiveWavSilence(wav));
+              }
+            }
+          );
+        } catch (serverErr) {
+          if (signal?.aborted || isAbortError(serverErr, signal)) {
+            throw serverErr;
+          }
+          const reason = serverErr instanceof Error ? serverErr.message : String(serverErr);
+          const remForCli = remainingBudgetMs();
+          if (!bins.cliPath || remForCli < QWEN3_TTS_MIN_CLI_FALLBACK_BUDGET_MS) {
+            throw serverErr;
+          }
+          console.warn(`[audioRuntime] VoxCPM2 서버 합성 실패, audiocpp_cli로 폴백합니다: ${reason}`);
+          chunkWavs.length = 0;
+          usedEngine = 'voxcpm2_cli';
+        }
+      }
+
+      if (chunkWavs.length === 0 && bins.cliPath) {
+        usedEngine = 'voxcpm2_cli';
+        for (let i = 0; i < chunks.length; i++) {
+          if (signal?.aborted) {
+            const abortErr = new Error('요청이 취소되었습니다.');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+          }
+          const rem = remainingBudgetMs();
+          if (rem < 1000) {
+            throw new Error('VoxCPM2 CLI 합성 제한 시간을 초과했습니다.');
+          }
+          const wav = await synthesizeVoxCpm2ViaCli({
+            cliBinaryPath: bins.cliPath,
+            modelPath: voxCpm2.modelPath,
+            backend: audio.zonosBackend,
+            chunk: chunks[i],
+            tmpDir,
+            chunkIndex: i,
+            voiceRefPath: paddedRefWavPath || undefined,
+            referenceText,
+            styleDescription: paddedRefWavPath ? undefined : styleDescription,
+            signal,
+            timeoutMs: rem,
+          });
+          const check = validateVoxCpm2WavOutput(wav, chunks[i].length);
+          if (!check.ok) {
+            throw new Error(`VoxCPM2 CLI 비정상 출력 감지: ${check.reason}`);
+          }
+          chunkWavs.push(compressExcessiveWavSilence(wav));
+        }
+      }
+
+      const rawMerged =
+        chunkWavs.length === 1
+          ? chunkWavs[0]
+          : mergeWavBuffersWithVariableSilence(chunkWavs, chunkGapsMs, VOXCPM2_TTS_SAMPLE_RATE);
+      const compressed = compressExcessiveWavSilence(rawMerged);
+      const adjusted = applySpeedAndPitchToWav(compressed, effectiveSpeed, effectivePitch);
+      const normalized = ensure48kMonoWav(adjusted);
+
+      return {
+        ok: true,
+        provider: 'voxcpm2_tts',
+        engine: usedEngine,
+        audioBase64: normalized.wav.toString('base64'),
+        mimeType: 'audio/wav',
+        chunksSynthesized: chunks.length,
+      };
+    }
+
     if (effectiveProvider === 'qwen3_tts_clone') {
       const bins = detectZonosBinaries(audio, serverCfg.runtime_dir);
       const qwenBase = detectQwen3TtsModel(serverCfg, 'base');

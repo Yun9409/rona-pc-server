@@ -111,6 +111,7 @@ describe('Patch v1.0.75 (Batch 8) Qwen3-TTS 3종 연동 및 PC 모델 목록 3�
     assert.deepEqual(
       visibleMain.map((a) => a.name),
       [
+        'VoxCPM2 한국어 자연 음성',
         'Qwen3-TTS 1.7B 보이스 클로닝',
         'Qwen3-ASR 0.6B 한국어 음성 인식',
         'Whisper Large v3 Turbo',

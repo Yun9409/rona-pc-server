@@ -244,6 +244,7 @@ export type SttProvider =
   | 'browser_fallback';
 
 export type TtsProvider =
+  | 'voxcpm2_tts'
   | 'qwen3_tts_clone'
   | 'zonos3_clone'
   | 'supertonic3_ko'
