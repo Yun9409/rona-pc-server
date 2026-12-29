@@ -258,11 +258,10 @@ describe('신규 /api/audio/* 라우트 및 보이스 뱅크·ElevenLabs Pull �
     assert.equal(statusRes.status, 200);
     assert.equal(statusRes.json.ok, true);
     assert.equal(statusRes.json.recommendedStt, 'qwen3_asr_local');
-    assert.equal(statusRes.json.recommendedTts, 'zonos3_clone');
+    assert.equal(statusRes.json.recommendedTts, 'qwen3_tts_clone');
     assert.equal(statusRes.json.voiceBankCount, 0);
     assert.ok(statusRes.json.engines.stt.qwen3_asr_local);
-    assert.ok(statusRes.json.engines.tts.zonos3_clone);
-    assert.ok(statusRes.json.engines.tts.supertonic3_ko);
+    assert.ok(statusRes.json.engines.tts.qwen3_tts_clone);
 
     const catRes = await httpReq(port, 'GET', '/api/audio/catalog');
     assert.equal(catRes.status, 200);
@@ -270,14 +269,16 @@ describe('신규 /api/audio/* 라우트 및 보이스 뱅크·ElevenLabs Pull �
     for (const expectedId of [
       'runtime-audiocpp',
       'runtime-sherpa-onnx',
-      'tts-zonos3-mini',
-      'tts-supertonic3-ko',
+      'tts-qwen3-1.7b-base',
+      'tts-qwen3-1.7b-voicedesign',
+      'tts-qwen3-1.7b-customvoice',
       'stt-qwen3-asr-0.6b',
-      'stt-zipformer-ko',
-      'vad-silero',
       'stt-whisper-ko-turbo',
     ]) {
       assert.ok(ids.includes(expectedId), `카탈로그 항목 누락: ${expectedId}`);
+    }
+    for (const removedId of ['tts-zonos3-mini', 'tts-supertonic3-ko', 'stt-zipformer-ko', 'vad-silero']) {
+      assert.ok(!ids.includes(removedId), `제거되어야 할 항목이 남아 있음: ${removedId}`);
     }
 
     const instStatus = await httpReq(port, 'GET', '/api/audio/install/status');

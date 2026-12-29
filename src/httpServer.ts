@@ -12,8 +12,10 @@ import {
   getAudioStatus,
   importVoiceIntoBank,
   pullElevenLabsToVoiceBank,
+  runCustomVoice,
   runLocalStt,
   runLocalTts,
+  runVoiceDesign,
   startAudioArtifactInstall,
   uninstallAudioArtifact,
 } from './audioRuntime';
@@ -190,10 +192,14 @@ function isLongRunningRoute(pathname: string): boolean {
     pathname.startsWith('/api/sd/convert') ||
     pathname.startsWith('/api/video/') ||
     pathname.startsWith('/api/audio/tts') ||
+    pathname.startsWith('/api/audio/voice-design') ||
+    pathname.startsWith('/api/audio/custom-voice') ||
     pathname.startsWith('/api/audio/stt') ||
     pathname.startsWith('/api/audio/voices/import') ||
     pathname.startsWith('/api/audio/elevenlabs/pull') ||
     pathname.startsWith('/v1/audio/tts') ||
+    pathname.startsWith('/v1/audio/voice-design') ||
+    pathname.startsWith('/v1/audio/custom-voice') ||
     pathname.startsWith('/v1/audio/stt') ||
     pathname.startsWith('/v1/audio/voices/import') ||
     pathname.startsWith('/v1/audio/elevenlabs/pull') ||
@@ -2481,6 +2487,31 @@ async function route(
     sendJson(res, out.ok ? 200 : 400, out);
     return;
   }
+  if (method === 'POST' && audioPath === '/api/audio/voice-design') {
+    const body = await readJson(req);
+    const out = await runVoiceDesign(ctx.config, {
+      description: pickString(body, 'description', 'instruct'),
+      text: pickString(body, 'text'),
+      speed: pickNumber(body, 'speed'),
+      language: pickString(body, 'language') || 'ko',
+    });
+    sendJson(res, out.ok ? 200 : (out.statusCode ?? 400), out);
+    return;
+  }
+  if (method === 'POST' && audioPath === '/api/audio/custom-voice') {
+    const body = await readJson(req);
+    const out = await runCustomVoice(ctx.config, {
+      speaker: pickString(body, 'speaker', 'customSpeaker'),
+      instruction: pickString(body, 'instruction', 'customInstruction', 'instruct'),
+      text: pickString(body, 'text'),
+      speed: pickNumber(body, 'speed'),
+      rate: pickNumber(body, 'rate'),
+      language: pickString(body, 'language') || 'ko',
+      readNarration: pickBool(body, 'readNarration'),
+    });
+    sendJson(res, out.ok ? 200 : (out.statusCode ?? 400), out);
+    return;
+  }
   if (method === 'POST' && audioPath === '/api/audio/tts') {
     const body = await readJson(req);
     const out = await runLocalTts(ctx.config, {
@@ -2491,6 +2522,7 @@ async function route(
       promptText: pickString(body, 'promptText'),
       provider: pickString(body, 'provider') as Parameters<typeof runLocalTts>[1]['provider'],
       rate: pickNumber(body, 'rate'),
+      speed: pickNumber(body, 'speed'),
       speakerId: pickNumber(body, 'speakerId'),
       steps: pickNumber(body, 'steps'),
       readNarration: pickBool(body, 'readNarration'),
@@ -2498,6 +2530,8 @@ async function route(
       emotion: pickString(body, 'emotion'),
       emotionIntensity: pickNumber(body, 'emotionIntensity'),
       prosodyPause: pickBool(body, 'prosodyPause'),
+      customSpeaker: pickString(body, 'customSpeaker', 'speaker'),
+      customInstruction: pickString(body, 'customInstruction', 'instruction'),
     });
     sendJson(res, out.ok ? 200 : (out.statusCode ?? 400), out);
     return;

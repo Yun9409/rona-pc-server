@@ -243,6 +243,7 @@ export type SttProvider =
   | 'browser_fallback';
 
 export type TtsProvider =
+  | 'qwen3_tts_clone'
   | 'zonos3_clone'
   | 'supertonic3_ko'
   | 'external_clone_api'

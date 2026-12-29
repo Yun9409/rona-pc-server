@@ -207,6 +207,7 @@ export const STT_PROVIDERS: readonly SttProvider[] = [
 ];
 
 export const TTS_PROVIDERS: readonly TtsProvider[] = [
+  'qwen3_tts_clone',
   'zonos3_clone',
   'supertonic3_ko',
   'external_clone_api',
@@ -226,7 +227,7 @@ export function defaultAudioConfig(): AudioConfig {
     sttProvider: 'qwen3_asr_local',
     whisperBinaryPath: '',
     whisperModelPath: '',
-    ttsProvider: 'zonos3_clone',
+    ttsProvider: 'qwen3_tts_clone',
     ttsBinaryPath: '',
     ttsVoice: '',
     sherpaBinaryDir: '',
@@ -246,17 +247,26 @@ export function defaultAudioConfig(): AudioConfig {
   };
 }
 
+function migrateLegacyTtsProvider(provider: TtsProvider): TtsProvider {
+  if (provider === 'zonos3_clone' || provider === 'supertonic3_ko') {
+    return 'qwen3_tts_clone';
+  }
+  return provider;
+}
+
 export function sanitizeAudioConfig(
   input: unknown,
   base: AudioConfig = defaultAudioConfig()
 ): AudioConfig {
   const src = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
   const defaults = defaultAudioConfig();
+  const baseTts = migrateLegacyTtsProvider(base.ttsProvider ?? defaults.ttsProvider);
+  const resolvedTts = migrateLegacyTtsProvider(oneOf<TtsProvider>(src.ttsProvider, TTS_PROVIDERS, baseTts));
   return {
     sttProvider: oneOf<SttProvider>(src.sttProvider, STT_PROVIDERS, base.sttProvider ?? defaults.sttProvider),
     whisperBinaryPath: normPathStr(src.whisperBinaryPath, base.whisperBinaryPath ?? ''),
     whisperModelPath: normPathStr(src.whisperModelPath, base.whisperModelPath ?? ''),
-    ttsProvider: oneOf<TtsProvider>(src.ttsProvider, TTS_PROVIDERS, base.ttsProvider ?? defaults.ttsProvider),
+    ttsProvider: resolvedTts,
     ttsBinaryPath: normPathStr(src.ttsBinaryPath, base.ttsBinaryPath ?? ''),
     ttsVoice: str(src.ttsVoice, base.ttsVoice ?? '').trim(),
     sherpaBinaryDir: normPathStr(src.sherpaBinaryDir, base.sherpaBinaryDir ?? defaults.sherpaBinaryDir),

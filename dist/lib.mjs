@@ -218,6 +218,7 @@ var STT_PROVIDERS = [
   "browser_fallback"
 ];
 var TTS_PROVIDERS = [
+  "qwen3_tts_clone",
   "zonos3_clone",
   "supertonic3_ko",
   "external_clone_api",
@@ -235,7 +236,7 @@ function defaultAudioConfig() {
     sttProvider: "qwen3_asr_local",
     whisperBinaryPath: "",
     whisperModelPath: "",
-    ttsProvider: "zonos3_clone",
+    ttsProvider: "qwen3_tts_clone",
     ttsBinaryPath: "",
     ttsVoice: "",
     sherpaBinaryDir: "",
@@ -254,14 +255,22 @@ function defaultAudioConfig() {
     readNarration: false
   };
 }
+function migrateLegacyTtsProvider(provider) {
+  if (provider === "zonos3_clone" || provider === "supertonic3_ko") {
+    return "qwen3_tts_clone";
+  }
+  return provider;
+}
 function sanitizeAudioConfig(input, base = defaultAudioConfig()) {
   const src = input && typeof input === "object" ? input : {};
   const defaults = defaultAudioConfig();
+  const baseTts = migrateLegacyTtsProvider(base.ttsProvider ?? defaults.ttsProvider);
+  const resolvedTts = migrateLegacyTtsProvider(oneOf(src.ttsProvider, TTS_PROVIDERS, baseTts));
   return {
     sttProvider: oneOf(src.sttProvider, STT_PROVIDERS, base.sttProvider ?? defaults.sttProvider),
     whisperBinaryPath: normPathStr(src.whisperBinaryPath, base.whisperBinaryPath ?? ""),
     whisperModelPath: normPathStr(src.whisperModelPath, base.whisperModelPath ?? ""),
-    ttsProvider: oneOf(src.ttsProvider, TTS_PROVIDERS, base.ttsProvider ?? defaults.ttsProvider),
+    ttsProvider: resolvedTts,
     ttsBinaryPath: normPathStr(src.ttsBinaryPath, base.ttsBinaryPath ?? ""),
     ttsVoice: str(src.ttsVoice, base.ttsVoice ?? "").trim(),
     sherpaBinaryDir: normPathStr(src.sherpaBinaryDir, base.sherpaBinaryDir ?? defaults.sherpaBinaryDir),
@@ -9659,13 +9668,33 @@ function splitPcTextWithProsodyPauses(rawText, pauseScale = 1, options) {
 var execFileAsync2 = promisify2(execFile5);
 var IS_WIN2 = process.platform === "win32";
 var EXE = IS_WIN2 ? ".exe" : "";
+var QWEN3_CUSTOM_VOICE_SPEAKERS = [
+  { id: "Sohee", apiId: "sohee", label: "Sohee", language: "ko", gender: "\uC5EC\uC131", summary: "\uD55C\uAD6D\uC5B4 \uC5EC\uC131 \xB7 \uB530\uB73B\uD558\uACE0 \uC790\uC5F0\uC2A4\uB7EC\uC6B4 \uD1A4" },
+  { id: "Serena", apiId: "serena", label: "Serena", language: "zh", gender: "\uC5EC\uC131", summary: "\uBD80\uB4DC\uB7FD\uACE0 \uCC28\uBD84\uD55C \uC5EC\uC131 \uD1A4" },
+  { id: "Vivian", apiId: "vivian", label: "Vivian", language: "zh", gender: "\uC5EC\uC131", summary: "\uBC1D\uACE0 \uB610\uB837\uD55C \uC5EC\uC131 \uD1A4" },
+  { id: "Ryan", apiId: "ryan", label: "Ryan", language: "en", gender: "\uB0A8\uC131", summary: "\uC548\uC815\uC801\uC774\uACE0 \uBA85\uB8CC\uD55C \uB0A8\uC131 \uD1A4" },
+  { id: "Aiden", apiId: "aiden", label: "Aiden", language: "en", gender: "\uB0A8\uC131", summary: "\uCE5C\uADFC\uD558\uACE0 \uACBD\uCF8C\uD55C \uB0A8\uC131 \uD1A4" },
+  { id: "Ono_Anna", apiId: "ono_anna", label: "Ono_Anna", language: "ja", gender: "\uC5EC\uC131", summary: "\uC12C\uC138\uD558\uACE0 \uB9D1\uC740 \uC5EC\uC131 \uD1A4" },
+  { id: "Dylan", apiId: "dylan", label: "Dylan", language: "zh", gender: "\uB0A8\uC131", summary: "\uB2F4\uBC31\uD558\uACE0 \uD3B8\uC548\uD55C \uB0A8\uC131 \uD1A4" },
+  { id: "Eric", apiId: "eric", label: "Eric", language: "zh", gender: "\uB0A8\uC131", summary: "\uD65C\uAE30\uCC28\uACE0 \uD798 \uC788\uB294 \uB0A8\uC131 \uD1A4" },
+  { id: "Uncle_Fu", apiId: "uncle_fu", label: "Uncle_Fu", language: "zh", gender: "\uB0A8\uC131", summary: "\uC911\uD6C4\uD558\uACE0 \uAE4A\uC740 \uC800\uC74C \uB0A8\uC131 \uD1A4" }
+];
+function resolveQwen3CustomVoiceSpeaker(raw) {
+  const clean = String(raw || "").trim().toLowerCase();
+  if (!clean) return null;
+  return QWEN3_CUSTOM_VOICE_SPEAKERS.find(
+    (s) => s.id.toLowerCase() === clean || s.apiId === clean
+  ) ?? null;
+}
 var KOREAN_AUDIO_ARTIFACTS = [
   {
     id: "runtime-audiocpp",
-    name: "\uBAA9\uC18C\uB9AC \uBCF5\uC81C \uC2E4\uD589 \uC5D4\uC9C4 \xB7 audio.cpp",
+    name: "\uC74C\uC131 \uD569\uC131 \uC2E4\uD589 \uC5D4\uC9C4 \xB7 audio.cpp",
     category: "runtime",
     recommended: true,
-    description: "ZONOS3-Mini \uBAA9\uC18C\uB9AC \uBCF5\uC81C\uB97C PC\uC5D0\uC11C \uAC00\uBCCD\uAC8C \uC2E4\uD589\uD558\uB294 \uD544\uC218 \uC5D4\uC9C4\uC785\uB2C8\uB2E4.",
+    hiddenInUi: true,
+    uiScope: "runtime",
+    description: "Qwen3-TTS \uBCF4\uC774\uC2A4 \uD074\uB85C\uB2DD\uACFC \uBCF4\uC774\uC2A4 \uC81C\uC791 \uBAA8\uB378\uC744 \uC2E4\uD589\uD558\uB294 \uD544\uC218 \uC5D4\uC9C4\uC785\uB2C8\uB2E4.",
     sizeHint: "\uC57D 35 MB",
     kind: "archive",
     targetBase: "runtime",
@@ -9675,10 +9704,12 @@ var KOREAN_AUDIO_ARTIFACTS = [
   },
   {
     id: "runtime-sherpa-onnx",
-    name: "\uD55C\uAD6D\uC5B4 \uC74C\uC131\xB7\uC778\uC2DD \uC2E4\uD589 \uC5D4\uC9C4 \xB7 sherpa-onnx",
+    name: "\uC74C\uC131 \uC778\uC2DD \uC2E4\uD589 \uC5D4\uC9C4 \xB7 sherpa-onnx",
     category: "runtime",
     recommended: true,
-    description: "\uAE30\uBCF8 \uD55C\uAD6D\uC5B4 \uBAA9\uC18C\uB9AC 10\uC885\uACFC \uB0B4 \uB9D0 \uBC1B\uC544\uC4F0\uAE30 \uBAA8\uB378\uC744 \uC2E4\uD589\uD558\uB294 \uD544\uC218 \uC5D4\uC9C4\uC785\uB2C8\uB2E4.",
+    hiddenInUi: true,
+    uiScope: "runtime",
+    description: "\uD55C\uAD6D\uC5B4 \uC74C\uC131 \uC778\uC2DD \uBAA8\uB378\uC744 \uC2E4\uD589\uD558\uB294 \uD544\uC218 \uC5D4\uC9C4\uC785\uB2C8\uB2E4.",
     sizeHint: "\uC57D 60 MB",
     kind: "archive",
     targetBase: "runtime",
@@ -9687,83 +9718,73 @@ var KOREAN_AUDIO_ARTIFACTS = [
     requiredMarkers: [`sherpa-onnx-offline${EXE}`, `sherpa-onnx-offline-tts${EXE}`]
   },
   {
-    id: "tts-zonos3-mini",
-    name: "ZONOS3-Mini \uBCF4\uC774\uC2A4 \uD074\uB85C\uB2DD \uBAA8\uB378",
+    id: "tts-qwen3-1.7b-base",
+    name: "Qwen3-TTS 1.7B \uBCF4\uC774\uC2A4 \uD074\uB85C\uB2DD",
     category: "tts",
     recommended: true,
-    description: "\uBAA9\uC18C\uB9AC \uBCF5\uC81C\uC6A9 \xB7 \uC9E7\uC740 \uBAA9\uC18C\uB9AC \uC0D8\uD50C\uB9CC \uB4F1\uB85D\uD558\uBA74 \uCE90\uB9AD\uD130\uAC00 \uADF8 \uBAA9\uC18C\uB9AC\uB85C \uD55C\uAD6D\uC5B4 \uB300\uC0AC\uB97C \uB9D0\uD569\uB2C8\uB2E4.",
-    sizeHint: "\uC57D 1.4 GB",
+    hiddenInUi: false,
+    uiScope: "main",
+    description: "\uC9E7\uC740 \uBAA9\uC18C\uB9AC \uC0D8\uD50C\uC744 \uB4F1\uB85D\uD558\uBA74 \uCE90\uB9AD\uD130\uAC00 \uADF8 \uBAA9\uC18C\uB9AC\uB85C \uD55C\uAD6D\uC5B4 \uB300\uC0AC\uB97C \uC790\uC5F0\uC2A4\uB7FD\uAC8C \uBCF5\uC81C\uD569\uB2C8\uB2E4.",
+    sizeHint: "\uC57D 2.4 GB",
     kind: "files",
     targetBase: "models",
-    targetSubpath: path12.join("audio", "ZONOS3-Mini-GGUF"),
+    targetSubpath: path12.join("audio", "Qwen3-TTS-1.7B-Base"),
     files: [
       {
-        url: "https://huggingface.co/Zyphra/ZONOS3-Mini/resolve/main/gguf/backbone-ptq.gguf",
-        relativeDest: "backbone-ptq.gguf"
-      },
-      {
-        url: "https://huggingface.co/Zyphra/ZONOS3-Mini/resolve/main/gguf/zac-keep2.gguf",
-        relativeDest: "zac-keep2.gguf"
-      },
-      {
-        url: "https://huggingface.co/Zyphra/ZONOS3-Mini/resolve/main/gguf/spk-encoder.gguf",
-        relativeDest: "spk-encoder.gguf"
-      },
-      {
-        url: "https://raw.githubusercontent.com/0xShug0/audio.cpp/main/model_specs/zonos3.json",
-        relativeDest: "zonos3.json"
+        url: "https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/main/Qwen3-TTS-12Hz-1.7B-Base-GGUF/qwen3-tts-12hz-1.7b-base-q8_0_v2.gguf",
+        relativeDest: "qwen3-tts-12hz-1.7b-base-q8_0_v2.gguf"
       }
     ],
-    requiredMarkers: ["backbone-ptq.gguf", "zac-keep2.gguf", "spk-encoder.gguf"]
+    requiredMarkers: ["qwen3-tts-12hz-1.7b-base-q8_0_v2.gguf"]
   },
   {
-    id: "tts-supertonic3-ko",
-    name: "Supertonic-3 \uD55C\uAD6D\uC5B4 \uAE30\uBCF8 \uC74C\uC131",
+    id: "tts-qwen3-1.7b-voicedesign",
+    name: "Qwen3-TTS 1.7B \uBCF4\uC774\uC2A4 \uB514\uC790\uC778",
     category: "tts",
-    recommended: true,
-    description: "\uAE30\uBCF8 \uD55C\uAD6D\uC5B4 \uBAA9\uC18C\uB9AC 10\uC885\uC6A9 \xB7 \uBCC4\uB3C4 \uB179\uC74C \uC5C6\uC774 \uBC14\uB85C \uC4F8 \uC218 \uC788\uB294 \uBE60\uB974\uACE0 \uC790\uC5F0\uC2A4\uB7EC\uC6B4 \uD55C\uAD6D\uC5B4 \uBAA9\uC18C\uB9AC\uC785\uB2C8\uB2E4.",
-    sizeHint: "\uC57D 145 MB",
+    recommended: false,
+    hiddenInUi: true,
+    uiScope: "voice_create",
+    description: "\uAE00\uB85C \uC6D0\uD558\uB294 \uBAA9\uC18C\uB9AC \uD2B9\uC9D5\uC744 \uBB18\uC0AC\uD574 \uC0C8 \uCE90\uB9AD\uD130 \uC0D8\uD50C\uC744 \uC9C1\uC811 \uC0DD\uC131\uD569\uB2C8\uB2E4.",
+    sizeHint: "\uC57D 2.4 GB",
     kind: "files",
     targetBase: "models",
-    targetSubpath: path12.join("audio", "supertonic-3-ko"),
+    targetSubpath: path12.join("audio", "Qwen3-TTS-1.7B-VoiceDesign"),
     files: [
       {
-        url: "https://huggingface.co/csukuangfj2/sherpa-onnx-supertonic-3-tts-int8-2026-05-11/resolve/main/duration_predictor.int8.onnx",
-        relativeDest: "duration_predictor.int8.onnx"
-      },
-      {
-        url: "https://huggingface.co/csukuangfj2/sherpa-onnx-supertonic-3-tts-int8-2026-05-11/resolve/main/text_encoder.int8.onnx",
-        relativeDest: "text_encoder.int8.onnx"
-      },
-      {
-        url: "https://huggingface.co/csukuangfj2/sherpa-onnx-supertonic-3-tts-int8-2026-05-11/resolve/main/vector_estimator.int8.onnx",
-        relativeDest: "vector_estimator.int8.onnx"
-      },
-      {
-        url: "https://huggingface.co/csukuangfj2/sherpa-onnx-supertonic-3-tts-int8-2026-05-11/resolve/main/vocoder.int8.onnx",
-        relativeDest: "vocoder.int8.onnx"
-      },
-      {
-        url: "https://huggingface.co/csukuangfj2/sherpa-onnx-supertonic-3-tts-int8-2026-05-11/resolve/main/voice.bin",
-        relativeDest: "voice.bin"
-      },
-      {
-        url: "https://huggingface.co/csukuangfj2/sherpa-onnx-supertonic-3-tts-int8-2026-05-11/resolve/main/tts.json",
-        relativeDest: "tts.json"
-      },
-      {
-        url: "https://huggingface.co/csukuangfj2/sherpa-onnx-supertonic-3-tts-int8-2026-05-11/resolve/main/unicode_indexer.bin",
-        relativeDest: "unicode_indexer.bin"
+        url: "https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/main/Qwen3-TTS-12Hz-1.7B-VoiceDesign-GGUF/qwen3-tts-12hz-1.7b-voicedesign-q8_0.gguf",
+        relativeDest: "qwen3-tts-12hz-1.7b-voicedesign-q8_0.gguf"
       }
     ],
-    requiredMarkers: ["duration_predictor.int8.onnx", "vocoder.int8.onnx", "tts.json", "voice.bin"]
+    requiredMarkers: ["qwen3-tts-12hz-1.7b-voicedesign-q8_0.gguf"]
+  },
+  {
+    id: "tts-qwen3-1.7b-customvoice",
+    name: "Qwen3-TTS 1.7B \uCEE4\uC2A4\uD140 \uBCF4\uC774\uC2A4",
+    category: "tts",
+    recommended: false,
+    hiddenInUi: true,
+    uiScope: "voice_create",
+    description: "\uCC38\uC870 \uB179\uC74C \uC5C6\uC774 \uAE30\uBCF8 \uD654\uC790 9\uC885\uACFC \uAC10\uC815 \uC9C0\uC2DC\uB85C \uBC14\uB85C \uB300\uC0AC\uB97C \uD569\uC131\uD569\uB2C8\uB2E4.",
+    sizeHint: "\uC57D 2.4 GB",
+    kind: "files",
+    targetBase: "models",
+    targetSubpath: path12.join("audio", "Qwen3-TTS-1.7B-CustomVoice"),
+    files: [
+      {
+        url: "https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/main/Qwen3-TTS-12Hz-1.7B-CustomVoice-GGUF/qwen3-tts-12hz-1.7b-customvoice-q8_0.gguf",
+        relativeDest: "qwen3-tts-12hz-1.7b-customvoice-q8_0.gguf"
+      }
+    ],
+    requiredMarkers: ["qwen3-tts-12hz-1.7b-customvoice-q8_0.gguf"]
   },
   {
     id: "stt-qwen3-asr-0.6b",
     name: "Qwen3-ASR 0.6B \uD55C\uAD6D\uC5B4 \uC74C\uC131 \uC778\uC2DD",
     category: "stt",
     recommended: true,
-    description: "\uB0B4 \uB9D0 \uBC1B\uC544\uC4F0\uAE30\uC6A9(\uCD94\uCC9C 1\uC21C\uC704) \xB7 PC\uC5D0\uC11C \uAC00\uC7A5 \uB192\uC740 \uC815\uD655\uB3C4\uB85C \uD55C\uAD6D\uC5B4 \uC74C\uC131\uC744 \uAE00\uC790\uB85C \uBC14\uAFD4\uC90D\uB2C8\uB2E4.",
+    hiddenInUi: false,
+    uiScope: "main",
+    description: "PC\uC5D0\uC11C \uB192\uC740 \uC815\uD655\uB3C4\uB85C \uD55C\uAD6D\uC5B4 \uC74C\uC131\uC744 \uD14D\uC2A4\uD2B8\uB85C \uBCC0\uD658\uD569\uB2C8\uB2E4.",
     sizeHint: "\uC57D 520 MB",
     kind: "files",
     targetBase: "models",
@@ -9797,42 +9818,13 @@ var KOREAN_AUDIO_ARTIFACTS = [
     requiredMarkers: ["conv_frontend.onnx", "encoder.int8.onnx", "decoder.int8.onnx"]
   },
   {
-    id: "stt-zipformer-ko",
-    name: "Zipformer \uD55C\uAD6D\uC5B4 \uACBD\uB7C9 \uC74C\uC131 \uC778\uC2DD",
-    category: "stt",
-    recommended: true,
-    description: "\uBE60\uB978 \uBC1B\uC544\uC4F0\uAE30\uC6A9 \xB7 \uC6A9\uB7C9\uC774 \uC791\uACE0 \uBC18\uC751 \uC18D\uB3C4\uAC00 \uBE68\uB77C \uAC00\uBCCD\uAC8C \uD55C\uAD6D\uC5B4 \uB9D0\uD558\uAE30 \uC785\uB825\uC744 \uC4F8 \uB54C \uC88B\uC2B5\uB2C8\uB2E4.",
-    sizeHint: "\uC57D 73 MB",
-    kind: "archive",
-    targetBase: "models",
-    targetSubpath: path12.join("audio", "zipformer-ko"),
-    archiveUrl: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-zipformer-korean-2024-06-24.tar.bz2",
-    requiredMarkers: ["tokens.txt"]
-  },
-  {
-    id: "vad-silero",
-    name: "Silero VAD \uBB34\uC74C \uAC10\uC9C0\uAE30",
-    category: "vad",
-    recommended: true,
-    description: "\uB9D0\uB05D \uC790\uB3D9 \uAC10\uC9C0\uC6A9 \xB7 \uCE68\uBB35 \uAD6C\uAC04\uC744 \uC790\uB3D9\uC73C\uB85C \uAC78\uB7EC \uBC1B\uC544\uC4F0\uAE30 \uC815\uD655\uB3C4\uC640 \uC18D\uB3C4\uB97C \uB192\uC5EC\uC90D\uB2C8\uB2E4.",
-    sizeHint: "\uC57D 2 MB",
-    kind: "single_file",
-    targetBase: "models",
-    targetSubpath: path12.join("audio", "silero_vad.onnx"),
-    files: [
-      {
-        url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
-        relativeDest: "silero_vad.onnx"
-      }
-    ],
-    requiredMarkers: ["silero_vad.onnx"]
-  },
-  {
     id: "stt-whisper-ko-turbo",
     name: "Whisper Large v3 Turbo",
     category: "stt",
     recommended: false,
-    description: "\uB2E4\uAD6D\uC5B4\xB7\uC18C\uC74C \uD658\uACBD \uBC1B\uC544\uC4F0\uAE30\uC6A9 \xB7 \uC678\uAD6D\uC5B4\uAC00 \uC11E\uC774\uAC70\uB098 \uC8FC\uBCC0 \uC18C\uC74C\uC774 \uC788\uB294 \uC74C\uC131\uC744 \uC548\uC815\uC801\uC73C\uB85C \uC778\uC2DD\uD569\uB2C8\uB2E4.",
+    hiddenInUi: false,
+    uiScope: "main",
+    description: "\uC678\uAD6D\uC5B4\uAC00 \uC11E\uC774\uAC70\uB098 \uC8FC\uBCC0 \uC18C\uC74C\uC774 \uC788\uB294 \uC74C\uC131\uC744 \uC548\uC815\uC801\uC73C\uB85C \uC778\uC2DD\uD569\uB2C8\uB2E4.",
     sizeHint: "\uC57D 547 MB",
     kind: "single_file",
     targetBase: "models",
@@ -9980,6 +9972,32 @@ function detectZonosBinaries(cfg, runtimeDir) {
     if (!cliPath) cliPath = findFileRecursive(dir, `audiocpp_cli${EXE}`, 3);
   }
   return { serverPath, cliPath };
+}
+function detectQwen3TtsModel(serverCfg, variant) {
+  const folderNames = variant === "base" ? ["Qwen3-TTS-1.7B-Base", "Qwen3-TTS-12Hz-1.7B-Base-GGUF"] : variant === "voicedesign" ? ["Qwen3-TTS-1.7B-VoiceDesign", "Qwen3-TTS-12Hz-1.7B-VoiceDesign-GGUF"] : ["Qwen3-TTS-1.7B-CustomVoice", "Qwen3-TTS-12Hz-1.7B-CustomVoice-GGUF"];
+  const preferredFile = variant === "base" ? "qwen3-tts-12hz-1.7b-base-q8_0_v2.gguf" : variant === "voicedesign" ? "qwen3-tts-12hz-1.7b-voicedesign-q8_0.gguf" : "qwen3-tts-12hz-1.7b-customvoice-q8_0.gguf";
+  const fallbackRe = variant === "base" ? /^qwen3-tts.*base.*\.gguf$/i : variant === "voicedesign" ? /^qwen3-tts.*voicedesign.*\.gguf$/i : /^qwen3-tts.*customvoice.*\.gguf$/i;
+  const audioRoots = resolveAudioModelsRoots(serverCfg);
+  const dirs = [];
+  for (const r of audioRoots) {
+    for (const folder of folderNames) {
+      dirs.push(path12.join(r, folder));
+    }
+    dirs.push(r);
+  }
+  const uniqueDirs = [...new Set(dirs.map((d) => path12.resolve(d)))];
+  for (const dir of uniqueDirs) {
+    if (!existsSync12(dir)) continue;
+    const exact = findFileRecursive(dir, preferredFile, 2);
+    if (exact) {
+      return { dir: path12.dirname(exact), modelPath: exact };
+    }
+    const matched = findMatchingFileRecursive(dir, (n) => fallbackRe.test(n), 2);
+    if (matched) {
+      return { dir: path12.dirname(matched), modelPath: matched };
+    }
+  }
+  return { dir: "", modelPath: "" };
 }
 function detectZonosModels(cfg, serverCfg) {
   const roots = [
@@ -10141,8 +10159,8 @@ function buildBinaryEnv(binaryPath) {
     ...IS_WIN2 ? { Path: merged } : {}
   };
 }
-var activeZonosServer = null;
-var zonosStartPromise = null;
+var activeAudioCppServer = null;
+var audioCppStartPromise = null;
 var zonosIdleTimer = null;
 var zonosLastUsedAt = 0;
 var DEFAULT_ZONOS_IDLE_UNLOAD_MS = 18e4;
@@ -10159,24 +10177,30 @@ function touchZonosActivity(idleUnloadMs = DEFAULT_ZONOS_IDLE_UNLOAD_MS) {
   zonosIdleTimer = setTimeout(() => {
     zonosIdleTimer = null;
     if (Date.now() - zonosLastUsedAt >= idleUnloadMs - 500) {
-      void stopZonosServer();
+      void stopAudioCppServer();
     }
   }, idleUnloadMs);
   zonosIdleTimer.unref?.();
 }
 function isZonosServerRunning() {
-  return Boolean(activeZonosServer && activeZonosServer.child.exitCode === null && !activeZonosServer.child.killed);
+  return Boolean(
+    activeAudioCppServer && activeAudioCppServer.child.exitCode === null && !activeAudioCppServer.child.killed
+  );
+}
+function getActiveAudioCppModelId() {
+  if (!isZonosServerRunning() || !activeAudioCppServer) return null;
+  return activeAudioCppServer.modelId;
 }
 function getActiveZonosServerBackend() {
-  if (!isZonosServerRunning() || !activeZonosServer) return null;
-  return activeZonosServer.backend;
+  if (!isZonosServerRunning() || !activeAudioCppServer) return null;
+  return activeAudioCppServer.backend;
 }
-async function stopZonosServer(opts) {
+async function stopAudioCppServer(opts) {
   clearZonosIdleTimer();
-  const cur = activeZonosServer;
-  activeZonosServer = null;
+  const cur = activeAudioCppServer;
+  activeAudioCppServer = null;
   if (!opts?.keepStartLock) {
-    zonosStartPromise = null;
+    audioCppStartPromise = null;
   }
   if (!cur) return;
   try {
@@ -10213,10 +10237,13 @@ async function stopZonosServer(opts) {
     rmSync7(cur.configPath, { force: true });
   }
 }
+async function stopZonosServer(opts) {
+  return stopAudioCppServer(opts);
+}
 process.once("exit", () => {
-  if (activeZonosServer && activeZonosServer.child.exitCode === null && !activeZonosServer.child.killed) {
+  if (activeAudioCppServer && activeAudioCppServer.child.exitCode === null && !activeAudioCppServer.child.killed) {
     try {
-      activeZonosServer.child.kill();
+      activeAudioCppServer.child.kill();
     } catch {
     }
   }
@@ -10252,6 +10279,23 @@ function buildZonosServerConfigPayload(params) {
     ]
   };
 }
+function buildQwen3TtsServerConfigPayload(params) {
+  return {
+    models: [
+      {
+        id: params.modelId,
+        family: "qwen3_tts",
+        path: params.modelPath,
+        task: params.task,
+        mode: "offline",
+        backend: params.backend,
+        session_options: {
+          "qwen3_tts.voice_prompt_cache_slots": params.modelId === "qwen3_tts_base" ? 4 : 0
+        }
+      }
+    ]
+  };
+}
 function buildZonosServerArgs(params) {
   return [
     "--host",
@@ -10277,9 +10321,41 @@ function buildZonosServerArgs(params) {
     params.configPath
   ];
 }
-async function ensureZonosServerRunning(params) {
+function buildQwen3TtsServerArgs(params) {
+  return [
+    "--host",
+    "127.0.0.1",
+    "--port",
+    String(params.port),
+    "--no-ui",
+    "--backend",
+    params.backend,
+    "--threads",
+    "6",
+    "--voice-dir",
+    params.voicesDirPath,
+    "--model",
+    params.modelPath,
+    "--family",
+    "qwen3_tts",
+    "--task",
+    params.task,
+    "--mode",
+    "offline",
+    "--config",
+    params.configPath
+  ];
+}
+async function ensureAudioCppServerRunning(params) {
   const baseUrl = `http://127.0.0.1:${params.port}`;
-  if (activeZonosServer && activeZonosServer.child.exitCode === null && !activeZonosServer.child.killed && activeZonosServer.port === params.port && activeZonosServer.backend === params.backend && activeZonosServer.modelPath === params.backbonePath) {
+  while (audioCppStartPromise) {
+    try {
+      await audioCppStartPromise;
+    } catch {
+      break;
+    }
+  }
+  if (activeAudioCppServer && activeAudioCppServer.child.exitCode === null && !activeAudioCppServer.child.killed && activeAudioCppServer.port === params.port && activeAudioCppServer.backend === params.backend && activeAudioCppServer.family === params.family && activeAudioCppServer.modelId === params.modelId && activeAudioCppServer.task === params.task && activeAudioCppServer.modelPath === params.modelPath) {
     try {
       const res = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(1200) });
       if (res.ok) {
@@ -10289,18 +10365,29 @@ async function ensureZonosServerRunning(params) {
     } catch {
     }
   }
-  if (zonosStartPromise) return zonosStartPromise;
-  zonosStartPromise = (async () => {
+  audioCppStartPromise = (async () => {
     await stopZonosServer({ keepStartLock: true });
     mkdirSync8(params.voicesDirPath, { recursive: true });
-    const cfgPath = path12.join(os6.tmpdir(), `rona-zonos3-server-${params.port}.json`);
-    const serverConfigPayload = buildZonosServerConfigPayload({
-      backbonePath: params.backbonePath,
+    const cfgPath = path12.join(os6.tmpdir(), `rona-audiocpp-${params.modelId}-${params.port}.json`);
+    const serverConfigPayload = params.family === "zonos3" ? buildZonosServerConfigPayload({
+      backbonePath: params.modelPath,
+      backend: params.backend
+    }) : buildQwen3TtsServerConfigPayload({
+      modelId: params.modelId,
+      modelPath: params.modelPath,
+      task: params.task,
       backend: params.backend
     });
     writeFileSync6(cfgPath, JSON.stringify(serverConfigPayload, null, 2), "utf8");
-    const args = buildZonosServerArgs({
-      backbonePath: params.backbonePath,
+    const args = params.family === "zonos3" ? buildZonosServerArgs({
+      backbonePath: params.modelPath,
+      backend: params.backend,
+      port: params.port,
+      voicesDirPath: params.voicesDirPath,
+      configPath: cfgPath
+    }) : buildQwen3TtsServerArgs({
+      modelPath: params.modelPath,
+      task: params.task,
       backend: params.backend,
       port: params.port,
       voicesDirPath: params.voicesDirPath,
@@ -10315,37 +10402,54 @@ async function ensureZonosServerRunning(params) {
     const spawnErrBox = { error: null };
     child.on("error", (err) => {
       spawnErrBox.error = err;
-      if (activeZonosServer?.child === child) {
-        activeZonosServer = null;
+      if (activeAudioCppServer?.child === child) {
+        activeAudioCppServer = null;
       }
     });
-    activeZonosServer = {
+    activeAudioCppServer = {
       child,
       port: params.port,
       backend: params.backend,
-      modelPath: params.backbonePath,
+      family: params.family,
+      modelId: params.modelId,
+      task: params.task,
+      modelPath: params.modelPath,
       voicesDir: params.voicesDirPath,
       configPath: cfgPath
     };
     child.once("exit", () => {
-      if (activeZonosServer?.child === child) {
-        activeZonosServer = null;
+      if (activeAudioCppServer?.child === child) {
+        activeAudioCppServer = null;
       }
       rmSync7(cfgPath, { force: true });
     });
     const healthy = spawnErrBox.error ? false : await waitForZonosHealth(baseUrl, child, 25e3);
     if (!healthy) {
-      await stopZonosServer({ keepStartLock: true });
+      await stopAudioCppServer({ keepStartLock: true });
+      const engineLabel = params.family === "zonos3" ? "ZONOS3-Mini" : "Qwen3-TTS";
       throw new Error(
-        spawnErrBox.error ? `ZONOS3-Mini \uC74C\uC131 \uC11C\uBC84\uB97C \uC2E4\uD589\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4: ${spawnErrBox.error.message}` : "ZONOS3-Mini \uC74C\uC131 \uC11C\uBC84\uAC00 \uC900\uBE44 \uC2DC\uAC04 \uB0B4\uC5D0 \uC751\uB2F5\uD558\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4."
+        spawnErrBox.error ? `${engineLabel} \uC74C\uC131 \uC11C\uBC84\uB97C \uC2E4\uD589\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4: ${spawnErrBox.error.message}` : `${engineLabel} \uC74C\uC131 \uC11C\uBC84\uAC00 \uC900\uBE44 \uC2DC\uAC04 \uB0B4\uC5D0 \uC751\uB2F5\uD558\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4.`
       );
     }
     touchZonosActivity();
     return baseUrl;
   })().finally(() => {
-    zonosStartPromise = null;
+    audioCppStartPromise = null;
   });
-  return zonosStartPromise;
+  return audioCppStartPromise;
+}
+async function ensureZonosServerRunning(params) {
+  return ensureAudioCppServerRunning({
+    serverBinaryPath: params.serverBinaryPath,
+    family: "zonos3",
+    modelId: "zonos3",
+    task: "clon",
+    modelPath: params.backbonePath,
+    backend: params.backend,
+    port: params.port,
+    voicesDirPath: params.voicesDirPath,
+    spawnImpl: params.spawnImpl
+  });
 }
 var audioInstallState = {
   running: false,
@@ -10480,30 +10584,25 @@ function resolveInstalledArtifactInfo(serverCfg, spec) {
     if (sOff || sTts) {
       return { installed: true, path: path12.dirname(sOff || sTts) };
     }
-  } else if (spec.id === "tts-zonos3-mini") {
-    const zm = detectZonosModels(audio, serverCfg);
-    if (zm.backbonePath) {
-      return { installed: true, path: zm.dir || path12.dirname(zm.backbonePath) };
+  } else if (spec.id === "tts-qwen3-1.7b-base") {
+    const q = detectQwen3TtsModel(serverCfg, "base");
+    if (q.modelPath) {
+      return { installed: true, path: q.dir || path12.dirname(q.modelPath) };
     }
-  } else if (spec.id === "tts-supertonic3-ko") {
-    const sm = detectSupertonicModels(audio, serverCfg);
-    if (sm.dir) {
-      return { installed: true, path: sm.dir };
+  } else if (spec.id === "tts-qwen3-1.7b-voicedesign") {
+    const q = detectQwen3TtsModel(serverCfg, "voicedesign");
+    if (q.modelPath) {
+      return { installed: true, path: q.dir || path12.dirname(q.modelPath) };
+    }
+  } else if (spec.id === "tts-qwen3-1.7b-customvoice") {
+    const q = detectQwen3TtsModel(serverCfg, "customvoice");
+    if (q.modelPath) {
+      return { installed: true, path: q.dir || path12.dirname(q.modelPath) };
     }
   } else if (spec.id === "stt-qwen3-asr-0.6b") {
     const qm = detectQwen3AsrModels(audio, serverCfg);
     if (qm.dir) {
       return { installed: true, path: qm.dir };
-    }
-  } else if (spec.id === "stt-zipformer-ko") {
-    const zfm = detectZipformerKoModels(audio, serverCfg);
-    if (zfm.dir) {
-      return { installed: true, path: zfm.dir };
-    }
-  } else if (spec.id === "vad-silero") {
-    const vadPath = detectSileroVadPath(audio, serverCfg);
-    if (vadPath) {
-      return { installed: true, path: vadPath };
     }
   } else if (spec.id === "stt-whisper-ko-turbo") {
     const wm = detectWhisperModel(audio, serverCfg);
@@ -10525,6 +10624,9 @@ function resolveInstalledArtifactInfo(serverCfg, spec) {
   }
   return { installed: false, path: defaultTarget };
 }
+function isArtifactInstalled(serverCfg, spec) {
+  return resolveInstalledArtifactInfo(serverCfg, spec).installed;
+}
 function getAudioCatalog(serverCfg) {
   return {
     ok: true,
@@ -10535,6 +10637,8 @@ function getAudioCatalog(serverCfg) {
         name: spec.name,
         category: spec.category,
         recommended: spec.recommended,
+        hiddenInUi: Boolean(spec.hiddenInUi),
+        uiScope: spec.uiScope,
         description: spec.description,
         sizeHint: spec.sizeHint,
         sizeBytes: info.installed ? computePathDiskBytes(info.path) : 0,
@@ -10545,46 +10649,66 @@ function getAudioCatalog(serverCfg) {
     installStatus: getAudioInstallStatus()
   };
 }
-function buildOptimalPcAudioConfigForInstalledArtifacts(currentAudio, completedIds, serverCfg) {
+function buildOptimalPcAudioConfigForInstalledArtifacts(currentAudio, completedIds, _serverCfg) {
   const next = {
     ...currentAudio,
     koreanTextNormalize: true
   };
   const idSet = new Set(completedIds);
-  if (idSet.has("tts-zonos3-mini")) {
-    next.ttsProvider = "zonos3_clone";
+  if (idSet.has("tts-qwen3-1.7b-base") || idSet.has("tts-qwen3-1.7b-voicedesign") || idSet.has("tts-qwen3-1.7b-customvoice") || idSet.has("tts-zonos3-mini") || idSet.has("tts-supertonic3-ko")) {
+    next.ttsProvider = "qwen3_tts_clone";
     next.zonosBackend = currentAudio.zonosBackend || "cpu";
-  } else if (idSet.has("tts-supertonic3-ko")) {
-    if (next.ttsProvider !== "zonos3_clone") {
-      next.ttsProvider = "supertonic3_ko";
-    }
-    next.supertonicSteps = Math.max(8, Number(currentAudio.supertonicSteps) || 8);
   }
   if (idSet.has("stt-qwen3-asr-0.6b")) {
     next.sttProvider = "qwen3_asr_local";
-  } else if (idSet.has("stt-zipformer-ko")) {
-    next.sttProvider = "zipformer_ko_local";
   } else if (idSet.has("stt-whisper-ko-turbo")) {
     next.sttProvider = "whisper_local";
   }
-  if (idSet.has("vad-silero")) {
-    const vadSpec = KOREAN_AUDIO_ARTIFACTS.find((a) => a.id === "vad-silero");
-    if (vadSpec) {
-      next.sileroVadModelPath = resolveArtifactTargetPath(serverCfg, vadSpec);
-    }
-  }
   return next;
+}
+var QWEN3_TTS_ARTIFACT_IDS = /* @__PURE__ */ new Set([
+  "tts-qwen3-1.7b-base",
+  "tts-qwen3-1.7b-voicedesign",
+  "tts-qwen3-1.7b-customvoice"
+]);
+function resolveInstallQueueWithDependencies(serverCfg, artifactIds) {
+  const uniqueIds = [...new Set(artifactIds.map((s) => s.trim()).filter(Boolean))];
+  const resolvedSpecs = [];
+  const added = /* @__PURE__ */ new Set();
+  const pushSpecById = (id) => {
+    if (added.has(id)) return;
+    const spec = KOREAN_AUDIO_ARTIFACTS.find((a) => a.id === id);
+    if (!spec) return;
+    added.add(spec.id);
+    resolvedSpecs.push(spec);
+  };
+  for (const rawId of uniqueIds) {
+    const spec = KOREAN_AUDIO_ARTIFACTS.find((a) => a.id === rawId);
+    if (!spec) continue;
+    if (QWEN3_TTS_ARTIFACT_IDS.has(spec.id)) {
+      const audioCppSpec = KOREAN_AUDIO_ARTIFACTS.find((a) => a.id === "runtime-audiocpp");
+      if (audioCppSpec && !isArtifactInstalled(serverCfg, audioCppSpec)) {
+        pushSpecById("runtime-audiocpp");
+      }
+    } else if (spec.id === "stt-qwen3-asr-0.6b") {
+      const sherpaSpec = KOREAN_AUDIO_ARTIFACTS.find((a) => a.id === "runtime-sherpa-onnx");
+      if (sherpaSpec && !isArtifactInstalled(serverCfg, sherpaSpec)) {
+        pushSpecById("runtime-sherpa-onnx");
+      }
+    }
+    pushSpecById(spec.id);
+  }
+  return resolvedSpecs;
 }
 function startAudioArtifactInstall(serverCfg, artifactIds, options) {
   if (audioInstallState.running) {
     return {
       accepted: false,
       status: getAudioInstallStatus(),
-      error: "\uC774\uBBF8 \uC74C\uC131 \uBAA8\uB378 \uB610\uB294 \uB7F0\uD0C0\uC784\uC744 \uC124\uCE58\uD558\uACE0 \uC788\uC2B5\uB2C8\uB2E4."
+      error: "\uC774\uBBF8 \uC74C\uC131 \uBAA8\uB378 \uB610\uB294 \uC2E4\uD589 \uC5D4\uC9C4\uC744 \uC124\uCE58\uD558\uACE0 \uC788\uC2B5\uB2C8\uB2E4."
     };
   }
-  const uniqueIds = [...new Set(artifactIds.map((s) => s.trim()).filter(Boolean))];
-  const specs = uniqueIds.map((id) => KOREAN_AUDIO_ARTIFACTS.find((a) => a.id === id)).filter((a) => Boolean(a));
+  const specs = resolveInstallQueueWithDependencies(serverCfg, artifactIds);
   if (specs.length === 0) {
     return {
       accepted: false,
@@ -10677,19 +10801,17 @@ var AUDIO_ARTIFACT_ALIAS_MAP = {
   "audiocpp": "runtime-audiocpp",
   "runtime-sherpa-onnx": "runtime-sherpa-onnx",
   "sherpa-onnx": "runtime-sherpa-onnx",
-  "tts-zonos3-mini": "tts-zonos3-mini",
-  "zonos3-mini": "tts-zonos3-mini",
-  "zonos3": "tts-zonos3-mini",
-  "tts-supertonic3-ko": "tts-supertonic3-ko",
-  "supertonic-3-ko": "tts-supertonic3-ko",
-  "supertonic3": "tts-supertonic3-ko",
+  "tts-qwen3-1.7b-base": "tts-qwen3-1.7b-base",
+  "qwen3-tts-1.7b-base": "tts-qwen3-1.7b-base",
+  "qwen3-tts-base": "tts-qwen3-1.7b-base",
+  "tts-qwen3-1.7b-voicedesign": "tts-qwen3-1.7b-voicedesign",
+  "qwen3-tts-1.7b-voicedesign": "tts-qwen3-1.7b-voicedesign",
+  "qwen3-tts-voicedesign": "tts-qwen3-1.7b-voicedesign",
+  "tts-qwen3-1.7b-customvoice": "tts-qwen3-1.7b-customvoice",
+  "qwen3-tts-1.7b-customvoice": "tts-qwen3-1.7b-customvoice",
+  "qwen3-tts-customvoice": "tts-qwen3-1.7b-customvoice",
   "stt-qwen3-asr-0.6b": "stt-qwen3-asr-0.6b",
   "qwen3-asr-0.6b": "stt-qwen3-asr-0.6b",
-  "stt-zipformer-ko": "stt-zipformer-ko",
-  "zipformer-ko": "stt-zipformer-ko",
-  "vad-silero": "vad-silero",
-  "silero_vad.onnx": "vad-silero",
-  "silero-vad": "vad-silero",
   "stt-whisper-ko-turbo": "stt-whisper-ko-turbo",
   "whisper-ko-turbo": "stt-whisper-ko-turbo",
   "whisper": "stt-whisper-ko-turbo"
@@ -10740,8 +10862,8 @@ async function uninstallAudioArtifact(serverCfg, rawArtifactId, env) {
       error: "\uD604\uC7AC \uC124\uCE58\uAC00 \uC9C4\uD589 \uC911\uC778 \uC74C\uC131 \uBAA8\uB378\uC740 \uC0AD\uC81C\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4. \uC124\uCE58\uB97C \uBA3C\uC800 \uCDE8\uC18C\uD574 \uC8FC\uC138\uC694."
     };
   }
-  if (spec.id === "runtime-audiocpp" || spec.id === "tts-zonos3-mini") {
-    await stopZonosServer();
+  if (spec.id === "runtime-audiocpp" || spec.id === "tts-qwen3-1.7b-base" || spec.id === "tts-qwen3-1.7b-voicedesign" || spec.id === "tts-qwen3-1.7b-customvoice") {
+    await stopAudioCppServer();
   }
   const allowedParents = spec.targetBase === "runtime" ? [path12.resolve(serverCfg.runtime_dir)] : [...resolveAudioModelsRoots(serverCfg), path12.resolve(appRoot(), "models")];
   const installedInfo = resolveInstalledArtifactInfo(serverCfg, spec);
@@ -10831,23 +10953,36 @@ function getAudioStatus(serverCfg, env) {
     }
   };
   const zonosBins = detectZonosBinaries(audio, runtimeDir);
+  const qwenBaseModel = detectQwen3TtsModel(serverCfg, "base");
+  const qwenVoiceDesignModel = detectQwen3TtsModel(serverCfg, "voicedesign");
+  const qwenCustomVoiceModel = detectQwen3TtsModel(serverCfg, "customvoice");
   const zonosModels = detectZonosModels(audio, serverCfg);
   const supertonicModels = detectSupertonicModels(audio, serverCfg);
   const legacyTtsBin = detectLegacyTtsBinary(audio, runtimeDir);
   const hasExternalUrl = Boolean(audio.externalCloneApiUrl && /^https?:\/\//i.test(audio.externalCloneApiUrl));
   const windowsSapiAvailable = IS_WIN2 && audio.ttsProvider === "local_tts";
+  const audioCppBin = zonosBins.serverPath || zonosBins.cliPath;
+  const qwen3BaseAvailable = Boolean(audioCppBin && qwenBaseModel.modelPath);
+  const qwen3VoiceDesignAvailable = Boolean(audioCppBin && qwenVoiceDesignModel.modelPath);
+  const qwen3CustomVoiceAvailable = Boolean(audioCppBin && qwenCustomVoiceModel.modelPath);
   const ttsEngines = {
+    qwen3_tts_clone: {
+      available: Boolean(qwen3BaseAvailable || qwen3CustomVoiceAvailable),
+      binaryPath: audioCppBin,
+      modelPath: qwenBaseModel.modelPath || qwenCustomVoiceModel.modelPath,
+      ...!audioCppBin ? { reason: "audio.cpp \uC2E4\uD589 \uC5D4\uC9C4\uC774 \uC124\uCE58\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4." } : !qwenBaseModel.modelPath && !qwenCustomVoiceModel.modelPath ? { reason: "Qwen3-TTS 1.7B \uBAA8\uB378\uC774 \uC124\uCE58\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4." } : {}
+    },
     zonos3_clone: {
-      available: Boolean((zonosBins.serverPath || zonosBins.cliPath) && zonosModels.backbonePath && zonosModels.zacPath),
-      binaryPath: zonosBins.serverPath || zonosBins.cliPath,
+      available: Boolean(audioCppBin && zonosModels.backbonePath && zonosModels.zacPath),
+      binaryPath: audioCppBin,
       modelPath: zonosModels.dir,
-      ...!(zonosBins.serverPath || zonosBins.cliPath) ? { reason: "audio.cpp \uB7F0\uD0C0\uC784\uC774 \uC124\uCE58\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4." } : !zonosModels.backbonePath ? { reason: "ZONOS3-Mini GGUF \uBAA8\uB378\uC774 \uC124\uCE58\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4." } : {}
+      ...!audioCppBin ? { reason: "audio.cpp \uC2E4\uD589 \uC5D4\uC9C4\uC774 \uC124\uCE58\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4." } : !zonosModels.backbonePath ? { reason: "ZONOS3-Mini GGUF \uBAA8\uB378\uC774 \uC124\uCE58\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4." } : {}
     },
     supertonic3_ko: {
       available: Boolean(sherpaTtsBin && supertonicModels.dir),
       binaryPath: sherpaTtsBin,
       modelPath: supertonicModels.dir,
-      ...!sherpaTtsBin ? { reason: "sherpa-onnx \uC74C\uC131 \uD569\uC131 \uB7F0\uD0C0\uC784\uC774 \uD544\uC694\uD569\uB2C8\uB2E4." } : !supertonicModels.dir ? { reason: "Supertonic-3 \uD55C\uAD6D\uC5B4 \uBAA8\uB378\uC774 \uC124\uCE58\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4." } : {}
+      ...!sherpaTtsBin ? { reason: "sherpa-onnx \uC2E4\uD589 \uC5D4\uC9C4\uC774 \uD544\uC694\uD569\uB2C8\uB2E4." } : !supertonicModels.dir ? { reason: "Supertonic-3 \uD55C\uAD6D\uC5B4 \uBAA8\uB378\uC774 \uC124\uCE58\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4." } : {}
     },
     external_clone_api: {
       available: hasExternalUrl,
@@ -10877,6 +11012,7 @@ function getAudioStatus(serverCfg, env) {
   const activeSttInfo = activeStt !== "browser_fallback" ? sttEngines[activeStt] : null;
   const sttAvailable = Boolean(activeSttInfo?.available);
   const ttsOrder = [
+    "qwen3_tts_clone",
     "zonos3_clone",
     "supertonic3_ko",
     "external_clone_api",
@@ -10892,9 +11028,13 @@ function getAudioStatus(serverCfg, env) {
   let ttsEngine = "browser_fallback";
   let ttsBinaryPath = "";
   let ttsModelPath = "";
-  if (activeTts === "zonos3_clone") {
+  if (activeTts === "qwen3_tts_clone") {
+    ttsEngine = zonosBins.serverPath ? "qwen3_tts_server" : "qwen3_tts_cli";
+    ttsBinaryPath = audioCppBin;
+    ttsModelPath = qwenBaseModel.modelPath || qwenCustomVoiceModel.modelPath;
+  } else if (activeTts === "zonos3_clone") {
     ttsEngine = zonosBins.serverPath ? "zonos3_server" : "zonos3_cli";
-    ttsBinaryPath = zonosBins.serverPath || zonosBins.cliPath;
+    ttsBinaryPath = audioCppBin;
     ttsModelPath = zonosModels.dir;
   } else if (activeTts === "supertonic3_ko") {
     ttsEngine = "supertonic3_ko";
@@ -10916,8 +11056,9 @@ function getAudioStatus(serverCfg, env) {
     voiceBankCount = 0;
   }
   const recommendedStt = sttOrder.find((p) => sttEngines[p].available) ?? "qwen3_asr_local";
-  const recommendedTts = ttsEngines.zonos3_clone.available ? "zonos3_clone" : ttsEngines.supertonic3_ko.available ? "supertonic3_ko" : "zonos3_clone";
+  const recommendedTts = ttsEngines.qwen3_tts_clone.available ? "qwen3_tts_clone" : ttsEngines.zonos3_clone.available ? "zonos3_clone" : "qwen3_tts_clone";
   const zonosRunning = isZonosServerRunning();
+  const activeModelId = getActiveAudioCppModelId();
   const voiceBankDirPath = voicesDir();
   const cpus = os6.cpus();
   const device = {
@@ -10936,14 +11077,18 @@ function getAudioStatus(serverCfg, env) {
     const info = resolveInstalledArtifactInfo(serverCfg, spec);
     const targetPath = info.path;
     const installed = info.installed;
-    const isZonosSpec = spec.id === "tts-zonos3-mini";
-    const isSupertonicSpec = spec.id === "tts-supertonic3-ko";
-    const isActiveModel = isZonosSpec && activeTts === "zonos3_clone" || isSupertonicSpec && activeTts === "supertonic3_ko" || spec.id === "stt-qwen3-asr-0.6b" && activeStt === "qwen3_asr_local" || spec.id === "stt-zipformer-ko" && activeStt === "zipformer_ko_local" || spec.id === "stt-whisper-ko-turbo" && activeStt === "whisper_local" || spec.id === "vad-silero" && Boolean(sileroVadPath);
-    const statusLabel = !installed ? "not_installed" : isZonosSpec && zonosRunning ? "running" : "ready";
+    const isQwenBase = spec.id === "tts-qwen3-1.7b-base";
+    const isQwenVoiceDesign = spec.id === "tts-qwen3-1.7b-voicedesign";
+    const isQwenCustomVoice = spec.id === "tts-qwen3-1.7b-customvoice";
+    const isRunningThis = zonosRunning && (isQwenBase && activeModelId === "qwen3_tts_base" || isQwenVoiceDesign && activeModelId === "qwen3_tts_voicedesign" || isQwenCustomVoice && activeModelId === "qwen3_tts_customvoice");
+    const isActiveModel = isQwenBase && activeTts === "qwen3_tts_clone" || isQwenVoiceDesign && activeModelId === "qwen3_tts_voicedesign" || isQwenCustomVoice && activeModelId === "qwen3_tts_customvoice" || spec.id === "stt-qwen3-asr-0.6b" && activeStt === "qwen3_asr_local" || spec.id === "stt-whisper-ko-turbo" && activeStt === "whisper_local";
+    const statusLabel = !installed ? "not_installed" : isRunningThis ? "running" : "ready";
     return {
       id: spec.id,
       name: spec.name,
       category: spec.category,
+      hiddenInUi: Boolean(spec.hiddenInUi),
+      uiScope: spec.uiScope,
       installed,
       active: isActiveModel && installed,
       status: statusLabel,
@@ -10984,6 +11129,14 @@ function getAudioStatus(serverCfg, env) {
     voiceBankCount,
     zonosServerRunning: zonosRunning,
     zonosBackend: audio.zonosBackend,
+    activeAudioCppModelId: activeModelId,
+    qwen3Tts: {
+      runtimeInstalled: Boolean(audioCppBin),
+      baseInstalled: Boolean(qwenBaseModel.modelPath),
+      voiceDesignInstalled: Boolean(qwenVoiceDesignModel.modelPath),
+      customVoiceInstalled: Boolean(qwenCustomVoiceModel.modelPath),
+      activeModelId
+    },
     voiceBankDir: voiceBankDirPath,
     device,
     models
@@ -11167,6 +11320,467 @@ async function runLocalStt(serverCfg, body) {
     rmSync7(tmpDir, { recursive: true, force: true });
   }
 }
+var QWEN3_TTS_SAMPLE_RATE = 24e3;
+function timeScaleWavPreservingPitch(wavBuffer, speed) {
+  if (typeof speed !== "number" || !Number.isFinite(speed) || Math.abs(speed - 1) < 0.02) {
+    return wavBuffer;
+  }
+  const clampedSpeed = Math.max(0.5, Math.min(2, speed));
+  const parsed = parseWavBuffer(wavBuffer);
+  if (!parsed || parsed.samples.length < 1024 || parsed.sampleRate <= 0) {
+    return wavBuffer;
+  }
+  const sr = parsed.sampleRate;
+  const input = parsed.samples;
+  const winLen = Math.max(256, Math.round(sr * 0.024));
+  const synHop = Math.max(128, Math.floor(winLen / 2));
+  const anaHop = Math.max(64, Math.round(synHop * clampedSpeed));
+  const searchRadius = Math.max(32, Math.round(sr * 8e-3));
+  const hann = new Float32Array(winLen);
+  for (let i = 0; i < winLen; i++) {
+    hann[i] = 0.5 * (1 - Math.cos(2 * Math.PI * i / (winLen - 1)));
+  }
+  const outLen = Math.max(winLen, Math.round(input.length / clampedSpeed) + winLen);
+  const out = new Float32Array(outLen);
+  const norm = new Float32Array(outLen);
+  let inPos = 0;
+  let outPos = 0;
+  let prevEndInPos = 0;
+  while (inPos + winLen < input.length && outPos + winLen < outLen) {
+    let bestInPos = inPos;
+    if (outPos > 0) {
+      const targetStart = prevEndInPos;
+      const searchStart = Math.max(0, inPos - searchRadius);
+      const searchEnd = Math.min(input.length - winLen, inPos + searchRadius);
+      let bestCorr = -Infinity;
+      const corrLen = Math.min(synHop, winLen);
+      if (targetStart + corrLen <= input.length) {
+        for (let cand = searchStart; cand <= searchEnd; cand += 4) {
+          let corr = 0;
+          for (let k = 0; k < corrLen; k += 2) {
+            corr += input[cand + k] * input[targetStart + k];
+          }
+          if (corr > bestCorr) {
+            bestCorr = corr;
+            bestInPos = cand;
+          }
+        }
+      }
+    }
+    for (let i = 0; i < winLen; i++) {
+      const w = hann[i];
+      out[outPos + i] += input[bestInPos + i] * w;
+      norm[outPos + i] += w;
+    }
+    prevEndInPos = bestInPos + synHop;
+    inPos += anaHop;
+    outPos += synHop;
+  }
+  const finalLen = Math.max(1, Math.min(outLen, outPos + synHop));
+  const trimmed = new Float32Array(finalLen);
+  for (let i = 0; i < finalLen; i++) {
+    const n = norm[i];
+    trimmed[i] = n > 1e-4 ? Math.max(-1, Math.min(1, out[i] / n)) : 0;
+  }
+  return encodeWav16BitMono(trimmed, sr);
+}
+function ensure24kMonoWav(wavBuffer) {
+  const parsed = parseWavBuffer(wavBuffer);
+  if (!parsed || parsed.samples.length === 0) {
+    return { wav: wavBuffer, durationSec: 0, sampleRate: QWEN3_TTS_SAMPLE_RATE };
+  }
+  const samples24k = parsed.sampleRate === QWEN3_TTS_SAMPLE_RATE ? parsed.samples : resampleFloat32(parsed.samples, parsed.sampleRate, QWEN3_TTS_SAMPLE_RATE);
+  const wav = parsed.sampleRate === QWEN3_TTS_SAMPLE_RATE ? wavBuffer : encodeWav16BitMono(samples24k, QWEN3_TTS_SAMPLE_RATE);
+  const durationSec = Number((samples24k.length / QWEN3_TTS_SAMPLE_RATE).toFixed(2));
+  return { wav, durationSec, sampleRate: QWEN3_TTS_SAMPLE_RATE };
+}
+function buildQwen3TtsBaseSpeechPayload(params) {
+  const lang = params.language || "ko";
+  const refText = (params.referenceText || "").trim();
+  const options = {
+    language: lang,
+    ...refText ? { reference_text: refText } : { x_vector_only_mode: true }
+  };
+  return {
+    model: "qwen3_tts_base",
+    input: params.chunk,
+    language: lang,
+    response_format: "wav",
+    ...params.voiceRefPath ? { voice_ref: params.voiceRefPath } : {},
+    ...refText ? { reference_text: refText } : {},
+    options
+  };
+}
+function buildQwen3TtsVoiceDesignSpeechPayload(params) {
+  const lang = params.language || "ko";
+  const instruct = params.description.trim();
+  return {
+    model: "qwen3_tts_voicedesign",
+    input: params.chunk,
+    language: lang,
+    ...instruct ? { instruct } : {},
+    response_format: "wav",
+    options: {
+      language: lang
+    }
+  };
+}
+function buildQwen3TtsCustomVoiceSpeechPayload(params) {
+  const lang = params.language || "ko";
+  const instruct = (params.instruction || "").trim();
+  return {
+    model: "qwen3_tts_customvoice",
+    input: params.chunk,
+    language: lang,
+    ...instruct ? { instruct } : {},
+    response_format: "wav",
+    options: {
+      language: lang,
+      voice_id: params.speakerApiId
+    }
+  };
+}
+function buildQwen3TtsCliArgs(params) {
+  const task = params.variant === "base" ? "clon" : params.variant === "voicedesign" ? "vdes" : "tts";
+  const args = [
+    "--task",
+    task,
+    "--family",
+    "qwen3_tts",
+    "--model",
+    params.modelPath,
+    "--backend",
+    params.backend,
+    "--text",
+    params.chunk,
+    "--language",
+    params.language || "ko",
+    "--out-dir",
+    params.outDir
+  ];
+  if (params.variant === "base") {
+    if (params.voiceRefPath && existsSync12(params.voiceRefPath)) {
+      args.push("--voice-ref", params.voiceRefPath);
+    }
+    const refText = (params.referenceText || "").trim();
+    if (refText) {
+      args.push("--reference-text", refText);
+    } else {
+      args.push("--request-option", "x_vector_only_mode=true");
+    }
+  } else if (params.variant === "voicedesign") {
+    const instruct = (params.description || "").trim();
+    if (instruct) {
+      args.push("--instruct", instruct);
+    }
+  } else if (params.variant === "customvoice") {
+    if (params.speakerApiId) {
+      args.push("--request-option", `voice_id=${params.speakerApiId}`);
+    }
+    const instruct = (params.instruction || "").trim();
+    if (instruct) {
+      args.push("--instruct", instruct);
+    }
+  }
+  return args;
+}
+async function synthesizeQwen3TtsViaServer(params) {
+  const fetchFn = params.fetchImpl ?? fetch;
+  let res = await fetchFn(`${params.baseUrl}/v1/audio/speech`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params.payload),
+    signal: AbortSignal.timeout(18e4)
+  });
+  if (res.status === 404) {
+    res = await fetchFn(`${params.baseUrl}/synthesize`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params.payload),
+      signal: AbortSignal.timeout(18e4)
+    });
+  }
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(`Qwen3-TTS \uC11C\uBC84 \uD569\uC131 \uC624\uB958 (${res.status}): ${errText.slice(0, 200)}`);
+  }
+  const ct = (res.headers.get("content-type") || "").toLowerCase();
+  if (ct.includes("application/json")) {
+    const j = await res.json();
+    const b64 = j.audioBase64 || j.audio || "";
+    if (!b64) throw new Error("Qwen3-TTS \uC11C\uBC84\uAC00 \uC624\uB514\uC624 \uB370\uC774\uD130\uB97C \uBC18\uD658\uD558\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4.");
+    return decodeBase64Payload(b64);
+  }
+  return Buffer.from(await res.arrayBuffer());
+}
+async function synthesizeQwen3TtsViaCli(params) {
+  const outDir = path12.join(params.tmpDir, `qwen3_${params.variant}_${params.chunkIndex}`);
+  mkdirSync8(outDir, { recursive: true });
+  const args = buildQwen3TtsCliArgs({
+    variant: params.variant,
+    modelPath: params.modelPath,
+    backend: params.backend,
+    chunk: params.chunk,
+    language: params.language,
+    outDir,
+    voiceRefPath: params.voiceRefPath,
+    referenceText: params.referenceText,
+    description: params.description,
+    speakerApiId: params.speakerApiId,
+    instruction: params.instruction
+  });
+  await execFileAsync2(params.cliBinaryPath, args, {
+    timeout: 18e4,
+    windowsHide: true,
+    maxBuffer: 8 * 1024 * 1024,
+    cwd: path12.dirname(params.cliBinaryPath),
+    env: buildBinaryEnv(params.cliBinaryPath)
+  });
+  const files = readdirSync5(outDir);
+  const wavName = files.find((f) => f.toLowerCase().endsWith(".wav"));
+  if (!wavName) throw new Error("Qwen3-TTS CLI\uAC00 WAV \uCD9C\uB825 \uD30C\uC77C\uC744 \uC0DD\uC131\uD558\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4.");
+  return readFileSync6(path12.join(outDir, wavName));
+}
+async function runVoiceDesign(serverCfg, body) {
+  const description = (body.description || "").trim();
+  const rawText = (body.text || "").trim();
+  if (!description) {
+    return { ok: false, statusCode: 400, error: "\uBAA9\uC18C\uB9AC \uBB18\uC0AC\uB97C \uC785\uB825\uD574 \uC8FC\uC138\uC694.", message: "\uBAA9\uC18C\uB9AC \uBB18\uC0AC\uB97C \uC785\uB825\uD574 \uC8FC\uC138\uC694." };
+  }
+  if (!rawText) {
+    return { ok: false, statusCode: 400, error: "\uC0DD\uC131\uD560 \uC0D8\uD50C \uB300\uC0AC\uB97C \uC785\uB825\uD574 \uC8FC\uC138\uC694.", message: "\uC0DD\uC131\uD560 \uC0D8\uD50C \uB300\uC0AC\uB97C \uC785\uB825\uD574 \uC8FC\uC138\uC694." };
+  }
+  const audio = getEffectiveAudioConfig(serverCfg);
+  const bins = detectZonosBinaries(audio, serverCfg.runtime_dir);
+  const modelInfo = detectQwen3TtsModel(serverCfg, "voicedesign");
+  if (!bins.serverPath && !bins.cliPath) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: "\uC74C\uC131 \uD569\uC131 \uC2E4\uD589 \uC5D4\uC9C4\uC774 \uC544\uC9C1 \uC900\uBE44\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4. \uBCF4\uC774\uC2A4 \uB514\uC790\uC778 \uBAA8\uB378\uC744 \uBA3C\uC800 \uC124\uCE58\uD574 \uC8FC\uC138\uC694.",
+      message: "\uC74C\uC131 \uD569\uC131 \uC2E4\uD589 \uC5D4\uC9C4\uC774 \uC544\uC9C1 \uC900\uBE44\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4."
+    };
+  }
+  if (!modelInfo.modelPath) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: "Qwen3-TTS 1.7B \uBCF4\uC774\uC2A4 \uB514\uC790\uC778 \uBAA8\uB378\uC774 \uC124\uCE58\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4.",
+      message: "Qwen3-TTS 1.7B \uBCF4\uC774\uC2A4 \uB514\uC790\uC778 \uBAA8\uB378\uC774 \uC124\uCE58\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4."
+    };
+  }
+  const language = (body.language || "ko").trim().toLowerCase().split(/[-_]/)[0] || "ko";
+  const speed = typeof body.speed === "number" && Number.isFinite(body.speed) ? Math.max(0.8, Math.min(1.2, body.speed)) : 1;
+  const chunks = prepareKoreanTtsChunks(stripEmotionTags(rawText), {
+    readNarration: true,
+    preserveExpressiveTags: false,
+    maxChunkChars: 180
+  });
+  if (chunks.length === 0) {
+    return { ok: false, statusCode: 400, error: "\uD569\uC131\uD560 \uC0D8\uD50C \uB300\uC0AC\uAC00 \uBE44\uC5B4 \uC788\uC2B5\uB2C8\uB2E4.", message: "\uD569\uC131\uD560 \uC0D8\uD50C \uB300\uC0AC\uAC00 \uBE44\uC5B4 \uC788\uC2B5\uB2C8\uB2E4." };
+  }
+  const voiceStore = new VoiceBankStore();
+  const tmpDir = mkdtempSync2(path12.join(os6.tmpdir(), "rona-qwen3-vdes-"));
+  try {
+    const chunkWavs = [];
+    let usedEngine = "qwen3_voicedesign_cli";
+    if (bins.serverPath) {
+      try {
+        const baseUrl = await ensureAudioCppServerRunning({
+          serverBinaryPath: bins.serverPath,
+          family: "qwen3_tts",
+          modelId: "qwen3_tts_voicedesign",
+          task: "vdes",
+          modelPath: modelInfo.modelPath,
+          backend: audio.zonosBackend,
+          port: audio.zonosPort,
+          voicesDirPath: voiceStore.dir
+        });
+        usedEngine = "qwen3_voicedesign_server";
+        for (const chunk of chunks) {
+          const payload = buildQwen3TtsVoiceDesignSpeechPayload({
+            chunk,
+            description,
+            language
+          });
+          const wav = await synthesizeQwen3TtsViaServer({ baseUrl, payload });
+          chunkWavs.push(compressExcessiveWavSilence(wav));
+        }
+      } catch (serverErr) {
+        if (!bins.cliPath) throw serverErr;
+        chunkWavs.length = 0;
+        usedEngine = "qwen3_voicedesign_cli";
+      }
+    }
+    if (chunkWavs.length === 0 && bins.cliPath) {
+      usedEngine = "qwen3_voicedesign_cli";
+      for (let i = 0; i < chunks.length; i++) {
+        const wav = await synthesizeQwen3TtsViaCli({
+          cliBinaryPath: bins.cliPath,
+          variant: "voicedesign",
+          modelPath: modelInfo.modelPath,
+          backend: audio.zonosBackend,
+          chunk: chunks[i],
+          language,
+          tmpDir,
+          chunkIndex: i,
+          description
+        });
+        chunkWavs.push(compressExcessiveWavSilence(wav));
+      }
+    }
+    const merged = compressExcessiveWavSilence(
+      chunkWavs.length === 1 ? chunkWavs[0] : mergeWavBuffersWithSilence(chunkWavs, 120, QWEN3_TTS_SAMPLE_RATE)
+    );
+    const speedAdjusted = timeScaleWavPreservingPitch(merged, speed);
+    const normalized = ensure24kMonoWav(speedAdjusted);
+    return {
+      ok: true,
+      audioBase64: normalized.wav.toString("base64"),
+      mimeType: "audio/wav",
+      durationSec: normalized.durationSec,
+      sampleRate: normalized.sampleRate,
+      engine: usedEngine
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      statusCode: 500,
+      error: `\uBCF4\uC774\uC2A4 \uB514\uC790\uC778 \uC0DD\uC131\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4: ${msg}`,
+      message: `\uBCF4\uC774\uC2A4 \uB514\uC790\uC778 \uC0DD\uC131\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4: ${msg}`
+    };
+  } finally {
+    rmSync7(tmpDir, { recursive: true, force: true });
+  }
+}
+async function runCustomVoice(serverCfg, body) {
+  const rawSpeaker = (body.speaker || body.customSpeaker || "").trim();
+  const speakerInfo = resolveQwen3CustomVoiceSpeaker(rawSpeaker);
+  if (!speakerInfo) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: `\uC9C0\uC6D0\uD558\uB294 \uAE30\uBCF8 \uD654\uC790 9\uC885 \uC911 \uD558\uB098\uB97C \uC120\uD0DD\uD574 \uC8FC\uC138\uC694: ${QWEN3_CUSTOM_VOICE_SPEAKERS.map((s) => s.id).join(", ")}`,
+      message: "\uC62C\uBC14\uB978 \uAE30\uBCF8 \uD654\uC790\uB97C \uC120\uD0DD\uD574 \uC8FC\uC138\uC694."
+    };
+  }
+  const rawText = (body.text || "").trim();
+  if (!rawText) {
+    return { ok: false, statusCode: 400, error: "\uD569\uC131\uD560 \uB300\uC0AC\uAC00 \uBE44\uC5B4 \uC788\uC2B5\uB2C8\uB2E4.", message: "\uD569\uC131\uD560 \uB300\uC0AC\uAC00 \uBE44\uC5B4 \uC788\uC2B5\uB2C8\uB2E4." };
+  }
+  const audio = getEffectiveAudioConfig(serverCfg);
+  const bins = detectZonosBinaries(audio, serverCfg.runtime_dir);
+  const modelInfo = detectQwen3TtsModel(serverCfg, "customvoice");
+  if (!bins.serverPath && !bins.cliPath) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: "\uC74C\uC131 \uD569\uC131 \uC2E4\uD589 \uC5D4\uC9C4\uC774 \uC544\uC9C1 \uC900\uBE44\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4. \uCEE4\uC2A4\uD140 \uBCF4\uC774\uC2A4 \uBAA8\uB378\uC744 \uBA3C\uC800 \uC124\uCE58\uD574 \uC8FC\uC138\uC694.",
+      message: "\uC74C\uC131 \uD569\uC131 \uC2E4\uD589 \uC5D4\uC9C4\uC774 \uC544\uC9C1 \uC900\uBE44\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4."
+    };
+  }
+  if (!modelInfo.modelPath) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: "Qwen3-TTS 1.7B \uCEE4\uC2A4\uD140 \uBCF4\uC774\uC2A4 \uBAA8\uB378\uC774 \uC124\uCE58\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4.",
+      message: "Qwen3-TTS 1.7B \uCEE4\uC2A4\uD140 \uBCF4\uC774\uC2A4 \uBAA8\uB378\uC774 \uC124\uCE58\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4."
+    };
+  }
+  const instruction = (body.instruction || body.customInstruction || "").trim();
+  const language = (body.language || "ko").trim().toLowerCase().split(/[-_]/)[0] || "ko";
+  const readNarration = typeof body.readNarration === "boolean" ? body.readNarration : audio.readNarration;
+  const rawSpeed = typeof body.speed === "number" ? body.speed : body.rate;
+  const speed = typeof rawSpeed === "number" && Number.isFinite(rawSpeed) && rawSpeed > 0 ? Math.max(0.5, Math.min(2, rawSpeed)) : 1;
+  const chunks = prepareKoreanTtsChunks(stripEmotionTags(rawText), {
+    readNarration,
+    preserveExpressiveTags: false,
+    maxChunkChars: 180
+  });
+  if (chunks.length === 0) {
+    return { ok: false, statusCode: 400, error: "\uBC1C\uD654\uD560 \uB300\uC0AC\uAC00 \uBE44\uC5B4 \uC788\uC2B5\uB2C8\uB2E4.", message: "\uBC1C\uD654\uD560 \uB300\uC0AC\uAC00 \uBE44\uC5B4 \uC788\uC2B5\uB2C8\uB2E4." };
+  }
+  const voiceStore = new VoiceBankStore();
+  const tmpDir = mkdtempSync2(path12.join(os6.tmpdir(), "rona-qwen3-custom-"));
+  try {
+    const chunkWavs = [];
+    let usedEngine = "qwen3_customvoice_cli";
+    if (bins.serverPath) {
+      try {
+        const baseUrl = await ensureAudioCppServerRunning({
+          serverBinaryPath: bins.serverPath,
+          family: "qwen3_tts",
+          modelId: "qwen3_tts_customvoice",
+          task: "tts",
+          modelPath: modelInfo.modelPath,
+          backend: audio.zonosBackend,
+          port: audio.zonosPort,
+          voicesDirPath: voiceStore.dir
+        });
+        usedEngine = "qwen3_customvoice_server";
+        for (const chunk of chunks) {
+          const payload = buildQwen3TtsCustomVoiceSpeechPayload({
+            chunk,
+            speakerApiId: speakerInfo.apiId,
+            instruction,
+            language
+          });
+          const wav = await synthesizeQwen3TtsViaServer({ baseUrl, payload });
+          chunkWavs.push(compressExcessiveWavSilence(wav));
+        }
+      } catch (serverErr) {
+        if (!bins.cliPath) throw serverErr;
+        chunkWavs.length = 0;
+        usedEngine = "qwen3_customvoice_cli";
+      }
+    }
+    if (chunkWavs.length === 0 && bins.cliPath) {
+      usedEngine = "qwen3_customvoice_cli";
+      for (let i = 0; i < chunks.length; i++) {
+        const wav = await synthesizeQwen3TtsViaCli({
+          cliBinaryPath: bins.cliPath,
+          variant: "customvoice",
+          modelPath: modelInfo.modelPath,
+          backend: audio.zonosBackend,
+          chunk: chunks[i],
+          language,
+          tmpDir,
+          chunkIndex: i,
+          speakerApiId: speakerInfo.apiId,
+          instruction
+        });
+        chunkWavs.push(compressExcessiveWavSilence(wav));
+      }
+    }
+    const merged = compressExcessiveWavSilence(
+      chunkWavs.length === 1 ? chunkWavs[0] : mergeWavBuffersWithSilence(chunkWavs, 120, QWEN3_TTS_SAMPLE_RATE)
+    );
+    const speedAdjusted = timeScaleWavPreservingPitch(merged, speed);
+    const normalized = ensure24kMonoWav(speedAdjusted);
+    return {
+      ok: true,
+      provider: "qwen3_tts_clone",
+      engine: usedEngine,
+      speaker: speakerInfo.id,
+      audioBase64: normalized.wav.toString("base64"),
+      mimeType: "audio/wav",
+      durationSec: normalized.durationSec,
+      sampleRate: normalized.sampleRate,
+      chunksSynthesized: chunks.length
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      statusCode: 500,
+      error: `\uCEE4\uC2A4\uD140 \uBCF4\uC774\uC2A4 \uD569\uC131\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4: ${msg}`,
+      message: `\uCEE4\uC2A4\uD140 \uBCF4\uC774\uC2A4 \uD569\uC131\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4: ${msg}`
+    };
+  } finally {
+    rmSync7(tmpDir, { recursive: true, force: true });
+  }
+}
 function buildZonosServerSpeechPayload(params) {
   const options = {
     language: params.language || "ko",
@@ -11327,6 +11941,33 @@ async function runLocalTts(serverCfg, body) {
   const status = getAudioStatus(serverCfg);
   const readNarration = typeof body.readNarration === "boolean" ? body.readNarration : audio.readNarration;
   const language = (body.language || "ko").trim().toLowerCase().split(/[-_]/)[0] || "ko";
+  const customSpeakerRaw = (body.customSpeaker || "").trim();
+  if (customSpeakerRaw) {
+    const customOut = await runCustomVoice(serverCfg, {
+      speaker: customSpeakerRaw,
+      instruction: body.customInstruction,
+      text: rawText,
+      speed: body.speed ?? body.rate,
+      language,
+      readNarration
+    });
+    if (customOut.ok) {
+      return {
+        ok: true,
+        provider: "qwen3_tts_clone",
+        engine: customOut.engine,
+        audioBase64: customOut.audioBase64,
+        mimeType: customOut.mimeType,
+        chunksSynthesized: customOut.chunksSynthesized
+      };
+    }
+    return {
+      ok: false,
+      statusCode: customOut.statusCode ?? 400,
+      provider: "qwen3_tts_clone",
+      message: customOut.message || customOut.error
+    };
+  }
   const requestedVoiceId = (body.voiceId || "").trim();
   const voiceStore = new VoiceBankStore();
   const voiceEntry = requestedVoiceId ? voiceStore.get(requestedVoiceId) : null;
@@ -11335,19 +11976,22 @@ async function runLocalTts(serverCfg, body) {
     return {
       ok: false,
       statusCode: 404,
-      provider: body.provider || "zonos3_clone",
+      provider: body.provider || "qwen3_tts_clone",
       message: "\uC120\uD0DD\uD55C \uC74C\uC131 \uB808\uD37C\uB7F0\uC2A4\uB97C PC \uC11C\uBC84\uC5D0\uC11C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4."
     };
   }
   const hasVoiceRef = Boolean(voiceEntry || hasInlineRef);
+  const normalizedReqProvider = body.provider === "zonos3_clone" || body.provider === "supertonic3_ko" ? status.engines.tts[body.provider]?.available ? body.provider : "qwen3_tts_clone" : body.provider;
   let effectiveProvider = "browser_fallback";
-  if (body.provider && body.provider !== "browser_fallback" && status.engines.tts[body.provider]?.available) {
-    effectiveProvider = body.provider;
+  if (normalizedReqProvider && normalizedReqProvider !== "browser_fallback" && status.engines.tts[normalizedReqProvider]?.available) {
+    effectiveProvider = normalizedReqProvider;
+  } else if (hasVoiceRef && status.engines.tts.qwen3_tts_clone.available) {
+    effectiveProvider = "qwen3_tts_clone";
   } else if (hasVoiceRef && status.engines.tts.zonos3_clone.available) {
     effectiveProvider = "zonos3_clone";
   } else if (hasVoiceRef && status.engines.tts.external_clone_api.available) {
     effectiveProvider = "external_clone_api";
-  } else if (!hasVoiceRef && status.engines.tts.supertonic3_ko.available && (!body.provider || body.provider === "supertonic3_ko" || audio.ttsProvider === "zonos3_clone" || audio.ttsProvider === "supertonic3_ko")) {
+  } else if (!hasVoiceRef && status.engines.tts.supertonic3_ko.available && (!body.provider || body.provider === "supertonic3_ko")) {
     effectiveProvider = "supertonic3_ko";
   } else if (status.tts.available) {
     effectiveProvider = status.tts.provider;
@@ -11363,15 +12007,12 @@ async function runLocalTts(serverCfg, body) {
   }
   const preserveExpressiveTags = effectiveProvider === "supertonic3_ko";
   const cleanedRawText = stripEmotionTags(rawText);
-  const prosodyMod = resolvePcEmotionSpeed(
-    body.emotion,
-    body.emotionIntensity,
-    typeof body.rate === "number" && body.rate > 0 ? body.rate : 1
-  );
-  const effectiveSpeed = body.emotion ? prosodyMod.effectiveRate : typeof body.rate === "number" && body.rate > 0 ? body.rate : void 0;
+  const requestedRate = typeof body.speed === "number" && body.speed > 0 ? body.speed : typeof body.rate === "number" && body.rate > 0 ? body.rate : 1;
+  const prosodyMod = resolvePcEmotionSpeed(body.emotion, body.emotionIntensity, requestedRate);
+  const effectiveSpeed = body.emotion ? prosodyMod.effectiveRate : typeof body.speed === "number" && body.speed > 0 ? body.speed : typeof body.rate === "number" && body.rate > 0 ? body.rate : void 0;
   const chunks = [];
   const chunkGapsMs = [];
-  const maxSingleChunkChars = effectiveProvider === "zonos3_clone" ? 160 : 200;
+  const maxSingleChunkChars = effectiveProvider === "qwen3_tts_clone" || effectiveProvider === "zonos3_clone" ? 160 : 200;
   if (body.prosodyPause !== false) {
     const prosodySegments = splitPcTextWithProsodyPauses(cleanedRawText, prosodyMod.pauseScale, {
       maxChunkChars: maxSingleChunkChars,
@@ -11411,6 +12052,106 @@ async function runLocalTts(serverCfg, body) {
   }
   const tmpDir = mkdtempSync2(path12.join(os6.tmpdir(), "rona-tts-"));
   try {
+    if (effectiveProvider === "qwen3_tts_clone") {
+      const bins = detectZonosBinaries(audio, serverCfg.runtime_dir);
+      const qwenBase = detectQwen3TtsModel(serverCfg, "base");
+      if (!qwenBase.modelPath) {
+        return {
+          ok: false,
+          statusCode: 400,
+          provider: "qwen3_tts_clone",
+          message: "Qwen3-TTS 1.7B \uBCF4\uC774\uC2A4 \uD074\uB85C\uB2DD \uBAA8\uB378\uC774 \uC124\uCE58\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4."
+        };
+      }
+      let refWavPath = voiceEntry ? voiceStore.wavPath(voiceEntry.id) : "";
+      if (refWavPath && !existsSync12(refWavPath)) {
+        refWavPath = "";
+      }
+      if (!refWavPath && hasInlineRef && body.referenceAudioBase64) {
+        const refBuf = decodeBase64Payload(body.referenceAudioBase64);
+        const conditioned = await conditionReferenceAudioToWav({
+          buffer: refBuf,
+          runtimeDir: serverCfg.runtime_dir
+        });
+        refWavPath = path12.join(tmpDir, "inline_ref.wav");
+        writeFileSync6(refWavPath, conditioned.wav44k);
+      }
+      if (!refWavPath) {
+        return {
+          ok: false,
+          statusCode: 404,
+          provider: "qwen3_tts_clone",
+          message: "\uC120\uD0DD\uD55C \uC74C\uC131 \uB808\uD37C\uB7F0\uC2A4\uB97C PC \uC11C\uBC84\uC5D0\uC11C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4."
+        };
+      }
+      const referenceText = (body.promptText || voiceEntry?.promptText || "").trim();
+      const chunkWavs = [];
+      let usedEngine = "qwen3_tts_cli";
+      if (bins.serverPath) {
+        try {
+          const baseUrl = await ensureAudioCppServerRunning({
+            serverBinaryPath: bins.serverPath,
+            family: "qwen3_tts",
+            modelId: "qwen3_tts_base",
+            task: "clon",
+            modelPath: qwenBase.modelPath,
+            backend: audio.zonosBackend,
+            port: audio.zonosPort,
+            voicesDirPath: voiceStore.dir
+          });
+          usedEngine = "qwen3_tts_server";
+          for (const chunk of chunks) {
+            const payload = buildQwen3TtsBaseSpeechPayload({
+              chunk,
+              voiceRefPath: refWavPath,
+              referenceText,
+              language
+            });
+            const wav = await synthesizeQwen3TtsViaServer({ baseUrl, payload });
+            chunkWavs.push(compressExcessiveWavSilence(wav));
+          }
+        } catch (serverErr) {
+          const reason = serverErr instanceof Error ? serverErr.message : String(serverErr);
+          if (!bins.cliPath) {
+            console.warn(`[audioRuntime] Qwen3-TTS \uC11C\uBC84 \uD569\uC131 \uC2E4\uD328 (CLI \uD3F4\uBC31 \uC5C6\uC74C): ${reason}`);
+            throw serverErr;
+          }
+          console.warn(`[audioRuntime] Qwen3-TTS \uC11C\uBC84 \uD569\uC131 \uC2E4\uD328, audiocpp_cli\uB85C \uD3F4\uBC31\uD569\uB2C8\uB2E4: ${reason}`);
+          chunkWavs.length = 0;
+          usedEngine = "qwen3_tts_cli";
+        }
+      }
+      if (chunkWavs.length === 0 && bins.cliPath) {
+        usedEngine = "qwen3_tts_cli";
+        for (let i = 0; i < chunks.length; i++) {
+          const wav = await synthesizeQwen3TtsViaCli({
+            cliBinaryPath: bins.cliPath,
+            variant: "base",
+            modelPath: qwenBase.modelPath,
+            backend: audio.zonosBackend,
+            chunk: chunks[i],
+            language,
+            tmpDir,
+            chunkIndex: i,
+            voiceRefPath: refWavPath,
+            referenceText
+          });
+          chunkWavs.push(compressExcessiveWavSilence(wav));
+        }
+      }
+      const rawMerged = chunkWavs.length === 1 ? chunkWavs[0] : mergeWavBuffersWithVariableSilence(chunkWavs, chunkGapsMs, QWEN3_TTS_SAMPLE_RATE);
+      const compressed = compressExcessiveWavSilence(rawMerged);
+      const speedAdjusted = timeScaleWavPreservingPitch(compressed, effectiveSpeed);
+      const normalized = ensure24kMonoWav(speedAdjusted);
+      return {
+        ok: true,
+        provider: "qwen3_tts_clone",
+        engine: usedEngine,
+        audioBase64: normalized.wav.toString("base64"),
+        mimeType: "audio/wav",
+        chunksSynthesized: chunks.length
+      };
+    }
     if (effectiveProvider === "zonos3_clone") {
       const zonosBins = detectZonosBinaries(audio, serverCfg.runtime_dir);
       const zonosModels = detectZonosModels(audio, serverCfg);
@@ -17263,7 +18004,7 @@ ${this.tail(proc)}`);
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.74";
+var SERVER_VERSION = "1.0.75";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path16.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path16.dirname(fileURLToPath(import.meta.url));
@@ -21369,7 +22110,7 @@ function getCachedRuntimeDirSize(runtimeDir) {
   return bytes;
 }
 function isLongRunningRoute(pathname) {
-  return pathname === "/v1/chat/completions" || pathname.startsWith("/api/sync/") || pathname.startsWith("/api/audio/models/") || pathname.startsWith("/api/audio/install") || pathname.startsWith("/api/cuda/") || pathname.startsWith("/api/update/") || pathname.startsWith("/api/sd/jobs/") || pathname.startsWith("/api/sd/upscale") || pathname.startsWith("/api/sd/generate") || pathname.startsWith("/api/sd/convert") || pathname.startsWith("/api/video/") || pathname.startsWith("/api/audio/tts") || pathname.startsWith("/api/audio/stt") || pathname.startsWith("/api/audio/voices/import") || pathname.startsWith("/api/audio/elevenlabs/pull") || pathname.startsWith("/v1/audio/tts") || pathname.startsWith("/v1/audio/stt") || pathname.startsWith("/v1/audio/voices/import") || pathname.startsWith("/v1/audio/elevenlabs/pull") || pathname.startsWith("/api/mobile-node/") || pathname === "/api/auxiliary/generate" || pathname === "/api/miniapps/risu/install" || pathname === "/api/models/rescan" || pathname === "/api/models/download" || pathname === "/api/rag/parse-document" || pathname === "/v1/embeddings" || pathname === "/api/tools/web-search" || pathname === "/api/tools/web-read" || pathname === "/api/image/proxy" || pathname === "/api/hub/proxy" || pathname === "/api/llm/preload" || pathname === "/api/engine/unload" || pathname === "/api/engine/bmoe/reset-plan" || pathname === "/api/bmoe/reset-plan";
+  return pathname === "/v1/chat/completions" || pathname.startsWith("/api/sync/") || pathname.startsWith("/api/audio/models/") || pathname.startsWith("/api/audio/install") || pathname.startsWith("/api/cuda/") || pathname.startsWith("/api/update/") || pathname.startsWith("/api/sd/jobs/") || pathname.startsWith("/api/sd/upscale") || pathname.startsWith("/api/sd/generate") || pathname.startsWith("/api/sd/convert") || pathname.startsWith("/api/video/") || pathname.startsWith("/api/audio/tts") || pathname.startsWith("/api/audio/voice-design") || pathname.startsWith("/api/audio/custom-voice") || pathname.startsWith("/api/audio/stt") || pathname.startsWith("/api/audio/voices/import") || pathname.startsWith("/api/audio/elevenlabs/pull") || pathname.startsWith("/v1/audio/tts") || pathname.startsWith("/v1/audio/voice-design") || pathname.startsWith("/v1/audio/custom-voice") || pathname.startsWith("/v1/audio/stt") || pathname.startsWith("/v1/audio/voices/import") || pathname.startsWith("/v1/audio/elevenlabs/pull") || pathname.startsWith("/api/mobile-node/") || pathname === "/api/auxiliary/generate" || pathname === "/api/miniapps/risu/install" || pathname === "/api/models/rescan" || pathname === "/api/models/download" || pathname === "/api/rag/parse-document" || pathname === "/v1/embeddings" || pathname === "/api/tools/web-search" || pathname === "/api/tools/web-read" || pathname === "/api/image/proxy" || pathname === "/api/hub/proxy" || pathname === "/api/llm/preload" || pathname === "/api/engine/unload" || pathname === "/api/engine/bmoe/reset-plan" || pathname === "/api/bmoe/reset-plan";
 }
 var MIME = {
   ".html": "text/html; charset=utf-8",
@@ -23452,6 +24193,31 @@ data: ${JSON.stringify(ev)}
     sendJson(res, out.ok ? 200 : 400, out);
     return;
   }
+  if (method === "POST" && audioPath === "/api/audio/voice-design") {
+    const body = await readJson(req);
+    const out = await runVoiceDesign(ctx.config, {
+      description: pickString(body, "description", "instruct"),
+      text: pickString(body, "text"),
+      speed: pickNumber(body, "speed"),
+      language: pickString(body, "language") || "ko"
+    });
+    sendJson(res, out.ok ? 200 : out.statusCode ?? 400, out);
+    return;
+  }
+  if (method === "POST" && audioPath === "/api/audio/custom-voice") {
+    const body = await readJson(req);
+    const out = await runCustomVoice(ctx.config, {
+      speaker: pickString(body, "speaker", "customSpeaker"),
+      instruction: pickString(body, "instruction", "customInstruction", "instruct"),
+      text: pickString(body, "text"),
+      speed: pickNumber(body, "speed"),
+      rate: pickNumber(body, "rate"),
+      language: pickString(body, "language") || "ko",
+      readNarration: pickBool(body, "readNarration")
+    });
+    sendJson(res, out.ok ? 200 : out.statusCode ?? 400, out);
+    return;
+  }
   if (method === "POST" && audioPath === "/api/audio/tts") {
     const body = await readJson(req);
     const out = await runLocalTts(ctx.config, {
@@ -23462,13 +24228,16 @@ data: ${JSON.stringify(ev)}
       promptText: pickString(body, "promptText"),
       provider: pickString(body, "provider"),
       rate: pickNumber(body, "rate"),
+      speed: pickNumber(body, "speed"),
       speakerId: pickNumber(body, "speakerId"),
       steps: pickNumber(body, "steps"),
       readNarration: pickBool(body, "readNarration"),
       language: pickString(body, "language") || "ko",
       emotion: pickString(body, "emotion"),
       emotionIntensity: pickNumber(body, "emotionIntensity"),
-      prosodyPause: pickBool(body, "prosodyPause")
+      prosodyPause: pickBool(body, "prosodyPause"),
+      customSpeaker: pickString(body, "customSpeaker", "speaker"),
+      customInstruction: pickString(body, "customInstruction", "instruction")
     });
     sendJson(res, out.ok ? 200 : out.statusCode ?? 400, out);
     return;
@@ -23841,6 +24610,7 @@ export {
   MODEL_SCAN_CACHE_TTL_MS,
   ModelHubDownloadManager,
   PC_SD_CONVERT_GRADES,
+  QWEN3_CUSTOM_VOICE_SPEAKERS,
   QWEN_IMAGE_2_1_TURBO_CUSTOM_SIGMAS,
   SD_CONVERT_STAGE_LABELS,
   SD_SEED_MAX,
@@ -23868,6 +24638,12 @@ export {
   buildEmbeddingServerArgs,
   buildLlamaArgs,
   buildOptimalPcAudioConfigForInstalledArtifacts,
+  buildQwen3TtsBaseSpeechPayload,
+  buildQwen3TtsCliArgs,
+  buildQwen3TtsCustomVoiceSpeechPayload,
+  buildQwen3TtsServerArgs,
+  buildQwen3TtsServerConfigPayload,
+  buildQwen3TtsVoiceDesignSpeechPayload,
   buildRuntimeEnv,
   buildSdArgs,
   buildSdcppGuidance,
@@ -23911,6 +24687,8 @@ export {
   downloadAndVerifyDesktopInstaller,
   dtypeElementBytes,
   encodeWav16BitMono,
+  ensure24kMonoWav,
+  ensureAudioCppServerRunning,
   ensureBmoeRuntimeBinary,
   ensurePromptTextTerminalPunctuation,
   ensureRuntimeBinaries,
@@ -23934,6 +24712,7 @@ export {
   floatToBf16Bits,
   generateMobileNodeAiCore,
   generateMobileNodeSd,
+  getActiveAudioCppModelId,
   getActiveZonosServerBackend,
   getAudioCatalog,
   getAudioInstallStatus,
@@ -24040,18 +24819,22 @@ export {
   resolveAutoSdTokenizer,
   resolveEffectiveLoraApplyMode,
   resolveEmbeddingsDirs,
+  resolveInstallQueueWithDependencies,
   resolveLatestPublishedAt,
   resolveLlmEngineForModel,
   resolveModelRef,
   resolvePcEmotionSpeed,
   resolvePublicDir,
+  resolveQwen3CustomVoiceSpeaker,
   resolveRisuInstallDir,
   resolveRisuMiniAppsRoot,
   resolveUniqueSdSeed,
   rotateConvrotInPlace,
+  runCustomVoice,
   runEmbeddings,
   runLocalStt,
   runLocalTts,
+  runVoiceDesign,
   runWithTimeout,
   sanitizeAudioConfig,
   sanitizeAuxiliaryConfig,
@@ -24072,10 +24855,13 @@ export {
   splitPcTextWithProsodyPauses,
   startAudioArtifactInstall,
   startEmbeddingArtifactInstall,
+  stopAudioCppServer,
   stopEmbeddingServer,
   stopZonosServer,
   stripEmotionTags,
+  synthesizeQwen3TtsViaServer,
   synthesizeZonosChunkViaServer,
+  timeScaleWavPreservingPitch,
   tokenizeArgs,
   touchZonosActivity,
   uninstallAudioArtifact,

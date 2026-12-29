@@ -77,31 +77,29 @@ describe('Batch QA Server Regressions — Audio Uninstall API, SageAttention Pri
 
   it('1. DELETE /api/audio/models/:id and POST /api/audio/uninstall remove installed voice artifacts and report freedBytes', async () => {
     const audioModelsDir = path.join(tmpDir, 'models', 'audio');
-    const vadFile = path.join(audioModelsDir, 'silero_vad.onnx');
-    const zonosDir = path.join(audioModelsDir, 'ZONOS3-Mini-GGUF');
-    mkdirSync(zonosDir, { recursive: true });
-    writeFileSync(vadFile, Buffer.alloc(4096, 7));
-    writeFileSync(path.join(zonosDir, 'backbone-ptq.gguf'), Buffer.alloc(8192, 3));
+    const whisperFile = path.join(audioModelsDir, 'ggml-large-v3-turbo-q5_0.bin');
+    const qwenBaseDir = path.join(audioModelsDir, 'Qwen3-TTS-1.7B-Base');
+    mkdirSync(qwenBaseDir, { recursive: true });
+    writeFileSync(whisperFile, Buffer.alloc(4096, 7));
+    writeFileSync(path.join(qwenBaseDir, 'qwen3-tts-12hz-1.7b-base-q8_0_v2.gguf'), Buffer.alloc(8192, 3));
 
-    ctx.config.audio.sileroVadModelPath = vadFile;
-    ctx.config.audio.zonosModelDir = zonosDir;
+    ctx.config.audio.whisperModelPath = whisperFile;
 
     // Delete single-file artifact via DELETE /api/audio/models/:id
-    const delVad = await reqJson(port, 'DELETE', '/api/audio/models/vad-silero');
-    assert.equal(delVad.status, 200, delVad.text);
-    assert.equal(delVad.json.ok, true);
-    assert.equal(delVad.json.id, 'vad-silero');
-    assert.ok(delVad.json.freedBytes >= 4096);
-    assert.equal(existsSync(vadFile), false);
-    assert.equal(ctx.config.audio.sileroVadModelPath, '');
+    const delWhisper = await reqJson(port, 'DELETE', '/api/audio/models/stt-whisper-ko-turbo');
+    assert.equal(delWhisper.status, 200, delWhisper.text);
+    assert.equal(delWhisper.json.ok, true);
+    assert.equal(delWhisper.json.id, 'stt-whisper-ko-turbo');
+    assert.ok(delWhisper.json.freedBytes >= 4096);
+    assert.equal(existsSync(whisperFile), false);
+    assert.equal(ctx.config.audio.whisperModelPath, '');
 
     // Delete directory artifact via POST /api/audio/uninstall
-    const delZonos = await reqJson(port, 'POST', '/api/audio/uninstall', { id: 'tts-zonos3-mini' });
-    assert.equal(delZonos.status, 200, delZonos.text);
-    assert.equal(delZonos.json.ok, true);
-    assert.ok(delZonos.json.freedBytes >= 8192);
-    assert.equal(existsSync(zonosDir), false);
-    assert.equal(ctx.config.audio.zonosModelDir, '');
+    const delQwen = await reqJson(port, 'POST', '/api/audio/uninstall', { id: 'tts-qwen3-1.7b-base' });
+    assert.equal(delQwen.status, 200, delQwen.text);
+    assert.equal(delQwen.json.ok, true);
+    assert.ok(delQwen.json.freedBytes >= 8192);
+    assert.equal(existsSync(qwenBaseDir), false);
 
     // Unknown artifact ID returns 400 safely
     const delUnknown = await reqJson(port, 'DELETE', '/api/audio/models/not_a_real_audio_artifact');
