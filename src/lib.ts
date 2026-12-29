@@ -283,7 +283,7 @@ export {
   planLlamaMoeGpuCache,
   sanitizeChatCompletionBody,
 } from './llmArgs';
-export { buildSdArgs, normalizeLoraApplyMode, resolveEffectiveLoraApplyMode } from './sdArgs';
+export { buildSdArgs, normalizeLoraApplyMode, resolveEffectiveLoraApplyMode, resolveEffectiveSdBatchedCfg } from './sdArgs';
 export { ServerUpdater, UPDATE_PRESERVED_PATHS, compareVersions, parseSha256Text, isTrustedUpdateUrl } from './updater';
 export {
   DESKTOP_LATEST_EXE_URL,
@@ -404,6 +404,9 @@ export {
   computeAdaptiveDitFlowShift,
   isSwaOrHybridLlamaModel,
   pruneSlotCacheDir,
+  createManagedLineSplitter,
+  httpRequest as internalHttpRequest,
+  DEFAULT_INTERNAL_HTTP_MAX_RESPONSE_BYTES,
 } from './vramManager';
 export {
   EMBEDDING_POOLINGS,

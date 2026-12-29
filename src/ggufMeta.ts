@@ -390,11 +390,11 @@ export function resolveLlmEngineForModel(opts: {
         : typeof opts.model.sizeBytes === 'number' && opts.model.sizeBytes > 0
           ? opts.model.sizeBytes
           : 0;
-    // 8~12GB VRAM GPU에서 시스템 RAM에 상주 가능한 중대형 MoE 모델(예: 26B-A4B Q5_K_M)은
-    // llama-server --cpu-moe --moe-cache-mib 경로가 bmoe-server 대비 +1.5 GiB 더 큰 GPU 전문가 캐시와
-    // 무중단 MTP를 제공해 실측 45~52+ tok/s로 더 빠르므로 자동 우선 라우팅합니다.
-    // (RAM을 초과해 SSD 스트리밍이 필요한 초대형 MoE는 기존대로 BigMoeOnEdge 사용)
-    const exceedsVram = vramMb > 0 && vramMb <= 12288 && modelBytes >= vramMb * 1024 * 1024 * 1.15;
+    // 8~24GB VRAM GPU에서 시스템 RAM(78% 이내)에 상주 가능한 중대형 MoE 모델은
+    // llama-server --cpu-moe --moe-cache-mib 경로가 더 큰 GPU 전문가 캐시와
+    // 무중단 MTP를 제공하므로 자동 우선 라우팅합니다.
+    // (모델 크기가 호스트 RAM 78%를 넘어 SSD 스트리밍이 필요한 초대형 MoE는 기존대로 BigMoeOnEdge 유지)
+    const exceedsVram = vramMb > 0 && vramMb <= 25600 && modelBytes >= vramMb * 1024 * 1024 * 1.15;
     const fitsInSystemRam = ramMb > 0 && modelBytes <= ramMb * 1024 * 1024 * 0.78;
     if (opts.llamaSupportsMoeCache === true && exceedsVram && fitsInSystemRam) {
       const detail =

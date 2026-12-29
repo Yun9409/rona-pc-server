@@ -85,10 +85,6 @@ export function planLlamaMoeGpuCache(opts: {
   // MoE 모델에서는 f16/bf16 KV 캐시가 GPU 전문가 캐시 공간을 잠식하므로 q8_0으로 자동 절감
   const cacheTypeK = p.cache_type_k === 'f16' || p.cache_type_k === 'bf16' || p.cache_type_k === 'f32' ? 'q8_0' : p.cache_type_k;
   const cacheTypeV = p.cache_type_v === 'f16' || p.cache_type_v === 'bf16' || p.cache_type_v === 'f32' ? 'q8_0' : p.cache_type_v;
-  const isVramTight = totalVramMb <= 12288;
-  // 8~12GB GPU에서 batch_size=2048은 CUDA compute 버퍼로 ~500 MiB를 추가 소비하므로 512/256으로 최적화해 MoE 캐시 확보
-  const batchSize = isVramTight ? Math.min(p.batch_size, 512) : p.batch_size;
-  const ubatchSize = isVramTight ? Math.min(p.ubatch_size, 256) : p.ubatch_size;
 
   const modelSizeMb = modelBytes / (1024 * 1024);
   // 비전문가(어텐션·임베딩·출력) + 컴퓨트 버퍼 기본 점유량 (26B Q5_K_M b=512/ub=256 실측 ~2580 MiB = 모델 크기의 ~14.2%)
@@ -102,7 +98,28 @@ export function planLlamaMoeGpuCache(opts: {
     freeVramMb > 0
       ? Math.min(totalVramMb - 440, freeVramMb - 260)
       : totalVramMb - 440;
-  const rawBudget = usableTargetMb - denseBaseMb - kvMb - mtpMb;
+  const baseRawBudget = usableTargetMb - denseBaseMb - kvMb - mtpMb;
+  if (baseRawBudget < 512) {
+    return fallback;
+  }
+
+  // OPT-01 가드레일: 8~12GB GPU(totalVramMb <= 12288)는 --moe-cache-mib 잠식과 Windows WDDM 스필을 막기 위해 512/256 유지.
+  // 16GB 이상(totalVramMb > 12288)이면서 여유 VRAM 마진(baseRawBudget >= 3072 MiB)이 충분할 때만 배치/마이크로배치 상한 상향.
+  let batchSize = Math.min(p.batch_size, 512);
+  let ubatchSize = Math.min(p.ubatch_size, 256);
+  let extraBatchComputeMb = 0;
+  if (totalVramMb > 12288 && baseRawBudget >= 3072) {
+    if (totalVramMb >= 24000 && baseRawBudget >= 6144) {
+      batchSize = Math.min(4096, Math.max(p.batch_size, 2048));
+      ubatchSize = Math.min(batchSize, Math.max(p.ubatch_size, 1024));
+      extraBatchComputeMb = batchSize > 1024 || ubatchSize > 512 ? 384 : 256;
+    } else {
+      batchSize = Math.min(2048, Math.max(p.batch_size, 1024));
+      ubatchSize = Math.min(batchSize, Math.max(p.ubatch_size, 512));
+      extraBatchComputeMb = batchSize > 512 || ubatchSize > 256 ? 256 : 0;
+    }
+  }
+  const rawBudget = baseRawBudget - extraBatchComputeMb;
   if (rawBudget < 512) {
     return fallback;
   }
@@ -433,10 +450,10 @@ export function buildLlamaArgs(input: LlamaArgsInput): LlamaArgsResult {
   g.push(['--port', String(input.port)]);
   add(['--no-webui']);
 
-  // 오프로드 / 메모리 배치 (VRAM 초과 MoE 모델은 --fit on 대신 --fit off -ngl 99 --cpu-moe --moe-cache-mib 자동 적용)
+  // 오프로드 / 메모리 배치 (VRAM 초과 MoE 모델은 --fit on 대신 --fit off -ngl 999 --cpu-moe --moe-cache-mib 자동 적용)
   if (moeAutoPlan.enabled) {
     add(['--fit'], 'off');
-    add(['-ngl', '--gpu-layers', '--n-gpu-layers'], 99);
+    add(['-ngl', '--gpu-layers', '--n-gpu-layers'], 999);
     add(['--cpu-moe', '-cmoe']);
     add(['--moe-cache-mib'], moeAutoPlan.moeCacheMib);
   } else {
@@ -545,12 +562,15 @@ export function buildLlamaArgs(input: LlamaArgsInput): LlamaArgsResult {
       if (externalMtpPath && !hasExtraFlag(['--spec-draft-model', '--model-draft', '-md'])) {
         add(['--spec-draft-model', '--model-draft', '-md'], externalMtpPath);
       }
-      const rawDraftMax =
+      const candidateDraftMax =
         input.specMtpDraftMax !== undefined
-          ? Math.max(1, Math.min(4, Math.round(input.specMtpDraftMax)))
+          ? input.specMtpDraftMax
           : p.specMtpEnabled && p.specMtpDraftMax !== undefined && p.spec_draft_n_max === 16
-            ? Math.max(1, Math.min(4, Math.round(p.specMtpDraftMax)))
+            ? p.specMtpDraftMax
             : p.spec_draft_n_max;
+      const rawDraftMax = Number.isFinite(candidateDraftMax)
+        ? Math.max(1, Math.min(4, Math.round(candidateDraftMax)))
+        : 2;
       if (!hasExtraFlag(['--spec-draft-n-max', '--draft-max', '--draft', '--draft-n'])) {
         add(['--spec-draft-n-max', '--draft-max', '--draft', '--draft-n'], rawDraftMax);
       }

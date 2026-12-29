@@ -21,9 +21,30 @@ export interface SdArgsInput {
   hiresUpscalersDir?: string;
   loraDir?: string;
   modelDirs?: string[];
-  gpu?: Pick<GpuInfo, 'backend' | 'computeCap' | 'smArch' | 'deviceName'> | null;
+  gpu?: (Pick<GpuInfo, 'backend' | 'computeCap' | 'smArch' | 'deviceName'> & Partial<Pick<GpuInfo, 'vramTotalMb' | 'vramFreeMb'>>) | null;
+  cfgScale?: number;
+  forceBatchedCfgOff?: boolean;
   preset: SdPreset;
   probe: HelpProbe | null;
+}
+
+export function resolveEffectiveSdBatchedCfg(opts: {
+  preset: SdPreset;
+  gpu?: SdArgsInput['gpu'];
+  cfgScale?: number;
+  forceOff?: boolean;
+}): 'on' | 'off' {
+  if (opts.forceOff) return 'off';
+  const hasCfg = typeof opts.cfgScale === 'number' && Number.isFinite(opts.cfgScale);
+  if (hasCfg && opts.cfgScale! <= 1.0) return 'off';
+  if (opts.preset.batched_cfg === 'on') return 'on';
+  if (opts.preset.offload_to_cpu) return 'off';
+  if (!opts.gpu || opts.gpu.backend === 'cpu') return 'off';
+  const totalVramMb = typeof opts.gpu.vramTotalMb === 'number' && Number.isFinite(opts.gpu.vramTotalMb) ? opts.gpu.vramTotalMb : 0;
+  const freeVramMb = typeof opts.gpu.vramFreeMb === 'number' && Number.isFinite(opts.gpu.vramFreeMb) ? opts.gpu.vramFreeMb : 0;
+  if (totalVramMb < 12288) return 'off';
+  if (freeVramMb > 0 && freeVramMb < 9216) return 'off';
+  return hasCfg && opts.cfgScale! > 1.0 ? 'on' : 'off';
 }
 
 export interface SdArgsResult {
@@ -247,7 +268,7 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
             );
           }
         } else {
-          const attnTypeFlag = pickFlag(probe, ['--attn-type']);
+          const attnTypeFlag = probe && probe.ok ? pickFlag(probe, ['--attn-type']) : '--attn-type';
           if (attnTypeFlag) {
             g.push([attnTypeFlag, guardedAttn]);
           } else {
@@ -283,7 +304,7 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
             else add(['--diffusion-fa', '--fa']);
           }
         }
-      } else if (input.gpu?.backend !== 'cpu') {
+      } else if (input.gpu?.backend === 'cuda') {
         const attnTypeFlag = probe && probe.ok ? pickFlag(probe, ['--attn-type']) : '--attn-type';
         if (attnTypeFlag) {
           g.push([attnTypeFlag, 'sage']);
@@ -294,6 +315,13 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
           } else if (flashAttnVal.toLowerCase() !== 'off') {
             add(['--diffusion-fa', '--fa']);
           }
+        }
+      } else if (input.gpu?.backend !== 'cpu') {
+        const modernFlag = pickFlag(probe, ['--flash-attn']);
+        if (modernFlag) {
+          g.push([modernFlag, flashAttnVal]);
+        } else if (flashAttnVal.toLowerCase() !== 'off') {
+          add(['--diffusion-fa', '--fa']);
         }
       }
     }
@@ -329,7 +357,12 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
     addOptional(['--conditioning-cache-size'], cacheSize);
   }
   if (!extraFlags.has('--batched-cfg')) {
-    const batchedCfg = p.batched_cfg === 'on' ? 'on' : 'off';
+    const batchedCfg = resolveEffectiveSdBatchedCfg({
+      preset: p,
+      gpu: input.gpu,
+      cfgScale: input.cfgScale,
+      forceOff: input.forceBatchedCfgOff,
+    });
     addOptional(['--batched-cfg'], batchedCfg);
   }
   if (!extraFlags.has('--lora-apply-mode')) {

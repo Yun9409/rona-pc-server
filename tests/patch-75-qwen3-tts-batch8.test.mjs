@@ -53,8 +53,9 @@ async function httpJson(port, method, urlPath, body) {
 }
 
 describe('Patch v1.0.75 (Batch 8) Qwen3-TTS 3종 연동 및 PC 모델 목록 3종 정리', () => {
-  it('1. SERVER_VERSION 1.0.75 및 레거시 zonos3_clone / supertonic3_ko 설정 자동 마이그레이션', () => {
-    assert.equal(lib.SERVER_VERSION, '1.0.75');
+  it('1. SERVER_VERSION 1.0.75 이상 및 레거시 zonos3_clone / supertonic3_ko 설정 자동 마이그레이션', () => {
+    const [maj, min, pat] = String(lib.SERVER_VERSION).split('.').map(Number);
+    assert.ok(maj > 1 || (maj === 1 && (min > 0 || pat >= 75)), `expected SERVER_VERSION >= 1.0.75, got ${lib.SERVER_VERSION}`);
     assert.equal(lib.defaultAudioConfig().ttsProvider, 'qwen3_tts_clone');
     assert.equal(lib.sanitizeAudioConfig({ ttsProvider: 'zonos3_clone' }).ttsProvider, 'qwen3_tts_clone');
     assert.equal(lib.sanitizeAudioConfig({ ttsProvider: 'supertonic3_ko' }).ttsProvider, 'qwen3_tts_clone');

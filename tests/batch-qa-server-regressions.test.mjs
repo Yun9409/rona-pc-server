@@ -348,7 +348,7 @@ describe('Batch QA Server Regressions — Audio Uninstall API, SageAttention Pri
       gpuVramFreeMb: 7900,
     });
     assert.equal(flagValue(built.args, '--fit'), 'off');
-    assert.equal(flagValue(built.args, '-ngl'), '99');
+    assert.equal(flagValue(built.args, '-ngl'), '999');
     assert.equal(built.args.includes('--cpu-moe'), true);
     assert.equal(flagValue(built.args, '--moe-cache-mib'), String(plan.moeCacheMib));
     assert.equal(flagValue(built.args, '--load-mode'), 'none');

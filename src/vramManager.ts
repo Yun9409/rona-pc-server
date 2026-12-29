@@ -6,6 +6,7 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { bmoeDataDirFor, buildRuntimeEnv, clearBmoePlanCache, type RuntimeInfo } from './cudaRuntime';
 import { getActiveZonosServerBackend, stopZonosServer } from './audioRuntime';
 import { probeSupportedFlags, type HelpProbe } from './flagGuard';
@@ -14,7 +15,7 @@ import { describeHttpStatusKo } from './httpStatusMessage';
 import { buildBmoeArgs, buildLlamaArgs } from './llmArgs';
 import { resolveModelRef, scanVideoModelBundles } from './modelScanner';
 import { evaluateSdGenerationOntology } from './ontology/matcher';
-import { buildSdArgs, resolveEffectiveLoraApplyMode } from './sdArgs';
+import { buildSdArgs, resolveEffectiveLoraApplyMode, resolveEffectiveSdBatchedCfg } from './sdArgs';
 import { resolveAutoSdTokenizer } from './sdTokenizer';
 import {
   SD_STAGE_LABELS,
@@ -737,19 +738,84 @@ function findFreePort(): Promise<number> {
   });
 }
 
-function httpRequest(opts: {
+export const DEFAULT_INTERNAL_HTTP_MAX_RESPONSE_BYTES = 256 * 1024 * 1024;
+
+export function createManagedLineSplitter(onLine: (line: string) => void, maxPendingBytes = 64 * 1024) {
+  const decoder = new StringDecoder('utf8');
+  let pending = '';
+  const emitTrimmed = (raw: string) => {
+    const t = raw.trim();
+    if (t) onLine(t);
+  };
+  const drain = () => {
+    let idx = pending.search(/[\r\n]/);
+    while (idx !== -1) {
+      const line = pending.slice(0, idx);
+      const nextIdx = pending[idx] === '\r' && pending[idx + 1] === '\n' ? idx + 2 : idx + 1;
+      pending = pending.slice(nextIdx);
+      emitTrimmed(line);
+      idx = pending.search(/[\r\n]/);
+    }
+    if (pending.length > maxPendingBytes) {
+      emitTrimmed(pending);
+      pending = '';
+    }
+  };
+  return {
+    push(chunk: Buffer | string) {
+      const text = typeof chunk === 'string' ? chunk : decoder.write(chunk);
+      if (!text) return;
+      pending += text;
+      drain();
+    },
+    flush() {
+      const tail = decoder.end();
+      if (tail) pending += tail;
+      if (pending) {
+        const rem = pending;
+        pending = '';
+        for (const seg of rem.split(/[\r\n]+/)) {
+          emitTrimmed(seg);
+        }
+      }
+    },
+  };
+}
+
+export function httpRequest(opts: {
   port: number;
   method: string;
   path: string;
   body?: unknown;
   signal?: AbortSignal;
   timeoutMs?: number;
+  maxResponseBytes?: number;
 }): Promise<{ status: number; text: string }> {
   return new Promise((resolve, reject) => {
     if (opts.signal?.aborted) {
       reject(new DOMException('Aborted', 'AbortError'));
       return;
     }
+    const maxBytes =
+      typeof opts.maxResponseBytes === 'number' && opts.maxResponseBytes > 0
+        ? Math.floor(opts.maxResponseBytes)
+        : DEFAULT_INTERNAL_HTTP_MAX_RESPONSE_BYTES;
+    let settled = false;
+    const cleanup = () => {
+      opts.signal?.removeEventListener('abort', onAbort);
+    };
+    const finishResolve = (val: { status: number; text: string }) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(val);
+    };
+    const finishReject = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
     const payload = opts.body === undefined ? undefined : Buffer.from(JSON.stringify(opts.body));
     const req = http.request(
       {
@@ -763,20 +829,29 @@ function httpRequest(opts: {
       },
       (res) => {
         const chunks: Buffer[] = [];
-        res.on('data', (c: Buffer) => chunks.push(c));
-        res.on('end', () => resolve({ status: res.statusCode || 0, text: Buffer.concat(chunks).toString('utf8') }));
-        res.on('error', reject);
+        let totalBytes = 0;
+        res.on('data', (c: Buffer) => {
+          if (settled) return;
+          totalBytes += c.length;
+          if (totalBytes > maxBytes) {
+            const limitErr = new Error(`내부 HTTP 응답 크기 제한 ${maxBytes} 바이트를 초과했습니다.`);
+            res.destroy(limitErr);
+            req.destroy(limitErr);
+            finishReject(limitErr);
+            return;
+          }
+          chunks.push(c);
+        });
+        res.on('end', () => finishResolve({ status: res.statusCode || 0, text: Buffer.concat(chunks).toString('utf8') }));
+        res.on('error', (err) => finishReject(err));
       }
     );
     req.setTimeout(opts.timeoutMs ?? 0);
     const onAbort = () => req.destroy(new DOMException('Aborted', 'AbortError'));
     opts.signal?.addEventListener('abort', onAbort, { once: true });
     req.on('timeout', () => req.destroy(new Error('요청 시간이 초과되었습니다.')));
-    req.on('error', (err) => {
-      opts.signal?.removeEventListener('abort', onAbort);
-      reject(err);
-    });
-    req.on('close', () => opts.signal?.removeEventListener('abort', onAbort));
+    req.on('error', (err) => finishReject(err));
+    req.on('close', () => cleanup());
     if (payload) req.write(payload);
     req.end();
   });
@@ -825,6 +900,7 @@ export class VramManager extends EventEmitter {
   private lastLlmActiveBackend = '';
   private lastLlmRoutingReason = '';
   private lastRandomSeed: number | null = null;
+  private sdBatchedCfgOomFallback = false;
   readonly jobs = new Map<string, JobRecord>();
   readonly videoJobs = new Map<string, VideoJobRecord>();
 
@@ -907,20 +983,22 @@ export class VramManager extends EventEmitter {
       exitPromise,
       lineListeners: new Set(),
     };
-    const onData = (buf: Buffer) => {
-      for (const line of buf.toString('utf8').split(/[\r\n]+/)) {
-        const t = line.trim();
-        if (!t) continue;
-        proc.logs.push(t);
-        if (proc.logs.length > 400) proc.logs.shift();
-        if (opts.kind === 'llm') this.pushLlmLog(t);
-        if (opts.kind === 'sd') this.pushSdLog(t);
-        for (const l of proc.lineListeners) l(t);
-      }
+    const emitLine = (t: string) => {
+      proc.logs.push(t);
+      if (proc.logs.length > 400) proc.logs.shift();
+      if (opts.kind === 'llm') this.pushLlmLog(t);
+      if (opts.kind === 'sd') this.pushSdLog(t);
+      for (const l of proc.lineListeners) l(t);
     };
-    child.stdout?.on('data', onData);
-    child.stderr?.on('data', onData);
+    const stdoutSplitter = createManagedLineSplitter(emitLine);
+    const stderrSplitter = createManagedLineSplitter(emitLine);
+    child.stdout?.on('data', (buf: Buffer) => stdoutSplitter.push(buf));
+    child.stdout?.once('end', () => stdoutSplitter.flush());
+    child.stderr?.on('data', (buf: Buffer) => stderrSplitter.push(buf));
+    child.stderr?.once('end', () => stderrSplitter.flush());
     child.once('error', (err) => {
+      stdoutSplitter.flush();
+      stderrSplitter.flush();
       const errLine = `프로세스 오류: ${err.message}`;
       proc.logs.push(errLine);
       if (opts.kind === 'llm') this.pushLlmLog(errLine);
@@ -929,6 +1007,10 @@ export class VramManager extends EventEmitter {
         proc.exited = true;
         resolveExit();
       }
+    });
+    child.once('close', () => {
+      stdoutSplitter.flush();
+      stderrSplitter.flush();
     });
     child.once('exit', () => {
       proc.exited = true;
@@ -1067,7 +1149,10 @@ export class VramManager extends EventEmitter {
     const release = await this.acquire();
     try {
       if (!this.parkedBmoe) return;
-      if (this.current || this.hasQueuedOrRunningSdWork() || this.hasActiveVideoWork()) return;
+      if (this.current || this.hasQueuedOrRunningSdWork() || this.hasActiveVideoWork()) {
+        this.scheduleParkedBmoeIdle();
+        return;
+      }
       const remain = this.parkedBmoeIdleDeadline - Date.now();
       if (remain > 50) {
         if (this.parkedBmoeIdleTimer) clearTimeout(this.parkedBmoeIdleTimer);
@@ -1698,6 +1783,21 @@ export class VramManager extends EventEmitter {
             specMtpModelPath: '',
             draft_model_id: '',
           };
+          const fallbackProbeArgs = buildBmoeArgs({
+            modelPath: model.absolutePath,
+            specMtpEnabled: false,
+            cudaAvailable: bmoeCudaAvailable,
+            host: '127.0.0.1',
+            port: 0,
+            dataDir,
+            modelsDir,
+            preset: standalonePreset,
+            probe,
+            hostTotalRamMb,
+            modelSizeBytes: model.sizeBytes,
+            gpuVramTotalMb,
+          });
+          const fallbackKey = createHash('sha1').update(`bmoe:${JSON.stringify(fallbackProbeArgs.args)}`).digest('hex');
           const fallbackPort = await findFreePort();
           const fallbackBuilt = buildBmoeArgs({
             modelPath: model.absolutePath,
@@ -1724,7 +1824,7 @@ export class VramManager extends EventEmitter {
             args: fallbackBuilt.args,
             env: bmoe.env,
             port: fallbackPort,
-            key,
+            key: fallbackKey,
             modelId: model.id,
             modelName: model.displayName,
           });
@@ -1888,6 +1988,20 @@ export class VramManager extends EventEmitter {
           specMtpModelPath: '',
           draft_model_id: '',
         };
+        const fallbackProbeArgs = buildLlamaArgs({
+          modelPath: model.absolutePath,
+          specMtpEnabled: false,
+          slotSaveDir,
+          host: '127.0.0.1',
+          port: 0,
+          preset: standalonePreset,
+          probe,
+          isMoeModel: decision.isMoe,
+          modelSizeBytes: model.sizeBytes,
+          gpuVramTotalMb,
+          gpuVramFreeMb,
+        });
+        const fallbackKey = createHash('sha1').update(`llama:${JSON.stringify(fallbackProbeArgs.args)}`).digest('hex');
         const fallbackPort = await findFreePort();
         const fallbackBuilt = buildLlamaArgs({
           modelPath: model.absolutePath,
@@ -1911,7 +2025,7 @@ export class VramManager extends EventEmitter {
           args: fallbackBuilt.args,
           env,
           port: fallbackPort,
-          key,
+          key: fallbackKey,
           modelId: model.id,
           modelName: model.displayName,
         });
@@ -1960,7 +2074,7 @@ export class VramManager extends EventEmitter {
     }
 
     if (
-      this.current !== null ||
+      (this.current !== null && !this.current.isPreload) ||
       this.state === 'SD_LOADING' ||
       this.state === 'SD_GENERATING' ||
       this.state === 'VIDEO_LOADING' ||
@@ -1969,6 +2083,13 @@ export class VramManager extends EventEmitter {
       this.hasActiveVideoWork()
     ) {
       return { ok: false, skipped: 'busy', state: this.state };
+    }
+
+    if (this.preloadInFlight) {
+      if (!this.preloadInFlight.ac.signal.aborted) {
+        this.preloadInFlight.ac.abort();
+      }
+      this.preloadInFlight = null;
     }
 
     const ac = new AbortController();
@@ -3027,6 +3148,7 @@ export class VramManager extends EventEmitter {
     }
     let stagedLoraDir: string | null = null;
     let succeeded = false;
+    let effectiveBatchedCfg: 'on' | 'off' = 'off';
     let outcome: 'done' | 'error' | 'cancelled' = 'done';
     try {
       this.current = { kind: 'sd', abort: () => rec.ac.abort() };
@@ -3065,7 +3187,12 @@ export class VramManager extends EventEmitter {
       stagedLoraDir = lora.stagedDir;
       job.warnings.push(...lora.warnings);
       const isCheckpoint = rec.model.category === 'checkpoints';
-      const argInput = {
+      const gpuInfo = this.deps.getGpu?.() ?? null;
+      const reqCfgScale =
+        typeof rec.req.cfg_scale === 'number' && Number.isFinite(rec.req.cfg_scale)
+          ? rec.req.cfg_scale
+          : undefined;
+      const buildArgInput = (forceBatchedCfgOff: boolean) => ({
         host: '127.0.0.1',
         port: 0,
         checkpointPath: isCheckpoint ? rec.model.absolutePath : undefined,
@@ -3081,10 +3208,19 @@ export class VramManager extends EventEmitter {
         hiresUpscalersDir: upscalerMount.dir || undefined,
         loraDir: lora.loraDir || undefined,
         modelDirs: lora.modelDirs.length > 0 ? lora.modelDirs : undefined,
-        gpu: this.deps.getGpu?.() ?? null,
+        gpu: gpuInfo,
+        cfgScale: reqCfgScale,
+        forceBatchedCfgOff,
         preset,
         probe,
-      };
+      });
+      effectiveBatchedCfg = resolveEffectiveSdBatchedCfg({
+        preset,
+        gpu: gpuInfo,
+        cfgScale: reqCfgScale,
+        forceOff: this.sdBatchedCfgOomFallback,
+      });
+      const argInput = buildArgInput(this.sdBatchedCfgOomFallback);
       const keyArgs = buildSdArgs(argInput);
       const key = createHash('sha1').update(JSON.stringify(keyArgs.args)).digest('hex');
       this.lastSdWarnings = keyArgs.warnings;
@@ -3128,7 +3264,42 @@ export class VramManager extends EventEmitter {
         } catch (err) {
           await this.stopProc(proc);
           if (this.sd === proc) this.sd = null;
-          throw err;
+          const errText = err instanceof Error ? err.message : String(err);
+          const isOomBoot = /out of memory|outofdevicememory|cudaerroroutofmemory|failed to allocate|bad_alloc|oom/i.test(errText);
+          if (effectiveBatchedCfg === 'on' && !this.sdBatchedCfgOomFallback && isOomBoot && !signal.aborted) {
+            this.sdBatchedCfgOomFallback = true;
+            effectiveBatchedCfg = 'off';
+            this.log('SD 메모리 부족 감지 — batched-cfg를 끄고 안전 모드로 1회 재시작합니다.');
+            const fallbackArgInput = buildArgInput(true);
+            const fallbackKeyArgs = buildSdArgs(fallbackArgInput);
+            const fallbackKey = createHash('sha1').update(JSON.stringify(fallbackKeyArgs.args)).digest('hex');
+            const fallbackPort = await findFreePort();
+            const fallbackBuilt = buildSdArgs({ ...fallbackArgInput, port: fallbackPort });
+            const fallbackProc = this.spawnManaged({
+              kind: 'sd',
+              binary,
+              prefixArgs: prefix,
+              args: fallbackBuilt.args,
+              env,
+              port: fallbackPort,
+              key: fallbackKey,
+              modelId: rec.model.id,
+              modelName: rec.model.displayName,
+            });
+            fallbackProc.stagedLoraDir = lora.stagedDir;
+            fallbackProc.hiresUpscalersDir = upscalerMount.dir;
+            fallbackProc.stagedUpscalersDir = upscalerMount.stagedDir;
+            this.sd = fallbackProc;
+            try {
+              await this.waitReady(fallbackProc, () => tcpReady(fallbackPort), cfg.sd_load_timeout_sec * 1000, signal, '이미지 모델');
+            } catch (fallbackErr) {
+              await this.stopProc(fallbackProc);
+              if (this.sd === fallbackProc) this.sd = null;
+              throw fallbackErr;
+            }
+          } else {
+            throw err;
+          }
         }
       }
       const sdProc = this.sd as ManagedProc;
@@ -3720,6 +3891,14 @@ export class VramManager extends EventEmitter {
       } else {
         outcome = 'error';
         job.error = err instanceof Error ? err.message : String(err);
+        if (
+          effectiveBatchedCfg === 'on' &&
+          !this.sdBatchedCfgOomFallback &&
+          /out of memory|outofdevicememory|cudaerroroutofmemory|failed to allocate|bad_alloc|oom/i.test(job.error)
+        ) {
+          this.sdBatchedCfgOomFallback = true;
+          this.log('SD 생성 중 메모리 부족 감지 — 이후 실행에서 batched-cfg를 off로 자동 전환합니다.');
+        }
         this.log(`이미지 작업 실패: ${job.error}`);
       }
     } finally {

@@ -665,6 +665,10 @@ async function handleChat(ctx: AppContext, req: IncomingMessage, res: ServerResp
 
       const forwardOnce = (reqPayload: Record<string, unknown>, allowRetryWithoutTools: boolean) =>
         new Promise<'retry_without_tools' | 'done'>((resolve, reject) => {
+          if (signal.aborted) {
+            reject(new DOMException('Aborted', 'AbortError'));
+            return;
+          }
           const data = Buffer.from(JSON.stringify(reqPayload));
           const up = http.request(
             {
@@ -731,11 +735,15 @@ async function handleChat(ctx: AppContext, req: IncomingMessage, res: ServerResp
                 upRes.on('data', (c: Buffer) => chunks.push(c));
                 upRes.on('end', () => {
                   const buf = Buffer.concat(chunks);
-                  res.writeHead(upStatus, {
-                    'Content-Type': String(upRes.headers['content-type'] || 'application/json'),
-                    'Content-Length': buf.length,
-                  });
-                  res.end(buf);
+                  if (!res.headersSent) {
+                    res.writeHead(upStatus, {
+                      'Content-Type': String(upRes.headers['content-type'] || 'application/json'),
+                      'Content-Length': buf.length,
+                    });
+                  }
+                  if (!res.writableEnded) {
+                    res.end(buf);
+                  }
                   resolve('done');
                 });
                 upRes.on('error', reject);
@@ -1915,6 +1923,10 @@ async function route(
       );
       const dataBuf = Buffer.from(JSON.stringify(chatPayload), 'utf8');
       const llmJson = await new Promise<Record<string, unknown>>((resolve, reject) => {
+        if (signal.aborted) {
+          reject(new DOMException('Aborted', 'AbortError'));
+          return;
+        }
         const up = http.request(
           {
             host: '127.0.0.1',

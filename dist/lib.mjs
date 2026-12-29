@@ -2354,7 +2354,7 @@ function resolveLlmEngineForModel(opts) {
     const vramMb = typeof opts.gpuVramTotalMb === "number" && Number.isFinite(opts.gpuVramTotalMb) ? opts.gpuVramTotalMb : 0;
     const ramMb = typeof opts.hostTotalRamMb === "number" && Number.isFinite(opts.hostTotalRamMb) ? opts.hostTotalRamMb : 0;
     const modelBytes = typeof opts.modelSizeBytes === "number" && opts.modelSizeBytes > 0 ? opts.modelSizeBytes : typeof opts.model.sizeBytes === "number" && opts.model.sizeBytes > 0 ? opts.model.sizeBytes : 0;
-    const exceedsVram = vramMb > 0 && vramMb <= 12288 && modelBytes >= vramMb * 1024 * 1024 * 1.15;
+    const exceedsVram = vramMb > 0 && vramMb <= 25600 && modelBytes >= vramMb * 1024 * 1024 * 1.15;
     const fitsInSystemRam = ramMb > 0 && modelBytes <= ramMb * 1024 * 1024 * 0.78;
     if (opts.llamaSupportsMoeCache === true && exceedsVram && fitsInSystemRam) {
       const detail = gguf.expertCount > 0 ? `\uC790\uB3D9 \uAC10\uC9C0: RAM \uC0C1\uC8FC MoE \uBAA8\uB378(expert_count=${gguf.expertCount}) \u2192 llama.cpp GPU \uC804\uBB38\uAC00 \uCE90\uC2DC \uACE0\uC18D \uACBD\uB85C` : "\uC790\uB3D9 \uAC10\uC9C0: RAM \uC0C1\uC8FC MoE \uBAA8\uB378 \u2192 llama.cpp GPU \uC804\uBB38\uAC00 \uCE90\uC2DC \uACE0\uC18D \uACBD\uB85C";
@@ -8376,6 +8376,7 @@ import http from "node:http";
 import net from "node:net";
 import os7 from "node:os";
 import path15 from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
 // src/audioRuntime.ts
 import { execFile as execFile5, spawn as spawn4 } from "node:child_process";
@@ -12817,9 +12818,6 @@ function planLlamaMoeGpuCache(opts) {
   }
   const cacheTypeK = p.cache_type_k === "f16" || p.cache_type_k === "bf16" || p.cache_type_k === "f32" ? "q8_0" : p.cache_type_k;
   const cacheTypeV = p.cache_type_v === "f16" || p.cache_type_v === "bf16" || p.cache_type_v === "f32" ? "q8_0" : p.cache_type_v;
-  const isVramTight = totalVramMb <= 12288;
-  const batchSize = isVramTight ? Math.min(p.batch_size, 512) : p.batch_size;
-  const ubatchSize = isVramTight ? Math.min(p.ubatch_size, 256) : p.ubatch_size;
   const modelSizeMb = modelBytes / (1024 * 1024);
   const denseBaseMb = Math.min(4096, Math.max(1400, Math.round(modelSizeMb * 0.142)));
   const kvPer1k = (kvBytesPer1kTokensMb(cacheTypeK) + kvBytesPer1kTokensMb(cacheTypeV)) / 2;
@@ -12827,7 +12825,25 @@ function planLlamaMoeGpuCache(opts) {
   const mtpMb = opts.mtpEnabled ? 430 : 0;
   const freeVramMb = typeof opts.gpuVramFreeMb === "number" && opts.gpuVramFreeMb > 1024 ? opts.gpuVramFreeMb : 0;
   const usableTargetMb = freeVramMb > 0 ? Math.min(totalVramMb - 440, freeVramMb - 260) : totalVramMb - 440;
-  const rawBudget = usableTargetMb - denseBaseMb - kvMb - mtpMb;
+  const baseRawBudget = usableTargetMb - denseBaseMb - kvMb - mtpMb;
+  if (baseRawBudget < 512) {
+    return fallback;
+  }
+  let batchSize = Math.min(p.batch_size, 512);
+  let ubatchSize = Math.min(p.ubatch_size, 256);
+  let extraBatchComputeMb = 0;
+  if (totalVramMb > 12288 && baseRawBudget >= 3072) {
+    if (totalVramMb >= 24e3 && baseRawBudget >= 6144) {
+      batchSize = Math.min(4096, Math.max(p.batch_size, 2048));
+      ubatchSize = Math.min(batchSize, Math.max(p.ubatch_size, 1024));
+      extraBatchComputeMb = batchSize > 1024 || ubatchSize > 512 ? 384 : 256;
+    } else {
+      batchSize = Math.min(2048, Math.max(p.batch_size, 1024));
+      ubatchSize = Math.min(batchSize, Math.max(p.ubatch_size, 512));
+      extraBatchComputeMb = batchSize > 512 || ubatchSize > 256 ? 256 : 0;
+    }
+  }
+  const rawBudget = baseRawBudget - extraBatchComputeMb;
   if (rawBudget < 512) {
     return fallback;
   }
@@ -13043,7 +13059,7 @@ function buildLlamaArgs(input) {
   add(["--no-webui"]);
   if (moeAutoPlan.enabled) {
     add(["--fit"], "off");
-    add(["-ngl", "--gpu-layers", "--n-gpu-layers"], 99);
+    add(["-ngl", "--gpu-layers", "--n-gpu-layers"], 999);
     add(["--cpu-moe", "-cmoe"]);
     add(["--moe-cache-mib"], moeAutoPlan.moeCacheMib);
   } else {
@@ -13120,7 +13136,8 @@ function buildLlamaArgs(input) {
       if (externalMtpPath && !hasExtraFlag(["--spec-draft-model", "--model-draft", "-md"])) {
         add(["--spec-draft-model", "--model-draft", "-md"], externalMtpPath);
       }
-      const rawDraftMax = input.specMtpDraftMax !== void 0 ? Math.max(1, Math.min(4, Math.round(input.specMtpDraftMax))) : p.specMtpEnabled && p.specMtpDraftMax !== void 0 && p.spec_draft_n_max === 16 ? Math.max(1, Math.min(4, Math.round(p.specMtpDraftMax))) : p.spec_draft_n_max;
+      const candidateDraftMax = input.specMtpDraftMax !== void 0 ? input.specMtpDraftMax : p.specMtpEnabled && p.specMtpDraftMax !== void 0 && p.spec_draft_n_max === 16 ? p.specMtpDraftMax : p.spec_draft_n_max;
+      const rawDraftMax = Number.isFinite(candidateDraftMax) ? Math.max(1, Math.min(4, Math.round(candidateDraftMax))) : 2;
       if (!hasExtraFlag(["--spec-draft-n-max", "--draft-max", "--draft", "--draft-n"])) {
         add(["--spec-draft-n-max", "--draft-max", "--draft", "--draft-n"], rawDraftMax);
       }
@@ -13291,6 +13308,19 @@ function mergeSamplingBody(body, preset, opts) {
 }
 
 // src/sdArgs.ts
+function resolveEffectiveSdBatchedCfg(opts) {
+  if (opts.forceOff) return "off";
+  const hasCfg = typeof opts.cfgScale === "number" && Number.isFinite(opts.cfgScale);
+  if (hasCfg && opts.cfgScale <= 1) return "off";
+  if (opts.preset.batched_cfg === "on") return "on";
+  if (opts.preset.offload_to_cpu) return "off";
+  if (!opts.gpu || opts.gpu.backend === "cpu") return "off";
+  const totalVramMb = typeof opts.gpu.vramTotalMb === "number" && Number.isFinite(opts.gpu.vramTotalMb) ? opts.gpu.vramTotalMb : 0;
+  const freeVramMb = typeof opts.gpu.vramFreeMb === "number" && Number.isFinite(opts.gpu.vramFreeMb) ? opts.gpu.vramFreeMb : 0;
+  if (totalVramMb < 12288) return "off";
+  if (freeVramMb > 0 && freeVramMb < 9216) return "off";
+  return hasCfg && opts.cfgScale > 1 ? "on" : "off";
+}
 var VALID_PREDICTIONS = /* @__PURE__ */ new Set([
   "eps",
   "v",
@@ -13477,7 +13507,7 @@ function buildSdArgs(input) {
             );
           }
         } else {
-          const attnTypeFlag = pickFlag(probe, ["--attn-type"]);
+          const attnTypeFlag = probe && probe.ok ? pickFlag(probe, ["--attn-type"]) : "--attn-type";
           if (attnTypeFlag) {
             g.push([attnTypeFlag, guardedAttn]);
           } else {
@@ -13513,7 +13543,7 @@ function buildSdArgs(input) {
             else add(["--diffusion-fa", "--fa"]);
           }
         }
-      } else if (input.gpu?.backend !== "cpu") {
+      } else if (input.gpu?.backend === "cuda") {
         const attnTypeFlag = probe && probe.ok ? pickFlag(probe, ["--attn-type"]) : "--attn-type";
         if (attnTypeFlag) {
           g.push([attnTypeFlag, "sage"]);
@@ -13524,6 +13554,13 @@ function buildSdArgs(input) {
           } else if (flashAttnVal.toLowerCase() !== "off") {
             add(["--diffusion-fa", "--fa"]);
           }
+        }
+      } else if (input.gpu?.backend !== "cpu") {
+        const modernFlag = pickFlag(probe, ["--flash-attn"]);
+        if (modernFlag) {
+          g.push([modernFlag, flashAttnVal]);
+        } else if (flashAttnVal.toLowerCase() !== "off") {
+          add(["--diffusion-fa", "--fa"]);
         }
       }
     }
@@ -13553,7 +13590,12 @@ function buildSdArgs(input) {
     addOptional(["--conditioning-cache-size"], cacheSize);
   }
   if (!extraFlags.has("--batched-cfg")) {
-    const batchedCfg = p.batched_cfg === "on" ? "on" : "off";
+    const batchedCfg = resolveEffectiveSdBatchedCfg({
+      preset: p,
+      gpu: input.gpu,
+      cfgScale: input.cfgScale,
+      forceOff: input.forceBatchedCfgOff
+    });
     addOptional(["--batched-cfg"], batchedCfg);
   }
   if (!extraFlags.has("--lora-apply-mode")) {
@@ -14404,12 +14446,71 @@ function findFreePort() {
     });
   });
 }
+var DEFAULT_INTERNAL_HTTP_MAX_RESPONSE_BYTES = 256 * 1024 * 1024;
+function createManagedLineSplitter(onLine, maxPendingBytes = 64 * 1024) {
+  const decoder = new StringDecoder("utf8");
+  let pending = "";
+  const emitTrimmed = (raw) => {
+    const t = raw.trim();
+    if (t) onLine(t);
+  };
+  const drain = () => {
+    let idx = pending.search(/[\r\n]/);
+    while (idx !== -1) {
+      const line = pending.slice(0, idx);
+      const nextIdx = pending[idx] === "\r" && pending[idx + 1] === "\n" ? idx + 2 : idx + 1;
+      pending = pending.slice(nextIdx);
+      emitTrimmed(line);
+      idx = pending.search(/[\r\n]/);
+    }
+    if (pending.length > maxPendingBytes) {
+      emitTrimmed(pending);
+      pending = "";
+    }
+  };
+  return {
+    push(chunk) {
+      const text = typeof chunk === "string" ? chunk : decoder.write(chunk);
+      if (!text) return;
+      pending += text;
+      drain();
+    },
+    flush() {
+      const tail = decoder.end();
+      if (tail) pending += tail;
+      if (pending) {
+        const rem = pending;
+        pending = "";
+        for (const seg of rem.split(/[\r\n]+/)) {
+          emitTrimmed(seg);
+        }
+      }
+    }
+  };
+}
 function httpRequest(opts) {
   return new Promise((resolve, reject) => {
     if (opts.signal?.aborted) {
       reject(new DOMException("Aborted", "AbortError"));
       return;
     }
+    const maxBytes = typeof opts.maxResponseBytes === "number" && opts.maxResponseBytes > 0 ? Math.floor(opts.maxResponseBytes) : DEFAULT_INTERNAL_HTTP_MAX_RESPONSE_BYTES;
+    let settled = false;
+    const cleanup = () => {
+      opts.signal?.removeEventListener("abort", onAbort);
+    };
+    const finishResolve = (val) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(val);
+    };
+    const finishReject = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
     const payload = opts.body === void 0 ? void 0 : Buffer.from(JSON.stringify(opts.body));
     const req = http.request(
       {
@@ -14423,20 +14524,29 @@ function httpRequest(opts) {
       },
       (res) => {
         const chunks = [];
-        res.on("data", (c) => chunks.push(c));
-        res.on("end", () => resolve({ status: res.statusCode || 0, text: Buffer.concat(chunks).toString("utf8") }));
-        res.on("error", reject);
+        let totalBytes = 0;
+        res.on("data", (c) => {
+          if (settled) return;
+          totalBytes += c.length;
+          if (totalBytes > maxBytes) {
+            const limitErr = new Error(`\uB0B4\uBD80 HTTP \uC751\uB2F5 \uD06C\uAE30 \uC81C\uD55C ${maxBytes} \uBC14\uC774\uD2B8\uB97C \uCD08\uACFC\uD588\uC2B5\uB2C8\uB2E4.`);
+            res.destroy(limitErr);
+            req.destroy(limitErr);
+            finishReject(limitErr);
+            return;
+          }
+          chunks.push(c);
+        });
+        res.on("end", () => finishResolve({ status: res.statusCode || 0, text: Buffer.concat(chunks).toString("utf8") }));
+        res.on("error", (err) => finishReject(err));
       }
     );
     req.setTimeout(opts.timeoutMs ?? 0);
     const onAbort = () => req.destroy(new DOMException("Aborted", "AbortError"));
     opts.signal?.addEventListener("abort", onAbort, { once: true });
     req.on("timeout", () => req.destroy(new Error("\uC694\uCCAD \uC2DC\uAC04\uC774 \uCD08\uACFC\uB418\uC5C8\uC2B5\uB2C8\uB2E4.")));
-    req.on("error", (err) => {
-      opts.signal?.removeEventListener("abort", onAbort);
-      reject(err);
-    });
-    req.on("close", () => opts.signal?.removeEventListener("abort", onAbort));
+    req.on("error", (err) => finishReject(err));
+    req.on("close", () => cleanup());
     if (payload) req.write(payload);
     req.end();
   });
@@ -14483,6 +14593,7 @@ var VramManager = class extends EventEmitter {
   lastLlmActiveBackend = "";
   lastLlmRoutingReason = "";
   lastRandomSeed = null;
+  sdBatchedCfgOomFallback = false;
   jobs = /* @__PURE__ */ new Map();
   videoJobs = /* @__PURE__ */ new Map();
   // ───────────── 기본 유틸 ─────────────
@@ -14543,20 +14654,22 @@ var VramManager = class extends EventEmitter {
       exitPromise,
       lineListeners: /* @__PURE__ */ new Set()
     };
-    const onData = (buf) => {
-      for (const line of buf.toString("utf8").split(/[\r\n]+/)) {
-        const t = line.trim();
-        if (!t) continue;
-        proc.logs.push(t);
-        if (proc.logs.length > 400) proc.logs.shift();
-        if (opts.kind === "llm") this.pushLlmLog(t);
-        if (opts.kind === "sd") this.pushSdLog(t);
-        for (const l of proc.lineListeners) l(t);
-      }
+    const emitLine = (t) => {
+      proc.logs.push(t);
+      if (proc.logs.length > 400) proc.logs.shift();
+      if (opts.kind === "llm") this.pushLlmLog(t);
+      if (opts.kind === "sd") this.pushSdLog(t);
+      for (const l of proc.lineListeners) l(t);
     };
-    child.stdout?.on("data", onData);
-    child.stderr?.on("data", onData);
+    const stdoutSplitter = createManagedLineSplitter(emitLine);
+    const stderrSplitter = createManagedLineSplitter(emitLine);
+    child.stdout?.on("data", (buf) => stdoutSplitter.push(buf));
+    child.stdout?.once("end", () => stdoutSplitter.flush());
+    child.stderr?.on("data", (buf) => stderrSplitter.push(buf));
+    child.stderr?.once("end", () => stderrSplitter.flush());
     child.once("error", (err) => {
+      stdoutSplitter.flush();
+      stderrSplitter.flush();
       const errLine = `\uD504\uB85C\uC138\uC2A4 \uC624\uB958: ${err.message}`;
       proc.logs.push(errLine);
       if (opts.kind === "llm") this.pushLlmLog(errLine);
@@ -14565,6 +14678,10 @@ var VramManager = class extends EventEmitter {
         proc.exited = true;
         resolveExit();
       }
+    });
+    child.once("close", () => {
+      stdoutSplitter.flush();
+      stderrSplitter.flush();
     });
     child.once("exit", () => {
       proc.exited = true;
@@ -14682,7 +14799,10 @@ ${this.tail(proc)}`);
     const release = await this.acquire();
     try {
       if (!this.parkedBmoe) return;
-      if (this.current || this.hasQueuedOrRunningSdWork() || this.hasActiveVideoWork()) return;
+      if (this.current || this.hasQueuedOrRunningSdWork() || this.hasActiveVideoWork()) {
+        this.scheduleParkedBmoeIdle();
+        return;
+      }
       const remain = this.parkedBmoeIdleDeadline - Date.now();
       if (remain > 50) {
         if (this.parkedBmoeIdleTimer) clearTimeout(this.parkedBmoeIdleTimer);
@@ -15239,6 +15359,21 @@ ${this.tail(proc)}`);
             specMtpModelPath: "",
             draft_model_id: ""
           };
+          const fallbackProbeArgs = buildBmoeArgs({
+            modelPath: model.absolutePath,
+            specMtpEnabled: false,
+            cudaAvailable: bmoeCudaAvailable,
+            host: "127.0.0.1",
+            port: 0,
+            dataDir,
+            modelsDir,
+            preset: standalonePreset,
+            probe: probe2,
+            hostTotalRamMb,
+            modelSizeBytes: model.sizeBytes,
+            gpuVramTotalMb
+          });
+          const fallbackKey = createHash6("sha1").update(`bmoe:${JSON.stringify(fallbackProbeArgs.args)}`).digest("hex");
           const fallbackPort = await findFreePort();
           const fallbackBuilt = buildBmoeArgs({
             modelPath: model.absolutePath,
@@ -15265,7 +15400,7 @@ ${this.tail(proc)}`);
             args: fallbackBuilt.args,
             env: bmoe.env,
             port: fallbackPort,
-            key: key2,
+            key: fallbackKey,
             modelId: model.id,
             modelName: model.displayName
           });
@@ -15421,6 +15556,20 @@ ${this.tail(proc)}`);
           specMtpModelPath: "",
           draft_model_id: ""
         };
+        const fallbackProbeArgs = buildLlamaArgs({
+          modelPath: model.absolutePath,
+          specMtpEnabled: false,
+          slotSaveDir,
+          host: "127.0.0.1",
+          port: 0,
+          preset: standalonePreset,
+          probe,
+          isMoeModel: decision.isMoe,
+          modelSizeBytes: model.sizeBytes,
+          gpuVramTotalMb,
+          gpuVramFreeMb
+        });
+        const fallbackKey = createHash6("sha1").update(`llama:${JSON.stringify(fallbackProbeArgs.args)}`).digest("hex");
         const fallbackPort = await findFreePort();
         const fallbackBuilt = buildLlamaArgs({
           modelPath: model.absolutePath,
@@ -15444,7 +15593,7 @@ ${this.tail(proc)}`);
           args: fallbackBuilt.args,
           env,
           port: fallbackPort,
-          key,
+          key: fallbackKey,
           modelId: model.id,
           modelName: model.displayName
         });
@@ -15489,8 +15638,14 @@ ${this.tail(proc)}`);
     if (this.preloadInFlight && this.preloadInFlight.modelId === model.id) {
       return this.preloadInFlight.promise;
     }
-    if (this.current !== null || this.state === "SD_LOADING" || this.state === "SD_GENERATING" || this.state === "VIDEO_LOADING" || this.state === "VIDEO_GENERATING" || this.hasQueuedOrRunningSdWork() || this.hasActiveVideoWork()) {
+    if (this.current !== null && !this.current.isPreload || this.state === "SD_LOADING" || this.state === "SD_GENERATING" || this.state === "VIDEO_LOADING" || this.state === "VIDEO_GENERATING" || this.hasQueuedOrRunningSdWork() || this.hasActiveVideoWork()) {
       return { ok: false, skipped: "busy", state: this.state };
+    }
+    if (this.preloadInFlight) {
+      if (!this.preloadInFlight.ac.signal.aborted) {
+        this.preloadInFlight.ac.abort();
+      }
+      this.preloadInFlight = null;
     }
     const ac = new AbortController();
     let entry;
@@ -16405,6 +16560,7 @@ ${this.tail(proc)}`);
     }
     let stagedLoraDir = null;
     let succeeded = false;
+    let effectiveBatchedCfg = "off";
     let outcome = "done";
     try {
       this.current = { kind: "sd", abort: () => rec.ac.abort() };
@@ -16439,7 +16595,9 @@ ${this.tail(proc)}`);
       stagedLoraDir = lora.stagedDir;
       job.warnings.push(...lora.warnings);
       const isCheckpoint = rec.model.category === "checkpoints";
-      const argInput = {
+      const gpuInfo = this.deps.getGpu?.() ?? null;
+      const reqCfgScale = typeof rec.req.cfg_scale === "number" && Number.isFinite(rec.req.cfg_scale) ? rec.req.cfg_scale : void 0;
+      const buildArgInput = (forceBatchedCfgOff) => ({
         host: "127.0.0.1",
         port: 0,
         checkpointPath: isCheckpoint ? rec.model.absolutePath : void 0,
@@ -16455,10 +16613,19 @@ ${this.tail(proc)}`);
         hiresUpscalersDir: upscalerMount.dir || void 0,
         loraDir: lora.loraDir || void 0,
         modelDirs: lora.modelDirs.length > 0 ? lora.modelDirs : void 0,
-        gpu: this.deps.getGpu?.() ?? null,
+        gpu: gpuInfo,
+        cfgScale: reqCfgScale,
+        forceBatchedCfgOff,
         preset,
         probe
-      };
+      });
+      effectiveBatchedCfg = resolveEffectiveSdBatchedCfg({
+        preset,
+        gpu: gpuInfo,
+        cfgScale: reqCfgScale,
+        forceOff: this.sdBatchedCfgOomFallback
+      });
+      const argInput = buildArgInput(this.sdBatchedCfgOomFallback);
       const keyArgs = buildSdArgs(argInput);
       const key = createHash6("sha1").update(JSON.stringify(keyArgs.args)).digest("hex");
       this.lastSdWarnings = keyArgs.warnings;
@@ -16501,7 +16668,42 @@ ${this.tail(proc)}`);
         } catch (err) {
           await this.stopProc(proc);
           if (this.sd === proc) this.sd = null;
-          throw err;
+          const errText = err instanceof Error ? err.message : String(err);
+          const isOomBoot = /out of memory|outofdevicememory|cudaerroroutofmemory|failed to allocate|bad_alloc|oom/i.test(errText);
+          if (effectiveBatchedCfg === "on" && !this.sdBatchedCfgOomFallback && isOomBoot && !signal.aborted) {
+            this.sdBatchedCfgOomFallback = true;
+            effectiveBatchedCfg = "off";
+            this.log("SD \uBA54\uBAA8\uB9AC \uBD80\uC871 \uAC10\uC9C0 \u2014 batched-cfg\uB97C \uB044\uACE0 \uC548\uC804 \uBAA8\uB4DC\uB85C 1\uD68C \uC7AC\uC2DC\uC791\uD569\uB2C8\uB2E4.");
+            const fallbackArgInput = buildArgInput(true);
+            const fallbackKeyArgs = buildSdArgs(fallbackArgInput);
+            const fallbackKey = createHash6("sha1").update(JSON.stringify(fallbackKeyArgs.args)).digest("hex");
+            const fallbackPort = await findFreePort();
+            const fallbackBuilt = buildSdArgs({ ...fallbackArgInput, port: fallbackPort });
+            const fallbackProc = this.spawnManaged({
+              kind: "sd",
+              binary,
+              prefixArgs: prefix,
+              args: fallbackBuilt.args,
+              env,
+              port: fallbackPort,
+              key: fallbackKey,
+              modelId: rec.model.id,
+              modelName: rec.model.displayName
+            });
+            fallbackProc.stagedLoraDir = lora.stagedDir;
+            fallbackProc.hiresUpscalersDir = upscalerMount.dir;
+            fallbackProc.stagedUpscalersDir = upscalerMount.stagedDir;
+            this.sd = fallbackProc;
+            try {
+              await this.waitReady(fallbackProc, () => tcpReady(fallbackPort), cfg.sd_load_timeout_sec * 1e3, signal, "\uC774\uBBF8\uC9C0 \uBAA8\uB378");
+            } catch (fallbackErr) {
+              await this.stopProc(fallbackProc);
+              if (this.sd === fallbackProc) this.sd = null;
+              throw fallbackErr;
+            }
+          } else {
+            throw err;
+          }
         }
       }
       const sdProc = this.sd;
@@ -16946,6 +17148,10 @@ ${this.tail(sdProc)}`);
       } else {
         outcome = "error";
         job.error = err instanceof Error ? err.message : String(err);
+        if (effectiveBatchedCfg === "on" && !this.sdBatchedCfgOomFallback && /out of memory|outofdevicememory|cudaerroroutofmemory|failed to allocate|bad_alloc|oom/i.test(job.error)) {
+          this.sdBatchedCfgOomFallback = true;
+          this.log("SD \uC0DD\uC131 \uC911 \uBA54\uBAA8\uB9AC \uBD80\uC871 \uAC10\uC9C0 \u2014 \uC774\uD6C4 \uC2E4\uD589\uC5D0\uC11C batched-cfg\uB97C off\uB85C \uC790\uB3D9 \uC804\uD658\uD569\uB2C8\uB2E4.");
+        }
         this.log(`\uC774\uBBF8\uC9C0 \uC791\uC5C5 \uC2E4\uD328: ${job.error}`);
       }
     } finally {
@@ -18004,7 +18210,7 @@ ${this.tail(proc)}`);
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.75";
+var SERVER_VERSION = "1.0.76";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path16.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path16.dirname(fileURLToPath(import.meta.url));
@@ -22504,6 +22710,10 @@ async function handleChat(ctx, req, res) {
       const payload = mergeSamplingBody({ ...body, model: model.displayName }, preset, { engineKind });
       const hasLlamaTools = engineKind === "llama" && Array.isArray(payload.tools) && payload.tools.length > 0;
       const forwardOnce = (reqPayload, allowRetryWithoutTools) => new Promise((resolve, reject) => {
+        if (signal.aborted) {
+          reject(new DOMException("Aborted", "AbortError"));
+          return;
+        }
         const data = Buffer.from(JSON.stringify(reqPayload));
         const up = http3.request(
           {
@@ -22567,11 +22777,15 @@ async function handleChat(ctx, req, res) {
               upRes.on("data", (c) => chunks.push(c));
               upRes.on("end", () => {
                 const buf = Buffer.concat(chunks);
-                res.writeHead(upStatus, {
-                  "Content-Type": String(upRes.headers["content-type"] || "application/json"),
-                  "Content-Length": buf.length
-                });
-                res.end(buf);
+                if (!res.headersSent) {
+                  res.writeHead(upStatus, {
+                    "Content-Type": String(upRes.headers["content-type"] || "application/json"),
+                    "Content-Length": buf.length
+                  });
+                }
+                if (!res.writableEnded) {
+                  res.end(buf);
+                }
                 resolve("done");
               });
               upRes.on("error", reject);
@@ -23639,6 +23853,10 @@ async function route(ctx, req, res, sseRegistry) {
       );
       const dataBuf = Buffer.from(JSON.stringify(chatPayload), "utf8");
       const llmJson = await new Promise((resolve, reject) => {
+        if (signal.aborted) {
+          reject(new DOMException("Aborted", "AbortError"));
+          return;
+        }
         const up = http3.request(
           {
             host: "127.0.0.1",
@@ -24579,6 +24797,7 @@ export {
   BMOE_RELEASE_REPOS,
   BMOE_TARGET_VERSION,
   DEFAULT_CHUNK_CHARS,
+  DEFAULT_INTERNAL_HTTP_MAX_RESPONSE_BYTES,
   DEFAULT_OVERLAP_CHARS,
   DEFAULT_RISU_MANIFEST_URL,
   DEFAULT_ZONOS_IDLE_UNLOAD_MS,
@@ -24668,6 +24887,7 @@ export {
   createDesktopDiagLogBuffer,
   createEmbeddedWatchdogController,
   createHttpServer,
+  createManagedLineSplitter,
   decodeHtmlEntities,
   decodeKoreanTextBuffer,
   defaultAudioConfig,
@@ -24738,6 +24958,7 @@ export {
   inspectSafetensorsInt8,
   installRisuFromManifest,
   installState,
+  httpRequest as internalHttpRequest,
   invalidateModelScanCache,
   isAllowedCorsOrigin,
   isAllowedExternalProxyUrl,
@@ -24818,6 +25039,7 @@ export {
   resolveActiveEmbeddingModel,
   resolveAutoSdTokenizer,
   resolveEffectiveLoraApplyMode,
+  resolveEffectiveSdBatchedCfg,
   resolveEmbeddingsDirs,
   resolveInstallQueueWithDependencies,
   resolveLatestPublishedAt,
