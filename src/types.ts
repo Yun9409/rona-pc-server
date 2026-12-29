@@ -107,9 +107,9 @@ export interface LlmPreset {
   bmoe_prefill_device?: 'auto' | 'cpu' | 'gpu';
   /** BigMoeOnEdge 자동 하드웨어 플래닝 (--auto) */
   bmoe_auto_plan?: boolean;
-  /** BigMoeOnEdge 행 조회 테이블 SSD 직독 (--row-stream) */
-  bmoe_row_stream?: boolean;
-  /** BigMoeOnEdge SWA 장문 컨텍스트 체크포인트 수 (0~64, 기본 16) */
+  /** BigMoeOnEdge 행 조회 테이블 SSD 직독 (--row-stream, true | false | 'auto') */
+  bmoe_row_stream?: boolean | 'auto';
+  /** BigMoeOnEdge SWA 장문 컨텍스트 체크포인트 수 (-1 = 자동, 0 = 끄기, 1~64, 기본 16=적응형) */
   bmoe_ctx_checkpoints?: number;
   // 오프로드 / 메모리 배치
   fit: 'on' | 'off';
@@ -163,7 +163,7 @@ export interface LlmPreset {
 }
 
 export type SdLoraApplyMode = 'auto' | 'immediately' | 'at_runtime' | 'merge' | 'forward';
-export type SdTaeDecodeMode = 'preview_only' | 'fast_decode';
+export type SdTaeDecodeMode = 'preview_only' | 'fast_decode' | 'full' | 'draft_decode' | 'tae_only';
 
 export interface SdPreset {
   flash_attn: boolean | string;

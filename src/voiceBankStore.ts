@@ -18,8 +18,67 @@ import { appRoot } from './config';
 
 const execFileAsync = promisify(execFile);
 
-export const TARGET_VOICE_SAMPLE_RATE = 44100;
+export const TARGET_VOICE_SAMPLE_RATE = 24000;
 export const STT_SAMPLE_RATE = 16000;
+const LEGACY_MIGRATION_MARKER_FILE = '.legacy-migrated-v1';
+const ALLOWED_FFMPEG_EXTENSIONS = new Set([
+  '.wav',
+  '.mp3',
+  '.m4a',
+  '.ogg',
+  '.opus',
+  '.flac',
+  '.webm',
+  '.aac',
+  '.mp4',
+  '.wma',
+]);
+const IS_WIN_FS = process.platform === 'win32';
+const voiceBankDirLocks = new Map<string, Promise<void>>();
+const voiceBankInFlightIds = new Map<string, Set<string>>();
+
+function normalizeVoiceBankLockKey(dir: string): string {
+  const resolved = path.resolve(dir);
+  return IS_WIN_FS ? resolved.toLowerCase() : resolved;
+}
+
+function getInFlightVoiceIdSet(dir: string): Set<string> {
+  const key = normalizeVoiceBankLockKey(dir);
+  let set = voiceBankInFlightIds.get(key);
+  if (!set) {
+    set = new Set<string>();
+    voiceBankInFlightIds.set(key, set);
+  }
+  return set;
+}
+
+function withVoiceBankDirLock<T>(dir: string, fn: () => Promise<T> | T): Promise<T> {
+  const key = normalizeVoiceBankLockKey(dir);
+  const prev = voiceBankDirLocks.get(key) ?? Promise.resolve();
+  let releaseLock!: () => void;
+  const next = new Promise<void>((resolve) => {
+    releaseLock = resolve;
+  });
+  const chained = prev.then(() => next);
+  voiceBankDirLocks.set(key, chained);
+  return prev
+    .then(fn)
+    .finally(() => {
+      releaseLock();
+      if (voiceBankDirLocks.get(key) === chained) {
+        voiceBankDirLocks.delete(key);
+      }
+    });
+}
+
+function legacyMigrationMarkerFile(dir: string): string {
+  return path.join(dir, LEGACY_MIGRATION_MARKER_FILE);
+}
+
+export function sanitizeAudioExtension(fileName?: string): string {
+  const rawExt = path.extname(String(fileName || '').trim()).toLowerCase();
+  return ALLOWED_FFMPEG_EXTENSIONS.has(rawExt) ? rawExt : '.bin';
+}
 const SILENCE_RMS_THRESHOLD = Math.pow(10, -40 / 20); // -40 dBFS = 0.01
 const TARGET_RMS_LEVEL = Math.pow(10, -20 / 20); // -20 dBFS = 0.1
 const MAX_GAIN_LINEAR = Math.pow(10, 12 / 20); // +12 dB
@@ -112,12 +171,81 @@ function atomicWriteFile(filePath: string, data: string | Buffer): void {
   renameSync(tmp, filePath);
 }
 
-export function parseWavBuffer(buf: Buffer): DecodedAudio | null {
-  if (buf.length < 44) return null;
+export type WavParseFailureCode =
+  | 'buffer_too_short'
+  | 'invalid_riff_wave_header'
+  | 'missing_fmt_chunk'
+  | 'invalid_fmt_chunk'
+  | 'missing_data_chunk'
+  | 'unsupported_audio_format'
+  | 'unsupported_bit_depth'
+  | 'zero_audio_samples';
+
+export class WavParseError extends Error {
+  readonly code: WavParseFailureCode;
+
+  constructor(code: WavParseFailureCode, message: string) {
+    super(message);
+    this.name = 'WavParseError';
+    this.code = code;
+  }
+}
+
+export type WavHeaderInfo =
+  | {
+      ok: true;
+      audioFormat: number;
+      channels: number;
+      sampleRate: number;
+      bitsPerSample: number;
+      dataOffset: number;
+      dataSize: number;
+      bytesPerSample: number;
+      frameStride: number;
+      totalFrames: number;
+    }
+  | {
+      ok: false;
+      code: WavParseFailureCode;
+      reason: string;
+      isWavHeader: boolean;
+    };
+
+export type ParseWavResult =
+  | {
+      ok: true;
+      audio: DecodedAudio;
+      audioFormat: number;
+      channels: number;
+      bitsPerSample: number;
+    }
+  | {
+      ok: false;
+      code: WavParseFailureCode;
+      reason: string;
+      isWavHeader: boolean;
+    };
+
+export function inspectWavHeader(buf: Buffer): WavHeaderInfo {
+  if (!buf || buf.length < 44) {
+    return {
+      ok: false,
+      code: 'buffer_too_short',
+      reason: 'WAV 데이터 길이가 최소 헤더 크기인 44바이트보다 짧습니다.',
+      isWavHeader: false,
+    };
+  }
   if (buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') {
-    return null;
+    return {
+      ok: false,
+      code: 'invalid_riff_wave_header',
+      reason: '유효한 RIFF/WAVE 헤더가 아닙니다.',
+      isWavHeader: false,
+    };
   }
 
+  let foundFmt = false;
+  let foundData = false;
   let audioFormat = 0;
   let numChannels = 0;
   let sampleRate = 0;
@@ -132,7 +260,16 @@ export function parseWavBuffer(buf: Buffer): DecodedAudio | null {
     const bodyStart = offset + 8;
     const bodyEnd = Math.min(buf.length, bodyStart + chunkSize);
 
-    if (chunkId === 'fmt ' && chunkSize >= 16 && bodyStart + 16 <= buf.length) {
+    if (chunkId === 'fmt ') {
+      if (chunkSize < 16 || bodyStart + 16 > buf.length) {
+        return {
+          ok: false,
+          code: 'invalid_fmt_chunk',
+          reason: 'WAV 포맷 청크가 손상되었거나 크기가 부족합니다.',
+          isWavHeader: true,
+        };
+      }
+      foundFmt = true;
       audioFormat = buf.readUInt16LE(bodyStart);
       numChannels = buf.readUInt16LE(bodyStart + 2);
       sampleRate = buf.readUInt32LE(bodyStart + 4);
@@ -142,22 +279,120 @@ export function parseWavBuffer(buf: Buffer): DecodedAudio | null {
         audioFormat = buf.readUInt16LE(bodyStart + 24);
       }
     } else if (chunkId === 'data') {
+      foundData = true;
       dataOffset = bodyStart;
       dataSize = bodyEnd - bodyStart;
-      break;
     }
 
-    offset = bodyStart + chunkSize + (chunkSize % 2);
+    if (foundFmt && foundData) break;
+    const nextOffset = bodyStart + chunkSize + (chunkSize % 2);
+    if (nextOffset <= offset) break;
+    offset = nextOffset;
   }
 
-  if (dataOffset < 0 || dataSize <= 0 || numChannels <= 0 || sampleRate <= 0 || bitsPerSample <= 0) {
-    return null;
+  if (!foundFmt) {
+    return {
+      ok: false,
+      code: 'missing_fmt_chunk',
+      reason: 'WAV 포맷 청크가 없습니다.',
+      isWavHeader: true,
+    };
+  }
+  if (numChannels <= 0 || sampleRate <= 0 || bitsPerSample <= 0) {
+    return {
+      ok: false,
+      code: 'invalid_fmt_chunk',
+      reason: 'WAV 채널 수, 샘플레이트 또는 비트 심도 값이 올바르지 않습니다.',
+      isWavHeader: true,
+    };
+  }
+  if (audioFormat === 1) {
+    if (bitsPerSample !== 8 && bitsPerSample !== 16 && bitsPerSample !== 24 && bitsPerSample !== 32) {
+      return {
+        ok: false,
+        code: 'unsupported_bit_depth',
+        reason: `지원하지 않는 PCM 비트 심도입니다: ${bitsPerSample}bit`,
+        isWavHeader: true,
+      };
+    }
+  } else if (audioFormat === 3) {
+    if (bitsPerSample !== 32 && bitsPerSample !== 64) {
+      return {
+        ok: false,
+        code: 'unsupported_bit_depth',
+        reason: `지원하지 않는 IEEE Float 비트 심도입니다: ${bitsPerSample}bit`,
+        isWavHeader: true,
+      };
+    }
+  } else {
+    return {
+      ok: false,
+      code: 'unsupported_audio_format',
+      reason: `지원하지 않는 WAV 오디오 포맷 코드입니다: ${audioFormat}`,
+      isWavHeader: true,
+    };
+  }
+
+  if (!foundData || dataOffset < 0) {
+    return {
+      ok: false,
+      code: 'missing_data_chunk',
+      reason: 'WAV 오디오 데이터 청크가 없습니다.',
+      isWavHeader: true,
+    };
   }
 
   const bytesPerSample = Math.floor(bitsPerSample / 8);
   const frameStride = bytesPerSample * numChannels;
-  if (frameStride <= 0) return null;
+  if (frameStride <= 0) {
+    return {
+      ok: false,
+      code: 'invalid_fmt_chunk',
+      reason: 'WAV 프레임 크기를 계산할 수 없습니다.',
+      isWavHeader: true,
+    };
+  }
+
   const totalFrames = Math.floor(dataSize / frameStride);
+  if (dataSize <= 0 || totalFrames <= 0) {
+    return {
+      ok: false,
+      code: 'zero_audio_samples',
+      reason: 'WAV 파일에 유효한 오디오 샘플이 없습니다.',
+      isWavHeader: true,
+    };
+  }
+
+  return {
+    ok: true,
+    audioFormat,
+    channels: numChannels,
+    sampleRate,
+    bitsPerSample,
+    dataOffset,
+    dataSize,
+    bytesPerSample,
+    frameStride,
+    totalFrames,
+  };
+}
+
+export function parseWavBufferDetailed(buf: Buffer): ParseWavResult {
+  const header = inspectWavHeader(buf);
+  if (!header.ok) {
+    return header;
+  }
+
+  const {
+    audioFormat,
+    channels: numChannels,
+    sampleRate,
+    bitsPerSample,
+    dataOffset,
+    bytesPerSample,
+    frameStride,
+    totalFrames,
+  } = header;
   const mono = new Float32Array(totalFrames);
 
   for (let i = 0; i < totalFrames; i++) {
@@ -187,15 +422,27 @@ export function parseWavBuffer(buf: Buffer): DecodedAudio | null {
         } else if (bitsPerSample === 64) {
           val = buf.readDoubleLE(pos);
         }
-      } else {
-        return null;
       }
       sum += Number.isFinite(val) ? val : 0;
     }
     mono[i] = Math.max(-1, Math.min(1, sum / numChannels));
   }
 
-  return { samples: mono, sampleRate };
+  return {
+    ok: true,
+    audio: { samples: mono, sampleRate },
+    audioFormat,
+    channels: numChannels,
+    bitsPerSample,
+  };
+}
+
+export function parseWavBuffer(buf: Buffer): DecodedAudio {
+  const result = parseWavBufferDetailed(buf);
+  if (!result.ok) {
+    throw new WavParseError(result.code, result.reason);
+  }
+  return result.audio;
 }
 
 export function encodeWav16BitMono(samples: Float32Array, sampleRate: number): Buffer {
@@ -251,8 +498,8 @@ export function mergeWavBuffersWithSilence(
 ): Buffer {
   const decoded: DecodedAudio[] = [];
   for (const buf of wavBuffers) {
-    const parsed = parseWavBuffer(buf);
-    if (parsed && parsed.samples.length > 0) decoded.push(parsed);
+    const parsed = parseWavBufferDetailed(buf);
+    if (parsed.ok && parsed.audio.samples.length > 0) decoded.push(parsed.audio);
   }
   if (decoded.length === 0) {
     return encodeWav16BitMono(new Float32Array(0), targetSampleRate || TARGET_VOICE_SAMPLE_RATE);
@@ -284,9 +531,9 @@ export function mergeWavBuffersWithVariableSilence(
   const decoded: DecodedAudio[] = [];
   const keptGaps: number[] = [];
   for (let i = 0; i < wavBuffers.length; i++) {
-    const parsed = parseWavBuffer(wavBuffers[i]);
-    if (parsed && parsed.samples.length > 0) {
-      decoded.push(parsed);
+    const parsed = parseWavBufferDetailed(wavBuffers[i]);
+    if (parsed.ok && parsed.audio.samples.length > 0) {
+      decoded.push(parsed.audio);
       keptGaps.push(typeof gapMsList[i] === 'number' && Number.isFinite(gapMsList[i]) ? gapMsList[i] : 120);
     }
   }
@@ -338,10 +585,11 @@ export function compressExcessiveWavSilence(
   wavBuffer: Buffer,
   options: CompressWavSilenceOptions = {}
 ): Buffer {
-  const parsed = parseWavBuffer(wavBuffer);
-  if (!parsed || parsed.samples.length === 0 || parsed.sampleRate <= 0) {
+  const parsedRes = parseWavBufferDetailed(wavBuffer);
+  if (!parsedRes.ok || parsedRes.audio.samples.length === 0 || parsedRes.audio.sampleRate <= 0) {
     return wavBuffer;
   }
+  const parsed = parsedRes.audio;
 
   const sr = parsed.sampleRate;
   const samples = parsed.samples;
@@ -484,7 +732,7 @@ function detectRawPcmSampleRate(mimeType?: string, fileName?: string, explicitRa
     combined.includes('audio/l16') ||
     combined.includes('audio/x-raw')
   ) {
-    return 44100;
+    return TARGET_VOICE_SAMPLE_RATE;
   }
   return null;
 }
@@ -530,7 +778,7 @@ async function decodeWithFfmpegIfAvailable(
   if (!ffmpegBin) return null;
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'rona-voice-ffmpeg-'));
   try {
-    const ext = path.extname(fileName || '') || '.bin';
+    const ext = sanitizeAudioExtension(fileName);
     const inFile = path.join(tmpDir, `in${ext}`);
     const outFile = path.join(tmpDir, 'out.wav');
     writeFileSync(inFile, buffer);
@@ -540,7 +788,8 @@ async function decodeWithFfmpegIfAvailable(
       { timeout: 30_000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }
     );
     if (!existsSync(outFile)) return null;
-    return parseWavBuffer(readFileSync(outFile));
+    const decoded = parseWavBufferDetailed(readFileSync(outFile));
+    return decoded.ok ? decoded.audio : null;
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -582,16 +831,29 @@ export async function conditionReferenceAudioToWav(
     throw new Error('오디오 데이터가 비어 있습니다.');
   }
 
-  let decoded = parseWavBuffer(input.buffer);
+  const wavParse = parseWavBufferDetailed(input.buffer);
+  let decoded: DecodedAudio | null = wavParse.ok ? wavParse.audio : null;
   if (!decoded) {
-    const pcmRate = detectRawPcmSampleRate(input.mimeType, input.fileName, input.pcmSampleRate);
+    const pcmRate = !wavParse.ok && !wavParse.isWavHeader
+      ? detectRawPcmSampleRate(input.mimeType, input.fileName, input.pcmSampleRate)
+      : null;
     if (pcmRate) {
       decoded = decodeRawPcmS16Le(input.buffer, pcmRate);
     } else {
       decoded = await decodeWithFfmpegIfAvailable(input.buffer, input.fileName, input.runtimeDir);
       if (!decoded) {
+        const isWavInput =
+          (!wavParse.ok && wavParse.isWavHeader) ||
+          path.extname(input.fileName || '').toLowerCase() === '.wav' ||
+          (input.mimeType || '').toLowerCase().includes('wav');
+        if (!wavParse.ok && isWavInput) {
+          throw new WavParseError(
+            wavParse.code,
+            `손상되었거나 지원하지 않는 WAV 파일입니다: ${wavParse.reason}`
+          );
+        }
         throw new Error(
-          '브라우저 오디오 변환(WebAudio)을 거치지 않은 압축 오디오(.mp3/.m4a/.ogg)를 서버에서 직접 디코딩하려면 ffmpeg가 필요합니다. RONA 앱에서 보이스 파일을 선택하면 별도 설치 없이 자동으로 WAV로 변환되어 등록됩니다.'
+          '압축 오디오 파일을 PC 서버에서 직접 디코딩하려면 ffmpeg가 필요합니다. RONA 앱에서 보이스 파일을 선택하면 별도 설치 없이 자동으로 WAV로 변환되어 등록됩니다.'
         );
       }
     }
@@ -821,6 +1083,7 @@ export class VoiceBankStore {
     const promptMap = this.readPromptTextMap(dir);
     let recovered = false;
 
+    const inFlightIds = getInFlightVoiceIdSet(dir);
     try {
       if (existsSync(dir)) {
         const files = readdirSync(dir);
@@ -831,15 +1094,15 @@ export class VoiceBankStore {
           }
           if (knownWavFiles.has(file)) continue;
           const stem = file.slice(0, -4);
-          if (!isValidVoiceId(stem) || knownIds.has(stem)) continue;
+          if (!isValidVoiceId(stem) || knownIds.has(stem) || inFlightIds.has(stem)) continue;
           const fullWav = path.join(dir, file);
           let sampleRate = TARGET_VOICE_SAMPLE_RATE;
           let durationSec = 0;
           try {
-            const decoded = parseWavBuffer(readFileSync(fullWav));
-            if (decoded && decoded.sampleRate > 0) {
-              sampleRate = decoded.sampleRate;
-              durationSec = Number((decoded.samples.length / decoded.sampleRate).toFixed(3));
+            const decoded = parseWavBufferDetailed(readFileSync(fullWav));
+            if (decoded.ok && decoded.audio.sampleRate > 0) {
+              sampleRate = decoded.audio.sampleRate;
+              durationSec = Number((decoded.audio.samples.length / decoded.audio.sampleRate).toFixed(3));
             }
           } catch {
             /* keep defaults for unreadable wav */
@@ -885,9 +1148,26 @@ export class VoiceBankStore {
     return { entries: parsedEntries, recovered };
   }
 
+  private markLegacyMigrated(count = 0): void {
+    try {
+      const markerPath = legacyMigrationMarkerFile(this.dir);
+      if (!existsSync(markerPath)) {
+        atomicWriteFile(
+          markerPath,
+          JSON.stringify({ version: 1, migratedAt: Date.now(), count })
+        );
+      }
+    } catch {
+      /* ignore marker persist error */
+    }
+  }
+
   private readEntries(): VoiceBankEntry[] {
     const primary = this.readOrRecoverEntriesFromDir(this.dir, true);
     if (primary.entries.length > 0) {
+      return primary.entries;
+    }
+    if (existsSync(legacyMigrationMarkerFile(this.dir))) {
       return primary.entries;
     }
     if (this.legacyDir && existsSync(this.legacyDir)) {
@@ -938,8 +1218,10 @@ export class VoiceBankStore {
         } catch {
           /* ignore index persist error */
         }
+        this.markLegacyMigrated(migrated.length);
         return migrated;
       }
+      this.markLegacyMigrated(0);
     }
     return primary.entries;
   }
@@ -948,6 +1230,7 @@ export class VoiceBankStore {
     mkdirSync(this.dir, { recursive: true });
     atomicWriteFile(voicesIndexFile(this.dir), JSON.stringify(entries, null, 2));
     this.syncPromptTextFile(entries);
+    this.markLegacyMigrated(entries.length);
   }
 
   syncPromptTextFile(entries?: VoiceBankEntry[]): void {
@@ -1017,82 +1300,109 @@ export class VoiceBankStore {
       runtimeDir: params.runtimeDir,
     });
 
-    const entries = this.readEntries();
-    let voiceId = sanitizeVoiceId(params.id);
-    while (entries.some((e) => e.id === voiceId)) {
-      voiceId = sanitizeVoiceId();
-    }
+    const inFlightSet = getInFlightVoiceIdSet(this.dir);
+    const voiceId = await withVoiceBankDirLock(this.dir, () => {
+      const existingEntries = this.readEntries();
+      let candidate = sanitizeVoiceId(params.id);
+      while (
+        existingEntries.some((e) => e.id === candidate) ||
+        inFlightSet.has(candidate) ||
+        existsSync(this.wavPath(candidate))
+      ) {
+        candidate = sanitizeVoiceId();
+      }
+      inFlightSet.add(candidate);
+      return candidate;
+    });
 
-    const wav44kFile = `${voiceId}.wav`;
+    const wavFile = `${voiceId}.wav`;
     const wav16kFile = `${voiceId}.16k.wav`;
-    const wav44kFull = path.join(this.dir, wav44kFile);
+    const wavFull = path.join(this.dir, wavFile);
     const wav16kFull = path.join(this.dir, wav16kFile);
     const embFull = this.embeddingPath(voiceId);
 
-    atomicWriteFile(wav44kFull, conditioned.wav44k);
-    atomicWriteFile(wav16kFull, conditioned.wav16k);
+    try {
+      atomicWriteFile(wavFull, conditioned.wav44k);
+      atomicWriteFile(wav16kFull, conditioned.wav16k);
 
-    let promptText = (params.promptText || '').trim();
-    if (!promptText && params.autoTranscribe) {
-      try {
-        const transcribed = await params.autoTranscribe(conditioned.wav16k);
-        if (transcribed && transcribed.trim()) {
-          promptText = transcribed.trim();
+      let promptText = (params.promptText || '').trim();
+      if (!promptText && params.autoTranscribe) {
+        try {
+          const transcribed = await params.autoTranscribe(conditioned.wav16k);
+          if (transcribed && transcribed.trim()) {
+            promptText = transcribed.trim();
+          }
+        } catch {
+          /* 자동 전사 실패는 보이스 등록을 막지 않음 */
         }
-      } catch {
-        /* 자동 전사 실패는 보이스 등록을 막지 않음 */
       }
-    }
-    promptText = ensurePromptTextTerminalPunctuation(promptText);
+      promptText = ensurePromptTextTerminalPunctuation(promptText);
 
-    let hasEmbedding = false;
-    if (params.cacheSpeakerEmbedding) {
-      try {
-        hasEmbedding = await params.cacheSpeakerEmbedding(wav44kFull, embFull);
-      } catch {
-        hasEmbedding = false;
+      let hasEmbedding = false;
+      if (params.cacheSpeakerEmbedding) {
+        try {
+          hasEmbedding = await params.cacheSpeakerEmbedding(wavFull, embFull);
+        } catch {
+          hasEmbedding = false;
+        }
       }
-    }
 
-    const now = Date.now();
-    const entry: VoiceBankEntry = {
-      id: voiceId,
-      name: (params.name || params.fileName || '한국어 보이스').trim().slice(0, 80),
-      ...(params.characterId?.trim() ? { characterId: params.characterId.trim() } : {}),
-      source: params.source ?? 'upload',
-      ...(params.fileName?.trim() ? { sourceFileName: params.fileName.trim() } : {}),
-      ...(params.elevenLabsVoiceId?.trim() ? { elevenLabsVoiceId: params.elevenLabsVoiceId.trim() } : {}),
-      ...(params.elevenLabsHistoryItemId?.trim() ? { elevenLabsHistoryItemId: params.elevenLabsHistoryItemId.trim() } : {}),
-      promptText,
-      language: (params.language || 'ko').trim() || 'ko',
-      sampleRate: conditioned.sampleRate,
-      durationSec: conditioned.durationSec,
-      wavFile: wav44kFile,
-      savedFilePath: wav44kFull,
-      wav16kFile,
-      ...(hasEmbedding ? { embeddingFile: `${voiceId}.embedding.npy` } : {}),
-      hasEmbedding,
-      peaks: conditioned.peaks,
-      createdAt: now,
-      updatedAt: now,
-    };
-
-    entries.push(entry);
-    this.writeEntries(entries);
-
-    return {
-      entry,
-      conditioned: {
+      const now = Date.now();
+      const entry: VoiceBankEntry = {
+        id: voiceId,
+        name: (params.name || params.fileName || '한국어 보이스').trim().slice(0, 80),
+        ...(params.characterId?.trim() ? { characterId: params.characterId.trim() } : {}),
+        source: params.source ?? 'upload',
+        ...(params.fileName?.trim() ? { sourceFileName: params.fileName.trim() } : {}),
+        ...(params.elevenLabsVoiceId?.trim() ? { elevenLabsVoiceId: params.elevenLabsVoiceId.trim() } : {}),
+        ...(params.elevenLabsHistoryItemId?.trim() ? { elevenLabsHistoryItemId: params.elevenLabsHistoryItemId.trim() } : {}),
+        promptText,
+        language: (params.language || 'ko').trim() || 'ko',
         sampleRate: conditioned.sampleRate,
         durationSec: conditioned.durationSec,
-        originalDurationSec: conditioned.originalDurationSec,
-        trimmedLeadingSec: conditioned.trimmedLeadingSec,
-        trimmedTrailingSec: conditioned.trimmedTrailingSec,
-        gainDb: conditioned.gainDb,
-        peakLinear: conditioned.peakLinear,
+        wavFile,
+        savedFilePath: wavFull,
+        wav16kFile,
+        ...(hasEmbedding ? { embeddingFile: `${voiceId}.embedding.npy` } : {}),
+        hasEmbedding,
         peaks: conditioned.peaks,
-      },
-    };
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      // 느린 오디오 디코딩/STT/임베딩 작업 완료 후 최신 index.json을 다시 읽어 병합(TOCTOU 방지)
+      await withVoiceBankDirLock(this.dir, () => {
+        const latestEntries = this.readEntries();
+        const existingIdx = latestEntries.findIndex((e) => e.id === voiceId);
+        if (existingIdx >= 0) {
+          latestEntries[existingIdx] = entry;
+        } else {
+          latestEntries.push(entry);
+        }
+        this.writeEntries(latestEntries);
+      });
+
+      return {
+        entry,
+        conditioned: {
+          sampleRate: conditioned.sampleRate,
+          durationSec: conditioned.durationSec,
+          originalDurationSec: conditioned.originalDurationSec,
+          trimmedLeadingSec: conditioned.trimmedLeadingSec,
+          trimmedTrailingSec: conditioned.trimmedTrailingSec,
+          gainDb: conditioned.gainDb,
+          peakLinear: conditioned.peakLinear,
+          peaks: conditioned.peaks,
+        },
+      };
+    } catch (err) {
+      for (const f of [wavFull, wav16kFull, embFull]) {
+        rmSync(f, { force: true });
+      }
+      throw err;
+    } finally {
+      inFlightSet.delete(voiceId);
+    }
   }
 
   update(

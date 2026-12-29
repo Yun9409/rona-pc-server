@@ -144,39 +144,91 @@ export async function refreshVram(gpu: GpuInfo): Promise<GpuInfo> {
   return next;
 }
 
-const KNOWN_HYBRID: Array<{ re: RegExp; p: number; e: number }> = [
+interface KnownHybridSpec {
+  re: RegExp;
+  p: number;
+  e: number;
+  /** AMD Zen 4c/5c처럼 P-코어와 동일 ISA·SIMD 폭을 갖는 컴팩트 코어 여부 */
+  sameIsaCompact?: boolean;
+}
+
+const KNOWN_HYBRID: KnownHybridSpec[] = [
+  // Intel Core Ultra 200H / 200HX / 200V / 200S (Arrow Lake · Lunar Lake — 구체적 접미사 우선)
+  { re: /Ultra\s+9\s+285H\b/i, p: 6, e: 10 },
+  { re: /Ultra\s+7\s+(?:265H|255H)\b/i, p: 6, e: 10 },
+  { re: /Ultra\s+5\s+(?:235H|225H)\b/i, p: 4, e: 10 },
+  { re: /Ultra\s+[579]\s+2\d{2}V\b/i, p: 4, e: 4 },
+  { re: /Ultra\s+9\s+(?:285(?:K|KF|T|HX)?|275HX)\b/i, p: 8, e: 16 },
+  { re: /Ultra\s+7\s+(?:265(?:K|KF|F|T|HX)?|255HX)\b/i, p: 8, e: 12 },
+  { re: /Ultra\s+5\s+(?:245(?:K|KF|T|HX)?|235(?:T|HX)?)\b/i, p: 6, e: 8 },
+  { re: /Ultra\s+5\s+225(?:F|T)?\b/i, p: 6, e: 4 },
+  // Intel Core Ultra 100H (Meteor Lake)
+  { re: /Ultra\s+9\s+185H\b/i, p: 6, e: 10 },
+  { re: /Ultra\s+7\s+(?:165H|155H)\b/i, p: 6, e: 10 },
+  { re: /Ultra\s+5\s+(?:135H|125H)\b/i, p: 4, e: 10 },
+  // Intel 12~14세대 하이브리드
   { re: /i9-1\d{3}0H(?!X)/i, p: 6, e: 8 },
   { re: /i7-1\d{3}0H(?!X)/i, p: 6, e: 8 },
   { re: /i5-1\d{3}0H(?!X)/i, p: 4, e: 8 },
-  { re: /i9-1\d{3}0(HX|K)/i, p: 8, e: 16 },
-  { re: /i7-14700K/i, p: 8, e: 12 },
-  { re: /i7-13700K/i, p: 8, e: 8 },
-  { re: /i5-13600K/i, p: 6, e: 8 },
-  { re: /Ultra 9 185H/i, p: 6, e: 10 },
-  { re: /Ultra 7 155H/i, p: 6, e: 10 },
+  { re: /i9-1\d{3}0(?:HX|KS|KF|K|F)?\b/i, p: 8, e: 16 },
+  { re: /i7-14700(?:KF|K|F|T)?\b/i, p: 8, e: 12 },
+  { re: /i7-13700(?:KF|K|F|T)?\b/i, p: 8, e: 8 },
+  { re: /i5-14600(?:KF|K|T)?\b/i, p: 6, e: 8 },
+  { re: /i5-13600(?:KF|K|T)?\b/i, p: 6, e: 8 },
+  { re: /i5-1[34]500\b/i, p: 6, e: 8 },
+  { re: /i5-1[34]400F?\b/i, p: 6, e: 4 },
+  // AMD Ryzen 비대칭 하이브리드 (Strix Point · Krackan Point · Phoenix 2: Zen 5+5c / Zen 4+4c)
+  { re: /Ryzen\s+AI\s+9\s+HX\s+(?:PRO\s+)?37[05]\b/i, p: 4, e: 8, sameIsaCompact: true },
+  { re: /Ryzen\s+AI\s+9\s+(?:PRO\s+)?365\b/i, p: 4, e: 6, sameIsaCompact: true },
+  { re: /Ryzen\s+AI\s+7\s+(?:PRO\s+)?350\b/i, p: 4, e: 4, sameIsaCompact: true },
+  { re: /Ryzen\s+AI\s+5\s+(?:PRO\s+)?340\b/i, p: 3, e: 3, sameIsaCompact: true },
+  { re: /Ryzen\s+5\s+(?:8500GE?|8540U|7545U)\b/i, p: 2, e: 4, sameIsaCompact: true },
+  { re: /Ryzen\s+3\s+(?:8300GE?|7440U)\b/i, p: 1, e: 3, sameIsaCompact: true },
 ];
 
-export function detectCpu(): CpuInfo {
-  const cpus = os.cpus();
-  const model = (cpus[0]?.model || 'CPU').replace(/\s+/g, ' ').trim();
-  const logical = cpus.length || 4;
-  const totalRamMb = Math.round(os.totalmem() / 1048576);
+export function detectCpu(override?: { model?: string; logicalCores?: number; totalRamMb?: number }): CpuInfo {
+  const cpus = override ? [] : os.cpus();
+  const model = (override?.model ?? cpus[0]?.model ?? 'CPU').replace(/\s+/g, ' ').trim();
+  const logical = Math.max(1, Math.round(override?.logicalCores ?? (cpus.length || 4)));
+  const totalRamMb = Math.round(override?.totalRamMb ?? os.totalmem() / 1048576);
   const known = KNOWN_HYBRID.find((k) => k.re.test(model));
   if (known) {
+    const recThreads = known.sameIsaCompact
+      ? Math.min(logical, Math.max(known.p, known.p + Math.ceil(known.e / 2)))
+      : Math.min(logical, known.p);
+    const recThreadsBatch = known.sameIsaCompact
+      ? Math.min(logical, known.p + known.e)
+      : Math.min(logical, known.p + Math.floor(known.e / 2));
     return {
       model,
       logicalCores: logical,
       performanceCores: known.p,
       efficiencyCores: known.e,
       hybrid: true,
-      recommendedThreads: known.p,
-      recommendedThreadsBatch: known.p + Math.floor(known.e / 2),
+      recommendedThreads: Math.max(1, recThreads),
+      recommendedThreadsBatch: Math.max(1, recThreadsBatch),
       totalRamMb,
     };
   }
-  const hybridGuess = /Core\(TM\)\s+(i[3579]-1[2-9]\d{3}|Ultra)/i.test(model);
+  const arrowLakeGuess = /Core(?:\(TM\))?\s+Ultra\s+[579]\s+2\d{2}/i.test(model);
+  if (arrowLakeGuess) {
+    // Arrow Lake (Core Ultra 200S/200H/200V)은 HT가 없어 logical = P + E
+    const p = Math.max(4, Math.min(logical, Math.round(logical * 0.4)));
+    const e = Math.max(0, logical - p);
+    return {
+      model,
+      logicalCores: logical,
+      performanceCores: p,
+      efficiencyCores: e,
+      hybrid: true,
+      recommendedThreads: p,
+      recommendedThreadsBatch: Math.min(logical, p + Math.floor(e / 2)),
+      totalRamMb,
+    };
+  }
+  const hybridGuess = /Core(?:\(TM\))?\s+(?:i[3579]-1[2-9]\d{3}|Ultra)/i.test(model);
   if (hybridGuess) {
-    const p = Math.max(4, Math.round(logical / 3));
+    const p = Math.max(4, Math.min(logical, Math.round(logical / 3)));
     const e = Math.max(0, logical - p * 2);
     return {
       model,
@@ -185,7 +237,23 @@ export function detectCpu(): CpuInfo {
       efficiencyCores: e,
       hybrid: true,
       recommendedThreads: p,
-      recommendedThreadsBatch: p + Math.floor(e / 2),
+      recommendedThreadsBatch: Math.min(logical, p + Math.floor(e / 2)),
+      totalRamMb,
+    };
+  }
+  const amdHybridGuess = /Ryzen\s+AI\s+[579]\b/i.test(model);
+  if (amdHybridGuess) {
+    const physical = Math.max(2, Math.floor(logical / 2));
+    const p = Math.max(2, Math.min(4, Math.floor(physical / 2)));
+    const e = Math.max(0, physical - p);
+    return {
+      model,
+      logicalCores: logical,
+      performanceCores: p,
+      efficiencyCores: e,
+      hybrid: true,
+      recommendedThreads: Math.min(logical, p + Math.ceil(e / 2)),
+      recommendedThreadsBatch: Math.min(logical, physical),
       totalRamMb,
     };
   }
@@ -196,8 +264,8 @@ export function detectCpu(): CpuInfo {
     performanceCores: physical,
     efficiencyCores: 0,
     hybrid: false,
-    recommendedThreads: physical,
-    recommendedThreadsBatch: Math.max(4, logical - 2),
+    recommendedThreads: Math.min(logical, physical),
+    recommendedThreadsBatch: Math.min(logical, Math.max(physical, logical - 2)),
     totalRamMb,
   };
 }
@@ -208,20 +276,23 @@ export function recommendedLlmPreset(cpu: CpuInfo, gpu?: Pick<GpuInfo, 'backend'
   const isCpuOnly = !gpu || gpu.backend === 'cpu' || vramMb <= 0;
   const lowVram = isCpuOnly || vramMb < 6500;
   const highVram = !isCpuOnly && vramMb >= 15500;
+  const ultraVram = !isCpuOnly && vramMb >= 19500;
   const midHighVram = !isCpuOnly && vramMb >= 10500 && vramMb < 15500;
   const ctxSize = highVram ? 16384 : midHighVram ? 12288 : lowVram ? 4096 : 8192;
   const fitCtx = highVram ? 8192 : lowVram ? 2048 : 4096;
+  const batchSize = ultraVram ? 2048 : highVram ? 1024 : lowVram ? 256 : 512;
+  const ubatchSize = highVram ? 512 : lowVram ? 128 : 256;
   return {
     ...defaultLlmPreset(),
     fit: 'on',
     fit_ctx: fitCtx,
     n_gpu_layers: isCpuOnly ? 0 : 'auto',
     flash_attn: isCpuOnly ? 'auto' : 'on',
-    cache_type_k: highVram ? 'f16' : 'q8_0',
-    cache_type_v: highVram ? 'f16' : 'q8_0',
+    cache_type_k: 'q8_0',
+    cache_type_v: 'q8_0',
     ctx_size: ctxSize,
-    batch_size: lowVram ? 256 : 512,
-    ubatch_size: lowVram ? 128 : 256,
+    batch_size: batchSize,
+    ubatch_size: ubatchSize,
     parallel: 1,
     kv_offload: !isCpuOnly,
     load_mode: 'mmap',
@@ -232,20 +303,36 @@ export function recommendedLlmPreset(cpu: CpuInfo, gpu?: Pick<GpuInfo, 'backend'
 }
 
 /** 감지된 GPU VRAM/백엔드 기준 권장 이미지 프리셋 */
-export function recommendedSdPreset(cpu: CpuInfo, gpu?: Pick<GpuInfo, 'backend' | 'vramTotalMb'>): SdPreset {
+export function recommendedSdPreset(
+  cpu: CpuInfo,
+  gpu?: Pick<GpuInfo, 'backend' | 'vramTotalMb'> & Partial<Pick<GpuInfo, 'vramFreeMb'>>,
+  opts?: { estimatedModelBytes?: number }
+): SdPreset {
   const vramMb = gpu && gpu.backend !== 'cpu' ? Math.max(0, Number(gpu.vramTotalMb) || 0) : 0;
+  const freeVramMb =
+    gpu && gpu.backend !== 'cpu' && typeof gpu.vramFreeMb === 'number' && Number.isFinite(gpu.vramFreeMb) && gpu.vramFreeMb > 0
+      ? gpu.vramFreeMb
+      : 0;
   const isCpuOnly = !gpu || gpu.backend === 'cpu' || vramMb <= 0;
   const lowVram = isCpuOnly || vramMb < 6500;
   const highVram = !isCpuOnly && vramMb >= 15500;
   const midHighVram = !isCpuOnly && vramMb >= 10500 && vramMb < 15500;
+  const estModelMb =
+    typeof opts?.estimatedModelBytes === 'number' && Number.isFinite(opts.estimatedModelBytes) && opts.estimatedModelBytes > 0
+      ? opts.estimatedModelBytes / (1024 * 1024)
+      : 0;
+  const midHighNeedsOffload =
+    midHighVram &&
+    ((estModelMb > 0 && estModelMb > vramMb * 0.65) || (freeVramMb > 0 && freeVramMb < 8500));
+  const gpuCanKeepTeAndVae = highVram || (midHighVram && !midHighNeedsOffload);
   return {
     ...defaultSdPreset(),
     flash_attn: !isCpuOnly,
     attn_type: isCpuOnly ? 'off' : 'sage',
     offload_to_cpu: !highVram && !midHighVram,
-    clip_on_cpu: !highVram,
+    clip_on_cpu: !gpuCanKeepTeAndVae,
     vae_on_cpu: lowVram,
-    vae_tiling: !highVram,
+    vae_tiling: !gpuCanKeepTeAndVae,
     vae_tile_size: lowVram ? 256 : 512,
     threads: cpu.recommendedThreads,
   };

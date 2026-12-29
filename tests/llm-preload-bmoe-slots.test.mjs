@@ -165,7 +165,7 @@ describe('rona-pc-server v1.0.39 LLM preload, BMoE dual-mode unload, llama NVMe 
     assert.equal(disabledCp.args.includes('--ctx-checkpoints'), false);
   });
 
-  it('buildLlamaArgs adds --no-warmup, --ctx-checkpoints 32, and --slot-save-path when supported and not overridden', () => {
+  it('buildLlamaArgs adds --no-warmup, adaptive --ctx-checkpoints, and --slot-save-path when supported and not overridden', () => {
     const helpText = [
       '-m, --model FILE',
       '--host HOST',
@@ -187,7 +187,7 @@ describe('rona-pc-server v1.0.39 LLM preload, BMoE dual-mode unload, llama NVMe 
       probe,
     });
     assert.ok(built.args.includes('--no-warmup'));
-    assert.equal(built.args[built.args.indexOf('--ctx-checkpoints') + 1], '32');
+    assert.equal(built.args[built.args.indexOf('--ctx-checkpoints') + 1], '4');
     assert.equal(built.args[built.args.indexOf('--slot-save-path') + 1], 'C:\\rt\\slot-cache');
 
     const overridden = buildLlamaArgs({
@@ -229,7 +229,7 @@ describe('rona-pc-server v1.0.39 LLM preload, BMoE dual-mode unload, llama NVMe 
     assert.equal(isSwaOrHybridLlamaModel({ filename: 'Llama-3.1-8B.gguf', displayName: 'Llama 3.1' }), false);
   });
 
-  it('pruneSlotCacheDir retains only the newest 2 .bin files', () => {
+  it('pruneSlotCacheDir retains only the newest 2 .bin files', async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), 'rona-slot-prune-'));
     try {
       const f1 = path.join(dir, 'a.bin');
@@ -242,7 +242,7 @@ describe('rona-pc-server v1.0.39 LLM preload, BMoE dual-mode unload, llama NVMe 
       utimesSync(f1, now - 30, now - 30);
       utimesSync(f2, now - 20, now - 20);
       utimesSync(f3, now - 10, now - 10);
-      pruneSlotCacheDir(dir, 2);
+      await pruneSlotCacheDir(dir, 2);
       const rem = readdirSync(dir).sort();
       assert.deepEqual(rem, ['b.bin', 'c.bin']);
     } finally {

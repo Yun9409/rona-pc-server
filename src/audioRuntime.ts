@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import {
   createWriteStream,
   existsSync,
@@ -33,11 +34,13 @@ import {
   encodeWav16BitMono,
   extractZonosSpeakerEmbeddingWithCli,
   compressExcessiveWavSilence,
+  inspectWavHeader,
   mergeWavBuffersWithSilence,
   mergeWavBuffersWithVariableSilence,
-  parseWavBuffer,
+  parseWavBufferDetailed,
   resampleFloat32,
   STT_SAMPLE_RATE,
+  TARGET_VOICE_SAMPLE_RATE,
   VoiceBankStore,
   voicesDir,
   type VoiceBankEntry,
@@ -386,6 +389,7 @@ export interface TtsRequestBody {
   provider?: TtsProvider;
   rate?: number;
   speed?: number;
+  pitch?: number;
   speakerId?: number;
   steps?: number;
   readNarration?: boolean;
@@ -401,6 +405,7 @@ export interface VoiceDesignRequestBody {
   description?: string;
   text?: string;
   speed?: number;
+  pitch?: number;
   language?: string;
 }
 
@@ -424,6 +429,7 @@ export interface CustomVoiceRequestBody {
   text?: string;
   speed?: number;
   rate?: number;
+  pitch?: number;
   language?: string;
   readNarration?: boolean;
 }
@@ -902,6 +908,29 @@ export type AudioCppManagedModelId =
   | 'qwen3_tts_customvoice'
   | 'zonos3';
 
+const AUDIO_CPP_LOG_RING_LIMIT = 60;
+
+function createBoundedLineRingBuffer(maxLines = AUDIO_CPP_LOG_RING_LIMIT) {
+  const lines: string[] = [];
+  let partial = '';
+  const pushChunk = (chunk: Buffer | string) => {
+    const text = partial + (typeof chunk === 'string' ? chunk : chunk.toString('utf8'));
+    const parts = text.split(/\r?\n/);
+    partial = parts.pop() ?? '';
+    for (const raw of parts) {
+      const line = raw.trim();
+      if (!line) continue;
+      lines.push(line.slice(0, 400));
+      if (lines.length > maxLines) lines.shift();
+    }
+  };
+  const getTail = (limit = 10): string => {
+    const all = partial.trim() ? [...lines, partial.trim().slice(0, 400)] : [...lines];
+    return all.slice(-limit).join(' | ');
+  };
+  return { pushChunk, getTail, lines };
+}
+
 interface ManagedAudioCppServer {
   child: ChildProcess;
   port: number;
@@ -912,12 +941,111 @@ interface ManagedAudioCppServer {
   modelPath: string;
   voicesDir: string;
   configPath: string;
+  getRecentStderr: () => string;
+  getRecentStdout: () => string;
+}
+
+export interface AudioCppServerParams {
+  serverBinaryPath: string;
+  family: 'qwen3_tts' | 'zonos3';
+  modelId: AudioCppManagedModelId;
+  task: 'clon' | 'vdes' | 'tts';
+  modelPath: string;
+  backend: ZonosBackend;
+  port: number;
+  voicesDirPath: string;
+  spawnImpl?: typeof spawn;
+  signal?: AbortSignal;
+  waitTimeoutMs?: number;
 }
 
 let activeAudioCppServer: ManagedAudioCppServer | null = null;
 let audioCppStartPromise: Promise<string> | null = null;
+let audioCppOpQueue: Promise<void> = Promise.resolve();
+let activeAudioCppLeases = 0;
+const audioCppLeaseDrainWaiters: Array<() => void> = [];
+let lastAudioCppStderrTail = '';
 let zonosIdleTimer: NodeJS.Timeout | null = null;
 let zonosLastUsedAt = 0;
+
+function runSerializedAudioCppOp<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = audioCppOpQueue;
+  let releaseQueue!: () => void;
+  audioCppOpQueue = new Promise<void>((resolve) => {
+    releaseQueue = resolve;
+  });
+  return prev.then(fn).finally(() => {
+    releaseQueue();
+  });
+}
+
+function notifyAudioCppLeaseDrainWaiters(): void {
+  if (activeAudioCppLeases > 0 || audioCppLeaseDrainWaiters.length === 0) return;
+  const waiters = audioCppLeaseDrainWaiters.splice(0, audioCppLeaseDrainWaiters.length);
+  for (const resolve of waiters) {
+    resolve();
+  }
+}
+
+function waitForAudioCppLeasesToDrain(signal?: AbortSignal, timeoutMs?: number): Promise<void> {
+  if (activeAudioCppLeases <= 0) return Promise.resolve();
+  if (signal?.aborted) {
+    const abortErr = new Error('요청이 취소되었습니다.');
+    abortErr.name = 'AbortError';
+    return Promise.reject(abortErr);
+  }
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let timer: NodeJS.Timeout | null = null;
+
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      signal?.removeEventListener('abort', onAbort);
+      const idx = audioCppLeaseDrainWaiters.indexOf(onDrained);
+      if (idx >= 0) audioCppLeaseDrainWaiters.splice(idx, 1);
+    };
+
+    const onDrained = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const abortErr = new Error('요청이 취소되었습니다.');
+      abortErr.name = 'AbortError';
+      reject(abortErr);
+    };
+
+    audioCppLeaseDrainWaiters.push(onDrained);
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error('진행 중인 음성 합성 작업 완료 대기 시간이 초과되었습니다.'));
+      }, Math.max(100, Math.floor(timeoutMs)));
+    }
+  });
+}
+
+export function getActiveAudioCppLeaseCount(): number {
+  return activeAudioCppLeases;
+}
+
+export function getLastAudioCppStderrTail(): string {
+  return activeAudioCppServer?.getRecentStderr() || lastAudioCppStderrTail;
+}
 
 /** 유휴 상태의 audio.cpp 음성 엔진이 RAM/VRAM을 장시간 점유하지 않도록 자동 해제합니다 (기본 3분). */
 export const DEFAULT_ZONOS_IDLE_UNLOAD_MS = 180_000;
@@ -935,6 +1063,10 @@ export function touchZonosActivity(idleUnloadMs = DEFAULT_ZONOS_IDLE_UNLOAD_MS):
   if (idleUnloadMs <= 0 || !isZonosServerRunning()) return;
   zonosIdleTimer = setTimeout(() => {
     zonosIdleTimer = null;
+    if (activeAudioCppLeases > 0) {
+      touchZonosActivity(idleUnloadMs);
+      return;
+    }
     if (Date.now() - zonosLastUsedAt >= idleUnloadMs - 500) {
       void stopAudioCppServer();
     }
@@ -1017,17 +1149,39 @@ process.once('exit', () => {
   }
 });
 
-async function waitForZonosHealth(baseUrl: string, child: ChildProcess, timeoutMs = 25_000): Promise<boolean> {
+async function waitForZonosHealth(
+  baseUrl: string,
+  child: ChildProcess,
+  timeoutMs = 25_000,
+  signal?: AbortSignal
+): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    if (signal?.aborted) return false;
     if (child.exitCode !== null || child.killed) return false;
     try {
-      const res = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(1500) });
-      if (res.ok) return true;
+      const probe = buildBoundedAbortSignal(1500, signal);
+      try {
+        const res = await fetch(`${baseUrl}/health`, { signal: probe.signal });
+        if (res.ok) return true;
+      } finally {
+        probe.cleanup();
+      }
     } catch {
       /* 준비 대기 */
     }
-    await new Promise((r) => setTimeout(r, 350));
+    if (signal?.aborted || child.exitCode !== null || child.killed) return false;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, 350);
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
   }
   return false;
 }
@@ -1142,27 +1296,17 @@ export function buildQwen3TtsServerArgs(params: {
   ];
 }
 
-export async function ensureAudioCppServerRunning(params: {
-  serverBinaryPath: string;
-  family: 'qwen3_tts' | 'zonos3';
-  modelId: AudioCppManagedModelId;
-  task: 'clon' | 'vdes' | 'tts';
-  modelPath: string;
-  backend: ZonosBackend;
-  port: number;
-  voicesDirPath: string;
-  spawnImpl?: typeof spawn;
-}): Promise<string> {
-  const baseUrl = `http://127.0.0.1:${params.port}`;
-  // 이미 진행 중인 기동/전환 작업이 있으면 직렬화하여 VRAM 중복 적재를 방지합니다.
-  while (audioCppStartPromise) {
-    try {
-      await audioCppStartPromise;
-    } catch {
-      break;
-    }
+async function ensureAudioCppServerInternal(
+  params: AudioCppServerParams,
+  acquireLease: boolean
+): Promise<string> {
+  if (params.signal?.aborted) {
+    const abortErr = new Error('요청이 취소되었습니다.');
+    abortErr.name = 'AbortError';
+    throw abortErr;
   }
 
+  const baseUrl = `http://127.0.0.1:${params.port}`;
   if (
     activeAudioCppServer &&
     activeAudioCppServer.child.exitCode === null &&
@@ -1175,21 +1319,46 @@ export async function ensureAudioCppServerRunning(params: {
     activeAudioCppServer.modelPath === params.modelPath
   ) {
     try {
-      const res = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(1200) });
-      if (res.ok) {
-        touchZonosActivity();
-        return baseUrl;
+      const probe = buildBoundedAbortSignal(1200, params.signal);
+      try {
+        const res = await fetch(`${baseUrl}/health`, { signal: probe.signal });
+        if (res.ok) {
+          if (acquireLease) {
+            activeAudioCppLeases += 1;
+          }
+          touchZonosActivity();
+          return baseUrl;
+        }
+      } finally {
+        probe.cleanup();
       }
     } catch {
+      if (params.signal?.aborted) {
+        const abortErr = new Error('요청이 취소되었습니다.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
       /* 재기동 */
     }
   }
 
-  audioCppStartPromise = (async () => {
+  // 진행 중인 합성 요청이 끝날 때까지 대기해 모델 전환 TOCTOU 경합과 중도 강제 종료를 방지합니다.
+  await waitForAudioCppLeasesToDrain(params.signal, params.waitTimeoutMs);
+  if (params.signal?.aborted) {
+    const abortErr = new Error('요청이 취소되었습니다.');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
+
+  const startPromise = (async () => {
     // 다른 audio.cpp 모델로 전환 시 VRAM이 겹치지 않도록 이전 상주 프로세스를 완전히 정리합니다.
     await stopZonosServer({ keepStartLock: true });
     mkdirSync(params.voicesDirPath, { recursive: true });
-    const cfgPath = path.join(os.tmpdir(), `rona-audiocpp-${params.modelId}-${params.port}.json`);
+    const cfgUnique = `${process.pid}-${Date.now()}-${randomBytes(4).toString('hex')}`;
+    const cfgPath = path.join(
+      os.tmpdir(),
+      `rona-audiocpp-${params.modelId}-${params.port}-${cfgUnique}.json`
+    );
     const serverConfigPayload =
       params.family === 'zonos3'
         ? buildZonosServerConfigPayload({
@@ -1226,9 +1395,23 @@ export async function ensureAudioCppServerRunning(params: {
       cwd: path.dirname(params.serverBinaryPath),
       env: buildBinaryEnv(params.serverBinaryPath),
       windowsHide: true,
-      stdio: 'ignore',
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
+    const stderrRing = createBoundedLineRingBuffer(AUDIO_CPP_LOG_RING_LIMIT);
+    const stdoutRing = createBoundedLineRingBuffer(AUDIO_CPP_LOG_RING_LIMIT);
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      stderrRing.pushChunk(chunk);
+    });
+    child.stdout?.on('data', (chunk: Buffer | string) => {
+      stdoutRing.pushChunk(chunk);
+    });
+
     const spawnErrBox: { error: Error | null } = { error: null };
+    const exitInfoBox: { code: number | null; signal: NodeJS.Signals | null; exited: boolean } = {
+      code: null,
+      signal: null,
+      exited: false,
+    };
     child.on('error', (err) => {
       spawnErrBox.error = err;
       if (activeAudioCppServer?.child === child) {
@@ -1246,32 +1429,98 @@ export async function ensureAudioCppServerRunning(params: {
       modelPath: params.modelPath,
       voicesDir: params.voicesDirPath,
       configPath: cfgPath,
+      getRecentStderr: () => stderrRing.getTail(12),
+      getRecentStdout: () => stdoutRing.getTail(8),
     };
 
-    child.once('exit', () => {
+    child.once('exit', (code, sig) => {
+      exitInfoBox.code = code;
+      exitInfoBox.signal = sig;
+      exitInfoBox.exited = true;
+      const tail = stderrRing.getTail(12) || stdoutRing.getTail(8);
+      if (tail) {
+        lastAudioCppStderrTail = tail;
+      }
       if (activeAudioCppServer?.child === child) {
         activeAudioCppServer = null;
       }
       rmSync(cfgPath, { force: true });
     });
 
-    const healthy = spawnErrBox.error ? false : await waitForZonosHealth(baseUrl, child, 25_000);
+    const healthTimeout =
+      typeof params.waitTimeoutMs === 'number' && Number.isFinite(params.waitTimeoutMs) && params.waitTimeoutMs > 0
+        ? Math.min(25_000, Math.max(1500, Math.floor(params.waitTimeoutMs)))
+        : 25_000;
+    const healthy = spawnErrBox.error
+      ? false
+      : await waitForZonosHealth(baseUrl, child, healthTimeout, params.signal);
     if (!healthy) {
       await stopAudioCppServer({ keepStartLock: true });
+      if (params.signal?.aborted) {
+        const abortErr = new Error('요청이 취소되었습니다.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
       const engineLabel = params.family === 'zonos3' ? 'ZONOS3-Mini' : 'Qwen3-TTS';
+      const stderrTail = stderrRing.getTail(12) || stdoutRing.getTail(8);
+      if (spawnErrBox.error) {
+        throw new Error(`${engineLabel} 음성 서버를 실행하지 못했습니다: ${spawnErrBox.error.message}`);
+      }
+      if (exitInfoBox.exited) {
+        const exitDesc = exitInfoBox.code !== null ? String(exitInfoBox.code) : String(exitInfoBox.signal ?? '알 수 없음');
+        throw new Error(
+          `${engineLabel} 음성 서버가 준비 도중 종료되었습니다. 종료 코드 ${exitDesc}${stderrTail ? ` — ${stderrTail}` : ''}`
+        );
+      }
       throw new Error(
-        spawnErrBox.error
-          ? `${engineLabel} 음성 서버를 실행하지 못했습니다: ${spawnErrBox.error.message}`
-          : `${engineLabel} 음성 서버가 준비 시간 내에 응답하지 않았습니다.`
+        `${engineLabel} 음성 서버가 준비 시간 내에 응답하지 않았습니다.${stderrTail ? ` 최근 로그: ${stderrTail}` : ''}`
       );
+    }
+
+    if (acquireLease) {
+      activeAudioCppLeases += 1;
     }
     touchZonosActivity();
     return baseUrl;
   })().finally(() => {
-    audioCppStartPromise = null;
+    if (audioCppStartPromise === startPromise) {
+      audioCppStartPromise = null;
+    }
   });
 
-  return audioCppStartPromise;
+  audioCppStartPromise = startPromise;
+  return startPromise;
+}
+
+export async function acquireAudioCppServerLease(
+  params: AudioCppServerParams
+): Promise<{ baseUrl: string; release: () => void }> {
+  const baseUrl = await runSerializedAudioCppOp(() => ensureAudioCppServerInternal(params, true));
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    activeAudioCppLeases = Math.max(0, activeAudioCppLeases - 1);
+    touchZonosActivity();
+    notifyAudioCppLeaseDrainWaiters();
+  };
+  return { baseUrl, release };
+}
+
+export async function withAudioCppServerLease<T>(
+  params: AudioCppServerParams,
+  fn: (baseUrl: string) => Promise<T>
+): Promise<T> {
+  const lease = await acquireAudioCppServerLease(params);
+  try {
+    return await fn(lease.baseUrl);
+  } finally {
+    lease.release();
+  }
+}
+
+export async function ensureAudioCppServerRunning(params: AudioCppServerParams): Promise<string> {
+  return runSerializedAudioCppOp(() => ensureAudioCppServerInternal(params, false));
 }
 
 export async function ensureZonosServerRunning(params: {
@@ -1281,6 +1530,8 @@ export async function ensureZonosServerRunning(params: {
   port: number;
   voicesDirPath: string;
   spawnImpl?: typeof spawn;
+  signal?: AbortSignal;
+  waitTimeoutMs?: number;
 }): Promise<string> {
   return ensureAudioCppServerRunning({
     serverBinaryPath: params.serverBinaryPath,
@@ -1292,6 +1543,8 @@ export async function ensureZonosServerRunning(params: {
     port: params.port,
     voicesDirPath: params.voicesDirPath,
     spawnImpl: params.spawnImpl,
+    signal: params.signal,
+    waitTimeoutMs: params.waitTimeoutMs,
   });
 }
 
@@ -2223,8 +2476,9 @@ function parseSherpaOfflineTranscript(stdout: string, stderr: string): string {
 }
 
 function ensure16kMonoWavBuffer(rawBuf: Buffer, mimeType?: string): Buffer | null {
-  const parsed = parseWavBuffer(rawBuf);
-  if (parsed) {
+  const parsedRes = parseWavBufferDetailed(rawBuf);
+  if (parsedRes.ok) {
+    const parsed = parsedRes.audio;
     const resampled =
       parsed.sampleRate === STT_SAMPLE_RATE
         ? parsed.samples
@@ -2394,9 +2648,56 @@ export async function runLocalStt(
   }
 }
 
-// ───────────────────── Qwen3-TTS 24kHz WAV 속도 보정 & 합성 헬퍼 ─────────────────────
+// ───────────────────── Qwen3-TTS 24kHz WAV 속도·피치 보정 & 합성 헬퍼 ─────────────────────
 
-const QWEN3_TTS_SAMPLE_RATE = 24000;
+const QWEN3_TTS_SAMPLE_RATE = TARGET_VOICE_SAMPLE_RATE;
+export const QWEN3_TTS_TOTAL_TIMEOUT_MS = 150_000;
+const QWEN3_TTS_MIN_CLI_FALLBACK_BUDGET_MS = 10_000;
+
+function clampPitch(raw?: number): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return Math.max(0.5, Math.min(1.5, raw));
+  }
+  return 1.0;
+}
+
+function buildBoundedAbortSignal(
+  timeoutMs: number,
+  callerSignal?: AbortSignal
+): { signal: AbortSignal; cleanup: () => void } {
+  const safeTimeout = Math.max(1, Math.floor(timeoutMs));
+  if (typeof AbortSignal.any === 'function') {
+    const signals: AbortSignal[] = [AbortSignal.timeout(safeTimeout)];
+    if (callerSignal) signals.push(callerSignal);
+    return { signal: AbortSignal.any(signals), cleanup: () => {} };
+  }
+  const ctrl = new AbortController();
+  if (callerSignal?.aborted) {
+    ctrl.abort(callerSignal.reason);
+    return { signal: ctrl.signal, cleanup: () => {} };
+  }
+  const timer = setTimeout(() => {
+    ctrl.abort(new Error('요청 제한 시간을 초과했습니다.'));
+  }, safeTimeout);
+  const onCallerAbort = () => ctrl.abort(callerSignal?.reason);
+  if (callerSignal) {
+    callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+  }
+  return {
+    signal: ctrl.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      callerSignal?.removeEventListener('abort', onCallerAbort);
+    },
+  };
+}
+
+function isAbortError(err: unknown, callerSignal?: AbortSignal): boolean {
+  if (callerSignal?.aborted) return true;
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: string; code?: string };
+  return e.name === 'AbortError' || e.code === 'ABORT_ERR';
+}
 
 /**
  * 피치를 유지하면서 모노 WAV 버퍼의 재생 속도를 0.5x~2.0x 범위로 부드럽게 조절합니다(WSOLA).
@@ -2406,12 +2707,12 @@ export function timeScaleWavPreservingPitch(wavBuffer: Buffer, speed?: number): 
     return wavBuffer;
   }
   const clampedSpeed = Math.max(0.5, Math.min(2.0, speed));
-  const parsed = parseWavBuffer(wavBuffer);
-  if (!parsed || parsed.samples.length < 1024 || parsed.sampleRate <= 0) {
+  const parsedRes = parseWavBufferDetailed(wavBuffer);
+  if (!parsedRes.ok || parsedRes.audio.samples.length < 1024 || parsedRes.audio.sampleRate <= 0) {
     return wavBuffer;
   }
-  const sr = parsed.sampleRate;
-  const input = parsed.samples;
+  const sr = parsedRes.audio.sampleRate;
+  const input = parsedRes.audio.samples;
   const winLen = Math.max(256, Math.round(sr * 0.024)); // 24ms Hann window
   const synHop = Math.max(128, Math.floor(winLen / 2));
   const anaHop = Math.max(64, Math.round(synHop * clampedSpeed));
@@ -2439,14 +2740,26 @@ export function timeScaleWavPreservingPitch(wavBuffer: Buffer, speed?: number): 
       let bestCorr = -Infinity;
       const corrLen = Math.min(synHop, winLen);
       if (targetStart + corrLen <= input.length) {
-        for (let cand = searchStart; cand <= searchEnd; cand += 4) {
-          let corr = 0;
-          for (let k = 0; k < corrLen; k += 2) {
-            corr += input[cand + k] * input[targetStart + k];
-          }
-          if (corr > bestCorr) {
-            bestCorr = corr;
-            bestInPos = cand;
+        let energyB = 0;
+        for (let k = 0; k < corrLen; k += 2) {
+          const b = input[targetStart + k];
+          energyB += b * b;
+        }
+        if (energyB > 1e-12) {
+          for (let cand = searchStart; cand <= searchEnd; cand += 4) {
+            let corr = 0;
+            let energyA = 0;
+            for (let k = 0; k < corrLen; k += 2) {
+              const a = input[cand + k];
+              const b = input[targetStart + k];
+              corr += a * b;
+              energyA += a * a;
+            }
+            const normCorr = corr / Math.sqrt(energyA * energyB + 1e-12);
+            if (normCorr > bestCorr) {
+              bestCorr = normCorr;
+              bestInPos = cand;
+            }
           }
         }
       }
@@ -2472,19 +2785,77 @@ export function timeScaleWavPreservingPitch(wavBuffer: Buffer, speed?: number): 
   return encodeWav16BitMono(trimmed, sr);
 }
 
+/**
+ * 요청된 재생 속도(0.5~2.0)와 피치(0.5~1.5)를 WAV 버퍼에 결합 적용합니다.
+ * 피치 이동 시 WSOLA 시간 보정과 리샘플링을 조합해 요청한 재생 길이를 유지합니다.
+ */
+export function applySpeedAndPitchToWav(wavBuffer: Buffer, speed?: number, pitch?: number): Buffer {
+  const effSpeed =
+    typeof speed === 'number' && Number.isFinite(speed) && speed > 0
+      ? Math.max(0.5, Math.min(2.0, speed))
+      : 1.0;
+  const effPitch = clampPitch(pitch);
+  const needsPitch = Math.abs(effPitch - 1.0) > 0.02;
+  const needsSpeed = Math.abs(effSpeed - 1.0) >= 0.02;
+
+  if (!needsPitch && !needsSpeed) {
+    return wavBuffer;
+  }
+  if (!needsPitch) {
+    return timeScaleWavPreservingPitch(wavBuffer, effSpeed);
+  }
+
+  const combinedWsola = effSpeed / effPitch;
+  let timeAdjusted: Buffer;
+  if (combinedWsola >= 0.5 && combinedWsola <= 2.0) {
+    timeAdjusted =
+      Math.abs(combinedWsola - 1.0) >= 0.02
+        ? timeScaleWavPreservingPitch(wavBuffer, combinedWsola)
+        : wavBuffer;
+  } else {
+    const speedScaled = needsSpeed ? timeScaleWavPreservingPitch(wavBuffer, effSpeed) : wavBuffer;
+    timeAdjusted = timeScaleWavPreservingPitch(speedScaled, 1.0 / effPitch);
+  }
+
+  const parsedRes = parseWavBufferDetailed(timeAdjusted);
+  if (!parsedRes.ok || parsedRes.audio.samples.length === 0 || parsedRes.audio.sampleRate <= 0) {
+    return timeAdjusted;
+  }
+  const sr = parsedRes.audio.sampleRate;
+  const shifted = resampleFloat32(parsedRes.audio.samples, sr * effPitch, sr);
+  return encodeWav16BitMono(shifted, sr);
+}
+
+export function pitchShiftWav(wavBuffer: Buffer, pitch?: number): Buffer {
+  return applySpeedAndPitchToWav(wavBuffer, 1.0, pitch);
+}
+
 export function ensure24kMonoWav(wavBuffer: Buffer): { wav: Buffer; durationSec: number; sampleRate: number } {
-  const parsed = parseWavBuffer(wavBuffer);
-  if (!parsed || parsed.samples.length === 0) {
+  const header = inspectWavHeader(wavBuffer);
+  if (!header.ok) {
     return { wav: wavBuffer, durationSec: 0, sampleRate: QWEN3_TTS_SAMPLE_RATE };
   }
+  // 이미 24kHz 모노 PCM16 WAV인 경우 불필요한 디코딩과 재인코딩을 건너뜁니다.
+  if (
+    header.sampleRate === QWEN3_TTS_SAMPLE_RATE &&
+    header.channels === 1 &&
+    header.bitsPerSample === 16 &&
+    header.audioFormat === 1 &&
+    header.totalFrames > 0
+  ) {
+    const durationSec = Number((header.totalFrames / QWEN3_TTS_SAMPLE_RATE).toFixed(2));
+    return { wav: wavBuffer, durationSec, sampleRate: QWEN3_TTS_SAMPLE_RATE };
+  }
+  const parsedRes = parseWavBufferDetailed(wavBuffer);
+  if (!parsedRes.ok || parsedRes.audio.samples.length === 0) {
+    return { wav: wavBuffer, durationSec: 0, sampleRate: QWEN3_TTS_SAMPLE_RATE };
+  }
+  const parsed = parsedRes.audio;
   const samples24k =
     parsed.sampleRate === QWEN3_TTS_SAMPLE_RATE
       ? parsed.samples
       : resampleFloat32(parsed.samples, parsed.sampleRate, QWEN3_TTS_SAMPLE_RATE);
-  const wav =
-    parsed.sampleRate === QWEN3_TTS_SAMPLE_RATE
-      ? wavBuffer
-      : encodeWav16BitMono(samples24k, QWEN3_TTS_SAMPLE_RATE);
+  const wav = encodeWav16BitMono(samples24k, QWEN3_TTS_SAMPLE_RATE);
   const durationSec = Number((samples24k.length / QWEN3_TTS_SAMPLE_RATE).toFixed(2));
   return { wav, durationSec, sampleRate: QWEN3_TTS_SAMPLE_RATE };
 }
@@ -2580,13 +2951,17 @@ export function buildQwen3TtsCliArgs(params: {
     params.chunk,
     '--language',
     params.language || 'ko',
+    '--out-format',
+    'pcm16',
     '--out-dir',
     params.outDir,
   ];
   if (params.variant === 'base') {
-    if (params.voiceRefPath && existsSync(params.voiceRefPath)) {
-      args.push('--voice-ref', params.voiceRefPath);
+    const refPath = (params.voiceRefPath || '').trim();
+    if (!refPath || !existsSync(refPath)) {
+      throw new Error('Qwen3-TTS Base 클로닝에 필요한 참조 음성 파일이 없거나 접근할 수 없습니다.');
     }
+    args.push('--voice-ref', refPath);
     const refText = (params.referenceText || '').trim();
     if (refText) {
       args.push('--reference-text', refText);
@@ -2614,25 +2989,49 @@ export async function synthesizeQwen3TtsViaServer(params: {
   baseUrl: string;
   payload: Record<string, unknown>;
   fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
+  timeoutMs?: number;
 }): Promise<Buffer> {
   const fetchFn = params.fetchImpl ?? fetch;
-  let res = await fetchFn(`${params.baseUrl}/v1/audio/speech`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params.payload),
-    signal: AbortSignal.timeout(180_000),
-  });
-  if (res.status === 404) {
-    res = await fetchFn(`${params.baseUrl}/synthesize`, {
+  const totalBudget =
+    typeof params.timeoutMs === 'number' && Number.isFinite(params.timeoutMs) && params.timeoutMs > 0
+      ? Math.floor(params.timeoutMs)
+      : QWEN3_TTS_TOTAL_TIMEOUT_MS;
+  const deadline = Date.now() + totalBudget;
+
+  const firstSignal = buildBoundedAbortSignal(Math.max(1000, deadline - Date.now()), params.signal);
+  let res: Response;
+  try {
+    res = await fetchFn(`${params.baseUrl}/v1/audio/speech`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params.payload),
-      signal: AbortSignal.timeout(180_000),
+      signal: firstSignal.signal,
     });
+  } finally {
+    firstSignal.cleanup();
+  }
+
+  if (res.status === 404) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new Error('Qwen3-TTS 음성 합성 제한 시간을 초과했습니다.');
+    }
+    const retrySignal = buildBoundedAbortSignal(remaining, params.signal);
+    try {
+      res = await fetchFn(`${params.baseUrl}/synthesize`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(params.payload),
+        signal: retrySignal.signal,
+      });
+    } finally {
+      retrySignal.cleanup();
+    }
   }
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
-    throw new Error(`Qwen3-TTS 서버 합성 오류 (${res.status}): ${errText.slice(0, 200)}`);
+    throw new Error(`Qwen3-TTS 서버 합성 오류 HTTP ${res.status}: ${errText.slice(0, 200)}`);
   }
   const ct = (res.headers.get('content-type') || '').toLowerCase();
   if (ct.includes('application/json')) {
@@ -2658,7 +3057,14 @@ async function synthesizeQwen3TtsViaCli(params: {
   description?: string;
   speakerApiId?: string;
   instruction?: string;
+  signal?: AbortSignal;
+  timeoutMs?: number;
 }): Promise<Buffer> {
+  if (params.signal?.aborted) {
+    const abortErr = new Error('요청이 취소되었습니다.');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
   const outDir = path.join(params.tmpDir, `qwen3_${params.variant}_${params.chunkIndex}`);
   mkdirSync(outDir, { recursive: true });
   const args = buildQwen3TtsCliArgs({
@@ -2675,12 +3081,18 @@ async function synthesizeQwen3TtsViaCli(params: {
     instruction: params.instruction,
   });
 
+  const effectiveTimeout =
+    typeof params.timeoutMs === 'number' && Number.isFinite(params.timeoutMs) && params.timeoutMs > 0
+      ? Math.max(1000, Math.floor(params.timeoutMs))
+      : QWEN3_TTS_TOTAL_TIMEOUT_MS;
+
   await execFileAsync(params.cliBinaryPath, args, {
-    timeout: 180_000,
+    timeout: effectiveTimeout,
     windowsHide: true,
     maxBuffer: 8 * 1024 * 1024,
     cwd: path.dirname(params.cliBinaryPath),
     env: buildBinaryEnv(params.cliBinaryPath),
+    ...(params.signal ? { signal: params.signal } : {}),
   });
 
   const files = readdirSync(outDir);
@@ -2691,7 +3103,8 @@ async function synthesizeQwen3TtsViaCli(params: {
 
 export async function runVoiceDesign(
   serverCfg: AudioServerCfg,
-  body: VoiceDesignRequestBody
+  body: VoiceDesignRequestBody,
+  signal?: AbortSignal
 ): Promise<VoiceDesignResponse> {
   const description = (body.description || '').trim();
   const rawText = (body.text || '').trim();
@@ -2727,6 +3140,7 @@ export async function runVoiceDesign(
     typeof body.speed === 'number' && Number.isFinite(body.speed)
       ? Math.max(0.8, Math.min(1.2, body.speed))
       : 1.0;
+  const pitch = clampPitch(body.pitch);
 
   const chunks = prepareKoreanTtsChunks(stripEmotionTags(rawText), {
     readNarration: true,
@@ -2737,6 +3151,8 @@ export async function runVoiceDesign(
     return { ok: false, statusCode: 400, error: '합성할 샘플 대사가 비어 있습니다.', message: '합성할 샘플 대사가 비어 있습니다.' };
   }
 
+  const deadlineMs = Date.now() + QWEN3_TTS_TOTAL_TIMEOUT_MS;
+  const remainingBudgetMs = () => deadlineMs - Date.now();
   const voiceStore = new VoiceBankStore();
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'rona-qwen3-vdes-'));
   try {
@@ -2745,28 +3161,54 @@ export async function runVoiceDesign(
 
     if (bins.serverPath) {
       try {
-        const baseUrl = await ensureAudioCppServerRunning({
-          serverBinaryPath: bins.serverPath,
-          family: 'qwen3_tts',
-          modelId: 'qwen3_tts_voicedesign',
-          task: 'vdes',
-          modelPath: modelInfo.modelPath,
-          backend: audio.zonosBackend,
-          port: audio.zonosPort,
-          voicesDirPath: voiceStore.dir,
-        });
-        usedEngine = 'qwen3_voicedesign_server';
-        for (const chunk of chunks) {
-          const payload = buildQwen3TtsVoiceDesignSpeechPayload({
-            chunk,
-            description,
-            language,
-          });
-          const wav = await synthesizeQwen3TtsViaServer({ baseUrl, payload });
-          chunkWavs.push(compressExcessiveWavSilence(wav));
-        }
+        await withAudioCppServerLease(
+          {
+            serverBinaryPath: bins.serverPath,
+            family: 'qwen3_tts',
+            modelId: 'qwen3_tts_voicedesign',
+            task: 'vdes',
+            modelPath: modelInfo.modelPath,
+            backend: audio.zonosBackend,
+            port: audio.zonosPort,
+            voicesDirPath: voiceStore.dir,
+            signal,
+            waitTimeoutMs: Math.max(1000, remainingBudgetMs()),
+          },
+          async (baseUrl) => {
+            usedEngine = 'qwen3_voicedesign_server';
+            for (const chunk of chunks) {
+              if (signal?.aborted) {
+                const abortErr = new Error('요청이 취소되었습니다.');
+                abortErr.name = 'AbortError';
+                throw abortErr;
+              }
+              const rem = remainingBudgetMs();
+              if (rem <= 0) {
+                throw new Error('Qwen3-TTS 음성 합성 제한 시간을 초과했습니다.');
+              }
+              const payload = buildQwen3TtsVoiceDesignSpeechPayload({
+                chunk,
+                description,
+                language,
+              });
+              const wav = await synthesizeQwen3TtsViaServer({
+                baseUrl,
+                payload,
+                signal,
+                timeoutMs: rem,
+              });
+              chunkWavs.push(compressExcessiveWavSilence(wav));
+            }
+          }
+        );
       } catch (serverErr) {
-        if (!bins.cliPath) throw serverErr;
+        if (signal?.aborted || isAbortError(serverErr, signal)) {
+          throw serverErr;
+        }
+        const remForCli = remainingBudgetMs();
+        if (!bins.cliPath || remForCli < QWEN3_TTS_MIN_CLI_FALLBACK_BUDGET_MS) {
+          throw serverErr;
+        }
         chunkWavs.length = 0;
         usedEngine = 'qwen3_voicedesign_cli';
       }
@@ -2775,6 +3217,15 @@ export async function runVoiceDesign(
     if (chunkWavs.length === 0 && bins.cliPath) {
       usedEngine = 'qwen3_voicedesign_cli';
       for (let i = 0; i < chunks.length; i++) {
+        if (signal?.aborted) {
+          const abortErr = new Error('요청이 취소되었습니다.');
+          abortErr.name = 'AbortError';
+          throw abortErr;
+        }
+        const rem = remainingBudgetMs();
+        if (rem < 1000) {
+          throw new Error('Qwen3-TTS CLI 합성 제한 시간을 초과했습니다.');
+        }
         const wav = await synthesizeQwen3TtsViaCli({
           cliBinaryPath: bins.cliPath,
           variant: 'voicedesign',
@@ -2785,6 +3236,8 @@ export async function runVoiceDesign(
           tmpDir,
           chunkIndex: i,
           description,
+          signal,
+          timeoutMs: rem,
         });
         chunkWavs.push(compressExcessiveWavSilence(wav));
       }
@@ -2795,8 +3248,8 @@ export async function runVoiceDesign(
         ? chunkWavs[0]
         : mergeWavBuffersWithSilence(chunkWavs, 120, QWEN3_TTS_SAMPLE_RATE)
     );
-    const speedAdjusted = timeScaleWavPreservingPitch(merged, speed);
-    const normalized = ensure24kMonoWav(speedAdjusted);
+    const adjusted = applySpeedAndPitchToWav(merged, speed, pitch);
+    const normalized = ensure24kMonoWav(adjusted);
 
     return {
       ok: true,
@@ -2807,6 +3260,14 @@ export async function runVoiceDesign(
       engine: usedEngine,
     };
   } catch (err) {
+    if (signal?.aborted || isAbortError(err, signal)) {
+      return {
+        ok: false,
+        statusCode: 499,
+        error: '요청이 취소되었습니다.',
+        message: '요청이 취소되었습니다.',
+      };
+    }
     const msg = err instanceof Error ? err.message : String(err);
     return {
       ok: false,
@@ -2821,7 +3282,8 @@ export async function runVoiceDesign(
 
 export async function runCustomVoice(
   serverCfg: AudioServerCfg,
-  body: CustomVoiceRequestBody
+  body: CustomVoiceRequestBody,
+  signal?: AbortSignal
 ): Promise<CustomVoiceResponse> {
   const rawSpeaker = (body.speaker || body.customSpeaker || '').trim();
   const speakerInfo = resolveQwen3CustomVoiceSpeaker(rawSpeaker);
@@ -2866,6 +3328,7 @@ export async function runCustomVoice(
     typeof rawSpeed === 'number' && Number.isFinite(rawSpeed) && rawSpeed > 0
       ? Math.max(0.5, Math.min(2.0, rawSpeed))
       : 1.0;
+  const pitch = clampPitch(body.pitch);
 
   const chunks = prepareKoreanTtsChunks(stripEmotionTags(rawText), {
     readNarration,
@@ -2876,6 +3339,8 @@ export async function runCustomVoice(
     return { ok: false, statusCode: 400, error: '발화할 대사가 비어 있습니다.', message: '발화할 대사가 비어 있습니다.' };
   }
 
+  const deadlineMs = Date.now() + QWEN3_TTS_TOTAL_TIMEOUT_MS;
+  const remainingBudgetMs = () => deadlineMs - Date.now();
   const voiceStore = new VoiceBankStore();
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'rona-qwen3-custom-'));
   try {
@@ -2884,29 +3349,55 @@ export async function runCustomVoice(
 
     if (bins.serverPath) {
       try {
-        const baseUrl = await ensureAudioCppServerRunning({
-          serverBinaryPath: bins.serverPath,
-          family: 'qwen3_tts',
-          modelId: 'qwen3_tts_customvoice',
-          task: 'tts',
-          modelPath: modelInfo.modelPath,
-          backend: audio.zonosBackend,
-          port: audio.zonosPort,
-          voicesDirPath: voiceStore.dir,
-        });
-        usedEngine = 'qwen3_customvoice_server';
-        for (const chunk of chunks) {
-          const payload = buildQwen3TtsCustomVoiceSpeechPayload({
-            chunk,
-            speakerApiId: speakerInfo.apiId,
-            instruction,
-            language,
-          });
-          const wav = await synthesizeQwen3TtsViaServer({ baseUrl, payload });
-          chunkWavs.push(compressExcessiveWavSilence(wav));
-        }
+        await withAudioCppServerLease(
+          {
+            serverBinaryPath: bins.serverPath,
+            family: 'qwen3_tts',
+            modelId: 'qwen3_tts_customvoice',
+            task: 'tts',
+            modelPath: modelInfo.modelPath,
+            backend: audio.zonosBackend,
+            port: audio.zonosPort,
+            voicesDirPath: voiceStore.dir,
+            signal,
+            waitTimeoutMs: Math.max(1000, remainingBudgetMs()),
+          },
+          async (baseUrl) => {
+            usedEngine = 'qwen3_customvoice_server';
+            for (const chunk of chunks) {
+              if (signal?.aborted) {
+                const abortErr = new Error('요청이 취소되었습니다.');
+                abortErr.name = 'AbortError';
+                throw abortErr;
+              }
+              const rem = remainingBudgetMs();
+              if (rem <= 0) {
+                throw new Error('Qwen3-TTS 음성 합성 제한 시간을 초과했습니다.');
+              }
+              const payload = buildQwen3TtsCustomVoiceSpeechPayload({
+                chunk,
+                speakerApiId: speakerInfo.apiId,
+                instruction,
+                language,
+              });
+              const wav = await synthesizeQwen3TtsViaServer({
+                baseUrl,
+                payload,
+                signal,
+                timeoutMs: rem,
+              });
+              chunkWavs.push(compressExcessiveWavSilence(wav));
+            }
+          }
+        );
       } catch (serverErr) {
-        if (!bins.cliPath) throw serverErr;
+        if (signal?.aborted || isAbortError(serverErr, signal)) {
+          throw serverErr;
+        }
+        const remForCli = remainingBudgetMs();
+        if (!bins.cliPath || remForCli < QWEN3_TTS_MIN_CLI_FALLBACK_BUDGET_MS) {
+          throw serverErr;
+        }
         chunkWavs.length = 0;
         usedEngine = 'qwen3_customvoice_cli';
       }
@@ -2915,6 +3406,15 @@ export async function runCustomVoice(
     if (chunkWavs.length === 0 && bins.cliPath) {
       usedEngine = 'qwen3_customvoice_cli';
       for (let i = 0; i < chunks.length; i++) {
+        if (signal?.aborted) {
+          const abortErr = new Error('요청이 취소되었습니다.');
+          abortErr.name = 'AbortError';
+          throw abortErr;
+        }
+        const rem = remainingBudgetMs();
+        if (rem < 1000) {
+          throw new Error('Qwen3-TTS CLI 합성 제한 시간을 초과했습니다.');
+        }
         const wav = await synthesizeQwen3TtsViaCli({
           cliBinaryPath: bins.cliPath,
           variant: 'customvoice',
@@ -2926,6 +3426,8 @@ export async function runCustomVoice(
           chunkIndex: i,
           speakerApiId: speakerInfo.apiId,
           instruction,
+          signal,
+          timeoutMs: rem,
         });
         chunkWavs.push(compressExcessiveWavSilence(wav));
       }
@@ -2936,8 +3438,8 @@ export async function runCustomVoice(
         ? chunkWavs[0]
         : mergeWavBuffersWithSilence(chunkWavs, 120, QWEN3_TTS_SAMPLE_RATE)
     );
-    const speedAdjusted = timeScaleWavPreservingPitch(merged, speed);
-    const normalized = ensure24kMonoWav(speedAdjusted);
+    const adjusted = applySpeedAndPitchToWav(merged, speed, pitch);
+    const normalized = ensure24kMonoWav(adjusted);
 
     return {
       ok: true,
@@ -2951,6 +3453,14 @@ export async function runCustomVoice(
       chunksSynthesized: chunks.length,
     };
   } catch (err) {
+    if (signal?.aborted || isAbortError(err, signal)) {
+      return {
+        ok: false,
+        statusCode: 499,
+        error: '요청이 취소되었습니다.',
+        message: '요청이 취소되었습니다.',
+      };
+    }
     const msg = err instanceof Error ? err.message : String(err);
     return {
       ok: false,
@@ -3164,7 +3674,8 @@ async function synthesizeExternalCloneApi(params: {
 
 export async function runLocalTts(
   serverCfg: AudioServerCfg,
-  body: TtsRequestBody
+  body: TtsRequestBody,
+  signal?: AbortSignal
 ): Promise<TtsResponse> {
   const rawText = (body.text || '').trim();
   if (!rawText) {
@@ -3179,18 +3690,24 @@ export async function runLocalTts(
   const status = getAudioStatus(serverCfg);
   const readNarration = typeof body.readNarration === 'boolean' ? body.readNarration : audio.readNarration;
   const language = (body.language || 'ko').trim().toLowerCase().split(/[-_]/)[0] || 'ko';
+  const effectivePitch = clampPitch(body.pitch);
 
   // 커스텀 보이스 화자가 지정된 경우 Qwen3-TTS 1.7B CustomVoice 경로로 즉시 합성
   const customSpeakerRaw = (body.customSpeaker || '').trim();
   if (customSpeakerRaw) {
-    const customOut = await runCustomVoice(serverCfg, {
-      speaker: customSpeakerRaw,
-      instruction: body.customInstruction,
-      text: rawText,
-      speed: body.speed ?? body.rate,
-      language,
-      readNarration,
-    });
+    const customOut = await runCustomVoice(
+      serverCfg,
+      {
+        speaker: customSpeakerRaw,
+        instruction: body.customInstruction,
+        text: rawText,
+        speed: body.speed ?? body.rate,
+        pitch: effectivePitch,
+        language,
+        readNarration,
+      },
+      signal
+    );
     if (customOut.ok) {
       return {
         ok: true,
@@ -3361,36 +3878,66 @@ export async function runLocalTts(
       }
 
       const referenceText = (body.promptText || voiceEntry?.promptText || '').trim();
+      const deadlineMs = Date.now() + QWEN3_TTS_TOTAL_TIMEOUT_MS;
+      const remainingBudgetMs = () => deadlineMs - Date.now();
       const chunkWavs: Buffer[] = [];
       let usedEngine: 'qwen3_tts_server' | 'qwen3_tts_cli' = 'qwen3_tts_cli';
 
       if (bins.serverPath) {
         try {
-          const baseUrl = await ensureAudioCppServerRunning({
-            serverBinaryPath: bins.serverPath,
-            family: 'qwen3_tts',
-            modelId: 'qwen3_tts_base',
-            task: 'clon',
-            modelPath: qwenBase.modelPath,
-            backend: audio.zonosBackend,
-            port: audio.zonosPort,
-            voicesDirPath: voiceStore.dir,
-          });
-          usedEngine = 'qwen3_tts_server';
-          for (const chunk of chunks) {
-            const payload = buildQwen3TtsBaseSpeechPayload({
-              chunk,
-              voiceRefPath: refWavPath,
-              referenceText,
-              language,
-            });
-            const wav = await synthesizeQwen3TtsViaServer({ baseUrl, payload });
-            chunkWavs.push(compressExcessiveWavSilence(wav));
-          }
+          await withAudioCppServerLease(
+            {
+              serverBinaryPath: bins.serverPath,
+              family: 'qwen3_tts',
+              modelId: 'qwen3_tts_base',
+              task: 'clon',
+              modelPath: qwenBase.modelPath,
+              backend: audio.zonosBackend,
+              port: audio.zonosPort,
+              voicesDirPath: voiceStore.dir,
+              signal,
+              waitTimeoutMs: Math.max(1000, remainingBudgetMs()),
+            },
+            async (baseUrl) => {
+              usedEngine = 'qwen3_tts_server';
+              for (const chunk of chunks) {
+                if (signal?.aborted) {
+                  const abortErr = new Error('요청이 취소되었습니다.');
+                  abortErr.name = 'AbortError';
+                  throw abortErr;
+                }
+                const rem = remainingBudgetMs();
+                if (rem <= 0) {
+                  throw new Error('Qwen3-TTS 음성 합성 제한 시간을 초과했습니다.');
+                }
+                const payload = buildQwen3TtsBaseSpeechPayload({
+                  chunk,
+                  voiceRefPath: refWavPath,
+                  referenceText,
+                  language,
+                });
+                const wav = await synthesizeQwen3TtsViaServer({
+                  baseUrl,
+                  payload,
+                  signal,
+                  timeoutMs: rem,
+                });
+                chunkWavs.push(compressExcessiveWavSilence(wav));
+              }
+            }
+          );
         } catch (serverErr) {
+          if (signal?.aborted || isAbortError(serverErr, signal)) {
+            throw serverErr;
+          }
           const reason = serverErr instanceof Error ? serverErr.message : String(serverErr);
+          const remForCli = remainingBudgetMs();
           if (!bins.cliPath) {
-            console.warn(`[audioRuntime] Qwen3-TTS 서버 합성 실패 (CLI 폴백 없음): ${reason}`);
+            console.warn(`[audioRuntime] Qwen3-TTS 서버 합성 실패 CLI 폴백 없음: ${reason}`);
+            throw serverErr;
+          }
+          if (remForCli < QWEN3_TTS_MIN_CLI_FALLBACK_BUDGET_MS) {
+            console.warn(`[audioRuntime] Qwen3-TTS 서버 합성 실패, 남은 제한 시간 부족으로 CLI 폴백 생략: ${reason}`);
             throw serverErr;
           }
           console.warn(`[audioRuntime] Qwen3-TTS 서버 합성 실패, audiocpp_cli로 폴백합니다: ${reason}`);
@@ -3402,6 +3949,15 @@ export async function runLocalTts(
       if (chunkWavs.length === 0 && bins.cliPath) {
         usedEngine = 'qwen3_tts_cli';
         for (let i = 0; i < chunks.length; i++) {
+          if (signal?.aborted) {
+            const abortErr = new Error('요청이 취소되었습니다.');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+          }
+          const rem = remainingBudgetMs();
+          if (rem < 1000) {
+            throw new Error('Qwen3-TTS CLI 합성 제한 시간을 초과했습니다.');
+          }
           const wav = await synthesizeQwen3TtsViaCli({
             cliBinaryPath: bins.cliPath,
             variant: 'base',
@@ -3413,6 +3969,8 @@ export async function runLocalTts(
             chunkIndex: i,
             voiceRefPath: refWavPath,
             referenceText,
+            signal,
+            timeoutMs: rem,
           });
           chunkWavs.push(compressExcessiveWavSilence(wav));
         }
@@ -3423,8 +3981,8 @@ export async function runLocalTts(
           ? chunkWavs[0]
           : mergeWavBuffersWithVariableSilence(chunkWavs, chunkGapsMs, QWEN3_TTS_SAMPLE_RATE);
       const compressed = compressExcessiveWavSilence(rawMerged);
-      const speedAdjusted = timeScaleWavPreservingPitch(compressed, effectiveSpeed);
-      const normalized = ensure24kMonoWav(speedAdjusted);
+      const adjusted = applySpeedAndPitchToWav(compressed, effectiveSpeed, effectivePitch);
+      const normalized = ensure24kMonoWav(adjusted);
 
       return {
         ok: true,
@@ -3472,31 +4030,47 @@ export async function runLocalTts(
 
       if (zonosBins.serverPath) {
         try {
-          const baseUrl = await ensureZonosServerRunning({
-            serverBinaryPath: zonosBins.serverPath,
-            backbonePath: zonosModels.backbonePath,
-            backend: audio.zonosBackend,
-            port: audio.zonosPort,
-            voicesDirPath: voiceStore.dir,
-          });
-          usedEngine = 'zonos3_server';
-          for (const chunk of chunks) {
-            const wav = await synthesizeZonosChunkViaServer({
-              baseUrl,
-              chunk,
-              voiceId: voiceEntry?.id,
-              voiceRefPath: refWavPath || undefined,
-              embeddingPath: embPath || undefined,
-              language,
-              textNormalization: audio.koreanTextNormalize !== false,
-              speed: effectiveSpeed,
-            });
-            chunkWavs.push(compressExcessiveWavSilence(wav));
-          }
+          await withAudioCppServerLease(
+            {
+              serverBinaryPath: zonosBins.serverPath,
+              family: 'zonos3',
+              modelId: 'zonos3',
+              task: 'clon',
+              modelPath: zonosModels.backbonePath,
+              backend: audio.zonosBackend,
+              port: audio.zonosPort,
+              voicesDirPath: voiceStore.dir,
+              signal,
+            },
+            async (baseUrl) => {
+              usedEngine = 'zonos3_server';
+              for (const chunk of chunks) {
+                if (signal?.aborted) {
+                  const abortErr = new Error('요청이 취소되었습니다.');
+                  abortErr.name = 'AbortError';
+                  throw abortErr;
+                }
+                const wav = await synthesizeZonosChunkViaServer({
+                  baseUrl,
+                  chunk,
+                  voiceId: voiceEntry?.id,
+                  voiceRefPath: refWavPath || undefined,
+                  embeddingPath: embPath || undefined,
+                  language,
+                  textNormalization: audio.koreanTextNormalize !== false,
+                  speed: effectiveSpeed,
+                });
+                chunkWavs.push(compressExcessiveWavSilence(wav));
+              }
+            }
+          );
         } catch (serverErr) {
+          if (signal?.aborted || isAbortError(serverErr, signal)) {
+            throw serverErr;
+          }
           const reason = serverErr instanceof Error ? serverErr.message : String(serverErr);
           if (!zonosBins.cliPath) {
-            console.warn(`[audioRuntime] ZONOS3-Mini 서버 합성 실패 (CLI 폴백 없음): ${reason}`);
+            console.warn(`[audioRuntime] ZONOS3-Mini 서버 합성 실패 CLI 폴백 없음: ${reason}`);
             throw serverErr;
           }
           console.warn(`[audioRuntime] ZONOS3-Mini 서버 합성 실패, zonos3_cli로 폴백합니다: ${reason}`);
@@ -3528,7 +4102,7 @@ export async function runLocalTts(
         chunkWavs.length === 1
           ? chunkWavs[0]
           : mergeWavBuffersWithVariableSilence(chunkWavs, chunkGapsMs, 44100);
-      const merged = compressExcessiveWavSilence(rawMerged);
+      const merged = pitchShiftWav(compressExcessiveWavSilence(rawMerged), effectivePitch);
       return {
         ok: true,
         provider: 'zonos3_clone',
@@ -3589,7 +4163,7 @@ export async function runLocalTts(
         chunkWavs.length === 1
           ? chunkWavs[0]
           : mergeWavBuffersWithVariableSilence(chunkWavs, chunkGapsMs);
-      const merged = compressExcessiveWavSilence(rawMerged);
+      const merged = pitchShiftWav(compressExcessiveWavSilence(rawMerged), effectivePitch);
       return {
         ok: true,
         provider: 'supertonic3_ko',
@@ -3622,11 +4196,16 @@ export async function runLocalTts(
         language,
         rate: body.rate,
       });
+      let audioBase64 = extOut.audioBase64;
+      if (Math.abs(effectivePitch - 1.0) > 0.02 && extOut.mimeType.toLowerCase().includes('wav')) {
+        const shifted = pitchShiftWav(decodeBase64Payload(extOut.audioBase64), effectivePitch);
+        audioBase64 = shifted.toString('base64');
+      }
       return {
         ok: true,
         provider: 'external_clone_api',
         engine: 'external_clone_api',
-        audioBase64: extOut.audioBase64,
+        audioBase64,
         mimeType: extOut.mimeType,
         chunksSynthesized: chunks.length,
       };
@@ -3667,11 +4246,12 @@ export async function runLocalTts(
         child.stdin?.end(text, 'utf8');
       });
       if (existsSync(outWav)) {
+        const wavOut = pitchShiftWav(readFileSync(outWav), effectivePitch);
         return {
           ok: true,
           provider: 'local_tts',
           engine: 'binary',
-          audioBase64: readFileSync(outWav).toString('base64'),
+          audioBase64: wavOut.toString('base64'),
           mimeType: 'audio/wav',
           chunksSynthesized: chunks.length,
         };
@@ -3707,11 +4287,12 @@ export async function runLocalTts(
         },
       });
       if (existsSync(outWav)) {
+        const wavOut = pitchShiftWav(readFileSync(outWav), effectivePitch);
         return {
           ok: true,
           provider: 'local_tts',
           engine: 'windows_sapi',
-          audioBase64: readFileSync(outWav).toString('base64'),
+          audioBase64: wavOut.toString('base64'),
           mimeType: 'audio/wav',
           chunksSynthesized: chunks.length,
         };
@@ -3726,6 +4307,14 @@ export async function runLocalTts(
       message: '로컬 음성 출력 파일이 생성되지 않아 브라우저 폴백을 안내합니다.',
     };
   } catch (err) {
+    if (signal?.aborted || isAbortError(err, signal)) {
+      return {
+        ok: false,
+        statusCode: 499,
+        provider: effectiveProvider,
+        message: '요청이 취소되었습니다.',
+      };
+    }
     return {
       ok: true,
       provider: 'browser_fallback',
@@ -3757,16 +4346,16 @@ export async function importVoiceIntoBank(
     elevenLabsHistoryItemId?: string;
     promptText?: string;
     language?: string;
+    skipAutoTranscribe?: boolean;
   }
 ) {
   const audioCfg = getEffectiveAudioConfig(serverCfg);
   const store = new VoiceBankStore();
   const audioBuffer = decodeBase64Payload(params.audioBase64);
-  const zonosBins = detectZonosBinaries(audioCfg, serverCfg.runtime_dir);
-  const zonosModels = detectZonosModels(audioCfg, serverCfg);
-  const status = getAudioStatus(serverCfg);
+  const language = params.language || 'ko';
 
-  return store.importVoice({
+  // 핫 임포트 경로에서는 동기 STT 및 레거시 ZONOS3 임베딩 추출을 분리해 즉시 반환합니다.
+  const imported = await store.importVoice({
     id: params.id,
     name: params.name,
     audioBuffer,
@@ -3780,30 +4369,110 @@ export async function importVoiceIntoBank(
     elevenLabsVoiceId: params.elevenLabsVoiceId,
     elevenLabsHistoryItemId: params.elevenLabsHistoryItemId,
     promptText: params.promptText,
-    language: params.language || 'ko',
+    language,
     runtimeDir: serverCfg.runtime_dir,
-    autoTranscribe: status.stt.available
-      ? async (wav16k) => {
+  });
+
+  const voiceId = imported.entry.id;
+
+  // 대본이 비어 있고 로컬 STT가 준비된 경우 비동기 백그라운드로 자동 전사를 보강합니다.
+  if (!params.skipAutoTranscribe && !imported.entry.promptText.trim()) {
+    const sttAvailable = getAudioStatus(serverCfg).stt.available;
+    if (sttAvailable) {
+      const wav16kPath = store.wav16kPath(voiceId);
+      void (async () => {
+        try {
+          if (!existsSync(wav16kPath)) return;
+          const wav16k = readFileSync(wav16kPath);
           const stt = await runLocalStt(serverCfg, {
             audioBase64: wav16k.toString('base64'),
             mimeType: 'audio/wav',
-            language: params.language || 'ko',
+            language,
           });
-          return stt.ok && stt.text ? stt.text : null;
+          const transcribed = stt.ok && stt.text ? stt.text.trim() : '';
+          if (!transcribed) return;
+          const current = store.get(voiceId);
+          if (current && !current.promptText.trim()) {
+            store.update(voiceId, { promptText: transcribed });
+          }
+        } catch {
+          /* 비동기 자동 전사 실패는 보이스 등록 결과에 영향을 주지 않음 */
         }
-      : undefined,
-    cacheSpeakerEmbedding:
-      zonosBins.cliPath && zonosModels.backbonePath && zonosModels.spkEncoderPath
-        ? async (wavPath, targetEmbPath) =>
-            extractZonosSpeakerEmbeddingWithCli({
-              cliBinaryPath: zonosBins.cliPath,
-              backboneModelPath: zonosModels.backbonePath,
-              wavPath,
-              targetEmbeddingPath: targetEmbPath,
-              backend: 'cpu',
-            })
-        : undefined,
+      })();
+    }
+  }
+
+  // 레거시 ZONOS3 엔진이 실제로 선택·설치된 경우에만 비동기 백그라운드로 화자 임베딩을 캐시합니다.
+  if (audioCfg.ttsProvider === 'zonos3_clone') {
+    const zonosBins = detectZonosBinaries(audioCfg, serverCfg.runtime_dir);
+    const zonosModels = detectZonosModels(audioCfg, serverCfg);
+    if (zonosBins.cliPath && zonosModels.backbonePath && zonosModels.spkEncoderPath) {
+      const wavPath = store.wavPath(voiceId);
+      const embPath = store.embeddingPath(voiceId);
+      void (async () => {
+        try {
+          if (!existsSync(wavPath) || !store.get(voiceId)) return;
+          const ok = await extractZonosSpeakerEmbeddingWithCli({
+            cliBinaryPath: zonosBins.cliPath,
+            backboneModelPath: zonosModels.backbonePath,
+            wavPath,
+            targetEmbeddingPath: embPath,
+            backend: 'cpu',
+          });
+          if (ok && !store.get(voiceId)) {
+            rmSync(embPath, { force: true });
+          }
+        } catch {
+          /* 비동기 임베딩 추출 실패 무시 */
+        }
+      })();
+    }
+  }
+
+  return imported;
+}
+
+interface ElevenLabsVoiceSampleMeta {
+  sample_id?: string;
+  file_name?: string;
+  mime_type?: string;
+  size_bytes?: number;
+  duration_secs?: number;
+}
+
+function selectPrioritizedElevenLabsSamples(
+  samples: ElevenLabsVoiceSampleMeta[] | undefined,
+  requestedSampleId?: string
+): ElevenLabsVoiceSampleMeta[] {
+  const valid = Array.isArray(samples)
+    ? samples.filter((s): s is ElevenLabsVoiceSampleMeta & { sample_id: string } =>
+        Boolean(s && typeof s.sample_id === 'string' && s.sample_id.trim().length > 0)
+      )
+    : [];
+
+  const isLosslessSample = (s: ElevenLabsVoiceSampleMeta): number => {
+    const name = String(s.file_name || '').toLowerCase();
+    const mime = String(s.mime_type || '').toLowerCase();
+    return name.endsWith('.wav') || name.endsWith('.flac') || mime.includes('wav') || mime.includes('flac') ? 1 : 0;
+  };
+
+  const sorted = [...valid].sort((a, b) => {
+    const durA = typeof a.duration_secs === 'number' && Number.isFinite(a.duration_secs) ? a.duration_secs : -1;
+    const durB = typeof b.duration_secs === 'number' && Number.isFinite(b.duration_secs) ? b.duration_secs : -1;
+    if (durA !== durB) return durB - durA;
+    const lossDiff = isLosslessSample(b) - isLosslessSample(a);
+    if (lossDiff !== 0) return lossDiff;
+    const sizeA = typeof a.size_bytes === 'number' && Number.isFinite(a.size_bytes) ? a.size_bytes : 0;
+    const sizeB = typeof b.size_bytes === 'number' && Number.isFinite(b.size_bytes) ? b.size_bytes : 0;
+    return sizeB - sizeA;
   });
+
+  const reqId = (requestedSampleId || '').trim();
+  if (!reqId) return sorted;
+
+  const matched = sorted.find((s) => s.sample_id.trim() === reqId);
+  const rest = sorted.filter((s) => s.sample_id.trim() !== reqId);
+  return [matched ?? { sample_id: reqId }, ...rest];
 }
 
 export async function pullElevenLabsToVoiceBank(
@@ -3812,6 +4481,8 @@ export async function pullElevenLabsToVoiceBank(
     apiKey: string;
     historyItemId?: string;
     voiceId?: string;
+    sampleId?: string;
+    promptText?: string;
     name?: string;
     characterId?: string;
     trimStartSec?: number;
@@ -3823,6 +4494,7 @@ export async function pullElevenLabsToVoiceBank(
   const apiKey = (params.apiKey || '').trim();
   const historyItemId = (params.historyItemId || '').trim();
   const voiceId = (params.voiceId || '').trim();
+  const requestedSampleId = (params.sampleId || '').trim();
   if (!apiKey) {
     throw new Error('ElevenLabs API 키를 입력해 주세요.');
   }
@@ -3830,10 +4502,10 @@ export async function pullElevenLabsToVoiceBank(
     throw new Error('가져올 ElevenLabs History Item ID 또는 Voice ID를 입력해 주세요.');
   }
 
-  let audioBuffer: Buffer;
+  let audioBuffer: Buffer | null = null;
   let mimeType = 'audio/mpeg';
   let fileName = 'elevenlabs.mp3';
-  let promptText = '';
+  let promptText = (params.promptText || '').trim();
   let resolvedName = (params.name || '').trim();
   let resolvedVoiceId = voiceId;
 
@@ -3845,14 +4517,16 @@ export async function pullElevenLabsToVoiceBank(
       signal: AbortSignal.timeout(30_000),
     });
     if (!metaRes.ok) {
-      throw new Error(`ElevenLabs 기록 조회 실패 (${metaRes.status})`);
+      throw new Error(`ElevenLabs 기록 조회 실패 HTTP ${metaRes.status}`);
     }
     const meta = (await metaRes.json()) as {
       text?: string;
       voice_name?: string;
       voice_id?: string;
     };
-    promptText = typeof meta.text === 'string' ? meta.text.trim() : '';
+    if (!promptText && typeof meta.text === 'string') {
+      promptText = meta.text.trim();
+    }
     if (!resolvedName) resolvedName = (meta.voice_name || `ElevenLabs ${historyItemId.slice(0, 8)}`).trim();
     if (!resolvedVoiceId && typeof meta.voice_id === 'string') resolvedVoiceId = meta.voice_id;
 
@@ -3862,7 +4536,7 @@ export async function pullElevenLabsToVoiceBank(
       signal: AbortSignal.timeout(60_000),
     });
     if (!audioRes.ok) {
-      throw new Error(`ElevenLabs 기록 오디오 내려받기 실패 (${audioRes.status})`);
+      throw new Error(`ElevenLabs 기록 오디오 내려받기 실패 HTTP ${audioRes.status}`);
     }
     mimeType = (audioRes.headers.get('content-type') || 'audio/mpeg').split(';')[0].trim();
     fileName = mimeType.includes('wav') ? `${historyItemId}.wav` : `${historyItemId}.mp3`;
@@ -3875,36 +4549,62 @@ export async function pullElevenLabsToVoiceBank(
       signal: AbortSignal.timeout(30_000),
     });
     if (!voiceRes.ok) {
-      throw new Error(`ElevenLabs 보이스 조회 실패 (${voiceRes.status})`);
+      throw new Error(`ElevenLabs 보이스 조회 실패 HTTP ${voiceRes.status}`);
     }
     const meta = (await voiceRes.json()) as {
       name?: string;
       preview_url?: string;
-      samples?: Array<{ sample_id?: string; file_name?: string }>;
+      samples?: ElevenLabsVoiceSampleMeta[];
     };
     if (!resolvedName) resolvedName = (meta.name || `ElevenLabs ${voiceId.slice(0, 8)}`).trim();
 
-    let audioUrl = typeof meta.preview_url === 'string' ? meta.preview_url.trim() : '';
-    const sampleId = meta.samples?.[0]?.sample_id;
-    let needsAuthHeader = false;
-    if (!audioUrl && sampleId) {
-      audioUrl = `https://api.elevenlabs.io/v1/voices/${safeId}/samples/${encodeURIComponent(sampleId)}/audio`;
-      needsAuthHeader = true;
+    // 요청한 sampleId -> 원본 사용자 클론 샘플(긴/고음질 우선) -> preview_url 순으로 우선 다운로드합니다.
+    const prioritizedSamples = selectPrioritizedElevenLabsSamples(meta.samples, requestedSampleId);
+    const candidates: Array<{ url: string; needsAuth: boolean; fileNameHint?: string }> = [];
+    for (const sample of prioritizedSamples) {
+      if (!sample.sample_id) continue;
+      candidates.push({
+        url: `https://api.elevenlabs.io/v1/voices/${safeId}/samples/${encodeURIComponent(sample.sample_id.trim())}/audio`,
+        needsAuth: true,
+        fileNameHint: sample.file_name,
+      });
     }
-    if (!audioUrl) {
-      throw new Error('해당 ElevenLabs 보이스에 미리듣기 또는 샘플 오디오가 없습니다.');
+    const previewUrl = typeof meta.preview_url === 'string' ? meta.preview_url.trim() : '';
+    if (previewUrl) {
+      candidates.push({
+        url: previewUrl,
+        needsAuth: false,
+      });
     }
-    const audioRes = await fetchFn(audioUrl, {
-      method: 'GET',
-      headers: needsAuthHeader ? { 'xi-api-key': apiKey } : {},
-      signal: AbortSignal.timeout(60_000),
-    });
-    if (!audioRes.ok) {
-      throw new Error(`ElevenLabs 보이스 오디오 내려받기 실패 (${audioRes.status})`);
+    if (candidates.length === 0) {
+      throw new Error('해당 ElevenLabs 보이스에 원본 샘플 또는 미리듣기 오디오가 없습니다.');
     }
-    mimeType = (audioRes.headers.get('content-type') || 'audio/mpeg').split(';')[0].trim();
-    fileName = mimeType.includes('wav') ? `${voiceId}.wav` : `${voiceId}.mp3`;
-    audioBuffer = Buffer.from(await audioRes.arrayBuffer());
+
+    let lastStatus = 0;
+    for (const candidate of candidates) {
+      const audioRes = await fetchFn(candidate.url, {
+        method: 'GET',
+        headers: candidate.needsAuth ? { 'xi-api-key': apiKey } : {},
+        signal: AbortSignal.timeout(60_000),
+      });
+      if (!audioRes.ok) {
+        lastStatus = audioRes.status;
+        continue;
+      }
+      mimeType = (audioRes.headers.get('content-type') || 'audio/mpeg').split(';')[0].trim();
+      const hintExt = candidate.fileNameHint ? path.extname(candidate.fileNameHint).toLowerCase() : '';
+      fileName = hintExt
+        ? `${voiceId}${hintExt}`
+        : mimeType.includes('wav')
+          ? `${voiceId}.wav`
+          : `${voiceId}.mp3`;
+      audioBuffer = Buffer.from(await audioRes.arrayBuffer());
+      break;
+    }
+
+    if (!audioBuffer) {
+      throw new Error(`ElevenLabs 보이스 오디오 내려받기 실패 HTTP ${lastStatus || 400}`);
+    }
   }
 
   return importVoiceIntoBank(serverCfg, {

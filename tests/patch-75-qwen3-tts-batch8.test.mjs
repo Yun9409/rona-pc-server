@@ -184,18 +184,39 @@ describe('Patch v1.0.75 (Batch 8) Qwen3-TTS 3종 연동 및 PC 모델 목록 3�
     assert.equal(customPayload.options.voice_id, 'sohee');
     assert.equal(customPayload.instruct, '밝고 다정하게');
 
-    const cliBaseArgs = lib.buildQwen3TtsCliArgs({
-      variant: 'base',
-      modelPath: 'C:\\models\\base.gguf',
-      backend: 'cpu',
-      chunk: '테스트',
-      language: 'ko',
-      outDir: 'C:\\tmp\\out',
-      referenceText: '참조 문장',
-    });
-    assert.equal(cliBaseArgs[cliBaseArgs.indexOf('--family') + 1], 'qwen3_tts');
-    assert.equal(cliBaseArgs[cliBaseArgs.indexOf('--model') + 1], 'C:\\models\\base.gguf');
-    assert.equal(cliBaseArgs[cliBaseArgs.indexOf('--reference-text') + 1], '참조 문장');
+    const tmpRefDir = mkdtempSync(path.join(os.tmpdir(), 'rona-qwen3-ref-'));
+    try {
+      const refWav = path.join(tmpRefDir, 'ref.wav');
+      writeFileSync(refWav, makeToneWav24k(0.5));
+      assert.throws(() =>
+        lib.buildQwen3TtsCliArgs({
+          variant: 'base',
+          modelPath: 'C:\\models\\base.gguf',
+          backend: 'cpu',
+          chunk: '테스트',
+          language: 'ko',
+          outDir: 'C:\\tmp\\out',
+          referenceText: '참조 문장',
+        })
+      );
+      const cliBaseArgs = lib.buildQwen3TtsCliArgs({
+        variant: 'base',
+        modelPath: 'C:\\models\\base.gguf',
+        backend: 'cpu',
+        chunk: '테스트',
+        language: 'ko',
+        outDir: 'C:\\tmp\\out',
+        voiceRefPath: refWav,
+        referenceText: '참조 문장',
+      });
+      assert.equal(cliBaseArgs[cliBaseArgs.indexOf('--family') + 1], 'qwen3_tts');
+      assert.equal(cliBaseArgs[cliBaseArgs.indexOf('--model') + 1], 'C:\\models\\base.gguf');
+      assert.equal(cliBaseArgs[cliBaseArgs.indexOf('--out-format') + 1], 'pcm16');
+      assert.equal(cliBaseArgs[cliBaseArgs.indexOf('--voice-ref') + 1], refWav);
+      assert.equal(cliBaseArgs[cliBaseArgs.indexOf('--reference-text') + 1], '참조 문장');
+    } finally {
+      rmSync(tmpRefDir, { recursive: true, force: true });
+    }
 
     const expectedSpeakers = ['Sohee', 'Serena', 'Vivian', 'Ryan', 'Aiden', 'Ono_Anna', 'Dylan', 'Eric', 'Uncle_Fu'];
     assert.deepEqual(

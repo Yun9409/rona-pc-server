@@ -351,6 +351,12 @@ export function buildRuntimeEnv(base: NodeJS.ProcessEnv, info: RuntimeInfo, bina
   if (!IS_WIN && info.cuda.path) {
     env.LD_LIBRARY_PATH = [info.cuda.path, path.dirname(binary), env.LD_LIBRARY_PATH || ''].filter(Boolean).join(':');
   }
+  const hasCudaModuleLoading = Object.keys(env).some(
+    (k) => k.toLowerCase() === 'cuda_module_loading' && String(env[k] || '').trim().length > 0
+  );
+  if (!hasCudaModuleLoading) {
+    env.CUDA_MODULE_LOADING = 'LAZY';
+  }
   return env;
 }
 

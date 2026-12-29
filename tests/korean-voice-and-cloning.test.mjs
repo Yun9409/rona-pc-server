@@ -140,20 +140,20 @@ describe('순수 TS WAV/PCM 오디오 컨디셔너 및 보이스 뱅크', () => 
     const wavIn = lib.encodeWav16BitMono(concatFloat32([leadSilence, speech, trailSilence]), sr);
 
     const out = await lib.conditionReferenceAudioToWav({ buffer: wavIn, fileName: 'sample.wav' });
-    assert.equal(out.sampleRate, 44100);
+    assert.equal(out.sampleRate, 24000);
     // 2.0초 발화 + 앞 60ms + 뒤 180ms ≈ 2.24초 (앞뒤 2.2초 무음이 제거됨)
     assert.ok(out.durationSec >= 2.15 && out.durationSec <= 2.4, `예상 길이 벗어남: ${out.durationSec}`);
     assert.ok(out.trimmedLeadingSec >= 0.9);
     assert.ok(out.trimmedTrailingSec >= 1.1);
     assert.ok(out.peakLinear <= 0.7085, `피크가 -3 dBFS(0.7079) 초과: ${out.peakLinear}`);
 
-    const parsed44k = lib.parseWavBuffer(out.wav44k);
-    assert.equal(parsed44k.sampleRate, 44100);
+    const parsed24k = lib.parseWavBuffer(out.wav44k);
+    assert.equal(parsed24k.sampleRate, 24000);
     // 마지막 180ms 패딩 구간이 무음인지 확인
-    const tailSamples = Math.round(44100 * 0.17);
+    const tailSamples = Math.round(24000 * 0.17);
     let tailMax = 0;
-    for (let i = parsed44k.samples.length - tailSamples; i < parsed44k.samples.length; i++) {
-      tailMax = Math.max(tailMax, Math.abs(parsed44k.samples[i]));
+    for (let i = parsed24k.samples.length - tailSamples; i < parsed24k.samples.length; i++) {
+      tailMax = Math.max(tailMax, Math.abs(parsed24k.samples[i]));
     }
     assert.ok(tailMax < 0.005, `끝단 180ms 패딩이 무음이 아님: ${tailMax}`);
 
@@ -176,14 +176,14 @@ describe('순수 TS WAV/PCM 오디오 컨디셔너 및 보이스 뱅크', () => 
     await assert.rejects(() => lib.conditionReferenceAudioToWav({ buffer: tooShortWav }), /0\.8초/);
   });
 
-  it('헤더 없는 Raw PCM(pcm_24000)을 44.1 kHz WAV로 래핑하고 다중 WAV를 120ms 갭으로 병합함', async () => {
+  it('헤더 없는 Raw PCM(pcm_24000)을 24 kHz WAV로 래핑하고 다중 WAV를 120ms 갭으로 병합함', async () => {
     const rawPcm = encodeRawPcmS16(makeToneSamples(1.5, 24000, 520, 0.15));
     const conditioned = await lib.conditionReferenceAudioToWav({
       buffer: rawPcm,
       fileName: 'voice_pcm_24000.pcm',
       mimeType: 'audio/pcm',
     });
-    assert.equal(conditioned.sampleRate, 44100);
+    assert.equal(conditioned.sampleRate, 24000);
     assert.ok(conditioned.durationSec >= 1.6 && conditioned.durationSec <= 1.9);
 
     const w1 = lib.encodeWav16BitMono(makeToneSamples(0.5, 44100, 440, 0.2), 44100);

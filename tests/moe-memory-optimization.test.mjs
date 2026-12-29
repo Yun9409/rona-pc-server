@@ -197,7 +197,7 @@ describe('PC 서버 MoE · Qwen4 Engram SSD 스트리밍 및 장문 메모리 �
   it('buildLlamaArgs가 --moe-cache-mib, --lazy-mode, Engram 자동 승격 및 ctx_size 구간별 --ctx-checkpoints를 정확히 생성한다', () => {
     const fullProbe = makeProbe(LLAMA_HELP_FULL);
 
-    // 1) 명시적 --moe-cache-mib + --lazy-mode on + ctx_size=8192 -> checkpoints=32
+    // 1) 명시적 --moe-cache-mib + --lazy-mode on + ctx_size=8192 -> adaptive checkpoints=4 (PL-09)
     const basic = buildLlamaArgs({
       modelPath: 'C:\\models\\qwen4.gguf',
       host: '127.0.0.1',
@@ -211,7 +211,7 @@ describe('PC 서버 MoE · Qwen4 Engram SSD 스트리밍 및 장문 메모리 �
     });
     assert.equal(flagValue(basic.args, '--moe-cache-mib'), '4096');
     assert.equal(flagValue(basic.args, '--lazy-mode'), 'on');
-    assert.equal(flagValue(basic.args, '--ctx-checkpoints'), '32');
+    assert.equal(flagValue(basic.args, '--ctx-checkpoints'), '4');
 
     // 2) lazy_mode='auto' + per_layer_token_embd=CPU -> --lazy-mode on 자동 승격 + ctx_size=120000 -> checkpoints=8
     const engramAuto = buildLlamaArgs({

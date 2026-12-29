@@ -62,8 +62,11 @@ export function defaultLlmPreset(): LlmPreset {
     batch_size: 2048,
     ubatch_size: 512,
     parallel: 1,
+    /** 0 = 자동 (감지된 물리 P-코어 기반 최적 스레드 자동 전달) */
     threads: 0,
+    /** 0 = 자동 (감지된 물리 P-코어·프리필 코어 기반 자동 전달) */
     threads_batch: 0,
+    /** 0 = 자동 (Windows에서는 --prio 1 자동 적용) */
     prio: 0,
     speculative_mode: 'none',
     draft_model_id: '',
@@ -490,8 +493,13 @@ export function sanitizeLlmPreset(input: unknown, base: LlmPreset = defaultLlmPr
     bmoe_cache_ceil_mb: Math.round(num(src.bmoe_cache_ceil_mb, base.bmoe_cache_ceil_mb ?? 0, -1, 524288)),
     bmoe_prefill_device: oneOf(src.bmoe_prefill_device, ['auto', 'cpu', 'gpu'] as const, base.bmoe_prefill_device ?? 'auto'),
     bmoe_auto_plan: bool(src.bmoe_auto_plan, base.bmoe_auto_plan ?? true),
-    bmoe_row_stream: bool(src.bmoe_row_stream, base.bmoe_row_stream ?? false),
-    bmoe_ctx_checkpoints: Math.round(num(src.bmoe_ctx_checkpoints, base.bmoe_ctx_checkpoints ?? 16, 0, 64)),
+    bmoe_row_stream:
+      src.bmoe_row_stream === undefined
+        ? (base.bmoe_row_stream ?? false)
+        : typeof src.bmoe_row_stream === 'string' && src.bmoe_row_stream.trim().toLowerCase() === 'auto'
+          ? 'auto'
+          : bool(src.bmoe_row_stream, base.bmoe_row_stream === true),
+    bmoe_ctx_checkpoints: Math.round(num(src.bmoe_ctx_checkpoints, base.bmoe_ctx_checkpoints ?? 16, -1, 64)),
     fit: oneOf(src.fit, ['on', 'off'] as const, base.fit),
     fit_ctx: Math.round(num(src.fit_ctx, base.fit_ctx, 256, 1048576)),
     n_gpu_layers,
@@ -552,6 +560,13 @@ export function sanitizeLlmPreset(input: unknown, base: LlmPreset = defaultLlmPr
 }
 
 export const SD_LORA_APPLY_MODES: readonly SdLoraApplyMode[] = ['auto', 'immediately', 'at_runtime', 'merge', 'forward'];
+export const SD_TAE_DECODE_MODES: readonly SdTaeDecodeMode[] = [
+  'preview_only',
+  'fast_decode',
+  'full',
+  'draft_decode',
+  'tae_only',
+];
 
 const SD_FLASH_ATTN_VALUES = new Set([
   'on',
@@ -739,7 +754,7 @@ export function validateSdPresetPatch(input: unknown): ValidationResult<Partial<
     input,
     'tae_decode_mode',
     'TAE 디코드 모드',
-    ['preview_only', 'fast_decode'] as const,
+    SD_TAE_DECODE_MODES,
     true
   );
   if (!taeMode.ok) return taeMode;
@@ -869,11 +884,18 @@ export function validateLlmPresetPatch(input: unknown): ValidationResult<Partial
   if (!bmoeCacheCeilMb.ok) return bmoeCacheCeilMb;
   if (bmoeCacheCeilMb.value !== undefined) out.bmoe_cache_ceil_mb = bmoeCacheCeilMb.value;
 
-  const bmoeRowStream = checkBool(input, 'bmoe_row_stream', 'BigMoeOnEdge 임베딩 SSD 직독');
-  if (!bmoeRowStream.ok) return bmoeRowStream;
-  if (bmoeRowStream.value !== undefined) out.bmoe_row_stream = bmoeRowStream.value;
+  if ('bmoe_row_stream' in input && input.bmoe_row_stream !== undefined) {
+    const rawRowStream = input.bmoe_row_stream;
+    if (typeof rawRowStream === 'boolean') {
+      out.bmoe_row_stream = rawRowStream;
+    } else if (typeof rawRowStream === 'string' && rawRowStream.trim().toLowerCase() === 'auto') {
+      out.bmoe_row_stream = 'auto';
+    } else {
+      return fail('bmoe_row_stream', 'BigMoeOnEdge 임베딩 SSD 직독 값은 참/거짓(boolean) 또는 auto여야 합니다.');
+    }
+  }
 
-  const bmoeCtxCheckpoints = checkNumRange(input, 'bmoe_ctx_checkpoints', 'BigMoeOnEdge 컨텍스트 체크포인트', 0, 64, true);
+  const bmoeCtxCheckpoints = checkNumRange(input, 'bmoe_ctx_checkpoints', 'BigMoeOnEdge 컨텍스트 체크포인트', -1, 64, true);
   if (!bmoeCtxCheckpoints.ok) return bmoeCtxCheckpoints;
   if (bmoeCtxCheckpoints.value !== undefined) out.bmoe_ctx_checkpoints = bmoeCtxCheckpoints.value;
 
@@ -1059,7 +1081,11 @@ export function sanitizeSdPreset(input: unknown, base: SdPreset = defaultSdPrese
     conditioning_cache_size: Math.round(num(src.conditioning_cache_size, baseCache, 0, 128)),
     batched_cfg: oneOf(src.batched_cfg, ['on', 'off'] as const, baseBatchedCfg),
     tae: str(src.tae, base.tae ?? '').trim(),
-    tae_decode_mode: oneOf<SdTaeDecodeMode>(src.tae_decode_mode, ['preview_only', 'fast_decode'] as const, baseTaeMode),
+    tae_decode_mode: oneOf<SdTaeDecodeMode>(
+      typeof src.tae_decode_mode === 'string' ? src.tae_decode_mode.trim().toLowerCase() : src.tae_decode_mode,
+      SD_TAE_DECODE_MODES,
+      baseTaeMode
+    ),
     threads: Math.round(num(src.threads, base.threads, 0, 512)),
     extra_args: str(src.extra_args, base.extra_args),
   };

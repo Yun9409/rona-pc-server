@@ -154,13 +154,13 @@ describe('RONA PC Server Stage 4: zero-restart LoRA toggle, polling/preview tuni
     assert.equal(r0.body.lora, undefined);
     assert.equal(r0.body.preview_interval, 4);
 
-    // 1 LoRA (8 steps -> preview_interval = 2)
+    // 1 LoRA (8 steps turbo -> preview_interval = 4 per PS-18)
     const r1 = await runGen([{ id: lora1.id, weight: 0.75, enabled: true }], 8);
     assert.equal(r1.pid, r0.pid, '0 -> 1 LoRA must reuse same sd-server PID');
     assert.deepEqual(r1.body.lora, [
       { path: 'style-one.safetensors', multiplier: 0.75, is_high_noise: false },
     ]);
-    assert.equal(r1.body.preview_interval, 2);
+    assert.equal(r1.body.preview_interval, 4);
 
     // 2 LoRAs
     const r2 = await runGen(

@@ -1,3 +1,6 @@
+import { statSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   applyLlmSafetyGuards,
   filterArgsByHelp,
@@ -7,7 +10,74 @@ import {
   type ArgGroup,
   type HelpProbe,
 } from './flagGuard';
-import type { ActiveLlmEngineKind, LlmPreset } from './types';
+import { detectCpu } from './gpu';
+import type { ActiveLlmEngineKind, CpuInfo, LlmPreset } from './types';
+
+let cachedLlmCpuInfo: CpuInfo | null = null;
+
+function resolveAutoLlmThreads(cpu?: Partial<CpuInfo>): { threads: number; threadsBatch: number } {
+  const info =
+    cpu && typeof cpu.recommendedThreads === 'number' && cpu.recommendedThreads > 0
+      ? cpu
+      : (cachedLlmCpuInfo ?? (cachedLlmCpuInfo = detectCpu()));
+  const logical = Math.max(1, Math.round(info.logicalCores || os.cpus().length || 4));
+  const rawThreads = Math.round(info.recommendedThreads || info.performanceCores || Math.max(2, Math.floor(logical / 2)));
+  const threads = Math.max(1, Math.min(logical, rawThreads));
+  const rawBatch = Math.round(info.recommendedThreadsBatch || threads);
+  const threadsBatch = Math.max(threads, Math.min(logical, rawBatch));
+  return { threads, threadsBatch };
+}
+
+function isSwaOrHybridModelPath(modelPath: string): boolean {
+  const name = path.basename(modelPath || '').toLowerCase();
+  return /gemma[-_.\s]?[234]|\bring\b|ring\d|\bswa\b|mamba|rwkv|jamba|qwen[-_.\s]?3\.5|qwen[-_.\s]?4|hybrid/.test(name);
+}
+
+function resolveAdaptiveLlamaCtxCheckpoints(ctxSize: number): number {
+  if (ctxSize >= 262144) return 4;
+  if (ctxSize >= 65536) return 8;
+  if (ctxSize <= 8192) return 4;
+  if (ctxSize <= 16384) return 8;
+  if (ctxSize <= 32768) return 12;
+  return 16;
+}
+
+function resolveAdaptiveBmoeCtxCheckpoints(ctxSize: number, hostRamMb: number, modelSizeBytes: number): number {
+  let cp: number;
+  if (ctxSize > 131072) cp = 4;
+  else if (ctxSize > 65536) cp = 8;
+  else if (ctxSize <= 8192) cp = 4;
+  else if (ctxSize <= 16384) cp = 8;
+  else if (ctxSize <= 32768) cp = 12;
+  else cp = 16;
+
+  if (hostRamMb > 0 && hostRamMb <= 16384) {
+    cp = Math.min(cp, 4);
+  } else if (hostRamMb > 0 && modelSizeBytes > 0) {
+    const remainingRamMb = hostRamMb - modelSizeBytes / (1024 * 1024);
+    if (remainingRamMb < 4096) cp = Math.min(cp, 4);
+    else if (remainingRamMb < 8192) cp = Math.min(cp, 6);
+  }
+  return Math.max(1, cp);
+}
+
+function estimateBmoeMtpHeadMb(externalMtpPath: string, mtpHeadSizeBytes?: number, modelSizeBytes = 0): number {
+  let bytes = typeof mtpHeadSizeBytes === 'number' && Number.isFinite(mtpHeadSizeBytes) && mtpHeadSizeBytes > 0
+    ? mtpHeadSizeBytes
+    : 0;
+  if (bytes <= 0 && externalMtpPath) {
+    try {
+      const st = statSync(externalMtpPath);
+      if (st.size > 0) bytes = st.size;
+    } catch {
+      /* file may not exist on disk in synthetic tests */
+    }
+  }
+  if (bytes > 0) {
+    return Math.round((bytes / (1024 * 1024)) * 1.15) + 128;
+  }
+  return modelSizeBytes > 40 * 1024 * 1024 * 1024 ? 768 : 512;
+}
 
 export interface LlamaArgsInput {
   modelPath: string;
@@ -21,9 +91,11 @@ export interface LlamaArgsInput {
   preset: LlmPreset;
   probe: HelpProbe | null;
   isMoeModel?: boolean;
+  isSwaModel?: boolean;
   modelSizeBytes?: number;
   gpuVramTotalMb?: number;
   gpuVramFreeMb?: number;
+  cpu?: Partial<CpuInfo>;
 }
 
 export interface LlamaMoeAutoPlan {
@@ -153,6 +225,7 @@ export interface BmoeArgsInput {
   specMtpEnabled?: boolean;
   specMtpModelPath?: string;
   specMtpDraftMax?: number;
+  mtpHeadSizeBytes?: number;
   cudaAvailable?: boolean;
   host: string;
   port: number;
@@ -163,6 +236,9 @@ export interface BmoeArgsInput {
   hostTotalRamMb?: number;
   modelSizeBytes?: number;
   gpuVramTotalMb?: number;
+  gpuVramFreeMb?: number;
+  cpu?: Partial<CpuInfo>;
+  disableAutoRowStream?: boolean;
 }
 
 const BMOE_SUPPORTED_KV_TYPES = new Set([
@@ -189,12 +265,26 @@ export function buildBmoeArgs(input: BmoeArgsInput): LlamaArgsResult {
     if (flag) g.push([flag, ...values.map(String)]);
     else unsupported.push(aliases[0]);
   };
+  /** 자동 최적화 플래그: 구버전 바이너리·최소 프로브가 미지원이면 경고 없이 생략합니다. */
+  const addAuto = (aliases: string[], ...values: Array<string | number>) => {
+    const flag = pickFlag(probe, aliases);
+    if (flag) g.push([flag, ...values.map(String)]);
+  };
   const extraGroups = groupExtraArgs(p.extra_args);
   const hasExtraBmoeFlag = (flags: string[]) =>
     extraGroups.some((grp) => {
       const f = (grp[0] || '').toLowerCase();
       return flags.some((t) => f === t.toLowerCase() || f.startsWith(`${t.toLowerCase()}=`));
     });
+  const autoThreads = resolveAutoLlmThreads(input.cpu);
+  const hostRamMb =
+    typeof input.hostTotalRamMb === 'number' && Number.isFinite(input.hostTotalRamMb) && input.hostTotalRamMb > 0
+      ? input.hostTotalRamMb
+      : Math.round(os.totalmem() / (1024 * 1024));
+  const modelBytes =
+    typeof input.modelSizeBytes === 'number' && Number.isFinite(input.modelSizeBytes) && input.modelSizeBytes > 0
+      ? input.modelSizeBytes
+      : 0;
 
   if (p.bmoe_auto_plan !== false) add(['--auto']);
   else add(['--no-auto']);
@@ -206,8 +296,16 @@ export function buildBmoeArgs(input: BmoeArgsInput): LlamaArgsResult {
   if (input.dataDir) add(['--data-dir'], input.dataDir);
   if (input.modelsDir) add(['--models-dir'], input.modelsDir);
   if (probe?.ok && probe.flags.has('--chat-only')) add(['--chat-only']);
-  if (p.threads > 0) add(['--threads', '-t'], p.threads);
-  if (p.threads_batch > 0) add(['--threads-batch'], p.threads_batch);
+  if (p.threads > 0) {
+    add(['--threads', '-t'], p.threads);
+  } else if (!hasExtraBmoeFlag(['--threads', '-t'])) {
+    addAuto(['--threads', '-t'], autoThreads.threads);
+  }
+  if (p.threads_batch > 0) {
+    add(['--threads-batch'], p.threads_batch);
+  } else if (!hasExtraBmoeFlag(['--threads-batch'])) {
+    addAuto(['--threads-batch'], autoThreads.threadsBatch);
+  }
 
   // KV 캐시 양자화 전달 복구 (미지원 타입은 q8_0으로 안전 폴백)
   if (
@@ -255,24 +353,46 @@ export function buildBmoeArgs(input: BmoeArgsInput): LlamaArgsResult {
   }
 
   // 프리필 마이크로배치 폭(--ubatch):
-  // --auto 모드에서는 8GB급 VRAM의 CUDA0 MoE 캐시를 잠식하는 ubatch_size 강제 주입을 생략하고 bmoe 자체 플래너에 위임합니다.
-  // 수동 플래닝(--no-auto) 시에만 preset.ubatch_size를 전달합니다(extra_args에 --ubatch를 명시한 경우 그대로 존중).
-  if (
-    p.bmoe_auto_plan === false &&
-    p.ubatch_size > 0 &&
-    (!probe || !probe.ok || probe.flags.has('--ubatch')) &&
-    !hasExtraBmoeFlag(['--ubatch'])
-  ) {
-    add(['--ubatch'], Math.round(p.ubatch_size));
+  // - 8GB~12GB VRAM --auto 모드에서는 CUDA0 MoE 캐시 잠식을 막기 위해 bmoe 자체 플래너에 위임합니다.
+  // - 16GB 이상 VRAM(여유 VRAM 충분)에서 수동 오버라이드가 없으면 안전한 프리필 최적화 --ubatch(최대 512)를 전달합니다.
+  // - 수동 플래닝(--no-auto) 시에는 preset.ubatch_size를 그대로 전달합니다.
+  if (!hasExtraBmoeFlag(['--ubatch'])) {
+    if (
+      p.bmoe_auto_plan === false &&
+      p.ubatch_size > 0 &&
+      (!probe || !probe.ok || probe.flags.has('--ubatch'))
+    ) {
+      add(['--ubatch'], Math.round(p.ubatch_size));
+    } else if (
+      p.bmoe_auto_plan !== false &&
+      p.n_gpu_layers !== 0 &&
+      typeof input.gpuVramTotalMb === 'number' &&
+      input.gpuVramTotalMb >= 15500 &&
+      !(typeof input.gpuVramFreeMb === 'number' && input.gpuVramFreeMb > 0 && input.gpuVramFreeMb < 12288) &&
+      probe?.ok &&
+      probe.flags.has('--ubatch')
+    ) {
+      const safeHighVramUbatch =
+        p.ubatch_size > 0 && p.ubatch_size <= 512 ? Math.round(p.ubatch_size) : 512;
+      add(['--ubatch'], safeHighVramUbatch);
+    }
   }
 
-  // 행 조회 테이블 SSD 직독(--row-stream)
-  if (
-    p.bmoe_row_stream === true &&
-    (!probe || !probe.ok || probe.flags.has('--row-stream')) &&
-    !hasExtraBmoeFlag(['--row-stream'])
-  ) {
-    add(['--row-stream']);
+  // 행 조회 테이블 SSD 직독(--row-stream):
+  // 명시적 활성화 또는 모델 크기가 물리 RAM 85% 초과 시 자동 활성화(OS 스왑 스래싱 방지)
+  const exceedsHostRam = modelBytes > 0 && hostRamMb > 0 && modelBytes > hostRamMb * 1024 * 1024 * 0.85;
+  const explicitRowStreamOn = p.bmoe_row_stream === true;
+  const autoRowStreamOn =
+    !explicitRowStreamOn &&
+    !input.disableAutoRowStream &&
+    (p.bmoe_row_stream === 'auto' || p.bmoe_auto_plan !== false) &&
+    exceedsHostRam;
+  if (!hasExtraBmoeFlag(['--row-stream', '--no-row-stream'])) {
+    if (explicitRowStreamOn && (!probe || !probe.ok || probe.flags.has('--row-stream'))) {
+      add(['--row-stream']);
+    } else if (autoRowStreamOn && probe?.ok && probe.flags.has('--row-stream')) {
+      add(['--row-stream']);
+    }
   }
 
   // bmoe_prefill_device === 'gpu' is treated as 'auto' (never pass unsupported '--prefill-device gpu')
@@ -288,10 +408,16 @@ export function buildBmoeArgs(input: BmoeArgsInput): LlamaArgsResult {
   }
   const rawBmoeCtxCp =
     typeof p.bmoe_ctx_checkpoints === 'number' && Number.isFinite(p.bmoe_ctx_checkpoints)
-      ? Math.min(64, Math.max(0, Math.round(p.bmoe_ctx_checkpoints)))
-      : 16;
-  if (rawBmoeCtxCp > 0 && probe?.ok && probe.flags.has('--ctx-checkpoints') && !hasExtraBmoeFlag(['--ctx-checkpoints'])) {
-    add(['--ctx-checkpoints'], rawBmoeCtxCp);
+      ? Math.min(64, Math.max(-1, Math.round(p.bmoe_ctx_checkpoints)))
+      : -1;
+  const effectiveBmoeCtxCp =
+    rawBmoeCtxCp === 0
+      ? 0
+      : rawBmoeCtxCp < 0 || rawBmoeCtxCp === 16
+        ? resolveAdaptiveBmoeCtxCheckpoints(p.ctx_size, hostRamMb, modelBytes)
+        : rawBmoeCtxCp;
+  if (effectiveBmoeCtxCp > 0 && probe?.ok && probe.flags.has('--ctx-checkpoints') && !hasExtraBmoeFlag(['--ctx-checkpoints'])) {
+    add(['--ctx-checkpoints'], effectiveBmoeCtxCp);
   }
 
   // 투기적 디코딩 (MTP / 외부 드래프트 모델)
@@ -348,12 +474,26 @@ export function buildBmoeArgs(input: BmoeArgsInput): LlamaArgsResult {
       if (!hasExtraBmoeFlag(['--mtp-head'])) {
         add(['--mtp-head'], externalMtpPath);
       }
-      const lowVramGuard =
-        typeof input.gpuVramTotalMb === 'number' &&
-        input.gpuVramTotalMb > 0 &&
-        input.gpuVramTotalMb <= 9000 &&
-        typeof input.modelSizeBytes === 'number' &&
-        input.modelSizeBytes > input.gpuVramTotalMb * 1024 * 1024;
+      const hasFreeVramTelemetry =
+        typeof input.gpuVramFreeMb === 'number' && Number.isFinite(input.gpuVramFreeMb) && input.gpuVramFreeMb > 0;
+      let lowVramGuard: boolean;
+      if (hasFreeVramTelemetry) {
+        const modelMb = modelBytes / (1024 * 1024);
+        const estDenseMb = modelMb > 0 ? Math.min(3584, Math.max(1200, Math.round(modelMb * 0.14))) : 1536;
+        const kvPer1k = (kvBytesPer1kTokensMb(p.cache_type_k) + kvBytesPer1kTokensMb(p.cache_type_v)) / 2;
+        const estKvMb = Math.round((Math.max(1024, p.ctx_size) / 1024) * kvPer1k);
+        const estMtpMb = estimateBmoeMtpHeadMb(externalMtpPath, input.mtpHeadSizeBytes, modelBytes);
+        const requiredFreeForMtpMb = estDenseMb + estKvMb + estMtpMb + 1536;
+        const totalTooSmall =
+          typeof input.gpuVramTotalMb === 'number' && input.gpuVramTotalMb > 0 && input.gpuVramTotalMb < 6000;
+        lowVramGuard = totalTooSmall || input.gpuVramFreeMb! < requiredFreeForMtpMb;
+      } else {
+        lowVramGuard =
+          typeof input.gpuVramTotalMb === 'number' &&
+          input.gpuVramTotalMb > 0 &&
+          input.gpuVramTotalMb <= 9000 &&
+          modelBytes > input.gpuVramTotalMb * 1024 * 1024;
+      }
       if (
         input.cudaAvailable === true &&
         !lowVramGuard &&
@@ -422,12 +562,18 @@ export function buildLlamaArgs(input: LlamaArgsInput): LlamaArgsResult {
     if (flag) g.push([flag, ...values.map(String)]);
     else unsupported.push(aliases[0]);
   };
+  /** 자동 최적화 플래그: 구버전 바이너리·최소 프로브가 미지원이면 경고 없이 생략합니다. */
+  const addAuto = (aliases: string[], ...values: Array<string | number>) => {
+    const flag = pickFlag(probe, aliases);
+    if (flag) g.push([flag, ...values.map(String)]);
+  };
   const extraGroups = groupExtraArgs(p.extra_args);
   const hasExtraFlag = (flags: string[]) =>
     extraGroups.some((grp) => {
       const f = (grp[0] || '').toLowerCase();
       return flags.some((t) => f === t.toLowerCase() || f.startsWith(`${t.toLowerCase()}=`));
     });
+  const autoThreads = resolveAutoLlmThreads(input.cpu);
 
   const mtpEnabledForPlan =
     input.specMtpEnabled !== undefined
@@ -522,21 +668,43 @@ export function buildLlamaArgs(input: LlamaArgsInput): LlamaArgsResult {
   add(['--batch-size', '-b'], moeAutoPlan.enabled ? moeAutoPlan.batchSize : p.batch_size);
   add(['--ubatch-size', '-ub'], moeAutoPlan.enabled ? moeAutoPlan.ubatchSize : p.ubatch_size);
   add(['--parallel', '-np'], p.parallel);
-  if (p.threads > 0) add(['--threads', '-t'], p.threads);
-  if (p.threads_batch > 0) add(['--threads-batch', '-tb'], p.threads_batch);
-  if (p.prio !== 0) add(['--prio'], p.prio);
+  if (p.threads > 0) {
+    add(['--threads', '-t'], p.threads);
+  } else if (!hasExtraFlag(['--threads', '-t'])) {
+    addAuto(['--threads', '-t'], autoThreads.threads);
+  }
+  if (p.threads_batch > 0) {
+    add(['--threads-batch', '-tb'], p.threads_batch);
+  } else if (!hasExtraFlag(['--threads-batch', '-tb'])) {
+    addAuto(['--threads-batch', '-tb'], autoThreads.threadsBatch);
+  }
+  if (p.prio !== 0) {
+    add(['--prio'], p.prio);
+  } else if (process.platform === 'win32' && probe?.ok && probe.flags.has('--prio') && !hasExtraFlag(['--prio'])) {
+    addAuto(['--prio'], 1);
+  }
 
-  // 부팅 가속 · 장문 컨텍스트 체크포인트 자동 축소 · NVMe KV 슬롯 캐시
+  // 부팅 가속 · 컨텍스트 적응형 체크포인트 · 비-SWA 캐시 재사용 · NVMe KV 슬롯 캐시
   if (probe?.ok && probe.flags.has('--no-warmup') && !hasExtraFlag(['--no-warmup'])) {
     add(['--no-warmup']);
   }
-  const autoLlamaCtxCp = p.ctx_size >= 262144 ? 4 : p.ctx_size >= 65536 ? 8 : 32;
+  const autoLlamaCtxCp = resolveAdaptiveLlamaCtxCheckpoints(p.ctx_size);
   if (
     probe?.ok &&
     (probe.flags.has('--ctx-checkpoints') || probe.flags.has('-ctxcp')) &&
     !hasExtraFlag(['--ctx-checkpoints', '-ctxcp'])
   ) {
     add(['--ctx-checkpoints', '-ctxcp'], autoLlamaCtxCp);
+  }
+  const isSwaModel =
+    typeof input.isSwaModel === 'boolean' ? input.isSwaModel : isSwaOrHybridModelPath(input.modelPath);
+  if (
+    !isSwaModel &&
+    probe?.ok &&
+    probe.flags.has('--cache-reuse') &&
+    !hasExtraFlag(['--cache-reuse'])
+  ) {
+    add(['--cache-reuse'], 256);
   }
   if (
     input.slotSaveDir &&
@@ -737,38 +905,64 @@ export function sanitizeChatCompletionBody(
   return out;
 }
 
-/** 요청별 샘플링 값 병합 (요청 > 프리셋) + llama-server 스키마 정규화 */
+/** 요청별 샘플링 값 병합 (요청 > 프리셋) + 단일 패스 llama-server 스키마 정규화 */
 export function mergeSamplingBody(
   body: Record<string, unknown>,
   preset: LlmPreset,
   opts?: { engineKind?: ActiveLlmEngineKind }
 ): Record<string, unknown> {
-  const out = sanitizeChatCompletionBody(body, preset);
-  const fill = (key: string, value: unknown) => {
-    if (out[key] === undefined || out[key] === null) out[key] = value;
+  const out: Record<string, unknown> = { ...body };
+  const fillNumeric = (key: string, value: unknown, minValid?: number) => {
+    const cur = out[key];
+    if (cur === undefined || cur === null) {
+      out[key] = value;
+      return;
+    }
+    if (minValid !== undefined) {
+      const n = toFiniteNumber(cur);
+      if (n === null || n < minValid) {
+        out[key] = value;
+      }
+    }
   };
-  fill('temperature', preset.temperature);
-  fill('top_p', preset.top_p);
-  fill('top_k', preset.top_k);
-  fill('min_p', preset.min_p);
-  fill('repeat_penalty', preset.repeat_penalty);
-  fill('presence_penalty', preset.presence_penalty);
-  fill('frequency_penalty', preset.frequency_penalty);
-  if (preset.seed >= 0) fill('seed', preset.seed);
-  if (preset.max_tokens > 0 && out.max_tokens === undefined && out.max_completion_tokens === undefined) {
+  fillNumeric('temperature', preset.temperature, 0);
+  fillNumeric('top_p', preset.top_p, 0);
+  fillNumeric('top_k', preset.top_k, 0);
+  fillNumeric('min_p', preset.min_p, 0);
+  fillNumeric('repeat_penalty', preset.repeat_penalty, 0);
+  fillNumeric('presence_penalty', preset.presence_penalty);
+  fillNumeric('frequency_penalty', preset.frequency_penalty);
+  if (preset.seed >= 0) fillNumeric('seed', preset.seed, -1);
+
+  const curMaxTokens = toFiniteNumber(out.max_tokens);
+  const curMaxCompletionTokens = toFiniteNumber(out.max_completion_tokens);
+  const hasValidMaxTokens =
+    (curMaxTokens !== null && curMaxTokens >= 1) ||
+    (curMaxCompletionTokens !== null && curMaxCompletionTokens >= 1);
+  if (preset.max_tokens > 0 && !hasValidMaxTokens) {
     out.max_tokens = preset.max_tokens;
   }
+
+  // 구형 reasoning_budget 키를 reasoning_budget_tokens로 우선 이관
+  if ('reasoning_budget' in out) {
+    if (out.reasoning_budget_tokens === undefined || out.reasoning_budget_tokens === null) {
+      out.reasoning_budget_tokens = out.reasoning_budget;
+    }
+    delete out.reasoning_budget;
+  }
+
   if (preset.enable_thinking === 'off') {
     if (out.chat_template_kwargs === undefined) {
       out.chat_template_kwargs = { enable_thinking: false };
     }
-    if (out.reasoning_budget_tokens === undefined || out.reasoning_budget_tokens === null) {
+    const curBudget = toFiniteNumber(out.reasoning_budget_tokens);
+    if (curBudget === null || curBudget < -1) {
       out.reasoning_budget_tokens = 0;
     }
   } else if (preset.enable_thinking === 'on' && out.chat_template_kwargs === undefined) {
     out.chat_template_kwargs = { enable_thinking: true };
   }
-  if (opts?.engineKind === 'llama' && out.cache_prompt === undefined) {
+  if ((opts?.engineKind === 'llama' || opts?.engineKind === 'bmoe') && out.cache_prompt === undefined) {
     out.cache_prompt = true;
   }
   if (opts?.engineKind === 'bmoe') {

@@ -1,6 +1,20 @@
+import os from 'node:os';
 import { normalizeFsPath } from './config';
 import { filterArgsByHelp, groupExtraArgs, pickFlag, type ArgGroup, type HelpProbe } from './flagGuard';
-import type { GpuInfo, SdLoraApplyMode, SdPreset } from './types';
+import { detectCpu } from './gpu';
+import type { CpuInfo, GpuInfo, SdLoraApplyMode, SdPreset } from './types';
+
+let cachedSdCpuInfo: CpuInfo | null = null;
+
+function resolveAutoSdThreads(cpu?: Partial<CpuInfo>): number {
+  const info =
+    cpu && typeof cpu.recommendedThreads === 'number' && cpu.recommendedThreads > 0
+      ? cpu
+      : (cachedSdCpuInfo ?? (cachedSdCpuInfo = detectCpu()));
+  const logical = Math.max(1, Math.round(info.logicalCores || os.cpus().length || 4));
+  const raw = Math.round(info.recommendedThreads || info.performanceCores || Math.max(2, Math.floor(logical / 2)));
+  return Math.max(1, Math.min(logical, raw));
+}
 
 export interface SdArgsInput {
   host: string;
@@ -22,6 +36,7 @@ export interface SdArgsInput {
   loraDir?: string;
   modelDirs?: string[];
   gpu?: (Pick<GpuInfo, 'backend' | 'computeCap' | 'smArch' | 'deviceName'> & Partial<Pick<GpuInfo, 'vramTotalMb' | 'vramFreeMb'>>) | null;
+  cpu?: Partial<CpuInfo>;
   cfgScale?: number;
   forceBatchedCfgOff?: boolean;
   preset: SdPreset;
@@ -95,14 +110,66 @@ export function normalizeLoraApplyMode(raw?: string): SdLoraApplyMode {
   return VALID_LORA_APPLY_MODES.has(clean) ? clean : 'auto';
 }
 
+function parseGpuSmVersion(gpu?: SdArgsInput['gpu']): number {
+  if (!gpu) return 0;
+  const smMatch = String(gpu.smArch || '').match(/(\d+)/);
+  if (smMatch) {
+    const n = Number.parseInt(smMatch[1], 10);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  const ccMatch = String(gpu.computeCap || '').match(/^(\d+)(?:\.(\d+))?/);
+  if (ccMatch) {
+    const major = Number.parseInt(ccMatch[1], 10);
+    const minor = ccMatch[2] ? Number.parseInt(ccMatch[2], 10) : 0;
+    if (Number.isFinite(major) && Number.isFinite(minor)) return major * 10 + minor;
+  }
+  return 0;
+}
+
 function isBlackwellGpu(gpu?: SdArgsInput['gpu']): boolean {
   if (!gpu) return false;
-  const smMatch = String(gpu.smArch || '').match(/(\d+)/);
-  if (smMatch && Number.parseInt(smMatch[1], 10) >= 100) return true;
-  const ccMatch = String(gpu.computeCap || '').match(/^(\d+)(?:\.(\d+))?/);
-  if (ccMatch && Number.parseInt(ccMatch[1], 10) >= 10) return true;
+  if (parseGpuSmVersion(gpu) >= 100) return true;
   if (/\bRTX\s*50\d{2}\b|\bB[12]00\b|\bBlackwell\b/i.test(String(gpu.deviceName || ''))) return true;
   return false;
+}
+
+function isAdaOrHopperGpu(gpu?: SdArgsInput['gpu']): boolean {
+  if (!gpu) return false;
+  const sm = parseGpuSmVersion(gpu);
+  if (sm >= 89 && sm < 100) return true;
+  if (/\bRTX\s*40\d{2}\b|\bL40S?\b|\bL4\b|\bH100\b|\bH200\b|\bAda\b|\bHopper\b/i.test(String(gpu.deviceName || ''))) {
+    return true;
+  }
+  return false;
+}
+
+function probeSupportsAttnToken(probe: HelpProbe | null, token: 'sage2' | 'sage3'): boolean {
+  if (!probe || !probe.ok || !probe.flags.has('--attn-type')) return false;
+  const re =
+    token === 'sage3'
+      ? /(?<![A-Za-z0-9_+-])sage3(?![A-Za-z0-9_+-])/i
+      : /(?<![A-Za-z0-9_+-])sage2(?![A-Za-z0-9_+-])/i;
+  return re.test(probe.text || '');
+}
+
+function resolveAutoSageAttn(
+  raw: string,
+  gpu: SdArgsInput['gpu'],
+  probe: HelpProbe | null
+): string {
+  const low = raw.trim().toLowerCase();
+  if (low !== 'sage' && low !== 'auto') return raw;
+  if (!gpu || gpu.backend !== 'cuda') return low === 'auto' ? 'sage' : raw;
+  if (isBlackwellGpu(gpu)) {
+    if (probeSupportsAttnToken(probe, 'sage3')) return 'sage3';
+    if (probeSupportsAttnToken(probe, 'sage2')) return 'sage2';
+    return 'sage';
+  }
+  if (isAdaOrHopperGpu(gpu)) {
+    if (probeSupportsAttnToken(probe, 'sage2')) return 'sage2';
+    return 'sage';
+  }
+  return 'sage';
 }
 
 const ADVANCED_ATTN_TOKEN_RE = /(?:^|[=,])(sage(?:\d+(?:\+\+)?)?|int8|i8|sol|spark)(?=$|,)/i;
@@ -177,11 +244,19 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
   addPath(['-m', '--model'], input.checkpointPath);
   addPath(['--diffusion-model'], input.diffusionModelPath);
   addPath(['--high-noise-diffusion-model'], input.highNoiseDiffusionModelPath);
-  addPath(['--vae'], input.vaePath);
-  addPath(['--tae'], input.taePath);
   const cleanVaePath = input.vaePath ? normalizeFsPath(input.vaePath) : '';
   const cleanTaePath = input.taePath ? normalizeFsPath(input.taePath) : '';
-  if (cleanTaePath && cleanVaePath && input.taePreviewOnly !== false && !extraFlags.has('--taesd-preview-only')) {
+  const rawTaeMode = (p.tae_decode_mode || 'preview_only').trim().toLowerCase();
+  const isTaeOnlyMode = rawTaeMode === 'tae_only' && Boolean(cleanTaePath);
+  const isFastOrDraftDecode =
+    rawTaeMode === 'fast_decode' || rawTaeMode === 'draft_decode' || rawTaeMode === 'tae_only';
+  const effectiveTaePreviewOnly =
+    input.taePreviewOnly === false ? false : !isFastOrDraftDecode;
+  if (!isTaeOnlyMode) {
+    addPath(['--vae'], input.vaePath);
+  }
+  addPath(['--tae'], input.taePath);
+  if (cleanTaePath && cleanVaePath && !isTaeOnlyMode && effectiveTaePreviewOnly && !extraFlags.has('--taesd-preview-only')) {
     addOptional(['--taesd-preview-only']);
   }
   addPath(['--clip_l'], input.clipLPath);
@@ -224,7 +299,8 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
 
   if (!hasExtraAttn) {
     if (explicitAttnType) {
-      const guardedAttn = sanitizeAttnTypeExpr(explicitAttnType, input.gpu, attnWarnings);
+      const upgradedAttn = resolveAutoSageAttn(explicitAttnType, input.gpu, probe);
+      const guardedAttn = sanitizeAttnTypeExpr(upgradedAttn, input.gpu, attnWarnings);
       if (input.gpu?.backend === 'cpu' && ADVANCED_ATTN_TOKEN_RE.test(guardedAttn)) {
         if (guardedAttn.toLowerCase() !== 'sage') {
           attnWarnings.push(
@@ -307,7 +383,7 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
       } else if (input.gpu?.backend === 'cuda') {
         const attnTypeFlag = probe && probe.ok ? pickFlag(probe, ['--attn-type']) : '--attn-type';
         if (attnTypeFlag) {
-          g.push([attnTypeFlag, 'sage']);
+          g.push([attnTypeFlag, resolveAutoSageAttn('sage', input.gpu, probe)]);
         } else {
           const modernFlag = pickFlag(probe, ['--flash-attn']);
           if (modernFlag) {
@@ -371,7 +447,15 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
     else add(['--lora-apply-mode'], loraMode);
   }
 
-  if (p.threads > 0) add(['--threads', '-t'], p.threads);
+  if (p.threads > 0) {
+    add(['--threads', '-t'], p.threads);
+  } else if (
+    (p.clip_on_cpu || p.vae_on_cpu || p.offload_to_cpu) &&
+    !extraFlags.has('--threads') &&
+    !extraFlags.has('-t')
+  ) {
+    addOptional(['--threads', '-t'], resolveAutoSdThreads(input.cpu));
+  }
 
   const strippedHexagon: string[] = [];
   for (const group of extraGroups) {

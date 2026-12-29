@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { LlmPreset } from './types';
 
@@ -40,6 +41,110 @@ export interface HelpProbe {
 }
 
 const probeCache = new Map<string, HelpProbe>();
+const FLAG_GUARD_DISK_CACHE_VERSION = 1;
+const FLAG_GUARD_DISK_CACHE_MAX_ENTRIES = 64;
+const FLAG_GUARD_DISK_CACHE_MAX_TEXT_CHARS = 256 * 1024;
+
+interface DiskProbeEntry {
+  flags: string[];
+  text: string;
+  ok: true;
+  updatedAt: number;
+}
+
+interface DiskProbeCacheFile {
+  version: number;
+  entries: Record<string, DiskProbeEntry>;
+}
+
+function getFlagGuardDiskCachePath(): string {
+  const custom = (process.env.RONA_FLAG_GUARD_CACHE_PATH || '').trim();
+  if (custom) return path.resolve(custom);
+  return path.join(os.tmpdir(), 'rona-flag-guard-cache-v1.json');
+}
+
+function normalizePathKey(p: string): string {
+  const resolved = path.resolve(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function statFileStamp(p: string): { exists: boolean; size: number; mtimeMs: number } {
+  try {
+    const st = statSync(p);
+    return { exists: true, size: st.size, mtimeMs: Math.round(st.mtimeMs) };
+  } catch {
+    return { exists: false, size: 0, mtimeMs: 0 };
+  }
+}
+
+function readDiskProbeCache(): DiskProbeCacheFile {
+  const empty: DiskProbeCacheFile = { version: FLAG_GUARD_DISK_CACHE_VERSION, entries: {} };
+  try {
+    const filePath = getFlagGuardDiskCachePath();
+    if (!existsSync(filePath)) return empty;
+    const raw = readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return empty;
+    const obj = parsed as Partial<DiskProbeCacheFile>;
+    if (obj.version !== FLAG_GUARD_DISK_CACHE_VERSION || !obj.entries || typeof obj.entries !== 'object') {
+      return empty;
+    }
+    return { version: FLAG_GUARD_DISK_CACHE_VERSION, entries: { ...obj.entries } };
+  } catch {
+    return empty;
+  }
+}
+
+function lookupDiskProbe(key: string): HelpProbe | null {
+  try {
+    const cache = readDiskProbeCache();
+    const entry = cache.entries[key];
+    if (!entry || entry.ok !== true || !Array.isArray(entry.flags) || typeof entry.text !== 'string') {
+      return null;
+    }
+    const flags = new Set<string>();
+    for (const f of entry.flags) {
+      if (typeof f === 'string' && f.startsWith('-')) flags.add(f);
+    }
+    if (flags.size === 0) return null;
+    return { flags, text: entry.text, ok: true };
+  } catch {
+    return null;
+  }
+}
+
+function persistDiskProbe(key: string, probe: HelpProbe): void {
+  if (!probe.ok) return;
+  const filePath = getFlagGuardDiskCachePath();
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  try {
+    const cache = readDiskProbeCache();
+    cache.entries[key] = {
+      flags: Array.from(probe.flags),
+      text: probe.text.length > FLAG_GUARD_DISK_CACHE_MAX_TEXT_CHARS
+        ? probe.text.slice(0, FLAG_GUARD_DISK_CACHE_MAX_TEXT_CHARS)
+        : probe.text,
+      ok: true,
+      updatedAt: Date.now(),
+    };
+    const keys = Object.keys(cache.entries);
+    if (keys.length > FLAG_GUARD_DISK_CACHE_MAX_ENTRIES) {
+      keys.sort((a, b) => (cache.entries[b]?.updatedAt ?? 0) - (cache.entries[a]?.updatedAt ?? 0));
+      for (const staleKey of keys.slice(FLAG_GUARD_DISK_CACHE_MAX_ENTRIES)) {
+        delete cache.entries[staleKey];
+      }
+    }
+    mkdirSync(path.dirname(filePath), { recursive: true });
+    writeFileSync(tmpPath, JSON.stringify(cache), 'utf8');
+    renameSync(tmpPath, filePath);
+  } catch {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      /* ignore cleanup errors */
+    }
+  }
+}
 
 export function parseHelpFlags(text: string): Set<string> {
   const flags = new Set<string>();
@@ -94,47 +199,58 @@ function resolveSiblingBmoeCli(binary: string): string | null {
 }
 
 export async function probeSupportedFlags(binary: string, prefixArgs: string[], env: NodeJS.ProcessEnv): Promise<HelpProbe> {
-  let mtime = 0;
-  try {
-    mtime = statSync(binary).mtimeMs;
-  } catch {
-    /* 존재하지 않으면 실행 단계에서 오류 처리 */
-  }
+  const binStamp = statFileStamp(binary);
   const siblingBmoeCli = resolveSiblingBmoeCli(binary);
-  let siblingMtime = 0;
-  if (siblingBmoeCli) {
-    try {
-      siblingMtime = statSync(siblingBmoeCli).mtimeMs;
-    } catch {
-      siblingMtime = 0;
-    }
-  }
-  const key = `${binary}|${prefixArgs.join(' ')}|${mtime}|${siblingMtime}`;
+  const siblingStamp = siblingBmoeCli ? statFileStamp(siblingBmoeCli) : { exists: false, size: 0, mtimeMs: 0 };
+  const prefixKey = prefixArgs
+    .map((arg) => {
+      if (arg && !arg.startsWith('-') && existsSync(arg)) {
+        const st = statFileStamp(arg);
+        return `${normalizePathKey(arg)}@${st.size}:${st.mtimeMs}`;
+      }
+      return arg;
+    })
+    .join('\0');
+  const normBin = binary ? normalizePathKey(binary) : '';
+  const normSibling = siblingBmoeCli ? normalizePathKey(siblingBmoeCli) : '';
+  const key = `${normBin}|${binStamp.size}|${binStamp.mtimeMs}|${prefixKey}|${normSibling}|${siblingStamp.size}|${siblingStamp.mtimeMs}`;
+
   const cached = probeCache.get(key);
   if (cached) return cached;
-  const result = await new Promise<HelpProbe>((resolve) => {
-    try {
-      execFile(
-        binary,
-        [...prefixArgs, '--help'],
-        { env, timeout: 20000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 },
-        (err, stdout, stderr) => {
-          const text = `${stdout || ''}\n${stderr || ''}`;
-          const flags = parseHelpFlags(text);
-          // --help가 비정상 종료 코드를 반환하는 빌드도 있으므로 출력이 있으면 유효로 간주
-          resolve({ flags, text, ok: flags.size > 3 || !err });
-        }
-      );
-    } catch {
-      resolve({ flags: new Set(), text: '', ok: false });
+
+  if (binStamp.exists) {
+    const diskCached = lookupDiskProbe(key);
+    if (diskCached) {
+      probeCache.set(key, diskCached);
+      return diskCached;
     }
-  });
-  // bmoe-server --help는 HTTP 래퍼 플래그만 출력하고 100+ 엔진 플래그는 sibling `bmoe-cli --describe-params` JSON으로 제공합니다.
-  if (siblingBmoeCli) {
-    const extraFlags = await new Promise<Set<string>>((resolve) => {
+  }
+
+  const runMainHelp = (): Promise<HelpProbe> =>
+    new Promise<HelpProbe>((resolve) => {
       try {
         execFile(
-          siblingBmoeCli,
+          binary,
+          [...prefixArgs, '--help'],
+          { env, timeout: 20000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 },
+          (err, stdout, stderr) => {
+            const text = `${stdout || ''}\n${stderr || ''}`;
+            const flags = parseHelpFlags(text);
+            // --help가 비정상 종료 코드를 반환하는 빌드도 있으므로 출력이 있으면 유효로 간주
+            resolve({ flags, text, ok: flags.size > 3 || !err });
+          }
+        );
+      } catch {
+        resolve({ flags: new Set(), text: '', ok: false });
+      }
+    });
+
+  // bmoe-server --help는 HTTP 래퍼 플래그만 출력하고 100+ 엔진 플래그는 sibling `bmoe-cli --describe-params` JSON으로 제공합니다.
+  const runSiblingDescribe = (cliPath: string): Promise<Set<string>> =>
+    new Promise<Set<string>>((resolve) => {
+      try {
+        execFile(
+          cliPath,
           ['--describe-params'],
           { env, timeout: 15000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 },
           (_err, stdout) => {
@@ -145,15 +261,32 @@ export async function probeSupportedFlags(binary: string, prefixArgs: string[], 
         resolve(new Set());
       }
     });
+
+  const [result, extraFlags] = siblingBmoeCli
+    ? await Promise.all([runMainHelp(), runSiblingDescribe(siblingBmoeCli)])
+    : [await runMainHelp(), new Set<string>()];
+  if (extraFlags.size > 0) {
     for (const f of extraFlags) result.flags.add(f);
-    if (extraFlags.size > 0) result.ok = true;
+    result.ok = true;
   }
-  if (result.ok) probeCache.set(key, result);
+  if (result.ok) {
+    probeCache.set(key, result);
+    if (binStamp.exists) {
+      persistDiskProbe(key, result);
+    }
+  }
   return result;
 }
 
-export function clearProbeCache(): void {
+export function clearProbeCache(opts?: { includeDisk?: boolean }): void {
   probeCache.clear();
+  if (opts?.includeDisk) {
+    try {
+      rmSync(getFlagGuardDiskCachePath(), { force: true });
+    } catch {
+      /* ignore */
+    }
+  }
 }
 
 /** 인자 그룹: 첫 항목이 플래그, 나머지는 값 */

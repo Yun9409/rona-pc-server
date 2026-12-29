@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { timingSafeEqual } from 'node:crypto';
-import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, promises as fsp, readFileSync, statSync } from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
 import { SERVER_VERSION, type AppContext } from './app';
@@ -101,6 +101,8 @@ const DEFAULT_SHORT_REQUEST_TIMEOUT_MS = 30_000;
 const RUNTIME_DIR_SIZE_CACHE_TTL_MS = 30_000;
 const MAX_SYNC_SSE_CONNECTIONS = 8;
 const MAX_JOB_SSE_CONNECTIONS = 16;
+const MAX_TOOLS_REJECTED_CACHE = 64;
+const MAX_OUTPUT_META_CACHE = 512;
 
 interface SseClientHandle {
   res: ServerResponse;
@@ -110,18 +112,67 @@ interface SseClientHandle {
 interface ServerSseRegistry {
   syncClients: Set<SseClientHandle>;
   jobClients: Set<SseClientHandle>;
+  localUpstreamAgent: http.Agent;
 }
 
+function createLocalUpstreamAgent(): http.Agent {
+  return new http.Agent({
+    keepAlive: true,
+    maxSockets: 32,
+    keepAliveMsecs: 30_000,
+  });
+}
+
+const fallbackLocalUpstreamAgent = createLocalUpstreamAgent();
 const serverSseRegistries = new WeakMap<http.Server, ServerSseRegistry>();
 const runtimeDirSizeCache = new Map<string, { bytes: number; cachedAt: number }>();
+const toolsRejectedCaches = new WeakMap<AppContext, Map<string, number>>();
+const outputMetaCache = new Map<string, { mtimeMs: number; meta: Record<string, unknown> }>();
+
+function getToolsRejectedCache(ctx: AppContext): Map<string, number> {
+  let cache = toolsRejectedCaches.get(ctx);
+  if (!cache) {
+    cache = new Map<string, number>();
+    toolsRejectedCaches.set(ctx, cache);
+  }
+  return cache;
+}
+
+function rememberToolsRejected(cache: Map<string, number>, key: string): void {
+  cache.delete(key);
+  cache.set(key, Date.now());
+  while (cache.size > MAX_TOOLS_REJECTED_CACHE) {
+    const oldest = cache.keys().next().value as string | undefined;
+    if (!oldest) break;
+    cache.delete(oldest);
+  }
+}
+
+function getCachedOutputMeta(metaPath: string, mtimeMs: number): Record<string, unknown> | null {
+  const hit = outputMetaCache.get(metaPath);
+  if (!hit || hit.mtimeMs !== mtimeMs) return null;
+  outputMetaCache.delete(metaPath);
+  outputMetaCache.set(metaPath, hit);
+  return hit.meta;
+}
+
+function setCachedOutputMeta(metaPath: string, mtimeMs: number, meta: Record<string, unknown>): void {
+  outputMetaCache.delete(metaPath);
+  outputMetaCache.set(metaPath, { mtimeMs, meta });
+  while (outputMetaCache.size > MAX_OUTPUT_META_CACHE) {
+    const oldest = outputMetaCache.keys().next().value as string | undefined;
+    if (!oldest) break;
+    outputMetaCache.delete(oldest);
+  }
+}
 
 function getSseRegistry(server: http.Server | null | undefined): ServerSseRegistry {
   if (!server) {
-    return { syncClients: new Set(), jobClients: new Set() };
+    return { syncClients: new Set(), jobClients: new Set(), localUpstreamAgent: fallbackLocalUpstreamAgent };
   }
   let reg = serverSseRegistries.get(server);
   if (!reg) {
-    reg = { syncClients: new Set(), jobClients: new Set() };
+    reg = { syncClients: new Set(), jobClients: new Set(), localUpstreamAgent: createLocalUpstreamAgent() };
     serverSseRegistries.set(server, reg);
   }
   return reg;
@@ -333,12 +384,13 @@ function readBody(
     const chunks: Buffer[] = [];
     let size = 0;
     let settled = false;
-    let idleTimer: NodeJS.Timeout | null = null;
+    let lastChunkAt = Date.now();
+    let idleInterval: NodeJS.Timeout | null = null;
 
     const clearTimer = () => {
-      if (idleTimer) {
-        clearTimeout(idleTimer);
-        idleTimer = null;
+      if (idleInterval) {
+        clearInterval(idleInterval);
+        idleInterval = null;
       }
     };
 
@@ -349,16 +401,19 @@ function readBody(
       reject(err);
     };
 
-    const armIdleTimer = () => {
-      clearTimer();
-      if (idleTimeoutMs <= 0) return;
-      idleTimer = setTimeout(() => {
-        fail(new HttpError(408, '요청 본문 수신 시간이 초과되었습니다.'));
-        req.destroy();
-      }, idleTimeoutMs);
-    };
-
-    armIdleTimer();
+    if (idleTimeoutMs > 0) {
+      const checkIntervalMs = Math.max(50, Math.min(2000, Math.floor(idleTimeoutMs / 4) || 50));
+      idleInterval = setInterval(() => {
+        if (settled) {
+          clearTimer();
+          return;
+        }
+        if (Date.now() - lastChunkAt >= idleTimeoutMs) {
+          fail(new HttpError(408, '요청 본문 수신 시간이 초과되었습니다.'));
+          req.destroy();
+        }
+      }, checkIntervalMs);
+    }
 
     req.on('data', (c: Buffer) => {
       if (settled) return;
@@ -374,7 +429,7 @@ function readBody(
         return;
       }
       chunks.push(c);
-      armIdleTimer();
+      lastChunkAt = Date.now();
     });
     req.on('end', () => {
       if (settled) return;
@@ -384,6 +439,14 @@ function readBody(
     });
     req.on('aborted', () => {
       fail(new HttpError(499, '클라이언트 연결이 중단되었습니다.'));
+    });
+    req.on('close', () => {
+      if (!settled) {
+        clearTimer();
+        if (!req.complete) {
+          fail(new HttpError(499, '클라이언트 연결이 중단되었습니다.'));
+        }
+      }
     });
     req.on('error', (err) => fail(err));
   });
@@ -492,7 +555,10 @@ function normalizeSdBody(body: Record<string, unknown>): SdGenerateRequest {
     tae: pickString(body, 'tae', 'tae_id', 'taeId', 'taePath', 'tae_path'),
     tae_decode_mode: (() => {
       const raw = pickString(body, 'tae_decode_mode', 'taeDecodeMode')?.trim().toLowerCase();
-      return raw === 'fast_decode' || raw === 'preview_only' ? raw : undefined;
+      if (raw === 'fast_decode' || raw === 'draft_decode') return 'fast_decode';
+      if (raw === 'tae_only') return 'tae_only';
+      if (raw === 'preview_only' || raw === 'full') return 'preview_only';
+      return undefined;
     })(),
     preview: (() => {
       const raw = pickString(body, 'preview', 'preview_mode', 'previewMode')?.trim().toLowerCase();
@@ -540,7 +606,15 @@ function normalizeSdBody(body: Record<string, unknown>): SdGenerateRequest {
     vaeTiling: pickRecord(body, 'vaeTiling', 'vae_tiling'),
     sdcpp_ext: pickRecord(body, 'sdcpp_ext'),
     sdcppExt: pickRecord(body, 'sdcppExt'),
-    sd: body.sd && typeof body.sd === 'object' ? (body.sd as SdGenerateRequest['sd']) : undefined,
+    sd: (() => {
+      const baseSd =
+        body.sd && typeof body.sd === 'object' ? { ...(body.sd as SdGenerateRequest['sd']) } : undefined;
+      const rawTaeMode = pickString(body, 'tae_decode_mode', 'taeDecodeMode')?.trim().toLowerCase();
+      if (rawTaeMode === 'tae_only' && !baseSd?.tae_decode_mode) {
+        return { ...(baseSd || {}), tae_decode_mode: 'tae_only' as const };
+      }
+      return baseSd;
+    })(),
   };
 }
 
@@ -647,9 +721,15 @@ function writeSseHeaders(res: ServerResponse) {
     Connection: 'keep-alive',
     'X-Accel-Buffering': 'no',
   });
+  res.flushHeaders?.();
 }
 
-async function handleChat(ctx: AppContext, req: IncomingMessage, res: ServerResponse) {
+async function handleChat(
+  ctx: AppContext,
+  req: IncomingMessage,
+  res: ServerResponse,
+  localAgent: http.Agent = fallbackLocalUpstreamAgent
+) {
   const body = await readJson(req);
   const stream = body.stream === true;
   const modelRef = typeof body.model === 'string' ? body.model : undefined;
@@ -660,11 +740,21 @@ async function handleChat(ctx: AppContext, req: IncomingMessage, res: ServerResp
   try {
     await ctx.manager.withLlm({ modelRef, signal: clientAbort.signal }, async ({ port, preset, model, signal, engineKind }) => {
       const payload = mergeSamplingBody({ ...body, model: model.displayName }, preset, { engineKind });
+      const toolsRejectedCache = getToolsRejectedCache(ctx);
+      const toolsModelKey = `${engineKind}:${model.id}:${model.modifiedAt || 0}:${preset.jinja ? 1 : 0}`;
+      const knownNoTools = engineKind === 'llama' && toolsRejectedCache.has(toolsModelKey);
+      if (knownNoTools) {
+        // LRU 갱신 후 실패가 확정된 모델의 tools 왕복을 생략합니다.
+        toolsRejectedCache.delete(toolsModelKey);
+        toolsRejectedCache.set(toolsModelKey, Date.now());
+        delete payload.tools;
+        delete payload.tool_choice;
+      }
       const hasLlamaTools =
-        engineKind === 'llama' && Array.isArray(payload.tools) && payload.tools.length > 0;
+        engineKind === 'llama' && !knownNoTools && Array.isArray(payload.tools) && payload.tools.length > 0;
 
-      const forwardOnce = (reqPayload: Record<string, unknown>, allowRetryWithoutTools: boolean) =>
-        new Promise<'retry_without_tools' | 'done'>((resolve, reject) => {
+      const forwardOnce = (reqPayload: Record<string, unknown>, allowRetryWithoutTools: boolean, allowReusedSocketRetry = true) =>
+        new Promise<'retry_without_tools' | 'done_ok' | 'done_err'>((resolve, reject) => {
           if (signal.aborted) {
             reject(new DOMException('Aborted', 'AbortError'));
             return;
@@ -676,7 +766,7 @@ async function handleChat(ctx: AppContext, req: IncomingMessage, res: ServerResp
               port,
               method: 'POST',
               path: '/v1/chat/completions',
-              agent: false,
+              agent: localAgent,
               headers: { 'Content-Type': 'application/json', 'Content-Length': data.length },
             },
             (upRes) => {
@@ -715,19 +805,22 @@ async function handleChat(ctx: AppContext, req: IncomingMessage, res: ServerResp
                     });
                   }
                   if (!res.writableEnded) res.end(buf);
-                  resolve('done');
+                  resolve('done_err');
                 });
                 upRes.on('error', reject);
                 return;
               }
               if (stream) {
-                if (!res.headersSent) writeSseHeaders(res);
+                if (!res.headersSent) {
+                  writeSseHeaders(res);
+                  res.flushHeaders?.();
+                }
                 upRes.on('data', (c: Buffer) => {
                   if (!res.writableEnded) res.write(c);
                 });
                 upRes.on('end', () => {
                   if (!res.writableEnded) res.end();
-                  resolve('done');
+                  resolve('done_ok');
                 });
                 upRes.on('error', reject);
               } else {
@@ -744,7 +837,7 @@ async function handleChat(ctx: AppContext, req: IncomingMessage, res: ServerResp
                   if (!res.writableEnded) {
                     res.end(buf);
                   }
-                  resolve('done');
+                  resolve('done_ok');
                 });
                 upRes.on('error', reject);
               }
@@ -752,8 +845,18 @@ async function handleChat(ctx: AppContext, req: IncomingMessage, res: ServerResp
           );
           const onAbort = () => up.destroy(new DOMException('Aborted', 'AbortError'));
           signal.addEventListener('abort', onAbort, { once: true });
-          up.on('error', (e) => {
+          up.on('error', (e: NodeJS.ErrnoException) => {
             signal.removeEventListener('abort', onAbort);
+            if (
+              allowReusedSocketRetry &&
+              up.reusedSocket &&
+              !res.headersSent &&
+              !signal.aborted &&
+              (e.code === 'ECONNRESET' || e.code === 'EPIPE')
+            ) {
+              forwardOnce(reqPayload, allowRetryWithoutTools, false).then(resolve, reject);
+              return;
+            }
             reject(e);
           });
           up.setTimeout(0);
@@ -767,7 +870,10 @@ async function handleChat(ctx: AppContext, req: IncomingMessage, res: ServerResp
         const retryPayload: Record<string, unknown> = { ...payload };
         delete retryPayload.tools;
         delete retryPayload.tool_choice;
-        await forwardOnce(retryPayload, false);
+        const retryOutcome = await forwardOnce(retryPayload, false);
+        if (retryOutcome === 'done_ok') {
+          rememberToolsRejected(toolsRejectedCache, toolsModelKey);
+        }
       }
     });
     if (stream && res.headersSent && !res.writableEnded) res.end();
@@ -964,25 +1070,69 @@ function serveStatic(ctx: AppContext, url: URL, res: ServerResponse): boolean {
 
 const OUTPUT_NAME = /^[A-Za-z0-9._ \-()\uAC00-\uD7A3]+\.(png|jpg|jpeg|webp|webm|mp4|avi)$/i;
 
-function listOutputs(ctx: AppContext, limit: number, offset: number) {
+async function listOutputs(ctx: AppContext, limit: number, offset: number) {
   const dir = ctx.config.outputs_dir;
-  if (!existsSync(dir)) return { total: 0, items: [] as unknown[] };
-  const files = readdirSync(dir)
-    .filter((n) => OUTPUT_NAME.test(n))
-    .map((n) => {
-      const st = statSync(path.join(dir, n));
-      return { name: n, mtime: st.mtimeMs, size: st.size };
-    })
-    .sort((a, b) => b.mtime - a.mtime);
-  const items = files.slice(offset, offset + limit).map((f) => {
-    let meta: Record<string, unknown> = {};
-    try {
-      meta = JSON.parse(readFileSync(path.join(dir, `${f.name}.json`), 'utf8')) as Record<string, unknown>;
-    } catch {
-      /* 메타 없음 */
+  let allNames: string[];
+  try {
+    allNames = await fsp.readdir(dir);
+  } catch {
+    return { total: 0, items: [] as unknown[] };
+  }
+  const nameSet = new Set(allNames);
+  const outputNames = allNames.filter((n) => OUTPUT_NAME.test(n));
+  const files: Array<{ name: string; mtime: number; size: number }> = [];
+  const STAT_BATCH = 32;
+  for (let i = 0; i < outputNames.length; i += STAT_BATCH) {
+    const batch = outputNames.slice(i, i + STAT_BATCH);
+    const stats = await Promise.all(
+      batch.map(async (name) => {
+        try {
+          const st = await fsp.stat(path.join(dir, name));
+          if (!st.isFile()) return null;
+          return { name, mtime: st.mtimeMs, size: st.size };
+        } catch {
+          return null;
+        }
+      })
+    );
+    for (const entry of stats) {
+      if (entry) files.push(entry);
     }
-    return { file: f.name, url: `/outputs/${encodeURIComponent(f.name)}`, sizeBytes: f.size, createdAt: new Date(f.mtime).toISOString(), ...meta };
-  });
+  }
+  files.sort((a, b) => b.mtime - a.mtime);
+  const slice = files.slice(offset, offset + limit);
+  const items = await Promise.all(
+    slice.map(async (f) => {
+      let meta: Record<string, unknown> = {};
+      const metaName = `${f.name}.json`;
+      if (nameSet.has(metaName)) {
+        const metaPath = path.join(dir, metaName);
+        try {
+          const metaSt = await fsp.stat(metaPath);
+          const cached = getCachedOutputMeta(metaPath, metaSt.mtimeMs);
+          if (cached) {
+            meta = cached;
+          } else {
+            const raw = await fsp.readFile(metaPath, 'utf8');
+            const parsed = JSON.parse(raw) as unknown;
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              meta = parsed as Record<string, unknown>;
+              setCachedOutputMeta(metaPath, metaSt.mtimeMs, meta);
+            }
+          }
+        } catch {
+          /* 메타 없음 또는 손상 */
+        }
+      }
+      return {
+        file: f.name,
+        url: `/outputs/${encodeURIComponent(f.name)}`,
+        sizeBytes: f.size,
+        createdAt: new Date(f.mtime).toISOString(),
+        ...meta,
+      };
+    })
+  );
   return { total: files.length, items };
 }
 
@@ -1632,7 +1782,7 @@ async function route(
     return;
   }
   if (method === 'POST' && p === '/v1/chat/completions') {
-    await handleChat(ctx, req, res);
+    await handleChat(ctx, req, res, sseRegistry?.localUpstreamAgent ?? fallbackLocalUpstreamAgent);
     return;
   }
   if (method === 'POST' && p === '/api/llm/preload') {
@@ -1922,6 +2072,7 @@ async function route(
         { engineKind }
       );
       const dataBuf = Buffer.from(JSON.stringify(chatPayload), 'utf8');
+      const localAgent = sseRegistry?.localUpstreamAgent ?? fallbackLocalUpstreamAgent;
       const llmJson = await new Promise<Record<string, unknown>>((resolve, reject) => {
         if (signal.aborted) {
           reject(new DOMException('Aborted', 'AbortError'));
@@ -1933,7 +2084,7 @@ async function route(
             port,
             method: 'POST',
             path: '/v1/chat/completions',
-            agent: false,
+            agent: localAgent,
             headers: { 'Content-Type': 'application/json', 'Content-Length': dataBuf.length },
           },
           (upRes) => {
@@ -2471,6 +2622,8 @@ async function route(
         apiKey: pickString(body, 'apiKey') || '',
         historyItemId: pickString(body, 'historyItemId'),
         voiceId: pickString(body, 'voiceId'),
+        sampleId: pickString(body, 'sampleId', 'sample_id'),
+        promptText: pickString(body, 'promptText', 'prompt_text'),
         name: pickString(body, 'name'),
         characterId: pickString(body, 'characterId'),
         trimStartSec: pickNumber(body, 'trimStartSec'),
@@ -2501,51 +2654,84 @@ async function route(
   }
   if (method === 'POST' && audioPath === '/api/audio/voice-design') {
     const body = await readJson(req);
-    const out = await runVoiceDesign(ctx.config, {
-      description: pickString(body, 'description', 'instruct'),
-      text: pickString(body, 'text'),
-      speed: pickNumber(body, 'speed'),
-      language: pickString(body, 'language') || 'ko',
+    const clientAbort = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) clientAbort.abort();
     });
-    sendJson(res, out.ok ? 200 : (out.statusCode ?? 400), out);
+    const out = await runVoiceDesign(
+      ctx.config,
+      {
+        description: pickString(body, 'description', 'instruct'),
+        text: pickString(body, 'text'),
+        speed: pickNumber(body, 'speed'),
+        pitch: pickNumber(body, 'pitch'),
+        language: pickString(body, 'language') || 'ko',
+      },
+      clientAbort.signal
+    );
+    if (!res.writableEnded && !res.destroyed) {
+      sendJson(res, out.ok ? 200 : (out.statusCode ?? 400), out);
+    }
     return;
   }
   if (method === 'POST' && audioPath === '/api/audio/custom-voice') {
     const body = await readJson(req);
-    const out = await runCustomVoice(ctx.config, {
-      speaker: pickString(body, 'speaker', 'customSpeaker'),
-      instruction: pickString(body, 'instruction', 'customInstruction', 'instruct'),
-      text: pickString(body, 'text'),
-      speed: pickNumber(body, 'speed'),
-      rate: pickNumber(body, 'rate'),
-      language: pickString(body, 'language') || 'ko',
-      readNarration: pickBool(body, 'readNarration'),
+    const clientAbort = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) clientAbort.abort();
     });
-    sendJson(res, out.ok ? 200 : (out.statusCode ?? 400), out);
+    const out = await runCustomVoice(
+      ctx.config,
+      {
+        speaker: pickString(body, 'speaker', 'customSpeaker'),
+        instruction: pickString(body, 'instruction', 'customInstruction', 'instruct'),
+        text: pickString(body, 'text'),
+        speed: pickNumber(body, 'speed'),
+        rate: pickNumber(body, 'rate'),
+        pitch: pickNumber(body, 'pitch'),
+        language: pickString(body, 'language') || 'ko',
+        readNarration: pickBool(body, 'readNarration'),
+      },
+      clientAbort.signal
+    );
+    if (!res.writableEnded && !res.destroyed) {
+      sendJson(res, out.ok ? 200 : (out.statusCode ?? 400), out);
+    }
     return;
   }
   if (method === 'POST' && audioPath === '/api/audio/tts') {
     const body = await readJson(req);
-    const out = await runLocalTts(ctx.config, {
-      text: pickString(body, 'text'),
-      voice: pickString(body, 'voice'),
-      voiceId: pickString(body, 'voiceId'),
-      referenceAudioBase64: pickString(body, 'referenceAudioBase64'),
-      promptText: pickString(body, 'promptText'),
-      provider: pickString(body, 'provider') as Parameters<typeof runLocalTts>[1]['provider'],
-      rate: pickNumber(body, 'rate'),
-      speed: pickNumber(body, 'speed'),
-      speakerId: pickNumber(body, 'speakerId'),
-      steps: pickNumber(body, 'steps'),
-      readNarration: pickBool(body, 'readNarration'),
-      language: pickString(body, 'language') || 'ko',
-      emotion: pickString(body, 'emotion'),
-      emotionIntensity: pickNumber(body, 'emotionIntensity'),
-      prosodyPause: pickBool(body, 'prosodyPause'),
-      customSpeaker: pickString(body, 'customSpeaker', 'speaker'),
-      customInstruction: pickString(body, 'customInstruction', 'instruction'),
+    const clientAbort = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) clientAbort.abort();
     });
-    sendJson(res, out.ok ? 200 : (out.statusCode ?? 400), out);
+    const out = await runLocalTts(
+      ctx.config,
+      {
+        text: pickString(body, 'text'),
+        voice: pickString(body, 'voice'),
+        voiceId: pickString(body, 'voiceId'),
+        referenceAudioBase64: pickString(body, 'referenceAudioBase64'),
+        promptText: pickString(body, 'promptText'),
+        provider: pickString(body, 'provider') as Parameters<typeof runLocalTts>[1]['provider'],
+        rate: pickNumber(body, 'rate'),
+        speed: pickNumber(body, 'speed'),
+        pitch: pickNumber(body, 'pitch'),
+        speakerId: pickNumber(body, 'speakerId'),
+        steps: pickNumber(body, 'steps'),
+        readNarration: pickBool(body, 'readNarration'),
+        language: pickString(body, 'language') || 'ko',
+        emotion: pickString(body, 'emotion'),
+        emotionIntensity: pickNumber(body, 'emotionIntensity'),
+        prosodyPause: pickBool(body, 'prosodyPause'),
+        customSpeaker: pickString(body, 'customSpeaker', 'speaker'),
+        customInstruction: pickString(body, 'customInstruction', 'instruction'),
+      },
+      clientAbort.signal
+    );
+    if (!res.writableEnded && !res.destroyed) {
+      sendJson(res, out.ok ? 200 : (out.statusCode ?? 400), out);
+    }
     return;
   }
 
@@ -2822,7 +3008,7 @@ async function route(
   if (method === 'GET' && p === '/api/outputs') {
     const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit')) || 60));
     const offset = Math.max(0, Number(url.searchParams.get('offset')) || 0);
-    sendJson(res, 200, listOutputs(ctx, limit, offset));
+    sendJson(res, 200, await listOutputs(ctx, limit, offset));
     return;
   }
   const outMatch = p.match(/^\/outputs\/([^/]+)$/);
@@ -2857,6 +3043,7 @@ export function createHttpServer(ctx: AppContext): http.Server {
   const sseRegistry: ServerSseRegistry = {
     syncClients: new Set(),
     jobClients: new Set(),
+    localUpstreamAgent: createLocalUpstreamAgent(),
   };
   const server = http.createServer((req, res) => {
     route(ctx, req, res, sseRegistry).catch((err: unknown) => {
@@ -2871,6 +3058,7 @@ export function createHttpServer(ctx: AppContext): http.Server {
   });
   serverSseRegistries.set(server, sseRegistry);
   server.on('close', () => {
+    sseRegistry.localUpstreamAgent.destroy();
     for (const handle of [...sseRegistry.syncClients, ...sseRegistry.jobClients]) {
       try {
         handle.cleanup();

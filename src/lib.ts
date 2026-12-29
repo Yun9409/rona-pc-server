@@ -269,10 +269,12 @@ export {
 } from './mobileNodeClient';
 export {
   applyLlmSafetyGuards,
+  clearProbeCache,
   filterArgsByHelp,
   parseBmoeDescribeParamsFlags,
   parseHelpFlags,
   probeLlamaMtpCapabilities,
+  probeSupportedFlags,
   tokenizeArgs,
   groupExtraArgs,
 } from './flagGuard';
