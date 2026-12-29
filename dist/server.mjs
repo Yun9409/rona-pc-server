@@ -7133,10 +7133,28 @@ function formatCmdRelaunchArgs(args) {
   if (!Array.isArray(args) || args.length === 0) return "";
   return args.map((raw) => String(raw || "").replace(/[\r\n\0"]/g, "").trim()).filter(Boolean).map((clean) => /[\s&()^|<>]/.test(clean) ? `"${clean}"` : clean).join(" ");
 }
+function isWindowsAbsolutePath(rawPath) {
+  return /^[A-Za-z]:[\\/]|^\\\\/.test(String(rawPath || "").trim());
+}
+function resolveMaybeWinPath(rawPath) {
+  const trimmed = String(rawPath || "").trim();
+  if (!trimmed) return "";
+  return isWindowsAbsolutePath(trimmed) ? path9.win32.resolve(trimmed) : path9.resolve(trimmed);
+}
+function dirnameMaybeWinPath(rawPath) {
+  const trimmed = String(rawPath || "").trim();
+  if (!trimmed) return "";
+  return isWindowsAbsolutePath(trimmed) ? path9.win32.dirname(trimmed) : path9.dirname(trimmed);
+}
+function basenameMaybeWinPath(rawPath) {
+  const trimmed = String(rawPath || "").trim();
+  if (!trimmed) return "";
+  return isWindowsAbsolutePath(trimmed) ? path9.win32.basename(trimmed) : path9.basename(trimmed);
+}
 function normalizeInstallDirForNsis(rawDir) {
   const trimmed = String(rawDir || "").trim();
   if (!trimmed) return "";
-  const resolved = path9.resolve(trimmed);
+  const resolved = resolveMaybeWinPath(trimmed);
   if (/^[A-Za-z]:\\+$/.test(resolved)) {
     return `${resolved.slice(0, 2)}\\`;
   }
@@ -7147,10 +7165,10 @@ function defaultDesktopUpdateLogPath() {
   return path9.join(localAppData, "rona-pc-server", "desktop-update.log");
 }
 function resolveSilentNsisParams(opts) {
-  const installerPath = path9.resolve(opts.installerPath);
-  const targetExePath = opts.relaunchExePath ? path9.resolve(opts.relaunchExePath) : "";
-  const installDir = opts.installDir ? normalizeInstallDirForNsis(opts.installDir) : targetExePath ? normalizeInstallDirForNsis(path9.dirname(targetExePath)) : "";
-  const targetImageName = targetExePath ? path9.basename(targetExePath) : "RONA Desktop.exe";
+  const installerPath = resolveMaybeWinPath(opts.installerPath);
+  const targetExePath = opts.relaunchExePath ? resolveMaybeWinPath(opts.relaunchExePath) : "";
+  const installDir = opts.installDir ? normalizeInstallDirForNsis(opts.installDir) : targetExePath ? normalizeInstallDirForNsis(dirnameMaybeWinPath(targetExePath)) : "";
+  const targetImageName = targetExePath ? basenameMaybeWinPath(targetExePath) : "RONA Desktop.exe";
   const relaunchArgsStr = formatCmdRelaunchArgs(opts.relaunchArgs);
   const waitPid = typeof opts.waitPid === "number" && Number.isFinite(opts.waitPid) && opts.waitPid > 0 ? Math.trunc(opts.waitPid) : 0;
   const extraPids = Array.from(
@@ -17148,7 +17166,7 @@ ${this.tail(proc)}`);
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.72";
+var SERVER_VERSION = "1.0.73";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path16.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path16.dirname(fileURLToPath(import.meta.url));
@@ -20990,7 +21008,7 @@ function getCachedRuntimeDirSize(runtimeDir) {
   return bytes;
 }
 function isLongRunningRoute(pathname) {
-  return pathname === "/v1/chat/completions" || pathname === "/api/sync/events" || pathname === "/api/sync/push" || pathname === "/api/sync/pull" || pathname.startsWith("/api/sync/blobs/") || pathname.startsWith("/api/audio/models/") || pathname === "/api/update/apply" || pathname.startsWith("/api/sd/jobs/") || pathname.startsWith("/api/sd/upscale") || pathname.startsWith("/api/sd/generate") || pathname.startsWith("/api/sd/convert") || pathname.startsWith("/api/video/") || pathname.startsWith("/api/audio/tts") || pathname.startsWith("/api/audio/stt") || pathname.startsWith("/api/audio/voices/import") || pathname.startsWith("/api/audio/elevenlabs/pull") || pathname.startsWith("/v1/audio/tts") || pathname.startsWith("/v1/audio/stt") || pathname.startsWith("/v1/audio/voices/import") || pathname.startsWith("/v1/audio/elevenlabs/pull") || pathname.startsWith("/api/mobile-node/") || pathname === "/api/auxiliary/generate" || pathname === "/api/miniapps/risu/install" || pathname === "/api/models/rescan" || pathname === "/api/models/download" || pathname === "/api/rag/parse-document" || pathname === "/v1/embeddings" || pathname === "/api/tools/web-search" || pathname === "/api/tools/web-read" || pathname === "/api/image/proxy" || pathname === "/api/hub/proxy" || pathname === "/api/llm/preload" || pathname === "/api/engine/unload" || pathname === "/api/engine/bmoe/reset-plan" || pathname === "/api/bmoe/reset-plan";
+  return pathname === "/v1/chat/completions" || pathname.startsWith("/api/sync/") || pathname.startsWith("/api/audio/models/") || pathname.startsWith("/api/audio/install") || pathname.startsWith("/api/cuda/") || pathname.startsWith("/api/update/") || pathname.startsWith("/api/sd/jobs/") || pathname.startsWith("/api/sd/upscale") || pathname.startsWith("/api/sd/generate") || pathname.startsWith("/api/sd/convert") || pathname.startsWith("/api/video/") || pathname.startsWith("/api/audio/tts") || pathname.startsWith("/api/audio/stt") || pathname.startsWith("/api/audio/voices/import") || pathname.startsWith("/api/audio/elevenlabs/pull") || pathname.startsWith("/v1/audio/tts") || pathname.startsWith("/v1/audio/stt") || pathname.startsWith("/v1/audio/voices/import") || pathname.startsWith("/v1/audio/elevenlabs/pull") || pathname.startsWith("/api/mobile-node/") || pathname === "/api/auxiliary/generate" || pathname === "/api/miniapps/risu/install" || pathname === "/api/models/rescan" || pathname === "/api/models/download" || pathname === "/api/rag/parse-document" || pathname === "/v1/embeddings" || pathname === "/api/tools/web-search" || pathname === "/api/tools/web-read" || pathname === "/api/image/proxy" || pathname === "/api/hub/proxy" || pathname === "/api/llm/preload" || pathname === "/api/engine/unload" || pathname === "/api/engine/bmoe/reset-plan" || pathname === "/api/bmoe/reset-plan";
 }
 var MIME = {
   ".html": "text/html; charset=utf-8",

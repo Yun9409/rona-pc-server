@@ -318,17 +318,20 @@ describe('RONA Desktop 원클릭 .exe 업데이트 판별 및 SHA-256 검증', (
       waitPid: 12345,
       extraWaitPids: [22222, 33333],
     });
+    const normScript = script.replace(/\r\n/g, '\n');
     assert.ok(script.startsWith('@echo off\r\n'), 'BOM 없는 .cmd 스크립트여야 함');
-    assert.equal(script.includes('SilentlyContinue'), false, 'PowerShell SilentlyContinue를 사용하면 안 됨');
-    assert.ok(script.includes('desktop-update.log'));
-    assert.ok(script.includes('RONA_UPD_INSTALL_DIR=C:\\Users\\test\\AppData\\Local\\Programs\\RONA Desktop'));
-    assert.ok(script.includes('RONA_UPD_MAX_WAIT_SEC=20'));
-    assert.ok(script.includes('start "" /wait "!RONA_UPD_INSTALLER!" /S /currentuser /D=!RONA_UPD_INSTALL_DIR!'));
-    assert.ok(script.includes('start "" /D "!RELAUNCH_DIR!" "!RELAUNCH_EXE!" !RONA_UPD_RELAUNCH_ARGS!'));
-    assert.ok(script.includes('"!EXPLORER_EXE!" "!RELAUNCH_EXE!"'));
-    assert.ok(script.includes('[RECOVERY]'));
-    assert.ok(script.includes('--minimized'));
-    assert.ok(script.includes('22222 33333'));
+    assert.equal(normScript.includes('SilentlyContinue'), false, 'PowerShell SilentlyContinue를 사용하면 안 됨');
+    assert.ok(normScript.includes('desktop-update.log'));
+    assert.ok(normScript.includes('RONA_UPD_INSTALLER=C:\\Temp\\RONA-Desktop-Setup-1.0.25.exe'));
+    assert.ok(normScript.includes('RONA_UPD_INSTALL_DIR=C:\\Users\\test\\AppData\\Local\\Programs\\RONA Desktop'));
+    assert.ok(normScript.includes('RONA_UPD_TARGET_IMAGE=RONA Desktop.exe'));
+    assert.ok(normScript.includes('RONA_UPD_MAX_WAIT_SEC=20'));
+    assert.ok(normScript.includes('start "" /wait "!RONA_UPD_INSTALLER!" /S /currentuser /D=!RONA_UPD_INSTALL_DIR!'));
+    assert.ok(normScript.includes('start "" /D "!RELAUNCH_DIR!" "!RELAUNCH_EXE!" !RONA_UPD_RELAUNCH_ARGS!'));
+    assert.ok(normScript.includes('"!EXPLORER_EXE!" "!RELAUNCH_EXE!"'));
+    assert.ok(normScript.includes('[RECOVERY]'));
+    assert.ok(normScript.includes('--minimized'));
+    assert.ok(normScript.includes('22222 33333'));
   });
 
   it('외부 모델 허브 Node 프록시 도메인 화이트리스트 및 사설 IP 차단 검증', async () => {

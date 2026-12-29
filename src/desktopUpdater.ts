@@ -750,10 +750,32 @@ function formatCmdRelaunchArgs(args?: string[]): string {
     .join(' ');
 }
 
+function isWindowsAbsolutePath(rawPath: string): boolean {
+  return /^[A-Za-z]:[\\/]|^\\\\/.test(String(rawPath || '').trim());
+}
+
+function resolveMaybeWinPath(rawPath: string): string {
+  const trimmed = String(rawPath || '').trim();
+  if (!trimmed) return '';
+  return isWindowsAbsolutePath(trimmed) ? path.win32.resolve(trimmed) : path.resolve(trimmed);
+}
+
+function dirnameMaybeWinPath(rawPath: string): string {
+  const trimmed = String(rawPath || '').trim();
+  if (!trimmed) return '';
+  return isWindowsAbsolutePath(trimmed) ? path.win32.dirname(trimmed) : path.dirname(trimmed);
+}
+
+function basenameMaybeWinPath(rawPath: string): string {
+  const trimmed = String(rawPath || '').trim();
+  if (!trimmed) return '';
+  return isWindowsAbsolutePath(trimmed) ? path.win32.basename(trimmed) : path.basename(trimmed);
+}
+
 function normalizeInstallDirForNsis(rawDir: string): string {
   const trimmed = String(rawDir || '').trim();
   if (!trimmed) return '';
-  const resolved = path.resolve(trimmed);
+  const resolved = resolveMaybeWinPath(trimmed);
   // NSIS /D= 규칙: 마지막 인자, 따옴표 없음, 드라이브 루트(C:\)를 제외하고 후행 역슬래시 제거
   if (/^[A-Za-z]:\\+$/.test(resolved)) {
     return `${resolved.slice(0, 2)}\\`;
@@ -792,14 +814,14 @@ interface ResolvedSilentNsisParams {
 }
 
 function resolveSilentNsisParams(opts: SilentNsisLaunchOptions): ResolvedSilentNsisParams {
-  const installerPath = path.resolve(opts.installerPath);
-  const targetExePath = opts.relaunchExePath ? path.resolve(opts.relaunchExePath) : '';
+  const installerPath = resolveMaybeWinPath(opts.installerPath);
+  const targetExePath = opts.relaunchExePath ? resolveMaybeWinPath(opts.relaunchExePath) : '';
   const installDir = opts.installDir
     ? normalizeInstallDirForNsis(opts.installDir)
     : targetExePath
-      ? normalizeInstallDirForNsis(path.dirname(targetExePath))
+      ? normalizeInstallDirForNsis(dirnameMaybeWinPath(targetExePath))
       : '';
-  const targetImageName = targetExePath ? path.basename(targetExePath) : 'RONA Desktop.exe';
+  const targetImageName = targetExePath ? basenameMaybeWinPath(targetExePath) : 'RONA Desktop.exe';
   const relaunchArgsStr = formatCmdRelaunchArgs(opts.relaunchArgs);
   const waitPid =
     typeof opts.waitPid === 'number' && Number.isFinite(opts.waitPid) && opts.waitPid > 0

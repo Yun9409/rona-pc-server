@@ -52,10 +52,11 @@ function rawHttpRequest(port, method, reqPath, headers = {}) {
 }
 
 describe('Patch v1.0.72 Audit Batch 4 — Security, SyncStore Integrity, VRAM/Audio Stability & Parser Guards', () => {
-  it('1. Server version and package.json are bumped to 1.0.72', () => {
+  it('1. Server version and package.json are bumped to >= 1.0.72', () => {
     const pkg = JSON.parse(readSrc('package.json'));
-    assert.equal(SERVER_VERSION, '1.0.72');
-    assert.equal(pkg.version, '1.0.72');
+    assert.equal(SERVER_VERSION, pkg.version);
+    const patch = Number(String(pkg.version).split('.')[2] || 0);
+    assert.ok(patch >= 72, `Expected patch >= 72, got ${pkg.version}`);
   });
 
   it('2. Restricts CORS/PNA to official local & app origins and blocks external-Origin localhost auth bypass (P0-01)', async () => {

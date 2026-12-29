@@ -178,12 +178,11 @@ function getCachedRuntimeDirSize(runtimeDir: string): number {
 function isLongRunningRoute(pathname: string): boolean {
   return (
     pathname === '/v1/chat/completions' ||
-    pathname === '/api/sync/events' ||
-    pathname === '/api/sync/push' ||
-    pathname === '/api/sync/pull' ||
-    pathname.startsWith('/api/sync/blobs/') ||
+    pathname.startsWith('/api/sync/') ||
     pathname.startsWith('/api/audio/models/') ||
-    pathname === '/api/update/apply' ||
+    pathname.startsWith('/api/audio/install') ||
+    pathname.startsWith('/api/cuda/') ||
+    pathname.startsWith('/api/update/') ||
     pathname.startsWith('/api/sd/jobs/') ||
     pathname.startsWith('/api/sd/upscale') ||
     pathname.startsWith('/api/sd/generate') ||

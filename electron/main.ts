@@ -13,6 +13,7 @@ import {
   shell,
   Tray,
 } from 'electron';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import type http from 'node:http';
 import os from 'node:os';
@@ -318,11 +319,16 @@ async function checkAndApplyWebOtaInBackground(bundledMeta: DesktopBuildMeta): P
     const manifest = (await res.json()) as {
       appVersion?: string;
       builtAt?: string;
-      webBundle?: { sha?: string; shortSha?: string; builtAt?: string; bundleUrl?: string };
+      webBundle?: { sha?: string; shortSha?: string; builtAt?: string; bundleUrl?: string; sha256?: string; zipSha256?: string };
     };
     const remoteSha = String(manifest?.webBundle?.sha || '').trim();
     const remoteBuiltAt = String(manifest?.webBundle?.builtAt || manifest?.builtAt || '').trim();
     const bundleUrl = String(manifest?.webBundle?.bundleUrl || '').trim();
+    const expectedZipSha256 = String(
+      manifest?.webBundle?.zipSha256 || manifest?.webBundle?.sha256 || ''
+    )
+      .trim()
+      .toLowerCase();
     if (!remoteSha || !bundleUrl || !isTrustedWebOtaBundleUrl(bundleUrl)) return;
 
     const rootDir = resolveWebOtaRoot();
@@ -348,6 +354,17 @@ async function checkAndApplyWebOtaInBackground(bundledMeta: DesktopBuildMeta): P
     });
     if (!zipRes.ok) return;
     const zipBuf = Buffer.from(await zipRes.arrayBuffer());
+    if (expectedZipSha256) {
+      if (!/^[0-9a-f]{64}$/.test(expectedZipSha256)) {
+        throw new Error('웹 업데이트 매니페스트의 SHA-256 형식이 올바르지 않습니다.');
+      }
+      const actualZipSha256 = createHash('sha256').update(zipBuf).digest('hex');
+      if (actualZipSha256 !== expectedZipSha256) {
+        throw new Error(
+          `웹 업데이트 번들 SHA-256 검증 실패 (기대=${expectedZipSha256.slice(0, 12)}, 실제=${actualZipSha256.slice(0, 12)})`
+        );
+      }
+    }
 
     mkdirSync(rootDir, { recursive: true });
     const stagingDir = path.join(rootDir, `staging-${Date.now()}`);
