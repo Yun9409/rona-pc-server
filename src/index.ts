@@ -83,6 +83,8 @@ async function main() {
       await stopEmbeddingServer();
       await stopZonosServer();
       await ctx.manager.unloadAll();
+      await ctx.syncStore.flush();
+      ctx.syncStore.dispose();
     } catch {
       /* 종료 중 오류는 무시 */
     }

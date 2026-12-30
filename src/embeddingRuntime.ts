@@ -576,6 +576,7 @@ async function ensureEmbeddingServer(
         llama: serverCfg.llama_binary_path,
       });
     const env = buildRuntimeEnv(process.env, runtimeInfo, binary);
+    const stderrTail: string[] = [];
     const child = spawn(binary, [...prefixArgs, ...serverArgs], {
       cwd: path.dirname(binary),
       env,
@@ -589,7 +590,6 @@ async function ensureEmbeddingServer(
       }
     });
 
-    const stderrTail: string[] = [];
     const collect = (chunk: Buffer) => {
       const text = chunk.toString('utf8').trim();
       if (!text) return;
@@ -639,12 +639,79 @@ async function ensureEmbeddingServer(
   return embeddingStartPromise;
 }
 
+function estimateSingleTextTokens(text: string): number {
+  if (!text) return 1;
+  let nonAscii = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) > 0x7f) nonAscii += 1;
+  }
+  const ascii = text.length - nonAscii;
+  // 한국어/CJK BPE·SentencePiece 확장을 고려한 보수적 토큰 수 추정 (+BOS/EOS 여유)
+  return Math.max(1, Math.ceil(nonAscii * 0.9 + ascii / 3.2) + 8);
+}
+
 function estimateTokenCount(texts: string[]): number {
   let total = 0;
   for (const t of texts) {
-    total += Math.max(1, Math.ceil(t.length / 2.5));
+    total += estimateSingleTextTokens(t);
   }
   return total;
+}
+
+export function splitOversizedEmbeddingText(text: string, ubatchSize: number, contextSize = ubatchSize): string[] {
+  const safeTokenLimit = Math.max(32, Math.min(ubatchSize, contextSize) - 24);
+  if (estimateSingleTextTokens(text) <= safeTokenLimit) {
+    return [text];
+  }
+  // 최악의 한국어/특수문자 토큰 밀도(문자당 ~1토큰) 기준으로 안전 분할 길이 산정
+  const maxChunkChars = Math.max(64, Math.floor(safeTokenLimit * 0.9));
+  const chunks: string[] = [];
+  let cursor = 0;
+  while (cursor < text.length) {
+    let end = Math.min(text.length, cursor + maxChunkChars);
+    if (end < text.length) {
+      const slice = text.slice(cursor, end);
+      const breakIdx = Math.max(slice.lastIndexOf('\n'), slice.lastIndexOf('. '), slice.lastIndexOf(' '));
+      if (breakIdx >= Math.floor(maxChunkChars * 0.5)) {
+        end = cursor + breakIdx + 1;
+      }
+    }
+    const piece = text.slice(cursor, end).trim();
+    if (piece) chunks.push(piece);
+    if (end <= cursor) break;
+    cursor = end;
+  }
+  return chunks.length > 0 ? chunks : [text.slice(0, maxChunkChars)];
+}
+
+function poolNormalizedVectors(vectors: number[][], weights: number[]): number[] {
+  if (vectors.length === 0) return [];
+  if (vectors.length === 1) return vectors[0];
+  const dims = vectors[0].length;
+  const sum = new Array<number>(dims).fill(0);
+  let totalWeight = 0;
+  for (let i = 0; i < vectors.length; i += 1) {
+    const vec = vectors[i];
+    if (vec.length !== dims) continue;
+    const w = Math.max(1, weights[i] || 1);
+    totalWeight += w;
+    for (let d = 0; d < dims; d += 1) {
+      sum[d] += vec[d] * w;
+    }
+  }
+  if (totalWeight <= 0) return vectors[0];
+  let normSq = 0;
+  for (let d = 0; d < dims; d += 1) {
+    sum[d] /= totalWeight;
+    normSq += sum[d] * sum[d];
+  }
+  const norm = Math.sqrt(normSq);
+  if (norm > 1e-12) {
+    for (let d = 0; d < dims; d += 1) {
+      sum[d] /= norm;
+    }
+  }
+  return sum;
 }
 
 function normalizeUpstreamVectors(payload: unknown, expectedCount: number): {
@@ -749,64 +816,151 @@ export async function runEmbeddings(
   clearIdleTimer();
   try {
     const baseUrl = await ensureEmbeddingServer(serverCfg, runtime, model, logger);
-    const bodyPayload: Record<string, unknown> = {
-      model: model.id,
-      input: preparedInputs.length === 1 ? preparedInputs[0] : preparedInputs,
-    };
-    if (req.encodingFormat) {
-      bodyPayload.encoding_format = req.encodingFormat;
-    }
-
-    let upstreamRes = await fetch(`${baseUrl}/v1/embeddings`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(bodyPayload),
-      signal: AbortSignal.timeout(120_000),
-    });
-
-    if (upstreamRes.status === 404) {
-      upstreamRes = await fetch(`${baseUrl}/embedding`, {
+    const requestUpstreamBatch = async (
+      batchTexts: string[]
+    ): Promise<{
+      ok: true;
+      vectors: number[][];
+      promptTokens?: number;
+      totalTokens?: number;
+    } | { ok: false; status: number; detail: string }> => {
+      const bodyPayload: Record<string, unknown> = {
+        model: model.id,
+        input: batchTexts.length === 1 ? batchTexts[0] : batchTexts,
+      };
+      if (req.encodingFormat) {
+        bodyPayload.encoding_format = req.encodingFormat;
+      }
+      let upstreamRes = await fetch(`${baseUrl}/v1/embeddings`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content: preparedInputs }),
+        body: JSON.stringify(bodyPayload),
         signal: AbortSignal.timeout(120_000),
       });
-    }
+      if (upstreamRes.status === 404) {
+        upstreamRes = await fetch(`${baseUrl}/embedding`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ content: batchTexts }),
+          signal: AbortSignal.timeout(120_000),
+        });
+      }
+      if (!upstreamRes.ok) {
+        const detail = await upstreamRes.text().catch(() => '');
+        return { ok: false, status: upstreamRes.status, detail };
+      }
+      const upstreamJson = (await upstreamRes.json()) as unknown;
+      const normalized = normalizeUpstreamVectors(upstreamJson, batchTexts.length);
+      if (normalized.vectors.length !== batchTexts.length || normalized.vectors.some((v) => v.length === 0)) {
+        throw new EmbeddingRuntimeError(
+          502,
+          `임베딩 벡터 개수가 일치하지 않습니다 (요청 ${batchTexts.length}건, 응답 ${normalized.vectors.length}건).`,
+          'embedding_count_mismatch'
+        );
+      }
+      return {
+        ok: true,
+        vectors: normalized.vectors,
+        promptTokens: normalized.promptTokens,
+        totalTokens: normalized.totalTokens,
+      };
+    };
 
-    if (!upstreamRes.ok) {
-      const detail = await upstreamRes.text().catch(() => '');
+    const embedSingleWithSplitRetry = async (text: string, depth = 0): Promise<number[]> => {
+      const attempt = await requestUpstreamBatch([text]);
+      if (attempt.ok) {
+        return attempt.vectors[0];
+      }
+      if (attempt.status === 500 && text.length > 48 && depth < 4) {
+        const mid = Math.floor(text.length / 2);
+        const left = text.slice(0, mid).trim();
+        const right = text.slice(mid).trim();
+        const subParts = [left, right].filter((s) => s.length > 0);
+        if (subParts.length >= 2) {
+          logger?.(
+            `[embedding] 단건 HTTP 500 감지 — 텍스트(${text.length}자)를 ${subParts.length}개 안전 구간으로 분할 재시도합니다 (depth=${depth + 1}).`
+          );
+          const subVecs: number[][] = [];
+          const subWeights: number[] = [];
+          for (const part of subParts) {
+            subVecs.push(await embedSingleWithSplitRetry(part, depth + 1));
+            subWeights.push(part.length);
+          }
+          return poolNormalizedVectors(subVecs, subWeights);
+        }
+        const truncated = text.slice(0, Math.max(32, Math.floor(text.length * 0.6)));
+        return embedSingleWithSplitRetry(truncated, depth + 1);
+      }
       throw new EmbeddingRuntimeError(
-        upstreamRes.status >= 500 ? 502 : upstreamRes.status,
-        `임베딩 생성에 실패했습니다 (${upstreamRes.status})${detail ? `: ${detail.slice(0, 240)}` : ''}`,
+        attempt.status >= 500 ? 502 : attempt.status,
+        `임베딩 생성에 실패했습니다 (${attempt.status})${attempt.detail ? `: ${attempt.detail.slice(0, 240)}` : ''}`,
         'embedding_upstream_error'
       );
-    }
+    };
 
-    const upstreamJson = (await upstreamRes.json()) as unknown;
-    const normalized = normalizeUpstreamVectors(upstreamJson, preparedInputs.length);
-    if (normalized.vectors.length !== preparedInputs.length || normalized.vectors.some((v) => v.length === 0)) {
-      throw new EmbeddingRuntimeError(
-        502,
-        `임베딩 벡터 개수가 일치하지 않습니다 (요청 ${preparedInputs.length}건, 응답 ${normalized.vectors.length}건).`,
-        'embedding_count_mismatch'
+    // 1) ubatchSize 초과 긴 청크는 사전 분할해 llama-server HTTP 500(batch overflow)을 예방
+    const splitPlan = preparedInputs.map((text) =>
+      splitOversizedEmbeddingText(text, emb.ubatchSize, emb.contextSize)
+    );
+    const hasOversized = splitPlan.some((chunks) => chunks.length > 1);
+    let finalVectors: number[][] = [];
+    let promptTokens: number | undefined;
+    let totalTokens: number | undefined;
+
+    if (!hasOversized) {
+      const batchAttempt = await requestUpstreamBatch(preparedInputs);
+      if (batchAttempt.ok) {
+        finalVectors = batchAttempt.vectors;
+        promptTokens = batchAttempt.promptTokens;
+        totalTokens = batchAttempt.totalTokens;
+      } else if (batchAttempt.status === 500) {
+        logger?.(
+          `[embedding] 배치 요청(${preparedInputs.length}건) HTTP 500 감지 — 단건 분할 재시도로 복구합니다.`
+        );
+        for (const text of preparedInputs) {
+          finalVectors.push(await embedSingleWithSplitRetry(text, 0));
+        }
+      } else {
+        throw new EmbeddingRuntimeError(
+          batchAttempt.status >= 500 ? 502 : batchAttempt.status,
+          `임베딩 생성에 실패했습니다 (${batchAttempt.status})${batchAttempt.detail ? `: ${batchAttempt.detail.slice(0, 240)}` : ''}`,
+          'embedding_upstream_error'
+        );
+      }
+    } else {
+      logger?.(
+        `[embedding] ubatchSize(${emb.ubatchSize}) 초과 긴 입력 감지 — 안전 길이로 분할해 풀링 임베딩을 생성합니다.`
       );
+      for (const chunks of splitPlan) {
+        if (chunks.length === 1) {
+          finalVectors.push(await embedSingleWithSplitRetry(chunks[0], 0));
+        } else {
+          const subVecs: number[][] = [];
+          const subWeights: number[] = [];
+          for (const chunk of chunks) {
+            subVecs.push(await embedSingleWithSplitRetry(chunk, 0));
+            subWeights.push(chunk.length);
+          }
+          finalVectors.push(poolNormalizedVectors(subVecs, subWeights));
+        }
+      }
     }
 
     const estTokens = estimateTokenCount(preparedInputs);
-    const promptTokens = normalized.promptTokens ?? estTokens;
-    const totalTokens = normalized.totalTokens ?? promptTokens;
+    const resolvedPromptTokens = promptTokens ?? estTokens;
+    const resolvedTotalTokens = totalTokens ?? resolvedPromptTokens;
 
     return {
       object: 'list',
-      data: normalized.vectors.map((embedding, index) => ({
+      data: finalVectors.map((embedding, index) => ({
         object: 'embedding',
         index,
         embedding,
       })),
       model: model.id,
       usage: {
-        prompt_tokens: promptTokens,
-        total_tokens: totalTokens,
+        prompt_tokens: resolvedPromptTokens,
+        total_tokens: resolvedTotalTokens,
       },
     };
   } finally {

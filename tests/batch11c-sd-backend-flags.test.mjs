@@ -91,7 +91,7 @@ describe('Batch 11-C: SD --backend / --params-backend migration, legacy fallback
     assert.equal(built.args.includes('--vae-on-cpu'), true);
   });
 
-  it('3. 8GB GPU keeps --vae-on-cpu auto-unlock, switches TE to --backend te=cpu with diagnostic metrics, and avoids duplicate flags', () => {
+  it('3. 8GB GPU keeps --vae-on-cpu auto-unlock, preserves --auto-fit by skipping --params-backend *=cpu, switches TE to --backend te=cpu with 2048 MiB safety margin, and avoids duplicate flags', () => {
     const sdLogs = [];
     const built = buildSdArgs({
       host: '127.0.0.1',
@@ -109,14 +109,19 @@ describe('Batch 11-C: SD --backend / --params-backend migration, legacy fallback
     assert.ok(backendIdx >= 0);
     assert.equal(built.args[backendIdx + 1], 'te=cpu', 'VAE auto-unlock must keep vae=cpu off on 8GB GPU');
     assert.equal(built.args.includes('--vae-on-cpu'), false);
-    assert.equal(built.args[built.args.indexOf('--params-backend') + 1], '*=cpu');
+    assert.equal(
+      built.args.includes('--params-backend'),
+      false,
+      '8GB GPU must not emit --params-backend *=cpu by default so --auto-fit remains active'
+    );
     assert.ok(built.warnings.some((w) => w.includes('--vae-on-cpu')));
+    assert.ok(built.warnings.some((w) => w.includes('--auto-fit')));
 
     const diagWarning = built.warnings.find((w) => w.includes('effectiveFreeVramMb=') && w.includes('teMb=') && w.includes('teSafetyMarginMb='));
     assert.ok(diagWarning, 'sdArgs warning must report effectiveFreeVramMb, teMb, teSafetyMarginMb');
     assert.match(diagWarning, /effectiveFreeVramMb=4800/);
     assert.match(diagWarning, /teMb=4608/);
-    assert.match(diagWarning, /teSafetyMarginMb=1024/);
+    assert.match(diagWarning, /teSafetyMarginMb=2048/);
     assert.equal(sdLogs.length, 1);
 
     // Extra args deduplication: merging into existing --backend and skipping duplicate --params-backend
@@ -143,7 +148,7 @@ describe('Batch 11-C: SD --backend / --params-backend migration, legacy fallback
     assert.equal(deduped.args.includes('--clip-on-cpu'), false);
   });
 
-  it('4. gpu.ts recommendedSdPreset logs effectiveFreeVramMb, teMb, teSafetyMarginMb when 8GB GPU auto-switches te=cpu', () => {
+  it('4. gpu.ts recommendedSdPreset logs effectiveFreeVramMb, teMb, teSafetyMarginMb (2048 MiB) when 8GB GPU auto-switches te=cpu and keeps offload_to_cpu=false + vae_tiling=true', () => {
     const gpuLogs = [];
     const tightPreset = recommendedSdPreset(
       CPU_SAMPLE,
@@ -152,11 +157,13 @@ describe('Batch 11-C: SD --backend / --params-backend migration, legacy fallback
     );
     assert.equal(tightPreset.clip_on_cpu, true);
     assert.equal(tightPreset.vae_on_cpu, false);
+    assert.equal(tightPreset.offload_to_cpu, false);
+    assert.equal(tightPreset.vae_tiling, true);
     assert.equal(gpuLogs.length, 1);
     assert.match(gpuLogs[0], /te=cpu/);
     assert.match(gpuLogs[0], /effectiveFreeVramMb=4800/);
     assert.match(gpuLogs[0], /teMb=4608/);
-    assert.match(gpuLogs[0], /teSafetyMarginMb=1024/);
+    assert.match(gpuLogs[0], /teSafetyMarginMb=2048/);
 
     const fitsLogs = [];
     const fitsPreset = recommendedSdPreset(
@@ -165,6 +172,8 @@ describe('Batch 11-C: SD --backend / --params-backend migration, legacy fallback
       { estimatedTextEncoderBytes: 4.2 * 1024 * 1024 * 1024, logger: (m) => fitsLogs.push(m) }
     );
     assert.equal(fitsPreset.clip_on_cpu, false);
+    assert.equal(fitsPreset.offload_to_cpu, false);
+    assert.equal(fitsPreset.vae_tiling, true);
     assert.equal(fitsLogs.length, 0);
   });
 });

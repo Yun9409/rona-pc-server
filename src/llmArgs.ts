@@ -256,6 +256,7 @@ export interface BmoeArgsInput {
   gpuVramFreeMb?: number;
   cpu?: Partial<CpuInfo>;
   disableAutoRowStream?: boolean;
+  platform?: NodeJS.Platform;
 }
 
 const BMOE_SUPPORTED_KV_TYPES = new Set([
@@ -303,12 +304,32 @@ export function buildBmoeArgs(input: BmoeArgsInput): LlamaArgsResult {
       ? input.modelSizeBytes
       : 0;
 
+  const targetPlatform = input.platform ?? process.platform;
+  const gpuVramMb =
+    typeof input.gpuVramTotalMb === 'number' && Number.isFinite(input.gpuVramTotalMb) && input.gpuVramTotalMb > 0
+      ? Math.round(input.gpuVramTotalMb)
+      : 0;
+  let effectiveCtxSize = p.ctx_size;
+  if (
+    targetPlatform === 'win32' &&
+    p.bmoe_auto_plan !== false &&
+    gpuVramMb >= 6500 &&
+    gpuVramMb <= 12800 &&
+    p.ctx_size >= 65536
+  ) {
+    effectiveCtxSize = 32768;
+    warnings.push(
+      `Windows ${Math.round(gpuVramMb / 1024)}GB VRAM --auto 환경에서 대형 컨텍스트(${p.ctx_size})는 WDDM 스왑 크래시를 유발할 수 있어 안전 상한 32768로 제한했습니다.`
+    );
+  }
+  const effectivePreset: LlmPreset = effectiveCtxSize === p.ctx_size ? p : { ...p, ctx_size: effectiveCtxSize };
+
   if (p.bmoe_auto_plan !== false) add(['--auto']);
   else add(['--no-auto']);
   add(['--no-api-key']);
   g.push(['--host', input.host]);
   g.push(['--port', String(input.port)]);
-  add(['--ctx-size', '-c'], p.ctx_size);
+  add(['--ctx-size', '-c'], effectiveCtxSize);
   g.push(['-m', input.modelPath]);
   if (input.dataDir) add(['--data-dir'], input.dataDir);
   if (input.modelsDir) add(['--models-dir'], input.modelsDir);
@@ -431,7 +452,7 @@ export function buildBmoeArgs(input: BmoeArgsInput): LlamaArgsResult {
     rawBmoeCtxCp === 0
       ? 0
       : rawBmoeCtxCp < 0 || rawBmoeCtxCp === 16
-        ? resolveAdaptiveBmoeCtxCheckpoints(p.ctx_size, hostRamMb, modelBytes)
+        ? resolveAdaptiveBmoeCtxCheckpoints(effectiveCtxSize, hostRamMb, modelBytes)
         : rawBmoeCtxCp;
   if (effectiveBmoeCtxCp > 0 && probe?.ok && probe.flags.has('--ctx-checkpoints') && !hasExtraBmoeFlag(['--ctx-checkpoints'])) {
     add(['--ctx-checkpoints'], effectiveBmoeCtxCp);
@@ -595,7 +616,7 @@ export function buildBmoeArgs(input: BmoeArgsInput): LlamaArgsResult {
   if (uniqueDropped.length > 0) {
     warnings.push(`현재 bmoe-server가 지원하지 않아 제외한 옵션: ${uniqueDropped.join(', ')}`);
   }
-  return { args: filtered.args, warnings, droppedFlags, preset: p };
+  return { args: filtered.args, warnings, droppedFlags, preset: effectivePreset };
 }
 
 /** llama-server 실행 인자를 만듭니다. 현재 바이너리가 지원하는 플래그만 남깁니다. */

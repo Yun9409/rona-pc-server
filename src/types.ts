@@ -289,6 +289,7 @@ export interface AudioConfig {
   externalCloneApiFormat: ExternalCloneApiFormat;
   koreanTextNormalize: boolean;
   readNarration: boolean;
+  voxcpm2FastCache?: boolean;
 }
 
 export interface SdUpscaleRequest {

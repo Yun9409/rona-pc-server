@@ -1655,6 +1655,12 @@ async function stopEmbeddedPcServerOnly(): Promise<void> {
     } catch {
       /* ignore */
     }
+    try {
+      await runWithTimeout(() => ctxRef.syncStore.flush(), 2000, 'syncStore.flush');
+      ctxRef.syncStore.dispose();
+    } catch {
+      /* ignore */
+    }
     const res = await runWithTimeout(
       () => ctxRef.manager.unloadAll({ timeoutMs: 4500 }),
       STOP_SUBSYSTEM_TIMEOUT_MS,

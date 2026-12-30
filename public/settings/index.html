@@ -815,6 +815,34 @@
       } })
     ]));
     root.appendChild(box);
+    var voxFastEnabled = Boolean(w.audio && w.audio.voxcpm2FastCache);
+    var voxFastCheck = el('input', { type: 'checkbox' });
+    voxFastCheck.checked = voxFastEnabled;
+    var voxFastBusy = false;
+    voxFastCheck.addEventListener('change', function () {
+      if (voxFastBusy) return;
+      voxFastBusy = true;
+      voxFastCheck.disabled = true;
+      var nextVal = Boolean(voxFastCheck.checked);
+      api('/api/audio/config', { method: 'PUT', body: { voxcpm2FastCache: nextVal } }).then(function (r) {
+        if (!state.config.audio) state.config.audio = {};
+        state.config.audio.voxcpm2FastCache = Boolean(r && r.audio ? r.audio.voxcpm2FastCache : nextVal);
+        toast(nextVal ? 'VoxCPM2 빠른 응답 캐시를 켰습니다.' : 'VoxCPM2 빠른 응답 캐시를 껐습니다.', 'ok');
+      }).catch(function (e) {
+        voxFastCheck.checked = !nextVal;
+        toast(e.message, 'err');
+      }).finally(function () {
+        voxFastBusy = false;
+        voxFastCheck.disabled = false;
+      });
+    });
+    var audioCard = el('div', { class: 'card' }, [
+      el('h2', { text: '음성 합성 옵션' }),
+      el('p', { class: 'desc', text: 'PC VoxCPM2 음성 합성의 프롬프트 캐시와 메모리 절약 모드를 선택할 수 있습니다.' }),
+      el('label', { class: 'check' }, [voxFastCheck, el('span', { text: 'VoxCPM2 빠른 응답 캐시 사용' })]),
+      el('div', { class: 'hint', text: '기본값은 꺼짐입니다. 켜면 프롬프트 캐시를 활성화하고 여유 VRAM이 충분할 때 메모리 절약 모드를 해제합니다.' })
+    ]);
+    root.appendChild(audioCard);
     root.appendChild(el('div', { class: 'card' }, [
       el('h2', { text: '접속 안내' }),
       el('dl', { class: 'kv' }, [

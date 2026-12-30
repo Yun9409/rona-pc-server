@@ -43,6 +43,7 @@ export interface SdArgsInput {
   textEncoderBytes?: number;
   forceVaeOnCpu?: boolean;
   forceClipOnCpu?: boolean;
+  forceOffloadToCpu?: boolean;
   logger?: (msg: string) => void;
   preset: SdPreset;
   probe: HelpProbe | null;
@@ -427,8 +428,9 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
     input.textEncoderBytes > 0
       ? input.textEncoderBytes / (1024 * 1024)
       : 0;
-  const effectiveFreeVramMb = gpuFreeVramMb > 0 ? gpuFreeVramMb : Math.max(0, gpuVramMb - 768);
-  const teSafetyMarginMb = 1024;
+  const osReserveMb = input.gpu?.backend === 'cuda' && process.platform === 'win32' ? 1024 : 768;
+  const effectiveFreeVramMb = gpuFreeVramMb > 0 ? gpuFreeVramMb : Math.max(0, gpuVramMb - osReserveMb);
+  const teSafetyMarginMb = 2048;
   const isHexagonOnlyGroup = (group: ArgGroup): boolean => {
     const flag = (group[0] || '').toLowerCase();
     const joined = group.join(' ').toLowerCase();
@@ -483,7 +485,23 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
     );
   }
 
-  if (p.offload_to_cpu && !extraSpecifiesOffload) {
+  // 8GB+ GPU에서는 --params-backend *=cpu가 sd-server 기본 --auto-fit 자동 메모리 배치를 비활성화하므로
+  // 현대적 sd-server(--params-backend 지원)에서 명시적 요청(forceOffloadToCpu)이 아닌 한 생략해 자동 배치를 유지합니다.
+  let effectiveOffloadToCpu = p.offload_to_cpu;
+  if (
+    p.offload_to_cpu &&
+    supportsParamsBackendFlag &&
+    gpuVramMb >= 6500 &&
+    !input.forceOffloadToCpu &&
+    !extraSpecifiesOffload
+  ) {
+    effectiveOffloadToCpu = false;
+    attnWarnings.push(
+      `VRAM ${Math.round(gpuVramMb)} MiB 환경에서는 자동 메모리 배치(--auto-fit)를 유지하기 위해 강제 전체 CPU 오프로드(--params-backend *=cpu)를 생략합니다.`
+    );
+  }
+
+  if (effectiveOffloadToCpu && !extraSpecifiesOffload) {
     if (supportsParamsBackendFlag) {
       add(['--params-backend'], '*=cpu');
     } else {
@@ -552,7 +570,7 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
   if (p.threads > 0) {
     add(['--threads', '-t'], p.threads);
   } else if (
-    (effectiveClipOnCpu || effectiveVaeOnCpu || p.offload_to_cpu) &&
+    (effectiveClipOnCpu || effectiveVaeOnCpu || effectiveOffloadToCpu) &&
     !extraFlags.has('--threads') &&
     !extraFlags.has('-t')
   ) {

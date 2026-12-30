@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import {
@@ -249,6 +249,7 @@ export function defaultAudioConfig(): AudioConfig {
     externalCloneApiFormat: 'openai_speech',
     koreanTextNormalize: true,
     readNarration: false,
+    voxcpm2FastCache: false,
   };
 }
 
@@ -298,6 +299,10 @@ export function sanitizeAudioConfig(
     ),
     koreanTextNormalize: bool(src.koreanTextNormalize, base.koreanTextNormalize ?? defaults.koreanTextNormalize),
     readNarration: bool(src.readNarration, base.readNarration ?? defaults.readNarration),
+    voxcpm2FastCache: bool(
+      src.voxcpm2FastCache,
+      Boolean(base.voxcpm2FastCache ?? defaults.voxcpm2FastCache)
+    ),
   };
 }
 
@@ -1172,11 +1177,52 @@ export function sanitizeConfig(input: unknown, base: ServerConfig): ServerConfig
   };
 }
 
+const TRANSIENT_FS_LOCK_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'EAGAIN']);
+
+function sleepSyncBrief(ms: number): void {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(1, ms));
+  } catch {
+    const end = Date.now() + Math.max(1, ms);
+    while (Date.now() < end) {
+      /* fallback busy wait */
+    }
+  }
+}
+
+function isTransientFsLockError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | null)?.code;
+  return typeof code === 'string' && TRANSIENT_FS_LOCK_CODES.has(code);
+}
+
 function atomicWriteJson(file: string, data: unknown): void {
   mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp`;
-  writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
-  renameSync(tmp, file);
+  const tmp = `${file}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
+  const serialized = JSON.stringify(data, null, 2);
+  try {
+    writeFileSync(tmp, serialized, 'utf8');
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        renameSync(tmp, file);
+        return;
+      } catch (err) {
+        lastErr = err;
+        if (!isTransientFsLockError(err) || attempt === 4) {
+          throw err;
+        }
+        sleepSyncBrief(20 * (attempt + 1));
+      }
+    }
+    if (lastErr) throw lastErr;
+  } catch (err) {
+    try {
+      if (existsSync(tmp)) unlinkSync(tmp);
+    } catch {
+      /* ignore tmp cleanup error */
+    }
+    throw err;
+  }
 }
 
 export function configFilePath(): string {
@@ -1189,12 +1235,19 @@ export function presetsFilePath(): string {
 
 function readRawJsonObject(file: string): Record<string, unknown> | null {
   if (!existsSync(file)) return null;
-  try {
-    const parsed = JSON.parse(readFileSync(file, 'utf8')) as unknown;
-    return isPlainObject(parsed) ? parsed : null;
-  } catch {
-    return null;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      const parsed = JSON.parse(readFileSync(file, 'utf8')) as unknown;
+      return isPlainObject(parsed) ? parsed : null;
+    } catch (err) {
+      if (attempt < 4 && (isTransientFsLockError(err) || err instanceof SyntaxError)) {
+        sleepSyncBrief(20 * (attempt + 1));
+        continue;
+      }
+      return null;
+    }
   }
+  return null;
 }
 
 export function configBackupFilePath(): string {
@@ -1205,7 +1258,13 @@ export function loadConfig(): ServerConfig {
   const base = defaultConfig();
   const file = configFilePath();
   const bakFile = configBackupFilePath();
-  if (!existsSync(file)) {
+  let filePresent = existsSync(file);
+  if (!filePresent) {
+    // Windows에서 atomic rename 직후 짧은 순간 existsSync가 false로 보일 수 있어 짧게 재확인합니다.
+    sleepSyncBrief(25);
+    filePresent = existsSync(file);
+  }
+  if (!filePresent) {
     const bakRaw = readRawJsonObject(bakFile);
     if (bakRaw && typeof bakRaw.auth_token === 'string' && bakRaw.auth_token.trim()) {
       const recovered = sanitizeConfig(bakRaw, base);
@@ -1220,9 +1279,14 @@ export function loadConfig(): ServerConfig {
     const bakRaw = readRawJsonObject(bakFile);
     if (bakRaw && typeof bakRaw.auth_token === 'string' && bakRaw.auth_token.trim()) {
       const recovered = sanitizeConfig(bakRaw, base);
-      atomicWriteJson(file, recovered);
+      try {
+        atomicWriteJson(file, recovered);
+      } catch {
+        /* 일시 잠금 중 복구 쓰기 실패 시 메모리 상 복구 설정만 반환 */
+      }
       return recovered;
     }
+    // 기존 config.json이 존재하나 일시 잠금·손상으로 읽지 못한 경우 새 랜덤 토큰으로 덮어쓰지 않습니다.
     return base;
   }
   // 기존 사용자의 config.json 값(특히 사용자 지정 고정 비밀번호)은 재시작·업데이트 시 절대 랜덤 토큰으로 덮어쓰지 않습니다.

@@ -381,6 +381,9 @@ export interface AudioRuntimeStatus {
     installed: boolean;
     modelPath: string;
     active: boolean;
+    fastCache?: boolean;
+    promptCacheSlots?: number;
+    memSaver?: boolean;
   };
   qwen3Tts?: {
     runtimeInstalled: boolean;
@@ -1000,6 +1003,7 @@ interface ManagedAudioCppServer {
   modelPath: string;
   voicesDir: string;
   configPath: string;
+  sessionSignature?: string;
   getRecentStderr: () => string;
   getRecentStdout: () => string;
 }
@@ -1013,6 +1017,9 @@ export interface AudioCppServerParams {
   backend: ZonosBackend;
   port: number;
   voicesDirPath: string;
+  voxcpm2FastCache?: boolean;
+  vramFreeMb?: number;
+  vramTotalMb?: number;
   spawnImpl?: typeof spawn;
   signal?: AbortSignal;
   waitTimeoutMs?: number;
@@ -1267,11 +1274,49 @@ export function buildZonosServerConfigPayload(params: {
   };
 }
 
+export const VOXCPM2_FAST_CACHE_PROMPT_SLOTS = 4;
+export const VOXCPM2_MEM_SAVER_OFF_MIN_FREE_VRAM_MB = 6144;
+export const VOXCPM2_MEM_SAVER_OFF_MIN_TOTAL_VRAM_MB = 10240;
+
+export function resolveVoxCpm2SessionOptions(params?: {
+  fastCache?: boolean;
+  backend?: ZonosBackend;
+  vramFreeMb?: number;
+  vramTotalMb?: number;
+}): { memSaver: boolean; promptCacheSlots: number } {
+  if (params?.fastCache !== true) {
+    return { memSaver: true, promptCacheSlots: 0 };
+  }
+  const freeMb =
+    typeof params.vramFreeMb === 'number' && Number.isFinite(params.vramFreeMb) ? params.vramFreeMb : 0;
+  const totalMb =
+    typeof params.vramTotalMb === 'number' && Number.isFinite(params.vramTotalMb) ? params.vramTotalMb : 0;
+  const hasRoomyVram =
+    params.backend === 'cpu'
+      ? false
+      : freeMb > 0
+        ? freeMb >= VOXCPM2_MEM_SAVER_OFF_MIN_FREE_VRAM_MB
+        : totalMb >= VOXCPM2_MEM_SAVER_OFF_MIN_TOTAL_VRAM_MB;
+  return {
+    memSaver: !hasRoomyVram,
+    promptCacheSlots: VOXCPM2_FAST_CACHE_PROMPT_SLOTS,
+  };
+}
+
 export function buildVoxCpm2ServerConfigPayload(params: {
   modelPath: string;
   backend: ZonosBackend;
   task?: 'clon' | 'vdes' | 'tts';
+  fastCache?: boolean;
+  vramFreeMb?: number;
+  vramTotalMb?: number;
 }) {
+  const session = resolveVoxCpm2SessionOptions({
+    fastCache: params.fastCache,
+    backend: params.backend,
+    vramFreeMb: params.vramFreeMb,
+    vramTotalMb: params.vramTotalMb,
+  });
   return {
     models: [
       {
@@ -1282,8 +1327,8 @@ export function buildVoxCpm2ServerConfigPayload(params: {
         mode: 'offline',
         backend: params.backend,
         session_options: {
-          'voxcpm2.mem_saver': true,
-          'voxcpm2.prompt_cache_slots': 0,
+          'voxcpm2.mem_saver': session.memSaver,
+          'voxcpm2.prompt_cache_slots': session.promptCacheSlots,
         },
       },
     ],
@@ -1423,6 +1468,19 @@ async function ensureAudioCppServerInternal(
     throw abortErr;
   }
 
+  const voxSessionOpts =
+    params.family === 'voxcpm2'
+      ? resolveVoxCpm2SessionOptions({
+          fastCache: params.voxcpm2FastCache,
+          backend: params.backend,
+          vramFreeMb: params.vramFreeMb,
+          vramTotalMb: params.vramTotalMb,
+        })
+      : null;
+  const sessionSignature = voxSessionOpts
+    ? `voxcpm2:${voxSessionOpts.memSaver ? 1 : 0}:${voxSessionOpts.promptCacheSlots}`
+    : '';
+
   const baseUrl = `http://127.0.0.1:${params.port}`;
   if (
     activeAudioCppServer &&
@@ -1433,7 +1491,8 @@ async function ensureAudioCppServerInternal(
     activeAudioCppServer.family === params.family &&
     activeAudioCppServer.modelId === params.modelId &&
     activeAudioCppServer.task === params.task &&
-    activeAudioCppServer.modelPath === params.modelPath
+    activeAudioCppServer.modelPath === params.modelPath &&
+    (activeAudioCppServer.sessionSignature || '') === sessionSignature
   ) {
     try {
       const probe = buildBoundedAbortSignal(1200, params.signal);
@@ -1487,6 +1546,9 @@ async function ensureAudioCppServerInternal(
               modelPath: params.modelPath,
               backend: params.backend,
               task: params.task,
+              fastCache: params.voxcpm2FastCache,
+              vramFreeMb: params.vramFreeMb,
+              vramTotalMb: params.vramTotalMb,
             })
           : buildQwen3TtsServerConfigPayload({
               modelId: params.modelId as 'qwen3_tts_base' | 'qwen3_tts_voicedesign' | 'qwen3_tts_customvoice',
@@ -1561,6 +1623,7 @@ async function ensureAudioCppServerInternal(
       modelPath: params.modelPath,
       voicesDir: params.voicesDirPath,
       configPath: cfgPath,
+      sessionSignature,
       getRecentStderr: () => stderrRing.getTail(12),
       getRecentStdout: () => stdoutRing.getTail(8),
     };
@@ -2582,6 +2645,13 @@ export function getAudioStatus(
     };
   });
 
+  const voxSessionForStatus = resolveVoxCpm2SessionOptions({
+    fastCache: Boolean(audio.voxcpm2FastCache),
+    backend: audio.zonosBackend,
+    vramFreeMb: Number(env?.gpu?.vramFreeMb) || 0,
+    vramTotalMb: Number(env?.gpu?.vramTotalMb) || 0,
+  });
+
   return {
     ok: true,
     stt: {
@@ -2624,6 +2694,9 @@ export function getAudioStatus(
       installed: Boolean(voxCpm2Model.modelPath),
       modelPath: voxCpm2Model.modelPath,
       active: activeModelId === 'voxcpm2' || activeTts === 'voxcpm2_tts',
+      fastCache: Boolean(audio.voxcpm2FastCache),
+      promptCacheSlots: voxSessionForStatus.promptCacheSlots,
+      memSaver: voxSessionForStatus.memSaver,
     },
     qwen3Tts: {
       runtimeInstalled: Boolean(audioCppBin),
@@ -3170,12 +3243,21 @@ export function buildVoxCpm2CliArgs(params: {
   referenceText?: string;
   referenceTextVerified?: boolean;
   styleDescription?: string;
+  fastCache?: boolean;
+  vramFreeMb?: number;
+  vramTotalMb?: number;
 }): string[] {
   const hasVoiceRef = Boolean(params.voiceRefPath && params.voiceRefPath.trim());
   if (hasVoiceRef && !existsSync(params.voiceRefPath!.trim())) {
     throw new Error('VoxCPM2 보이스 클로닝에 필요한 참조 음성 파일이 없거나 접근할 수 없습니다.');
   }
   const inputText = formatVoxCpm2VoiceDesignText(params.styleDescription, params.chunk);
+  const session = resolveVoxCpm2SessionOptions({
+    fastCache: params.fastCache,
+    backend: params.backend,
+    vramFreeMb: params.vramFreeMb,
+    vramTotalMb: params.vramTotalMb,
+  });
   const args = [
     '--task',
     hasVoiceRef ? 'clon' : 'tts',
@@ -3186,9 +3268,9 @@ export function buildVoxCpm2CliArgs(params: {
     '--backend',
     params.backend,
     '--session-option',
-    'voxcpm2.mem_saver=true',
+    `voxcpm2.mem_saver=${session.memSaver ? 'true' : 'false'}`,
     '--session-option',
-    'voxcpm2.prompt_cache_slots=0',
+    `voxcpm2.prompt_cache_slots=${session.promptCacheSlots}`,
     '--guidance-scale',
     '2.0',
     '--num-inference-steps',
@@ -3232,6 +3314,9 @@ async function synthesizeVoxCpm2ViaCli(params: {
   referenceText?: string;
   referenceTextVerified?: boolean;
   styleDescription?: string;
+  fastCache?: boolean;
+  vramFreeMb?: number;
+  vramTotalMb?: number;
   signal?: AbortSignal;
   timeoutMs?: number;
 }): Promise<Buffer> {
@@ -3251,6 +3336,9 @@ async function synthesizeVoxCpm2ViaCli(params: {
     referenceText: params.referenceText,
     referenceTextVerified: params.referenceTextVerified,
     styleDescription: params.styleDescription,
+    fastCache: params.fastCache,
+    vramFreeMb: params.vramFreeMb,
+    vramTotalMb: params.vramTotalMb,
   });
 
   const effectiveTimeout =
@@ -3668,7 +3756,8 @@ async function synthesizeQwen3TtsViaCli(params: {
 export async function runVoiceDesign(
   serverCfg: AudioServerCfg,
   body: VoiceDesignRequestBody,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  env?: { gpu?: Pick<GpuInfo, 'backend' | 'vramTotalMb' | 'vramFreeMb'> }
 ): Promise<VoiceDesignResponse> {
   const description = (body.description || '').trim();
   const rawText = (body.text || '').trim();
@@ -3741,6 +3830,9 @@ export async function runVoiceDesign(
               backend: audio.zonosBackend,
               port: audio.zonosPort,
               voicesDirPath: voiceStore.dir,
+              voxcpm2FastCache: Boolean(audio.voxcpm2FastCache),
+              vramFreeMb: env?.gpu?.vramFreeMb,
+              vramTotalMb: env?.gpu?.vramTotalMb,
               signal,
               waitTimeoutMs: Math.max(1000, remainingBudgetMs()),
             },
@@ -3807,6 +3899,9 @@ export async function runVoiceDesign(
             tmpDir,
             chunkIndex: i,
             styleDescription: description,
+            fastCache: Boolean(audio.voxcpm2FastCache),
+            vramFreeMb: env?.gpu?.vramFreeMb,
+            vramTotalMb: env?.gpu?.vramTotalMb,
             signal,
             timeoutMs: rem,
           });
@@ -4383,7 +4478,8 @@ async function synthesizeExternalCloneApi(params: {
 export async function runLocalTts(
   serverCfg: AudioServerCfg,
   body: TtsRequestBody,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  env?: { gpu?: Pick<GpuInfo, 'backend' | 'vramTotalMb' | 'vramFreeMb'> }
 ): Promise<TtsResponse> {
   const rawText = (body.text || '').trim();
   if (!rawText) {
@@ -4628,6 +4724,9 @@ export async function runLocalTts(
               backend: audio.zonosBackend,
               port: audio.zonosPort,
               voicesDirPath: voiceStore.dir,
+              voxcpm2FastCache: Boolean(audio.voxcpm2FastCache),
+              vramFreeMb: env?.gpu?.vramFreeMb,
+              vramTotalMb: env?.gpu?.vramTotalMb,
               signal,
               waitTimeoutMs: Math.max(1000, remainingBudgetMs()),
             },
@@ -4702,6 +4801,9 @@ export async function runLocalTts(
             referenceText,
             ...(referenceTextVerified !== undefined ? { referenceTextVerified } : {}),
             styleDescription: paddedRefWavPath ? undefined : styleDescription,
+            fastCache: Boolean(audio.voxcpm2FastCache),
+            vramFreeMb: env?.gpu?.vramFreeMb,
+            vramTotalMb: env?.gpu?.vramTotalMb,
             signal,
             timeoutMs: rem,
           });

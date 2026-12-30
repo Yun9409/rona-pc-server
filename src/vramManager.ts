@@ -214,6 +214,28 @@ export interface ManagerDeps {
 
 export const SD_FAST_LOSSLESS_PNG_COMPRESSION = 25;
 
+export const SD_SERVER_FATAL_LOAD_RE =
+  /failed to load|cannot open|invalid model|model load failed|out of memory|outofdevicememory|cudaerroroutofmemory|failed to create context|sd_new_ctx failed|unable to load|unsupported model/i;
+
+export const VULKAN_DEVICE_LOST_RE = /VK_ERROR_DEVICE_LOST|\bdevice\s+lost\b/i;
+
+export const ZOMBIE_LLM_HTTP500_THRESHOLD = 3;
+
+export function isVulkanDeviceLostLogLine(line: string): boolean {
+  return VULKAN_DEVICE_LOST_RE.test(String(line || ''));
+}
+
+export function findSdServerFatalLoadLine(lines: readonly string[]): string | null {
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = (lines[i] || '').trim();
+    if (!line) continue;
+    if (SD_SERVER_FATAL_LOAD_RE.test(line)) {
+      return line;
+    }
+  }
+  return null;
+}
+
 const READY_LOG_HINT_RE =
   /http server listening|server is listening|server listening|listening on|serving on|starting the main loop|\bready\b/i;
 
@@ -286,6 +308,7 @@ export function buildSdCliUpscaleArgs(opts: {
   repeats: number;
   tileSize: number;
   backend?: 'cpu' | 'cuda';
+  useGpu?: boolean;
   supportedFlags?: ReadonlySet<string> | null;
   helpOk?: boolean;
 }): string[] {
@@ -327,6 +350,10 @@ export function buildSdCliUpscaleArgs(opts: {
   }
   if (opts.backend && supports('--backend')) {
     args.push('--backend', opts.backend);
+  }
+  const isGpuUpscale = opts.backend !== 'cpu' && opts.useGpu !== false;
+  if (isGpuUpscale && hasProbedFlags && opts.supportedFlags!.has('--conv-direct')) {
+    args.push('--conv-direct', 'on');
   }
   return args;
 }
@@ -576,6 +603,11 @@ interface ManagedProc {
   cachedServerLorasSig?: string;
   cachedServerLoras?: ServerLoraEntry[];
   cachedServerLorasIndex?: ServerLoraLookupIndex;
+  launchGpuInfo?: GpuInfo | null;
+  deviceLostDetected?: boolean;
+  deviceLostLine?: string;
+  consecutiveHttp500Count?: number;
+  zombieReason?: string;
   startedAt: number;
   logs: LogRingBuffer;
   exited: boolean;
@@ -1436,7 +1468,18 @@ export class VramManager extends EventEmitter {
     };
     const emitLine = (t: string) => {
       proc.logs.push(t);
-      if (opts.kind === 'llm') this.pushLlmLog(t);
+      if (opts.kind === 'llm') {
+        this.pushLlmLog(t);
+        if (!proc.deviceLostDetected && VULKAN_DEVICE_LOST_RE.test(t)) {
+          proc.deviceLostDetected = true;
+          proc.deviceLostLine = t;
+          proc.zombieReason = 'Vulkan device lost 감지';
+          this.log(
+            `[${opts.engineKind || 'llm'}] Vulkan device lost 감지 — 좀비 프로세스(pid=${proc.pid})를 종료하고 다음 요청 시 자동 재기동합니다: ${t.slice(0, 180)}`
+          );
+          void this.terminateZombieLlm(proc, 'vulkan_device_lost');
+        }
+      }
       if (opts.kind === 'sd') this.pushSdLog(t);
       for (const l of proc.lineListeners) l(t);
     };
@@ -1516,6 +1559,115 @@ export class VramManager extends EventEmitter {
       /* 이미 종료됨 */
     }
     await waitExit(5000);
+  }
+
+  private isZombieLlm(proc: ManagedProc | null): boolean {
+    if (!proc || proc.exited) return true;
+    return Boolean(proc.deviceLostDetected || (proc.consecutiveHttp500Count ?? 0) >= ZOMBIE_LLM_HTTP500_THRESHOLD);
+  }
+
+  private async terminateZombieLlm(proc: ManagedProc, reason: string): Promise<void> {
+    if (!proc) return;
+    if (this.llm === proc) {
+      this.llm = null;
+    }
+    if (this.parkedBmoe === proc) {
+      this.clearParkedBmoeIdleTimer();
+      this.parkedBmoe = null;
+    }
+    try {
+      await this.stopProc(proc);
+    } catch {
+      /* ignore zombie kill error */
+    }
+    if (!this.llm && !this.sd && !this.video && this.activeRequests === 0) {
+      this.setState('IDLE');
+    }
+    this.log(`[watchdog] 좀비 LLM 프로세스 종료 완료 (${reason}, pid=${proc.pid})`);
+  }
+
+  reportLlmInferenceStatus(
+    port: number,
+    status: number,
+    errorDetail?: string
+  ): { zombieKilled: boolean; reason?: string } {
+    const proc = this.llm && this.llm.port === port ? this.llm : null;
+    if (!proc || proc.exited) {
+      return { zombieKilled: false };
+    }
+    if (status >= 200 && status < 300) {
+      proc.consecutiveHttp500Count = 0;
+      return { zombieKilled: false };
+    }
+    if (errorDetail && VULKAN_DEVICE_LOST_RE.test(errorDetail)) {
+      proc.deviceLostDetected = true;
+      proc.deviceLostLine = errorDetail.slice(0, 200);
+      proc.zombieReason = 'Vulkan device lost 감지';
+      this.log(
+        `[${proc.engineKind || 'llm'}] 응답 오류에서 Vulkan device lost 감지 — 좀비 프로세스를 종료하고 자동 재기동 대기합니다.`
+      );
+      void this.terminateZombieLlm(proc, 'vulkan_device_lost');
+      return { zombieKilled: true, reason: 'vulkan_device_lost' };
+    }
+    if (status >= 500) {
+      const nextCount = (proc.consecutiveHttp500Count ?? 0) + 1;
+      proc.consecutiveHttp500Count = nextCount;
+      if (nextCount >= ZOMBIE_LLM_HTTP500_THRESHOLD) {
+        proc.zombieReason = `연속 HTTP 500 오류(${nextCount}회)`;
+        this.log(
+          `[${proc.engineKind || 'llm'}] 연속 HTTP ${status} 오류 ${nextCount}회 누적 — 좀비 프로세스(pid=${proc.pid})를 종료하고 다음 요청 시 자동 재기동합니다.`
+        );
+        void this.terminateZombieLlm(proc, 'consecutive_http_500');
+        return { zombieKilled: true, reason: 'consecutive_http_500' };
+      }
+    }
+    return { zombieKilled: false };
+  }
+
+  private async waitSdServerReady(
+    proc: ManagedProc,
+    port: number,
+    timeoutMs: number,
+    signal: AbortSignal,
+    label: string
+  ): Promise<void> {
+    await this.waitReady(
+      proc,
+      async () => {
+        const fatalLine = findSdServerFatalLoadLine(proc.logs.tail(30));
+        if (fatalLine) {
+          throw new Error(`${label} 초기화 중 치명적 로드 실패가 감지되었습니다: ${fatalLine}`);
+        }
+        if (!(await tcpReady(port))) {
+          return false;
+        }
+        try {
+          const probeRes = await httpRequest({
+            port,
+            method: 'GET',
+            path: '/sdcpp/v1/capabilities',
+            signal,
+            timeoutMs: 2500,
+          });
+          const fatalAfterProbe = findSdServerFatalLoadLine(proc.logs.tail(30));
+          if (fatalAfterProbe) {
+            throw new Error(`${label} 초기화 중 치명적 로드 실패가 감지되었습니다: ${fatalAfterProbe}`);
+          }
+          if (probeRes.status >= 500) {
+            return false;
+          }
+          return probeRes.status > 0;
+        } catch (err) {
+          if (err instanceof Error && err.message.includes('치명적 로드 실패')) {
+            throw err;
+          }
+          return false;
+        }
+      },
+      timeoutMs,
+      signal,
+      label
+    );
   }
 
   private tail(proc: ManagedProc, n = 8): string {
@@ -2276,7 +2428,7 @@ export class VramManager extends EventEmitter {
 
       if (
         this.llm &&
-        !this.llm.exited &&
+        !this.isZombieLlm(this.llm) &&
         this.llm.engineKind === 'bmoe' &&
         (this.llm.key === key || (this.llm.bmoeCoreKey && this.llm.bmoeCoreKey === bmoeCoreKey))
       ) {
@@ -2304,7 +2456,7 @@ export class VramManager extends EventEmitter {
       // SD/Video 전환 후 빈 상태로 보관된 동일 핵심 런타임 설정 bmoe-server가 있으면 runs/load로 즉시 복원
       if (
         this.parkedBmoe &&
-        !this.parkedBmoe.exited &&
+        !this.isZombieLlm(this.parkedBmoe) &&
         (this.parkedBmoe.key === key || (this.parkedBmoe.bmoeCoreKey && this.parkedBmoe.bmoeCoreKey === bmoeCoreKey))
       ) {
         this.clearParkedBmoeIdleTimer();
@@ -2492,7 +2644,7 @@ export class VramManager extends EventEmitter {
     this.lastLlmActiveBackend = activeBackend;
     this.lastLlmRoutingReason = decision.reason;
 
-    if (this.llm && !this.llm.exited && this.llm.key === key && this.llm.engineKind === 'llama') {
+    if (this.llm && !this.isZombieLlm(this.llm) && this.llm.key === key && this.llm.engineKind === 'llama') {
       return { port: this.llm.port, preset: probeArgs.preset, reused: true };
     }
     this.lastLlmWarnings = [...extraResolutionWarnings, ...probeArgs.warnings];
@@ -3838,6 +3990,17 @@ export class VramManager extends EventEmitter {
       job.warnings.push(...lora.warnings);
       const isCheckpoint = rec.model.category === 'checkpoints';
       const gpuInfo = this.deps.getGpu?.() ?? null;
+      // 상주 sd-server 자체가 점유한 VRAM 때문에 vramFreeMb가 급감해 keyArgs 해시가 흔들리고 재기동되는 현상을 방지합니다.
+      const stableGpuInfo =
+        gpuInfo && this.sd && !this.sd.exited && this.sd.launchGpuInfo
+          ? {
+              ...gpuInfo,
+              vramFreeMb: Math.max(
+                Number(gpuInfo.vramFreeMb) || 0,
+                Number(this.sd.launchGpuInfo.vramFreeMb) || 0
+              ),
+            }
+          : gpuInfo;
       const textEncoderBytes = [rec.clipL, rec.clipG, rec.t5xxl, rec.llmEncoder].reduce(
         (sum, entry) => sum + Math.max(0, Number(entry?.sizeBytes) || 0),
         0
@@ -3845,6 +4008,7 @@ export class VramManager extends EventEmitter {
       const explicitVaeOnCpu =
         rec.req.sd?.vae_on_cpu === true || Boolean(cfg.sd_vae_gpu_default_migrated && preset.vae_on_cpu);
       const explicitClipOnCpu = rec.req.sd?.clip_on_cpu === true;
+      const explicitOffloadToCpu = rec.req.sd?.offload_to_cpu === true;
       const reqCfgScale =
         typeof rec.req.cfg_scale === 'number' && Number.isFinite(rec.req.cfg_scale)
           ? rec.req.cfg_scale
@@ -3865,18 +4029,19 @@ export class VramManager extends EventEmitter {
         hiresUpscalersDir: upscalerMount.dir || undefined,
         loraDir: lora.loraDir || undefined,
         modelDirs: lora.modelDirs.length > 0 ? lora.modelDirs : undefined,
-        gpu: gpuInfo,
+        gpu: stableGpuInfo,
         cfgScale: reqCfgScale,
         forceBatchedCfgOff,
         textEncoderBytes: textEncoderBytes > 0 ? textEncoderBytes : undefined,
         forceVaeOnCpu: explicitVaeOnCpu,
         forceClipOnCpu: explicitClipOnCpu,
+        forceOffloadToCpu: explicitOffloadToCpu,
         preset,
         probe,
       });
       effectiveBatchedCfg = resolveEffectiveSdBatchedCfg({
         preset,
-        gpu: gpuInfo,
+        gpu: stableGpuInfo,
         cfgScale: reqCfgScale,
         forceOff: this.sdBatchedCfgOomFallback,
       });
@@ -3918,9 +4083,10 @@ export class VramManager extends EventEmitter {
         proc.stagedLoraDir = lora.stagedDir;
         proc.hiresUpscalersDir = upscalerMount.dir;
         proc.stagedUpscalersDir = upscalerMount.stagedDir;
+        proc.launchGpuInfo = stableGpuInfo ? { ...stableGpuInfo } : null;
         this.sd = proc;
         try {
-          await this.waitReady(proc, () => tcpReady(port), cfg.sd_load_timeout_sec * 1000, signal, '이미지 모델');
+          await this.waitSdServerReady(proc, port, cfg.sd_load_timeout_sec * 1000, signal, '이미지 모델');
         } catch (err) {
           await this.stopProc(proc);
           if (this.sd === proc) this.sd = null;
@@ -3949,9 +4115,10 @@ export class VramManager extends EventEmitter {
             fallbackProc.stagedLoraDir = lora.stagedDir;
             fallbackProc.hiresUpscalersDir = upscalerMount.dir;
             fallbackProc.stagedUpscalersDir = upscalerMount.stagedDir;
+            fallbackProc.launchGpuInfo = stableGpuInfo ? { ...stableGpuInfo } : null;
             this.sd = fallbackProc;
             try {
-              await this.waitReady(fallbackProc, () => tcpReady(fallbackPort), cfg.sd_load_timeout_sec * 1000, signal, '이미지 모델');
+              await this.waitSdServerReady(fallbackProc, fallbackPort, cfg.sd_load_timeout_sec * 1000, signal, '이미지 모델');
             } catch (fallbackErr) {
               await this.stopProc(fallbackProc);
               if (this.sd === fallbackProc) this.sd = null;
@@ -5161,7 +5328,7 @@ export class VramManager extends EventEmitter {
       });
       this.video = proc;
       rec.upstreamPort = port;
-      await this.waitReady(proc, () => tcpReady(port), Math.max(cfg.sd_load_timeout_sec, 300) * 1000, signal, '영상 모델');
+      await this.waitSdServerReady(proc, port, Math.max(cfg.sd_load_timeout_sec, 300) * 1000, signal, '영상 모델');
       if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
 
       // 3) 지원 출력 포맷(webm 우선, 미지원 시 avi) 확인
@@ -5593,6 +5760,7 @@ export class VramManager extends EventEmitter {
             repeats,
             tileSize: tileSz,
             backend: backendOverride,
+            useGpu: gpu?.backend !== 'cpu' && backendOverride !== 'cpu',
             supportedFlags: cliHelpProbe.flags,
             helpOk: cliHelpProbe.ok,
           });
@@ -5860,7 +6028,7 @@ export class VramManager extends EventEmitter {
           proc.stagedUpscalersDir = upscalerMount.stagedDir;
           this.sd = proc;
           try {
-            await this.waitReady(proc, () => tcpReady(port), cfg.sd_load_timeout_sec * 1000, ac.signal, '업스케일 엔진');
+            await this.waitSdServerReady(proc, port, cfg.sd_load_timeout_sec * 1000, ac.signal, '업스케일 엔진');
           } catch (err) {
             await this.stopProc(proc);
             if (this.sd === proc) this.sd = null;

@@ -90,6 +90,15 @@ const LEADING_PAD_MS = 60;
 const TRAILING_PAD_MS = 180;
 const FRAME_MS = 20;
 
+export interface VoiceBankTombstone {
+  id: string;
+  deletedAt: number;
+  name?: string;
+  elevenLabsVoiceId?: string;
+}
+
+const VOICE_BANK_TOMBSTONE_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+
 export interface VoiceBankEntry {
   id: string;
   name: string;
@@ -146,6 +155,10 @@ export function voicesDir(customRoot?: string): string {
 
 function voicesIndexFile(dir: string): string {
   return path.join(dir, 'index.json');
+}
+
+function voicesTombstonesFile(dir: string): string {
+  return path.join(dir, 'tombstones.json');
 }
 
 function promptTextFile(dir: string): string {
@@ -1245,6 +1258,98 @@ export class VoiceBankStore {
     atomicWriteFile(promptTextFile(this.dir), lines.length > 0 ? `${lines.join('\n')}\n` : '');
   }
 
+  private readTombstonesMap(): Record<string, VoiceBankTombstone> {
+    const file = voicesTombstonesFile(this.dir);
+    if (!existsSync(file)) return {};
+    try {
+      const parsed = JSON.parse(readFileSync(file, 'utf8')) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+      const cutoff = Date.now() - VOICE_BANK_TOMBSTONE_TTL_MS;
+      const out: Record<string, VoiceBankTombstone> = {};
+      let pruned = false;
+      for (const [key, raw] of Object.entries(parsed as Record<string, unknown>)) {
+        if (!isValidVoiceId(key) || !raw || typeof raw !== 'object' || Array.isArray(raw)) {
+          pruned = true;
+          continue;
+        }
+        const rec = raw as Record<string, unknown>;
+        const deletedAt =
+          typeof rec.deletedAt === 'number' && Number.isFinite(rec.deletedAt) && rec.deletedAt > 0
+            ? Math.round(rec.deletedAt)
+            : 0;
+        if (deletedAt <= 0 || deletedAt < cutoff) {
+          pruned = true;
+          continue;
+        }
+        out[key] = {
+          id: key,
+          deletedAt,
+          ...(typeof rec.name === 'string' && rec.name.trim() ? { name: rec.name.trim() } : {}),
+          ...(typeof rec.elevenLabsVoiceId === 'string' && rec.elevenLabsVoiceId.trim()
+            ? { elevenLabsVoiceId: rec.elevenLabsVoiceId.trim() }
+            : {}),
+        };
+      }
+      if (pruned) {
+        try {
+          this.writeTombstonesMap(out);
+        } catch {
+          /* ignore prune write error */
+        }
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  private writeTombstonesMap(map: Record<string, VoiceBankTombstone>): void {
+    mkdirSync(this.dir, { recursive: true });
+    atomicWriteFile(voicesTombstonesFile(this.dir), JSON.stringify(map, null, 2));
+  }
+
+  listTombstones(): VoiceBankTombstone[] {
+    return Object.values(this.readTombstonesMap()).sort((a, b) => b.deletedAt - a.deletedAt);
+  }
+
+  getTombstone(id: string): VoiceBankTombstone | null {
+    if (!isValidVoiceId(id)) return null;
+    const map = this.readTombstonesMap();
+    return map[id] ?? null;
+  }
+
+  recordTombstone(info: {
+    id: string;
+    name?: string;
+    elevenLabsVoiceId?: string;
+    deletedAt?: number;
+  }): VoiceBankTombstone | null {
+    if (!isValidVoiceId(info.id)) return null;
+    const map = this.readTombstonesMap();
+    const deletedAt =
+      typeof info.deletedAt === 'number' && Number.isFinite(info.deletedAt) && info.deletedAt > 0
+        ? Math.round(info.deletedAt)
+        : Date.now();
+    const tomb: VoiceBankTombstone = {
+      id: info.id,
+      deletedAt,
+      ...(info.name?.trim() ? { name: info.name.trim() } : {}),
+      ...(info.elevenLabsVoiceId?.trim() ? { elevenLabsVoiceId: info.elevenLabsVoiceId.trim() } : {}),
+    };
+    map[info.id] = tomb;
+    this.writeTombstonesMap(map);
+    return tomb;
+  }
+
+  clearTombstone(id: string): boolean {
+    if (!isValidVoiceId(id)) return false;
+    const map = this.readTombstonesMap();
+    if (!(id in map)) return false;
+    delete map[id];
+    this.writeTombstonesMap(map);
+    return true;
+  }
+
   list(): VoiceBankEntry[] {
     return this.readEntries().sort((a, b) => b.updatedAt - a.updatedAt);
   }
@@ -1380,6 +1485,7 @@ export class VoiceBankStore {
           latestEntries.push(entry);
         }
         this.writeEntries(latestEntries);
+        this.clearTombstone(voiceId);
       });
 
       return {
@@ -1433,16 +1539,27 @@ export class VoiceBankStore {
     return updated;
   }
 
-  remove(id: string): boolean {
-    if (!isValidVoiceId(id)) return false;
+  removeWithTombstone(id: string): { removed: boolean; deletedAt?: number } {
+    if (!isValidVoiceId(id)) return { removed: false };
     const entries = this.readEntries();
+    const target = entries.find((e) => e.id === id);
+    if (!target) return { removed: false };
     const next = entries.filter((e) => e.id !== id);
-    if (next.length === entries.length) return false;
     for (const file of [this.wavPath(id), this.wav16kPath(id), this.embeddingPath(id)]) {
       rmSync(file, { force: true });
     }
     this.writeEntries(next);
-    return true;
+    const tomb = this.recordTombstone({
+      id,
+      name: target.name,
+      elevenLabsVoiceId: target.elevenLabsVoiceId,
+      deletedAt: Date.now(),
+    });
+    return { removed: true, deletedAt: tomb?.deletedAt };
+  }
+
+  remove(id: string): boolean {
+    return this.removeWithTombstone(id).removed;
   }
 
   readAudioBuffer(id: string): Buffer | null {

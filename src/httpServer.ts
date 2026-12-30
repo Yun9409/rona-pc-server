@@ -784,6 +784,8 @@ async function handleChat(
                     return;
                   }
                   const rawBuf = Buffer.concat(errChunks);
+                  const errDetailText = rawBuf.toString('utf8');
+                  ctx.manager.reportLlmInferenceStatus(port, upStatus, errDetailText);
                   const buf =
                     rawBuf.length > 0
                       ? rawBuf
@@ -819,6 +821,7 @@ async function handleChat(
                   if (!res.writableEnded) res.write(c);
                 });
                 upRes.on('end', () => {
+                  ctx.manager.reportLlmInferenceStatus(port, upStatus);
                   if (!res.writableEnded) res.end();
                   resolve('done_ok');
                 });
@@ -827,6 +830,7 @@ async function handleChat(
                 const chunks: Buffer[] = [];
                 upRes.on('data', (c: Buffer) => chunks.push(c));
                 upRes.on('end', () => {
+                  ctx.manager.reportLlmInferenceStatus(port, upStatus);
                   const buf = Buffer.concat(chunks);
                   if (!res.headersSent) {
                     res.writeHead(upStatus, {
@@ -2501,7 +2505,12 @@ async function route(
   }
   if (method === 'GET' && audioPath === '/api/audio/voices') {
     const store = new VoiceBankStore();
-    sendJson(res, 200, { ok: true, folderPath: store.dir, voices: store.list() });
+    sendJson(res, 200, {
+      ok: true,
+      folderPath: store.dir,
+      voices: store.list(),
+      deletedVoices: store.listTombstones(),
+    });
     return;
   }
   if (method === 'POST' && audioPath === '/api/audio/voices/open-folder') {
@@ -2541,8 +2550,24 @@ async function route(
       return;
     }
     try {
+      const requestedId = pickString(body, 'id');
+      const respectTombstones = pickBool(body, 'respectTombstones') === true;
+      if (respectTombstones && requestedId) {
+        const tombStore = new VoiceBankStore();
+        const existingTomb = tombStore.getTombstone(requestedId);
+        const clientUpdatedAt = pickNumber(body, 'updatedAt') ?? 0;
+        if (existingTomb && existingTomb.deletedAt >= clientUpdatedAt) {
+          sendJson(res, 200, {
+            ok: false,
+            tombstoned: true,
+            id: requestedId,
+            deletedAt: existingTomb.deletedAt,
+          });
+          return;
+        }
+      }
       const imported = await importVoiceIntoBank(ctx.config, {
-        id: pickString(body, 'id'),
+        id: requestedId,
         name: pickString(body, 'name') || pickString(body, 'fileName') || '한국어 보이스',
         audioBase64,
         mimeType: pickString(body, 'mimeType'),
@@ -2606,12 +2631,12 @@ async function route(
       return;
     }
     if (!subAction && method === 'DELETE') {
-      const removed = store.remove(voiceId);
-      if (!removed) {
+      const removedRes = store.removeWithTombstone(voiceId);
+      if (!removedRes.removed) {
         sendError(res, 404, '해당 보이스를 찾을 수 없습니다.');
         return;
       }
-      sendJson(res, 200, { ok: true, id: voiceId });
+      sendJson(res, 200, { ok: true, id: voiceId, deletedAt: removedRes.deletedAt });
       return;
     }
   }
@@ -2668,7 +2693,8 @@ async function route(
         language: pickString(body, 'language') || 'ko',
         provider: pickString(body, 'provider') as Parameters<typeof runVoiceDesign>[1]['provider'],
       },
-      clientAbort.signal
+      clientAbort.signal,
+      { gpu: ctx.gpu }
     );
     if (!res.writableEnded && !res.destroyed) {
       sendJson(res, out.ok ? 200 : (out.statusCode ?? 400), out);
@@ -2729,7 +2755,8 @@ async function route(
         customSpeaker: pickString(body, 'customSpeaker', 'speaker'),
         customInstruction: pickString(body, 'customInstruction', 'instruction'),
       },
-      clientAbort.signal
+      clientAbort.signal,
+      { gpu: ctx.gpu }
     );
     if (!res.writableEnded && !res.destroyed) {
       sendJson(res, out.ok ? 200 : (out.statusCode ?? 400), out);

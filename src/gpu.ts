@@ -332,9 +332,10 @@ export function recommendedSdPreset(
     ((estModelMb > 0 && estModelMb > vramMb * 0.65) || (freeVramMb > 0 && freeVramMb < 8500));
   const gpuCanKeepTeAndVae = highVram || (midHighVram && !midHighNeedsOffload);
 
-  // 8GB+ GPU(vramTotalMb >= 6500)에서 DGL 순차 실행 시 여유 VRAM이 텍스트 인코더와 안전 마진을 수용할 수 있으면 GPU 우선
-  const effectiveFreeVramMb = freeVramMb > 0 ? freeVramMb : Math.max(0, vramMb - 768);
-  const teSafetyMarginMb = 1024;
+  // 8GB+ GPU(vramTotalMb >= 6500)에서 DGL 순차 실행 시 여유 VRAM이 텍스트 인코더와 Windows CUDA 안전 마진을 수용할 수 있으면 GPU 우선
+  const osReserveMb = gpu?.backend === 'cuda' && process.platform === 'win32' ? 1024 : 768;
+  const effectiveFreeVramMb = freeVramMb > 0 ? freeVramMb : Math.max(0, vramMb - osReserveMb);
+  const teSafetyMarginMb = 2048;
   const is8gbClassGpu = !isCpuOnly && vramMb >= 6500 && vramMb < 10500;
   let clipOnCpu: boolean;
   if (lowVram) {
@@ -365,7 +366,7 @@ export function recommendedSdPreset(
     ...defaultSdPreset(),
     flash_attn: !isCpuOnly,
     attn_type: isCpuOnly ? 'off' : 'sage',
-    offload_to_cpu: !highVram && !midHighVram,
+    offload_to_cpu: lowVram,
     clip_on_cpu: clipOnCpu,
     vae_on_cpu: lowVram,
     vae_tiling: !gpuCanKeepTeAndVae,

@@ -136,6 +136,8 @@ export type { LlmEngineRoutingDecision } from './ggufMeta';
 export { createHttpServer, isAllowedCorsOrigin } from './httpServer';
 export { describeHttpStatusKo } from './httpStatusMessage';
 export {
+  DEFAULT_ORPHAN_BLOB_GRACE_MS,
+  MAX_FUTURE_CLOCK_SKEW_MS,
   SyncStore,
   inferLegacyMessageIdTimestampMs,
   mergeChatPayload,
@@ -147,6 +149,9 @@ export {
   DEFAULT_ZONOS_IDLE_UNLOAD_MS,
   KOREAN_AUDIO_ARTIFACTS,
   QWEN3_CUSTOM_VOICE_SPEAKERS,
+  VOXCPM2_FAST_CACHE_PROMPT_SLOTS,
+  VOXCPM2_MEM_SAVER_OFF_MIN_FREE_VRAM_MB,
+  VOXCPM2_MEM_SAVER_OFF_MIN_TOTAL_VRAM_MB,
   VOXCPM2_REF_TRAILING_SILENCE_SEC,
   VOXCPM2_TTS_SAMPLE_RATE,
   appendTrailingSilenceToWav,
@@ -161,6 +166,7 @@ export {
   buildVoxCpm2ServerArgs,
   buildVoxCpm2ServerConfigPayload,
   buildVoxCpm2SpeechPayload,
+  resolveVoxCpm2SessionOptions,
   buildZonosServerArgs,
   buildZonosServerConfigPayload,
   buildZonosServerSpeechPayload,
@@ -216,6 +222,7 @@ export {
   resolveActiveEmbeddingModel,
   resolveEmbeddingsDirs,
   runEmbeddings,
+  splitOversizedEmbeddingText,
   startEmbeddingArtifactInstall,
   stopEmbeddingServer,
 } from './embeddingRuntime';
@@ -270,7 +277,7 @@ export {
   stripEmotionTags,
 } from './voiceEmotionProsody';
 export type { PcEmotionSpeedResult, PcProsodySegment } from './voiceEmotionProsody';
-export type { ConditionReferenceAudioInput, ConditionReferenceAudioResult, VoiceBankEntry } from './voiceBankStore';
+export type { ConditionReferenceAudioInput, ConditionReferenceAudioResult, VoiceBankEntry, VoiceBankTombstone } from './voiceBankStore';
 export {
   cancelMobileNode,
   fetchMobileNodeModels,
@@ -411,6 +418,11 @@ export {
   buildSdcppGuidance,
   extractSdCliErrorDetail,
   isSdCliUpscaleRetryableError,
+  findSdServerFatalLoadLine,
+  isVulkanDeviceLostLogLine,
+  SD_SERVER_FATAL_LOAD_RE,
+  VULKAN_DEVICE_LOST_RE,
+  ZOMBIE_LLM_HTTP500_THRESHOLD,
   resolveUniqueSdSeed,
   SD_SEED_MIN,
   SD_SEED_MAX,

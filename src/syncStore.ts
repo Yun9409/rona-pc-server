@@ -1,10 +1,11 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   copyFileSync,
   createReadStream,
   createWriteStream,
   existsSync,
   mkdirSync,
+  promises as fsp,
   readdirSync,
   readFileSync,
   renameSync,
@@ -639,6 +640,62 @@ export function isValidBlobHash(sha256: string): boolean {
   return SHA256_RE.test((sha256 || '').trim().toLowerCase());
 }
 
+export const MAX_FUTURE_CLOCK_SKEW_MS = 60_000;
+export const DEFAULT_ORPHAN_BLOB_GRACE_MS = 24 * 60 * 60 * 1000;
+const SYNC_PERSIST_DEBOUNCE_MS = 150;
+const ORPHAN_BLOB_GC_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const TRANSIENT_FS_RENAME_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'EAGAIN']);
+
+const activeSyncStoreRefs = new Set<WeakRef<SyncStore>>();
+let syncExitHookRegistered = false;
+
+function registerSyncStoreForExitFlush(store: SyncStore): void {
+  activeSyncStoreRefs.add(new WeakRef(store));
+  if (syncExitHookRegistered) return;
+  syncExitHookRegistered = true;
+  process.on('exit', () => {
+    for (const ref of activeSyncStoreRefs) {
+      const target = ref.deref();
+      if (!target) {
+        activeSyncStoreRefs.delete(ref);
+        continue;
+      }
+      try {
+        target.flushSync();
+      } catch {
+        /* ignore exit flush error */
+      }
+    }
+  });
+}
+
+function collectSha256Strings(value: unknown, out: Set<string>, depth = 0): void {
+  if (depth > 16 || value === null || value === undefined) return;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.length === 64 && SHA256_RE.test(trimmed.toLowerCase())) {
+      out.add(trimmed.toLowerCase());
+      return;
+    }
+    if (trimmed.length === 71 && trimmed.toLowerCase().startsWith('sha256:')) {
+      const hash = trimmed.slice(7).toLowerCase();
+      if (SHA256_RE.test(hash)) out.add(hash);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      collectSha256Strings(item, out, depth + 1);
+    }
+    return;
+  }
+  if (typeof value === 'object') {
+    for (const val of Object.values(value as Record<string, unknown>)) {
+      collectSha256Strings(val, out, depth + 1);
+    }
+  }
+}
+
 export class SyncStore {
   readonly syncDir: string;
   readonly stateFile: string;
@@ -648,6 +705,10 @@ export class SyncStore {
   private static readonly MAX_PAYLOAD_JSON_CACHE_ENTRIES = 512;
   private static readonly MAX_PAYLOAD_JSON_CACHE_CHARS = 256 * 1024;
   private readonly payloadJsonCache = new Map<string, string>();
+  private persistTimer: NodeJS.Timeout | null = null;
+  private persistInFlight: Promise<void> | null = null;
+  private persistDirty = false;
+  private gcTimer: NodeJS.Timeout | null = null;
 
   private cacheKey(ns: SyncNamespace, id: string): string {
     return `${ns}:${id}`;
@@ -694,6 +755,15 @@ export class SyncStore {
     mkdirSync(this.syncDir, { recursive: true });
     mkdirSync(this.blobsDir, { recursive: true });
     this.state = this.loadState();
+    registerSyncStoreForExitFlush(this);
+    this.gcTimer = setInterval(() => {
+      try {
+        this.gcOrphanBlobs();
+      } catch {
+        /* ignore periodic GC errors */
+      }
+    }, ORPHAN_BLOB_GC_INTERVAL_MS);
+    this.gcTimer.unref();
   }
 
   private loadState(): SyncDiskState {
@@ -757,11 +827,105 @@ export class SyncStore {
     }
   }
 
+  private makeUniqueTmpPath(targetFile: string): string {
+    return `${targetFile}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
+  }
+
   private persist(): void {
+    this.persistDirty = true;
+    if (this.persistTimer) return;
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null;
+      void this.drainAsyncPersist();
+    }, SYNC_PERSIST_DEBOUNCE_MS);
+  }
+
+  private drainAsyncPersist(): Promise<void> {
+    if (this.persistInFlight) return this.persistInFlight;
+    if (!this.persistDirty) return Promise.resolve();
+    this.persistInFlight = (async () => {
+      while (this.persistDirty) {
+        this.persistDirty = false;
+        const compactJson = JSON.stringify(this.state);
+        const tmp = this.makeUniqueTmpPath(this.stateFile);
+        try {
+          await fsp.mkdir(this.syncDir, { recursive: true });
+          await fsp.writeFile(tmp, compactJson, { encoding: 'utf8', mode: 0o600 });
+          let renamed = false;
+          for (let attempt = 0; attempt < 5; attempt += 1) {
+            try {
+              await fsp.rename(tmp, this.stateFile);
+              renamed = true;
+              break;
+            } catch (err) {
+              const code = (err as NodeJS.ErrnoException | null)?.code;
+              if (!code || !TRANSIENT_FS_RENAME_CODES.has(code) || attempt === 4) {
+                throw err;
+              }
+              await new Promise((r) => setTimeout(r, 25 * (attempt + 1)));
+            }
+          }
+          if (!renamed) {
+            throw new Error('sync state rename failed');
+          }
+        } catch {
+          try {
+            if (existsSync(tmp)) unlinkSync(tmp);
+          } catch {
+            /* ignore tmp cleanup error */
+          }
+        }
+      }
+    })().finally(() => {
+      this.persistInFlight = null;
+      if (this.persistDirty && !this.persistTimer) {
+        void this.drainAsyncPersist();
+      }
+    });
+    return this.persistInFlight;
+  }
+
+  async flush(): Promise<void> {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    while (this.persistDirty || this.persistInFlight) {
+      if (this.persistInFlight) {
+        await this.persistInFlight;
+      } else {
+        await this.drainAsyncPersist();
+      }
+    }
+  }
+
+  flushSync(): void {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    if (!this.persistDirty) return;
+    this.persistDirty = false;
     mkdirSync(this.syncDir, { recursive: true });
-    const tmp = `${this.stateFile}.tmp`;
-    writeFileSync(tmp, JSON.stringify(this.state, null, 2), { encoding: 'utf8', mode: 0o600 });
-    renameSync(tmp, this.stateFile);
+    const tmp = this.makeUniqueTmpPath(this.stateFile);
+    try {
+      writeFileSync(tmp, JSON.stringify(this.state), { encoding: 'utf8', mode: 0o600 });
+      renameSync(tmp, this.stateFile);
+    } catch {
+      try {
+        if (existsSync(tmp)) unlinkSync(tmp);
+      } catch {
+        /* ignore tmp cleanup error */
+      }
+    }
+  }
+
+  dispose(): void {
+    if (this.gcTimer) {
+      clearInterval(this.gcTimer);
+      this.gcTimer = null;
+    }
+    this.flushSync();
   }
 
   subscribe(listener: (event: SyncEventPayload) => void): () => void {
@@ -880,16 +1044,20 @@ export class SyncStore {
         skipped += 1;
         continue;
       }
-      const incomingUpdatedAt =
+      const maxAllowedTs = now + MAX_FUTURE_CLOCK_SKEW_MS;
+      const rawUpdatedAt =
         typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) && raw.updatedAt > 0
           ? Math.round(raw.updatedAt)
           : now;
-      const incomingDeletedAt =
+      const incomingUpdatedAt = rawUpdatedAt > maxAllowedTs ? now : rawUpdatedAt;
+      const rawDeletedAt =
         typeof raw.deletedAt === 'number' && Number.isFinite(raw.deletedAt) && raw.deletedAt > 0
           ? Math.round(raw.deletedAt)
           : raw.deleted === true
             ? Math.max(incomingUpdatedAt, now)
             : undefined;
+      const incomingDeletedAt =
+        rawDeletedAt !== undefined ? (rawDeletedAt > maxAllowedTs ? now : rawDeletedAt) : undefined;
 
       const bucket = this.state.records[raw.namespace];
       const existing = bucket[id];
@@ -1217,11 +1385,103 @@ export class SyncStore {
     if (existsSync(file)) {
       return { ok: true, sha256: clean, deduplicated: true, sizeBytes: statSync(file).size };
     }
-    const tmp = `${file}.tmp`;
+    const tmp = this.makeUniqueTmpPath(file);
     writeFileSync(tmp, data);
     renameSync(tmp, file);
-    writeFileSync(`${file}.meta.json`, JSON.stringify({ sha256: clean, mimeType, sizeBytes: data.length }), 'utf8');
+    const metaFile = `${file}.meta.json`;
+    const metaTmp = this.makeUniqueTmpPath(metaFile);
+    writeFileSync(metaTmp, JSON.stringify({ sha256: clean, mimeType, sizeBytes: data.length }), 'utf8');
+    renameSync(metaTmp, metaFile);
     return { ok: true, sha256: clean, deduplicated: false, sizeBytes: data.length };
+  }
+
+  collectReferencedBlobHashes(): Set<string> {
+    const referenced = new Set<string>();
+    for (const ns of SYNC_NAMESPACES) {
+      for (const rec of Object.values(this.state.records[ns])) {
+        if (rec.deletedAt || rec.deleted) continue;
+        collectSha256Strings(rec.payload, referenced);
+      }
+    }
+    return referenced;
+  }
+
+  gcOrphanBlobs(opts?: {
+    gracePeriodMs?: number;
+    nowMs?: number;
+  }): { scanned: number; removed: number; freedBytes: number } {
+    const gracePeriodMs =
+      typeof opts?.gracePeriodMs === 'number' && Number.isFinite(opts.gracePeriodMs) && opts.gracePeriodMs >= 0
+        ? opts.gracePeriodMs
+        : DEFAULT_ORPHAN_BLOB_GRACE_MS;
+    const nowMs =
+      typeof opts?.nowMs === 'number' && Number.isFinite(opts.nowMs) && opts.nowMs > 0
+        ? opts.nowMs
+        : Date.now();
+    if (!existsSync(this.blobsDir)) {
+      return { scanned: 0, removed: 0, freedBytes: 0 };
+    }
+    const referenced = this.collectReferencedBlobHashes();
+    let entries: string[];
+    try {
+      entries = readdirSync(this.blobsDir);
+    } catch {
+      return { scanned: 0, removed: 0, freedBytes: 0 };
+    }
+
+    let scanned = 0;
+    let removed = 0;
+    let freedBytes = 0;
+
+    for (const name of entries) {
+      const lower = name.toLowerCase();
+      if (SHA256_RE.test(lower)) {
+        scanned += 1;
+        if (referenced.has(lower)) continue;
+        const fullPath = path.join(this.blobsDir, name);
+        try {
+          const st = statSync(fullPath);
+          if (!st.isFile()) continue;
+          if (nowMs - st.mtimeMs < gracePeriodMs) continue;
+          unlinkSync(fullPath);
+          removed += 1;
+          freedBytes += st.size;
+          const metaPath = `${fullPath}.meta.json`;
+          if (existsSync(metaPath)) {
+            try {
+              const mst = statSync(metaPath);
+              unlinkSync(metaPath);
+              freedBytes += mst.size;
+            } catch {
+              /* ignore meta delete error */
+            }
+          }
+        } catch {
+          /* ignore individual file errors */
+        }
+        continue;
+      }
+
+      if (lower.endsWith('.meta.json')) {
+        const stem = lower.slice(0, -'.meta.json'.length);
+        if (!SHA256_RE.test(stem) || referenced.has(stem)) continue;
+        const blobFile = path.join(this.blobsDir, stem);
+        if (existsSync(blobFile)) continue;
+        const metaPath = path.join(this.blobsDir, name);
+        try {
+          const mst = statSync(metaPath);
+          if (!mst.isFile()) continue;
+          if (nowMs - mst.mtimeMs < gracePeriodMs) continue;
+          unlinkSync(metaPath);
+          removed += 1;
+          freedBytes += mst.size;
+        } catch {
+          /* ignore orphan meta delete error */
+        }
+      }
+    }
+
+    return { scanned, removed, freedBytes };
   }
 
   async writeBlobFromStream(
