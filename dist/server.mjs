@@ -2111,6 +2111,7 @@ function recommendedSdPreset(cpu, gpu, opts) {
   const gpuCanKeepTeAndVae = highVram || midHighVram && !midHighNeedsOffload;
   const effectiveFreeVramMb = freeVramMb > 0 ? freeVramMb : Math.max(0, vramMb - 768);
   const teSafetyMarginMb = 1024;
+  const is8gbClassGpu = !isCpuOnly && vramMb >= 6500 && vramMb < 10500;
   let clipOnCpu;
   if (lowVram) {
     clipOnCpu = true;
@@ -2122,6 +2123,14 @@ function recommendedSdPreset(cpu, gpu, opts) {
     clipOnCpu = midHighNeedsOffload;
   } else {
     clipOnCpu = freeVramMb > 0 ? freeVramMb < 5500 : effectiveFreeVramMb < 5500;
+  }
+  if (is8gbClassGpu && clipOnCpu) {
+    const diagLine = `[SD-VRAM-DIAG] 8GB GPU auto-switched te=cpu (effectiveFreeVramMb=${Math.round(effectiveFreeVramMb)}, teMb=${Math.round(estTeMb)}, teSafetyMarginMb=${teSafetyMarginMb}, vramTotalMb=${Math.round(vramMb)})`;
+    if (opts?.logger) {
+      opts.logger(diagLine);
+    } else {
+      console.warn(diagLine);
+    }
   }
   return {
     ...defaultSdPreset(),
@@ -15526,28 +15535,61 @@ function buildSdArgs(input) {
   const teMb = typeof input.textEncoderBytes === "number" && Number.isFinite(input.textEncoderBytes) && input.textEncoderBytes > 0 ? input.textEncoderBytes / (1024 * 1024) : 0;
   const effectiveFreeVramMb = gpuFreeVramMb > 0 ? gpuFreeVramMb : Math.max(0, gpuVramMb - 768);
   const teSafetyMarginMb = 1024;
+  const isHexagonOnlyGroup = (group) => {
+    const flag = (group[0] || "").toLowerCase();
+    const joined = group.join(" ").toLowerCase();
+    return flag.includes("hexagon") || flag.includes("htp") || flag === "--cdsp" || (flag === "--backend" || flag === "--device" || flag === "-dev") && /hexagon|htp|cdsp/.test(joined);
+  };
+  const nonHexExtraGroups = extraGroups.filter((group) => !isHexagonOnlyGroup(group));
+  const nonHexExtraFlags = new Set(
+    nonHexExtraGroups.map((group) => group[0]).filter((f) => typeof f === "string" && f.startsWith("-"))
+  );
+  const extraBackendExpr = nonHexExtraGroups.filter((group) => (group[0] || "").toLowerCase() === "--backend" && group.length >= 2).map((group) => group[1]).join(",");
+  const hasExtraBackendFlag = nonHexExtraFlags.has("--backend");
+  const hasExtraParamsBackendFlag = nonHexExtraFlags.has("--params-backend");
+  const extraSpecifiesTe = nonHexExtraFlags.has("--clip-on-cpu") || /(?:^|,)\s*te\s*=/i.test(extraBackendExpr);
+  const extraSpecifiesVae = nonHexExtraFlags.has("--vae-on-cpu") || /(?:^|,)\s*vae\s*=/i.test(extraBackendExpr);
+  const extraSpecifiesOffload = nonHexExtraFlags.has("--offload-to-cpu") || hasExtraParamsBackendFlag;
+  const supportsBackendFlag = Boolean(probe && probe.ok && probe.flags.has("--backend"));
+  const supportsParamsBackendFlag = Boolean(probe && probe.ok && probe.flags.has("--params-backend"));
   let effectiveClipOnCpu = p.clip_on_cpu;
-  if (gpuVramMb >= 6500 && teMb > 0 && !extraFlags.has("--clip-on-cpu")) {
+  if (gpuVramMb >= 6500 && teMb > 0 && !extraSpecifiesTe) {
     const teFitsOnGpu = teMb + teSafetyMarginMb <= effectiveFreeVramMb;
     if (!p.clip_on_cpu && !teFitsOnGpu) {
       effectiveClipOnCpu = true;
-      attnWarnings.push(
-        `\uC5EC\uC720 VRAM(${Math.round(effectiveFreeVramMb)} MiB)\uC774 \uD14D\uC2A4\uD2B8 \uC778\uCF54\uB354(${Math.round(teMb)} MiB)\uC640 \uC548\uC804 \uB9C8\uC9C4\uC744 \uC218\uC6A9\uD558\uAE30 \uBD80\uC871\uD574 --clip-on-cpu\uB85C \uC790\uB3D9 \uC804\uD658\uD588\uC2B5\uB2C8\uB2E4.`
-      );
+      const targetMode = supportsBackendFlag ? "--backend te=cpu" : "--clip-on-cpu";
+      const diagMsg = `[SD-VRAM-DIAG] \uC5EC\uC720 VRAM(${Math.round(effectiveFreeVramMb)} MiB)\uC774 \uD14D\uC2A4\uD2B8 \uC778\uCF54\uB354(${Math.round(teMb)} MiB)\uC640 \uC548\uC804 \uB9C8\uC9C4(${teSafetyMarginMb} MiB)\uC744 \uC218\uC6A9\uD558\uAE30 \uBD80\uC871\uD574 ${targetMode}\uB85C \uC790\uB3D9 \uC804\uD658\uD588\uC2B5\uB2C8\uB2E4 (effectiveFreeVramMb=${Math.round(effectiveFreeVramMb)}, teMb=${Math.round(teMb)}, teSafetyMarginMb=${teSafetyMarginMb}).`;
+      attnWarnings.push(diagMsg);
+      input.logger?.(diagMsg);
     } else if (p.clip_on_cpu && !input.forceClipOnCpu && teFitsOnGpu) {
       effectiveClipOnCpu = false;
     }
   }
   let effectiveVaeOnCpu = p.vae_on_cpu;
-  if (p.vae_on_cpu && gpuVramMb >= 6500 && !input.forceVaeOnCpu && !extraFlags.has("--vae-on-cpu")) {
+  if (p.vae_on_cpu && gpuVramMb >= 6500 && !input.forceVaeOnCpu && !extraSpecifiesVae) {
     effectiveVaeOnCpu = false;
     attnWarnings.push(
       `VRAM ${Math.round(gpuVramMb)} MiB \uD658\uACBD\uC5D0\uC11C\uB294 VAE CPU \uAC15\uC81C \uC624\uD504\uB85C\uB4DC(--vae-on-cpu)\uB97C \uC790\uB3D9 \uD574\uC81C\uD574 GPU \uB514\uCF54\uB529\uC744 \uC6B0\uC120 \uC0AC\uC6A9\uD569\uB2C8\uB2E4.`
     );
   }
-  if (p.offload_to_cpu) add(["--offload-to-cpu"]);
-  if (effectiveClipOnCpu) add(["--clip-on-cpu"]);
-  if (effectiveVaeOnCpu) add(["--vae-on-cpu"]);
+  if (p.offload_to_cpu && !extraSpecifiesOffload) {
+    if (supportsParamsBackendFlag) {
+      add(["--params-backend"], "*=cpu");
+    } else {
+      add(["--offload-to-cpu"]);
+    }
+  }
+  const autoBackendParts = [];
+  if (supportsBackendFlag) {
+    if (effectiveClipOnCpu && !extraSpecifiesTe) autoBackendParts.push("te=cpu");
+    if (effectiveVaeOnCpu && !extraSpecifiesVae) autoBackendParts.push("vae=cpu");
+    if (autoBackendParts.length > 0 && !hasExtraBackendFlag) {
+      add(["--backend"], autoBackendParts.join(","));
+    }
+  } else {
+    if (effectiveClipOnCpu && !extraSpecifiesTe) add(["--clip-on-cpu"]);
+    if (effectiveVaeOnCpu && !extraSpecifiesVae) add(["--vae-on-cpu"]);
+  }
   if (p.vae_tiling) {
     if (isVideoReq) {
       attnWarnings.push(
@@ -15595,19 +15637,30 @@ function buildSdArgs(input) {
     addOptional(["--threads", "-t"], resolveAutoSdThreads(input.cpu));
   }
   const strippedHexagon = [];
+  let mergedExtraBackend = false;
+  let seenExtraParamsBackend = false;
   for (const group of extraGroups) {
     const flag = (group[0] || "").toLowerCase();
-    const joined = group.join(" ").toLowerCase();
     if (isVideoReq && (flag === "--vae-tiling" || flag === "--vae-tile-size" || flag === "--vae-tile-overlap")) {
       attnWarnings.push(
         `\uBE44\uB514\uC624 \uC0DD\uC131 \uC548\uC815\uC131(stable-diffusion.cpp #1284)\uC744 \uC704\uD574 \uCD94\uAC00 \uC778\uC790 ${group[0]}\uB97C \uC81C\uC678\uD588\uC2B5\uB2C8\uB2E4.`
       );
       continue;
     }
-    const isHexagonOnly = flag.includes("hexagon") || flag.includes("htp") || flag === "--cdsp" || (flag === "--backend" || flag === "--device" || flag === "-dev") && /hexagon|htp|cdsp/.test(joined);
-    if (isHexagonOnly) {
+    if (isHexagonOnlyGroup(group)) {
       strippedHexagon.push(group[0]);
       continue;
+    }
+    if (flag === "--backend" && group.length >= 2) {
+      if (mergedExtraBackend) continue;
+      mergedExtraBackend = true;
+      const mergedExpr = supportsBackendFlag && autoBackendParts.length > 0 ? `${group[1]},${autoBackendParts.join(",")}` : group[1];
+      g.push([group[0], mergedExpr, ...group.slice(2)]);
+      continue;
+    }
+    if (flag === "--params-backend") {
+      if (seenExtraParamsBackend) continue;
+      seenExtraParamsBackend = true;
     }
     if ((flag === "--attn-type" || flag === "--flash-attn") && group.length >= 2) {
       const guarded = sanitizeAttnTypeExpr(group[1], input.gpu, attnWarnings);
@@ -21087,7 +21140,7 @@ ${capturedErrorLines.join("\n")}` : stderrTail;
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.80";
+var SERVER_VERSION = "1.0.81";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path17.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path17.dirname(fileURLToPath(import.meta.url));
@@ -21229,7 +21282,10 @@ async function createContext(opts = {}) {
       saveConfig(ctx.config, { llm_default: nextStore.llm_default, sd_default: nextStore.sd_default });
     },
     recommended() {
-      return { llm: recommendedLlmPreset(ctx.cpu, ctx.gpu), sd: recommendedSdPreset(ctx.cpu, ctx.gpu) };
+      return {
+        llm: recommendedLlmPreset(ctx.cpu, ctx.gpu),
+        sd: recommendedSdPreset(ctx.cpu, ctx.gpu, { logger })
+      };
     }
   };
   ctx.manager = new VramManager({
