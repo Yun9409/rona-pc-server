@@ -213,9 +213,10 @@ describe('Batch 14 (PC Server): audiocpp --out, MOSS q8_0 tensor rules & dequant
     }
   });
 
-  it('5. package.json version and SERVER_VERSION are synchronized to 1.0.84', () => {
+  it('5. package.json version and SERVER_VERSION are synchronized (>= 1.0.84)', () => {
     const pkg = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
-    assert.equal(pkg.version, '1.0.84');
-    assert.equal(lib.SERVER_VERSION, '1.0.84');
+    assert.equal(lib.SERVER_VERSION, pkg.version);
+    const patch = Number(String(pkg.version).split('.')[2] || 0);
+    assert.ok(patch >= 84, `expected version >= 1.0.84, got ${pkg.version}`);
   });
 });

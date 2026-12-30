@@ -631,6 +631,11 @@ function minimizeMainWindowToTray(targetWin?: BrowserWindow | null): void {
   } catch {
     /* 창 좌표 저장 실패 무시 */
   }
+  try {
+    void session.defaultSession.clearCache().catch(() => undefined);
+  } catch {
+    /* Chromium 캐시 정리 실패 무시 */
+  }
   if (desktopSettings.releaseWindowOnTrayMinimize !== false) {
     if (mainWindow === win) {
       mainWindow = null;

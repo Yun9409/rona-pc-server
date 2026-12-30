@@ -314,10 +314,18 @@ describe('RONA PC Server DiT optimization phase 1 regressions', () => {
     const dit = ctx.catalog.models.find((m) => m.filename === 'flux2-dev.gguf');
     assert.ok(dit);
 
-    // 1) Load DiT sd-server via generation (kept resident by sd_unload_grace_sec=120)
+    // 1) Load DiT sd-server via hires-enabled generation (kept resident by sd_unload_grace_sec=120)
     const gen = await httpReq(port, 'POST', '/api/sd/generate', {
       headers: auth,
-      body: { prompt: 'a scenic mountain', steps: 4, width: 512, height: 512, model: dit.id },
+      body: {
+        prompt: 'a scenic mountain',
+        steps: 4,
+        width: 512,
+        height: 512,
+        model: dit.id,
+        enable_hr: true,
+        hr_upscaler: 'RealESRGAN_x4plus.pth',
+      },
     });
     assert.equal(gen.status, 202);
     const job = await waitFor(async () => {

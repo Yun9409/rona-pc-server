@@ -17581,6 +17581,40 @@ function inferUpscalerNativeScale(nameOrPath) {
   if (/(?:^|[^0-9])(8x|x8)(?:[^0-9]|$)/.test(s)) return 8;
   return 4;
 }
+function resolveRequestedHiresUpscalerPlan(req) {
+  const sdcppExtRaw = (req.sdcpp_ext && typeof req.sdcpp_ext === "object" ? req.sdcpp_ext : null) || (req.sdcppExt && typeof req.sdcppExt === "object" ? req.sdcppExt : null);
+  const sdcppGenExt = sdcppExtRaw && typeof sdcppExtRaw.generate === "object" && sdcppExtRaw.generate !== null ? sdcppExtRaw.generate : null;
+  const rawHires = (sdcppGenExt?.hiresFix && typeof sdcppGenExt.hiresFix === "object" ? sdcppGenExt.hiresFix : null) || (req.hires && typeof req.hires === "object" ? req.hires : null) || (req.hiresFix && typeof req.hiresFix === "object" ? req.hiresFix : null);
+  const hiresEnabled = rawHires?.enabled === true || rawHires?.enabled === "on" || rawHires?.enabled === void 0 && req.enable_hr === true;
+  if (!hiresEnabled) {
+    return { needsUpscalerDir: false, hiresEnabled: false, requestedRef: "" };
+  }
+  const explicitMode = typeof rawHires?.upscaler === "string" ? rawHires.upscaler.trim() : "";
+  const modelField = typeof rawHires?.upscalerModel === "string" ? rawHires.upscalerModel.trim() : "";
+  const legacyHrUp = typeof req.hr_upscaler === "string" ? req.hr_upscaler.trim() : "";
+  let rawUp = "";
+  if (explicitMode && !/^(default|none|null|off|disabled)$/i.test(explicitMode)) {
+    if (/^(esrgan|model)$/i.test(explicitMode)) {
+      rawUp = modelField;
+    } else {
+      rawUp = explicitMode;
+    }
+  } else if (!explicitMode || explicitMode.toLowerCase() === "default") {
+    rawUp = modelField || legacyHrUp;
+  }
+  const cleanUp = rawUp.trim();
+  const cleanLow = cleanUp.toLowerCase();
+  if (!cleanUp || BUILTIN_HIRES_UPSCALERS[cleanLow]) {
+    if (/^(esrgan|model)$/i.test(explicitMode)) {
+      return { needsUpscalerDir: true, hiresEnabled: true, requestedRef: "" };
+    }
+    return { needsUpscalerDir: false, hiresEnabled: true, requestedRef: "" };
+  }
+  if (isNonModelCapabilityUpscalerName(cleanUp)) {
+    return { needsUpscalerDir: false, hiresEnabled: true, requestedRef: "" };
+  }
+  return { needsUpscalerDir: true, hiresEnabled: true, requestedRef: cleanUp };
+}
 function resolveHiresUpscalerName(raw, catalog, mountedEntries) {
   const fallback = "Latent (bicubic antialiased)";
   const clean = (raw || "").trim();
@@ -19757,15 +19791,36 @@ ${this.tail(proc)}`);
     }
     return { loraDir: stagedCount > 0 ? stagedDir : null, modelDirs: [], stagedDir, items, warnings };
   }
-  async prepareHiresUpscalersDir(catalog, workDir) {
-    const candidates = catalog.models.filter(
+  async prepareHiresUpscalersDir(catalog, workDir, requestedRef) {
+    const allCandidates = catalog.models.filter(
       (m) => m.category === "upscalers" && Boolean(m.absolutePath) && !isNonModelCapabilityUpscalerName(m.filename)
     );
-    if (candidates.length === 0) {
+    if (allCandidates.length === 0) {
       return { dir: null, stagedDir: null, entries: [] };
     }
+    const normKey = (p) => {
+      const n = normalizeFsPath(p);
+      return process.platform === "win32" ? n.toLowerCase() : n;
+    };
+    const cleanRef = (requestedRef || "").trim();
+    let selectedCandidates = allCandidates;
+    if (cleanRef && !/^(default|none|null|off|disabled|esrgan|model)$/i.test(cleanRef) && !BUILTIN_HIRES_UPSCALERS[cleanRef.toLowerCase()]) {
+      const refHit = resolveModelRef(catalog, cleanRef, ["upscalers"]);
+      const wantLow = cleanRef.toLowerCase();
+      const wantStem = stripFileExt(cleanRef).toLowerCase();
+      const matched = (refHit && !isNonModelCapabilityUpscalerName(refHit.filename) ? allCandidates.find((c) => c.id === refHit.id || normKey(c.absolutePath) === normKey(refHit.absolutePath)) : void 0) || allCandidates.find(
+        (c) => c.id === cleanRef || c.filename.toLowerCase() === wantLow || stripFileExt(c.filename).toLowerCase() === wantStem || c.displayName.toLowerCase() === wantStem || c.displayName.toLowerCase() === wantLow || normKey(c.absolutePath) === normKey(cleanRef)
+      );
+      selectedCandidates = matched ? [matched] : [allCandidates[0]];
+    } else if (allCandidates.length > 1) {
+      const preferred = allCandidates.find((c) => {
+        const probe = `${c.filename} ${c.displayName}`.toLowerCase();
+        return /(anime_6b|[_-]6b\b|fast|small|compact|tiny)/i.test(probe) && !/x2plus/i.test(probe);
+      }) || allCandidates[0];
+      selectedCandidates = [preferred];
+    }
     const statResults = await Promise.all(
-      candidates.map(async (entry) => {
+      selectedCandidates.map(async (entry) => {
         try {
           const st = await fsp2.stat(entry.absolutePath);
           return st.isFile() ? { entry, st } : null;
@@ -19777,31 +19832,6 @@ ${this.tail(proc)}`);
     const valid = statResults.filter((x) => x !== null);
     if (valid.length === 0) {
       return { dir: null, stagedDir: null, entries: [] };
-    }
-    const normKey = (p) => {
-      const n = normalizeFsPath(p);
-      return process.platform === "win32" ? n.toLowerCase() : n;
-    };
-    const uniqueParents = [];
-    const seenParents = /* @__PURE__ */ new Set();
-    for (const { entry } of valid) {
-      const parent = normalizeFsPath(path16.dirname(entry.absolutePath));
-      const pk = normKey(parent);
-      if (!seenParents.has(pk)) {
-        seenParents.add(pk);
-        uniqueParents.push(parent);
-      }
-    }
-    if (uniqueParents.length === 1) {
-      return {
-        dir: uniqueParents[0],
-        stagedDir: null,
-        entries: valid.map(({ entry }) => ({
-          entry,
-          stem: stripFileExt(entry.filename),
-          fileName: entry.filename
-        }))
-      };
     }
     const sorted = [...valid].sort(
       (a, b) => normKey(a.entry.absolutePath).localeCompare(normKey(b.entry.absolutePath))
@@ -20052,6 +20082,7 @@ ${this.tail(proc)}`);
       return;
     }
     let stagedLoraDir = null;
+    let stagedUpscalersDir = null;
     let succeeded = false;
     let effectiveBatchedCfg = "off";
     let outcome = "done";
@@ -20083,11 +20114,17 @@ ${this.tail(proc)}`);
         if (autoTok.path) tokenizerPath = autoTok.path;
         if (autoTok.warning) job.warnings.push(autoTok.warning);
       }
+      const hiresUpscalerPlan = resolveRequestedHiresUpscalerPlan(rec.req);
       const [lora, upscalerMount] = await Promise.all([
         this.prepareLoraMount(rec, cfg.runtime_dir, probe),
-        this.prepareHiresUpscalersDir(this.deps.getCatalog(), cfg.runtime_dir)
+        hiresUpscalerPlan.needsUpscalerDir ? this.prepareHiresUpscalersDir(
+          this.deps.getCatalog(),
+          cfg.runtime_dir,
+          hiresUpscalerPlan.requestedRef || void 0
+        ) : Promise.resolve({ dir: null, stagedDir: null, entries: [] })
       ]);
       stagedLoraDir = lora.stagedDir;
+      stagedUpscalersDir = upscalerMount.stagedDir;
       job.warnings.push(...lora.warnings);
       const isCheckpoint = rec.model.category === "checkpoints";
       const gpuInfo = this.deps.getGpu?.() ?? null;
@@ -20810,11 +20847,10 @@ ${this.tail(sdProc)}`);
         this.log(`SD \uC815\uB9AC \uC911 \uC624\uB958: ${e instanceof Error ? e.message : String(e)}`);
       }
       try {
-        if (stagedLoraDir !== null) {
-          const activeLoraDir = this.sd?.stagedLoraDir || null;
-          if (activeLoraDir !== stagedLoraDir) {
-            await this.pruneStagedPoolDirs(cfg.runtime_dir, 2);
-          }
+        const shouldPruneLora = stagedLoraDir !== null && (this.sd?.stagedLoraDir || null) !== stagedLoraDir;
+        const shouldPruneUpscalers = stagedUpscalersDir !== null && (this.sd?.stagedUpscalersDir || null) !== stagedUpscalersDir;
+        if (shouldPruneLora || shouldPruneUpscalers) {
+          await this.pruneStagedPoolDirs(cfg.runtime_dir, 2);
         }
         job.status = outcome;
         job.finishedAt = Date.now();
@@ -21434,7 +21470,11 @@ ${this.tail(proc)}`);
       const catalog = this.deps.getCatalog();
       const upscalerRef = (req.upscaler_model || "").trim();
       const upscalerEntry = upscalerRef ? resolveModelRef(catalog, upscalerRef, ["upscalers"]) : catalog.models.find((m) => m.category === "upscalers") ?? null;
-      const upscalerMount = await this.prepareHiresUpscalersDir(catalog, cfg.runtime_dir);
+      const upscalerMount = await this.prepareHiresUpscalersDir(
+        catalog,
+        cfg.runtime_dir,
+        upscalerEntry?.id || upscalerRef || void 0
+      );
       stagedUpscalersDir = upscalerMount.stagedDir;
       this.current = {
         kind: "sd",
@@ -22096,7 +22136,7 @@ ${capturedErrorLines.join("\n")}` : stderrTail;
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.84";
+var SERVER_VERSION = "1.0.85";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path17.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path17.dirname(fileURLToPath(import.meta.url));
@@ -29328,6 +29368,7 @@ export {
   resolvePcEmotionSpeed,
   resolvePublicDir,
   resolveQwen3CustomVoiceSpeaker,
+  resolveRequestedHiresUpscalerPlan,
   resolveRisuInstallDir,
   resolveRisuMiniAppsRoot,
   resolveUniqueSdSeed,

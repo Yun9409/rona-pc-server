@@ -1129,6 +1129,60 @@ function inferUpscalerNativeScale(nameOrPath?: string): number {
   return 4;
 }
 
+export interface RequestedHiresUpscalerPlan {
+  needsUpscalerDir: boolean;
+  hiresEnabled: boolean;
+  requestedRef: string;
+}
+
+export function resolveRequestedHiresUpscalerPlan(req: SdGenerateRequest): RequestedHiresUpscalerPlan {
+  const sdcppExtRaw =
+    (req.sdcpp_ext && typeof req.sdcpp_ext === 'object' ? req.sdcpp_ext : null) ||
+    (req.sdcppExt && typeof req.sdcppExt === 'object' ? req.sdcppExt : null);
+  const sdcppGenExt =
+    sdcppExtRaw && typeof sdcppExtRaw.generate === 'object' && sdcppExtRaw.generate !== null
+      ? (sdcppExtRaw.generate as Record<string, unknown>)
+      : null;
+  const rawHires =
+    (sdcppGenExt?.hiresFix && typeof sdcppGenExt.hiresFix === 'object'
+      ? (sdcppGenExt.hiresFix as Record<string, unknown>)
+      : null) ||
+    (req.hires && typeof req.hires === 'object' ? req.hires : null) ||
+    (req.hiresFix && typeof req.hiresFix === 'object' ? req.hiresFix : null);
+  const hiresEnabled =
+    rawHires?.enabled === true ||
+    rawHires?.enabled === 'on' ||
+    (rawHires?.enabled === undefined && req.enable_hr === true);
+  if (!hiresEnabled) {
+    return { needsUpscalerDir: false, hiresEnabled: false, requestedRef: '' };
+  }
+  const explicitMode = typeof rawHires?.upscaler === 'string' ? rawHires.upscaler.trim() : '';
+  const modelField = typeof rawHires?.upscalerModel === 'string' ? rawHires.upscalerModel.trim() : '';
+  const legacyHrUp = typeof req.hr_upscaler === 'string' ? req.hr_upscaler.trim() : '';
+  let rawUp = '';
+  if (explicitMode && !/^(default|none|null|off|disabled)$/i.test(explicitMode)) {
+    if (/^(esrgan|model)$/i.test(explicitMode)) {
+      rawUp = modelField;
+    } else {
+      rawUp = explicitMode;
+    }
+  } else if (!explicitMode || explicitMode.toLowerCase() === 'default') {
+    rawUp = modelField || legacyHrUp;
+  }
+  const cleanUp = rawUp.trim();
+  const cleanLow = cleanUp.toLowerCase();
+  if (!cleanUp || BUILTIN_HIRES_UPSCALERS[cleanLow]) {
+    if (/^(esrgan|model)$/i.test(explicitMode)) {
+      return { needsUpscalerDir: true, hiresEnabled: true, requestedRef: '' };
+    }
+    return { needsUpscalerDir: false, hiresEnabled: true, requestedRef: '' };
+  }
+  if (isNonModelCapabilityUpscalerName(cleanUp)) {
+    return { needsUpscalerDir: false, hiresEnabled: true, requestedRef: '' };
+  }
+  return { needsUpscalerDir: true, hiresEnabled: true, requestedRef: cleanUp };
+}
+
 function resolveHiresUpscalerName(
   raw: string | undefined,
   catalog: ModelCatalog,
@@ -3607,23 +3661,57 @@ export class VramManager extends EventEmitter {
 
   private async prepareHiresUpscalersDir(
     catalog: ModelCatalog,
-    workDir: string
+    workDir: string,
+    requestedRef?: string
   ): Promise<{
     dir: string | null;
     stagedDir: string | null;
     entries: Array<{ entry: ModelEntry; stem: string; fileName: string }>;
   }> {
-    const candidates = catalog.models.filter(
+    const allCandidates = catalog.models.filter(
       (m) =>
         m.category === 'upscalers' &&
         Boolean(m.absolutePath) &&
         !isNonModelCapabilityUpscalerName(m.filename)
     );
-    if (candidates.length === 0) {
+    if (allCandidates.length === 0) {
       return { dir: null, stagedDir: null, entries: [] };
     }
+    const normKey = (p: string) => {
+      const n = normalizeFsPath(p);
+      return process.platform === 'win32' ? n.toLowerCase() : n;
+    };
+    const cleanRef = (requestedRef || '').trim();
+    let selectedCandidates = allCandidates;
+    if (cleanRef && !/^(default|none|null|off|disabled|esrgan|model)$/i.test(cleanRef) && !BUILTIN_HIRES_UPSCALERS[cleanRef.toLowerCase()]) {
+      const refHit = resolveModelRef(catalog, cleanRef, ['upscalers']);
+      const wantLow = cleanRef.toLowerCase();
+      const wantStem = stripFileExt(cleanRef).toLowerCase();
+      const matched =
+        (refHit && !isNonModelCapabilityUpscalerName(refHit.filename)
+          ? allCandidates.find((c) => c.id === refHit.id || normKey(c.absolutePath) === normKey(refHit.absolutePath))
+          : undefined) ||
+        allCandidates.find(
+          (c) =>
+            c.id === cleanRef ||
+            c.filename.toLowerCase() === wantLow ||
+            stripFileExt(c.filename).toLowerCase() === wantStem ||
+            c.displayName.toLowerCase() === wantStem ||
+            c.displayName.toLowerCase() === wantLow ||
+            normKey(c.absolutePath) === normKey(cleanRef)
+        );
+      selectedCandidates = matched ? [matched] : [allCandidates[0]];
+    } else if (allCandidates.length > 1) {
+      // 특정 모델 미지정 업스케일 요청 시에도 폴더 전체를 마운트하지 않고 유효 모델 1건만 선별해 스테이징합니다.
+      const preferred =
+        allCandidates.find((c) => {
+          const probe = `${c.filename} ${c.displayName}`.toLowerCase();
+          return /(anime_6b|[_-]6b\b|fast|small|compact|tiny)/i.test(probe) && !/x2plus/i.test(probe);
+        }) || allCandidates[0];
+      selectedCandidates = [preferred];
+    }
     const statResults = await Promise.all(
-      candidates.map(async (entry) => {
+      selectedCandidates.map(async (entry) => {
         try {
           const st = await fsp.stat(entry.absolutePath);
           return st.isFile() ? { entry, st } : null;
@@ -3636,33 +3724,9 @@ export class VramManager extends EventEmitter {
     if (valid.length === 0) {
       return { dir: null, stagedDir: null, entries: [] };
     }
-    const normKey = (p: string) => {
-      const n = normalizeFsPath(p);
-      return process.platform === 'win32' ? n.toLowerCase() : n;
-    };
-    const uniqueParents: string[] = [];
-    const seenParents = new Set<string>();
-    for (const { entry } of valid) {
-      const parent = normalizeFsPath(path.dirname(entry.absolutePath));
-      const pk = normKey(parent);
-      if (!seenParents.has(pk)) {
-        seenParents.add(pk);
-        uniqueParents.push(parent);
-      }
-    }
-    // sd-server는 --hires-upscalers-dir 최상위 파일만 스캔하므로, 모든 파일이 한 폴더 최상위에 있으면 무복사 직접 마운트
-    if (uniqueParents.length === 1) {
-      return {
-        dir: uniqueParents[0],
-        stagedDir: null,
-        entries: valid.map(({ entry }) => ({
-          entry,
-          stem: stripFileExt(entry.filename),
-          fileName: entry.filename,
-        })),
-      };
-    }
 
+    // 원본 부모 폴더 전체를 직접 마운트하면 무관한 파일까지 sd-server가 스캔·로딩하므로
+    // 요청된 업스케일러 파일만 upscaler-links 하위에 격리 링크 스테이징해 전달합니다.
     const sorted = [...valid].sort((a, b) =>
       normKey(a.entry.absolutePath).localeCompare(normKey(b.entry.absolutePath))
     );
@@ -3952,6 +4016,7 @@ export class VramManager extends EventEmitter {
       return;
     }
     let stagedLoraDir: string | null = null;
+    let stagedUpscalersDir: string | null = null;
     let succeeded = false;
     let effectiveBatchedCfg: 'on' | 'off' = 'off';
     let outcome: 'done' | 'error' | 'cancelled' = 'done';
@@ -3987,11 +4052,19 @@ export class VramManager extends EventEmitter {
         if (autoTok.path) tokenizerPath = autoTok.path;
         if (autoTok.warning) job.warnings.push(autoTok.warning);
       }
+      const hiresUpscalerPlan = resolveRequestedHiresUpscalerPlan(rec.req);
       const [lora, upscalerMount] = await Promise.all([
         this.prepareLoraMount(rec, cfg.runtime_dir, probe),
-        this.prepareHiresUpscalersDir(this.deps.getCatalog(), cfg.runtime_dir),
+        hiresUpscalerPlan.needsUpscalerDir
+          ? this.prepareHiresUpscalersDir(
+              this.deps.getCatalog(),
+              cfg.runtime_dir,
+              hiresUpscalerPlan.requestedRef || undefined
+            )
+          : Promise.resolve({ dir: null, stagedDir: null, entries: [] }),
       ]);
       stagedLoraDir = lora.stagedDir;
+      stagedUpscalersDir = upscalerMount.stagedDir;
       job.warnings.push(...lora.warnings);
       const isCheckpoint = rec.model.category === 'checkpoints';
       const gpuInfo = this.deps.getGpu?.() ?? null;
@@ -4922,11 +4995,12 @@ export class VramManager extends EventEmitter {
       }
       try {
         // PS-17 / PS-11: 스테이징 디렉터리가 실제로 생성된 경우에만 비동기 정리(최근 2개 유지)
-        if (stagedLoraDir !== null) {
-          const activeLoraDir = this.sd?.stagedLoraDir || null;
-          if (activeLoraDir !== stagedLoraDir) {
-            await this.pruneStagedPoolDirs(cfg.runtime_dir, 2);
-          }
+        const shouldPruneLora =
+          stagedLoraDir !== null && (this.sd?.stagedLoraDir || null) !== stagedLoraDir;
+        const shouldPruneUpscalers =
+          stagedUpscalersDir !== null && (this.sd?.stagedUpscalersDir || null) !== stagedUpscalersDir;
+        if (shouldPruneLora || shouldPruneUpscalers) {
+          await this.pruneStagedPoolDirs(cfg.runtime_dir, 2);
         }
         job.status = outcome;
         job.finishedAt = Date.now();
@@ -5651,7 +5725,11 @@ export class VramManager extends EventEmitter {
       const upscalerEntry = upscalerRef
         ? resolveModelRef(catalog, upscalerRef, ['upscalers'])
         : catalog.models.find((m) => m.category === 'upscalers') ?? null;
-      const upscalerMount = await this.prepareHiresUpscalersDir(catalog, cfg.runtime_dir);
+      const upscalerMount = await this.prepareHiresUpscalersDir(
+        catalog,
+        cfg.runtime_dir,
+        upscalerEntry?.id || upscalerRef || undefined
+      );
       stagedUpscalersDir = upscalerMount.stagedDir;
 
       this.current = {

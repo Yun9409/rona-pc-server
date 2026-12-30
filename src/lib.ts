@@ -428,6 +428,7 @@ export {
   buildSdcppGuidance,
   extractSdCliErrorDetail,
   isSdCliUpscaleRetryableError,
+  resolveRequestedHiresUpscalerPlan,
   findSdServerFatalLoadLine,
   isVulkanDeviceLostLogLine,
   SD_SERVER_FATAL_LOAD_RE,
