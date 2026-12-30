@@ -22,7 +22,7 @@ import type { CpuInfo, GpuInfo, ModelCatalog, PresetStore, ServerConfig } from '
 import { ServerUpdater, type UpdaterOptions } from './updater';
 import { VramManager } from './vramManager';
 
-export const SERVER_VERSION = '1.0.80';
+export const SERVER_VERSION = '1.0.81';
 
 export interface AppContext {
   appVersion: string;
@@ -210,7 +210,10 @@ export async function createContext(
       saveConfig(ctx.config, { llm_default: nextStore.llm_default, sd_default: nextStore.sd_default });
     },
     recommended() {
-      return { llm: recommendedLlmPreset(ctx.cpu, ctx.gpu), sd: recommendedSdPreset(ctx.cpu, ctx.gpu) };
+      return {
+        llm: recommendedLlmPreset(ctx.cpu, ctx.gpu),
+        sd: recommendedSdPreset(ctx.cpu, ctx.gpu, { logger }),
+      };
     },
   };
 

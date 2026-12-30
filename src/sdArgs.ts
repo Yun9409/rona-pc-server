@@ -43,6 +43,7 @@ export interface SdArgsInput {
   textEncoderBytes?: number;
   forceVaeOnCpu?: boolean;
   forceClipOnCpu?: boolean;
+  logger?: (msg: string) => void;
   preset: SdPreset;
   probe: HelpProbe | null;
 }
@@ -428,31 +429,79 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
       : 0;
   const effectiveFreeVramMb = gpuFreeVramMb > 0 ? gpuFreeVramMb : Math.max(0, gpuVramMb - 768);
   const teSafetyMarginMb = 1024;
+  const isHexagonOnlyGroup = (group: ArgGroup): boolean => {
+    const flag = (group[0] || '').toLowerCase();
+    const joined = group.join(' ').toLowerCase();
+    return (
+      flag.includes('hexagon') ||
+      flag.includes('htp') ||
+      flag === '--cdsp' ||
+      ((flag === '--backend' || flag === '--device' || flag === '-dev') && /hexagon|htp|cdsp/.test(joined))
+    );
+  };
+  const nonHexExtraGroups = extraGroups.filter((group) => !isHexagonOnlyGroup(group));
+  const nonHexExtraFlags = new Set(
+    nonHexExtraGroups.map((group) => group[0]).filter((f) => typeof f === 'string' && f.startsWith('-'))
+  );
+  const extraBackendExpr = nonHexExtraGroups
+    .filter((group) => (group[0] || '').toLowerCase() === '--backend' && group.length >= 2)
+    .map((group) => group[1])
+    .join(',');
+  const hasExtraBackendFlag = nonHexExtraFlags.has('--backend');
+  const hasExtraParamsBackendFlag = nonHexExtraFlags.has('--params-backend');
+  const extraSpecifiesTe =
+    nonHexExtraFlags.has('--clip-on-cpu') || /(?:^|,)\s*te\s*=/i.test(extraBackendExpr);
+  const extraSpecifiesVae =
+    nonHexExtraFlags.has('--vae-on-cpu') || /(?:^|,)\s*vae\s*=/i.test(extraBackendExpr);
+  const extraSpecifiesOffload =
+    nonHexExtraFlags.has('--offload-to-cpu') || hasExtraParamsBackendFlag;
+
+  const supportsBackendFlag = Boolean(probe && probe.ok && probe.flags.has('--backend'));
+  const supportsParamsBackendFlag = Boolean(probe && probe.ok && probe.flags.has('--params-backend'));
 
   let effectiveClipOnCpu = p.clip_on_cpu;
-  if (gpuVramMb >= 6500 && teMb > 0 && !extraFlags.has('--clip-on-cpu')) {
+  if (gpuVramMb >= 6500 && teMb > 0 && !extraSpecifiesTe) {
     const teFitsOnGpu = teMb + teSafetyMarginMb <= effectiveFreeVramMb;
     if (!p.clip_on_cpu && !teFitsOnGpu) {
       effectiveClipOnCpu = true;
-      attnWarnings.push(
-        `여유 VRAM(${Math.round(effectiveFreeVramMb)} MiB)이 텍스트 인코더(${Math.round(teMb)} MiB)와 안전 마진을 수용하기 부족해 --clip-on-cpu로 자동 전환했습니다.`
-      );
+      const targetMode = supportsBackendFlag ? '--backend te=cpu' : '--clip-on-cpu';
+      const diagMsg =
+        `[SD-VRAM-DIAG] 여유 VRAM(${Math.round(effectiveFreeVramMb)} MiB)이 텍스트 인코더(${Math.round(teMb)} MiB)와 안전 마진(${teSafetyMarginMb} MiB)을 수용하기 부족해 ${targetMode}로 자동 전환했습니다 ` +
+        `(effectiveFreeVramMb=${Math.round(effectiveFreeVramMb)}, teMb=${Math.round(teMb)}, teSafetyMarginMb=${teSafetyMarginMb}).`;
+      attnWarnings.push(diagMsg);
+      input.logger?.(diagMsg);
     } else if (p.clip_on_cpu && !input.forceClipOnCpu && teFitsOnGpu) {
       effectiveClipOnCpu = false;
     }
   }
 
   let effectiveVaeOnCpu = p.vae_on_cpu;
-  if (p.vae_on_cpu && gpuVramMb >= 6500 && !input.forceVaeOnCpu && !extraFlags.has('--vae-on-cpu')) {
+  if (p.vae_on_cpu && gpuVramMb >= 6500 && !input.forceVaeOnCpu && !extraSpecifiesVae) {
     effectiveVaeOnCpu = false;
     attnWarnings.push(
       `VRAM ${Math.round(gpuVramMb)} MiB 환경에서는 VAE CPU 강제 오프로드(--vae-on-cpu)를 자동 해제해 GPU 디코딩을 우선 사용합니다.`
     );
   }
 
-  if (p.offload_to_cpu) add(['--offload-to-cpu']);
-  if (effectiveClipOnCpu) add(['--clip-on-cpu']);
-  if (effectiveVaeOnCpu) add(['--vae-on-cpu']);
+  if (p.offload_to_cpu && !extraSpecifiesOffload) {
+    if (supportsParamsBackendFlag) {
+      add(['--params-backend'], '*=cpu');
+    } else {
+      add(['--offload-to-cpu']);
+    }
+  }
+
+  const autoBackendParts: string[] = [];
+  if (supportsBackendFlag) {
+    if (effectiveClipOnCpu && !extraSpecifiesTe) autoBackendParts.push('te=cpu');
+    if (effectiveVaeOnCpu && !extraSpecifiesVae) autoBackendParts.push('vae=cpu');
+    if (autoBackendParts.length > 0 && !hasExtraBackendFlag) {
+      add(['--backend'], autoBackendParts.join(','));
+    }
+  } else {
+    if (effectiveClipOnCpu && !extraSpecifiesTe) add(['--clip-on-cpu']);
+    if (effectiveVaeOnCpu && !extraSpecifiesVae) add(['--vae-on-cpu']);
+  }
   if (p.vae_tiling) {
     if (isVideoReq) {
       attnWarnings.push(
@@ -511,23 +560,33 @@ export function buildSdArgs(input: SdArgsInput): SdArgsResult {
   }
 
   const strippedHexagon: string[] = [];
+  let mergedExtraBackend = false;
+  let seenExtraParamsBackend = false;
   for (const group of extraGroups) {
     const flag = (group[0] || '').toLowerCase();
-    const joined = group.join(' ').toLowerCase();
     if (isVideoReq && (flag === '--vae-tiling' || flag === '--vae-tile-size' || flag === '--vae-tile-overlap')) {
       attnWarnings.push(
         `비디오 생성 안정성(stable-diffusion.cpp #1284)을 위해 추가 인자 ${group[0]}를 제외했습니다.`
       );
       continue;
     }
-    const isHexagonOnly =
-      flag.includes('hexagon') ||
-      flag.includes('htp') ||
-      flag === '--cdsp' ||
-      ((flag === '--backend' || flag === '--device' || flag === '-dev') && /hexagon|htp|cdsp/.test(joined));
-    if (isHexagonOnly) {
+    if (isHexagonOnlyGroup(group)) {
       strippedHexagon.push(group[0]);
       continue;
+    }
+    if (flag === '--backend' && group.length >= 2) {
+      if (mergedExtraBackend) continue;
+      mergedExtraBackend = true;
+      const mergedExpr =
+        supportsBackendFlag && autoBackendParts.length > 0
+          ? `${group[1]},${autoBackendParts.join(',')}`
+          : group[1];
+      g.push([group[0], mergedExpr, ...group.slice(2)]);
+      continue;
+    }
+    if (flag === '--params-backend') {
+      if (seenExtraParamsBackend) continue;
+      seenExtraParamsBackend = true;
     }
     if ((flag === '--attn-type' || flag === '--flash-attn') && group.length >= 2) {
       const guarded = sanitizeAttnTypeExpr(group[1], input.gpu, attnWarnings);

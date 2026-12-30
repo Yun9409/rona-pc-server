@@ -306,7 +306,7 @@ export function recommendedLlmPreset(cpu: CpuInfo, gpu?: Pick<GpuInfo, 'backend'
 export function recommendedSdPreset(
   cpu: CpuInfo,
   gpu?: Pick<GpuInfo, 'backend' | 'vramTotalMb'> & Partial<Pick<GpuInfo, 'vramFreeMb'>>,
-  opts?: { estimatedModelBytes?: number; estimatedTextEncoderBytes?: number }
+  opts?: { estimatedModelBytes?: number; estimatedTextEncoderBytes?: number; logger?: (msg: string) => void }
 ): SdPreset {
   const vramMb = gpu && gpu.backend !== 'cpu' ? Math.max(0, Number(gpu.vramTotalMb) || 0) : 0;
   const freeVramMb =
@@ -335,6 +335,7 @@ export function recommendedSdPreset(
   // 8GB+ GPU(vramTotalMb >= 6500)에서 DGL 순차 실행 시 여유 VRAM이 텍스트 인코더와 안전 마진을 수용할 수 있으면 GPU 우선
   const effectiveFreeVramMb = freeVramMb > 0 ? freeVramMb : Math.max(0, vramMb - 768);
   const teSafetyMarginMb = 1024;
+  const is8gbClassGpu = !isCpuOnly && vramMb >= 6500 && vramMb < 10500;
   let clipOnCpu: boolean;
   if (lowVram) {
     clipOnCpu = true;
@@ -347,6 +348,17 @@ export function recommendedSdPreset(
   } else {
     // 8GB급 GPU(6500~10499MB): DGL 순차 실행 기준 여유 VRAM이 충분하면 GPU 실행 우선, 실제 부족 시에만 CPU 폴백
     clipOnCpu = freeVramMb > 0 ? freeVramMb < 5500 : effectiveFreeVramMb < 5500;
+  }
+
+  if (is8gbClassGpu && clipOnCpu) {
+    const diagLine =
+      `[SD-VRAM-DIAG] 8GB GPU auto-switched te=cpu ` +
+      `(effectiveFreeVramMb=${Math.round(effectiveFreeVramMb)}, teMb=${Math.round(estTeMb)}, teSafetyMarginMb=${teSafetyMarginMb}, vramTotalMb=${Math.round(vramMb)})`;
+    if (opts?.logger) {
+      opts.logger(diagLine);
+    } else {
+      console.warn(diagLine);
+    }
   }
 
   return {
