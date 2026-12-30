@@ -144,13 +144,13 @@ describe('Batch 14.2 (rona-pc-server): idle audio/embedding preemption, parkedBm
     assert.match(vramSrc, /discardParkedBmoeIfPresent\(/);
   });
 
-  it('5. package.json, package-lock.json, and SERVER_VERSION are synchronized to 1.0.86', async () => {
+  it('5. package.json, package-lock.json, and SERVER_VERSION remain synchronized (>= 1.0.86)', async () => {
     const lib = await import('../dist/lib.mjs');
     const pkg = JSON.parse(readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
     const lock = JSON.parse(readFileSync(path.join(ROOT, 'package-lock.json'), 'utf8'));
-    assert.equal(pkg.version, '1.0.86');
-    assert.equal(lock.version, '1.0.86');
-    assert.equal(lock.packages?.['']?.version, '1.0.86');
-    assert.equal(lib.SERVER_VERSION, '1.0.86');
+    assert.equal(lock.version, pkg.version);
+    assert.equal(lock.packages?.['']?.version, pkg.version);
+    assert.equal(lib.SERVER_VERSION, pkg.version);
+    assert.ok(lib.compareVersions(pkg.version, '1.0.86') >= 0);
   });
 });
