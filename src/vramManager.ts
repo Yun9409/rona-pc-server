@@ -9,7 +9,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { bmoeDataDirFor, buildRuntimeEnv, clearBmoePlanCache, type RuntimeInfo } from './cudaRuntime';
-import { getActiveZonosServerBackend, stopZonosServer } from './audioRuntime';
+import {
+  getActiveAudioCppLeaseCount,
+  getActiveZonosServerBackend,
+  isZonosServerRunning,
+  stopAudioCppServer,
+} from './audioRuntime';
+import {
+  getActiveEmbeddingRequestCount,
+  isEmbeddingServerRunning,
+  stopEmbeddingServer,
+} from './embeddingRuntime';
 import { probeSupportedFlags, type HelpProbe } from './flagGuard';
 import { resolveLlmEngineForModel } from './ggufMeta';
 import { describeHttpStatusKo } from './httpStatusMessage';
@@ -203,12 +213,93 @@ export const STATE_LABELS: Record<EngineState, string> = {
   UNLOADING: '메모리 정리 중',
 };
 
+export interface IdleAuxiliaryRuntimeControls {
+  isAudioRunning(): boolean;
+  getAudioLeaseCount(): number;
+  getAudioBackend(): string | null;
+  stopAudio(): Promise<void>;
+  isEmbeddingRunning(): boolean;
+  getEmbeddingInFlightCount(): number;
+  stopEmbedding(): Promise<void>;
+}
+
+export async function reclaimIdleAuxiliaryRuntimes(
+  targetLabel: string,
+  controls: IdleAuxiliaryRuntimeControls,
+  log?: (msg: string) => void
+): Promise<{ stoppedAudio: boolean; stoppedEmbedding: boolean }> {
+  let stoppedAudio = false;
+  let stoppedEmbedding = false;
+
+  const audioRunning = controls.isAudioRunning();
+  const audioLeases = controls.getAudioLeaseCount();
+  if (audioRunning && audioLeases <= 0) {
+    const backend = controls.getAudioBackend();
+    log?.(
+      `[vram] ${targetLabel} 로드 전 유휴 audio.cpp 서버(${backend || 'active'}, leases=0)를 선제 종료합니다.`
+    );
+    await controls.stopAudio().catch(() => undefined);
+    stoppedAudio = true;
+  } else if (audioRunning && audioLeases > 0) {
+    log?.(
+      `[vram] ${targetLabel} 로드 전 audio.cpp 서버가 활성 리스(${audioLeases})를 사용 중이므로 종료를 건너뜁니다.`
+    );
+  }
+
+  const embRunning = controls.isEmbeddingRunning();
+  const embInFlight = controls.getEmbeddingInFlightCount();
+  if (embRunning && embInFlight <= 0) {
+    log?.(`[vram] ${targetLabel} 로드 전 유휴 embedding-server(inFlight=0)를 선제 종료합니다.`);
+    await controls.stopEmbedding().catch(() => undefined);
+    stoppedEmbedding = true;
+  } else if (embRunning && embInFlight > 0) {
+    log?.(
+      `[vram] ${targetLabel} 로드 전 embedding-server가 진행 중 요청(${embInFlight})을 처리 중이므로 종료를 건너뜁니다.`
+    );
+  }
+
+  return { stoppedAudio, stoppedEmbedding };
+}
+
+export const PARKED_BMOE_SD_MIN_FREE_VRAM_MB = 4096;
+export const PARKED_BMOE_SD_LOW_TOTAL_VRAM_MB = 12288;
+export const PARKED_BMOE_SD_MIN_MODEL_MB = 256;
+
+export function shouldDiscardParkedBmoeForSdSwitch(opts: {
+  gpu?: Pick<GpuInfo, 'backend' | 'vramTotalMb' | 'vramFreeMb'> | null;
+  requiredSdBytes?: number;
+}): boolean {
+  const gpu = opts.gpu;
+  if (!gpu || gpu.backend === 'cpu') return false;
+  const totalMb = Number(gpu.vramTotalMb) || 0;
+  const freeMb = Number(gpu.vramFreeMb) || 0;
+  const reqMb =
+    typeof opts.requiredSdBytes === 'number' && Number.isFinite(opts.requiredSdBytes) && opts.requiredSdBytes > 0
+      ? opts.requiredSdBytes / (1024 * 1024)
+      : 0;
+  // Tiny synthetic models (< 256 MiB) only trigger immediate discard when VRAM is critically low (< 1 GiB)
+  if (reqMb > 0 && reqMb < PARKED_BMOE_SD_MIN_MODEL_MB) {
+    return freeMb > 0 && freeMb < 1024;
+  }
+  if (freeMb > 0 && freeMb < PARKED_BMOE_SD_MIN_FREE_VRAM_MB) {
+    return true;
+  }
+  if (reqMb > 0 && freeMb > 0 && freeMb - reqMb < 2048) {
+    return true;
+  }
+  if (totalMb > 0 && totalMb <= PARKED_BMOE_SD_LOW_TOTAL_VRAM_MB && reqMb >= 6144) {
+    return true;
+  }
+  return false;
+}
+
 export interface ManagerDeps {
   getConfig(): ServerConfig;
   getCatalog(): ModelCatalog;
   getPresets(): PresetStore;
   getRuntime(): RuntimeInfo;
   getGpu?(): GpuInfo;
+  auxRuntimes?: Partial<IdleAuxiliaryRuntimeControls>;
   log?(message: string): void;
 }
 
@@ -2181,7 +2272,7 @@ export class VramManager extends EventEmitter {
     }
   }
 
-  private async unloadLlmForMediaSwitch(): Promise<void> {
+  private async unloadLlmForMediaSwitch(opts?: { discardParkedBmoe?: boolean }): Promise<void> {
     if (!this.llm) return;
     this.clearIdleTimer();
     this.setState('UNLOADING');
@@ -2190,6 +2281,17 @@ export class VramManager extends EventEmitter {
     this.lastLlmWarnings = [];
 
     if (proc.engineKind === 'bmoe' && !proc.exited) {
+      if (opts?.discardParkedBmoe) {
+        this.log('[bmoe] SD/미디어 전환 시 VRAM 여유 부족 — 대기 데몬을 유지하지 않고 즉시 종료합니다.');
+        await this.stopProc(proc);
+        if (this.parkedBmoe) {
+          this.clearParkedBmoeIdleTimer();
+          const stale = this.parkedBmoe;
+          this.parkedBmoe = null;
+          await this.stopProc(stale);
+        }
+        return;
+      }
       const parked = await this.tryParkBmoeDaemon(proc);
       if (parked) {
         if (this.parkedBmoe && this.parkedBmoe !== proc) {
@@ -2210,6 +2312,16 @@ export class VramManager extends EventEmitter {
       await this.trySaveLlamaSlotSnapshot(proc);
     }
     await this.stopProc(proc);
+  }
+
+  private async discardParkedBmoeIfPresent(reason: string): Promise<boolean> {
+    if (!this.parkedBmoe) return false;
+    this.clearParkedBmoeIdleTimer();
+    const parked = this.parkedBmoe;
+    this.parkedBmoe = null;
+    this.log(`[bmoe] ${reason} — 대기 중인 bmoe-server(pid=${parked.pid})를 즉시 종료합니다.`);
+    await this.stopProc(parked);
+    return true;
   }
 
   private scheduleIdle() {
@@ -2349,11 +2461,33 @@ export class VramManager extends EventEmitter {
     return {};
   }
 
+  private getAuxiliaryRuntimeControls(): IdleAuxiliaryRuntimeControls {
+    const ov = this.deps.auxRuntimes;
+    return {
+      isAudioRunning: ov?.isAudioRunning ?? isZonosServerRunning,
+      getAudioLeaseCount: ov?.getAudioLeaseCount ?? getActiveAudioCppLeaseCount,
+      getAudioBackend: ov?.getAudioBackend ?? getActiveZonosServerBackend,
+      stopAudio: ov?.stopAudio ?? (() => stopAudioCppServer()),
+      isEmbeddingRunning: ov?.isEmbeddingRunning ?? isEmbeddingServerRunning,
+      getEmbeddingInFlightCount: ov?.getEmbeddingInFlightCount ?? getActiveEmbeddingRequestCount,
+      stopEmbedding: ov?.stopEmbedding ?? stopEmbeddingServer,
+    };
+  }
+
+  private async reclaimIdleAuxiliaryForModelLoad(targetLabel: string): Promise<void> {
+    await reclaimIdleAuxiliaryRuntimes(
+      targetLabel,
+      this.getAuxiliaryRuntimeControls(),
+      (m) => this.log(m)
+    );
+  }
+
   private async releaseGpuAudioForVram(targetLabel: string): Promise<void> {
-    const zonosBackend = getActiveZonosServerBackend();
-    if (zonosBackend && zonosBackend !== 'cpu') {
+    const controls = this.getAuxiliaryRuntimeControls();
+    const zonosBackend = controls.getAudioBackend();
+    if (zonosBackend && zonosBackend !== 'cpu' && controls.getAudioLeaseCount() <= 0) {
       this.log(`[vram] ${targetLabel} 실행 전 GPU 점유 음성 엔진(${zonosBackend})을 자동 해제합니다.`);
-      await stopZonosServer().catch(() => undefined);
+      await controls.stopAudio().catch(() => undefined);
     }
   }
 
@@ -2510,6 +2644,8 @@ export class VramManager extends EventEmitter {
         }
         await this.stopProc(old);
       }
+      if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+      await this.reclaimIdleAuxiliaryForModelLoad(`LLM(${model.displayName})`);
       if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
 
       // SD/Video 전환 후 빈 상태로 보관된 동일 핵심 런타임 설정 bmoe-server가 있으면 runs/load로 즉시 복원
@@ -2722,6 +2858,8 @@ export class VramManager extends EventEmitter {
       }
       await this.stopProc(old);
     }
+    if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+    await this.reclaimIdleAuxiliaryForModelLoad(`LLM(${model.displayName})`);
     if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
     this.setState('LLM_LOADING');
     const port = await findFreePort();
@@ -4026,10 +4164,25 @@ export class VramManager extends EventEmitter {
       job.startedAt = Date.now();
       const signal = rec.ac.signal;
 
-      // 1) LLM 언로드 (BMoE는 session/unload로 빈 데몬 대기 보관, llama-server는 KV 슬롯 스냅샷 저장 후 종료)
+      // 1) LLM 언로드 (BMoE는 VRAM 여유가 충분할 때만 session/unload 대기 보관, 부족하면 즉시 종료)
+      const preSdTextEncoderBytes = [rec.clipL, rec.clipG, rec.t5xxl, rec.llmEncoder].reduce(
+        (sum, entry) => sum + Math.max(0, Number(entry?.sizeBytes) || 0),
+        0
+      );
+      const estimatedSdBundleBytes =
+        Math.max(0, Number(rec.model.sizeBytes) || 0) +
+        Math.max(0, Number(rec.vae?.sizeBytes) || 0) +
+        preSdTextEncoderBytes;
+      const discardParkedBmoeForSd = shouldDiscardParkedBmoeForSdSwitch({
+        gpu: this.deps.getGpu?.() ?? null,
+        requiredSdBytes: estimatedSdBundleBytes,
+      });
       if (this.llm) {
         this.setStage(rec, 'unloading_llm', 3);
-        await this.unloadLlmForMediaSwitch();
+        await this.unloadLlmForMediaSwitch({ discardParkedBmoe: discardParkedBmoeForSd });
+      }
+      if (this.parkedBmoe && discardParkedBmoeForSd) {
+        await this.discardParkedBmoeIfPresent('SD 전환 시 VRAM 여유 부족');
       }
       await this.releaseGpuAudioForVram('이미지 생성');
       if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
@@ -4142,6 +4295,8 @@ export class VramManager extends EventEmitter {
           this.sd = null;
           await this.stopProc(old);
         }
+        await this.reclaimIdleAuxiliaryForModelLoad(`SD(${rec.model.displayName})`);
+        if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
         this.setStage(rec, 'loading_sd', 10);
         this.setState('SD_LOADING');
         const port = await findFreePort();
@@ -4170,6 +4325,9 @@ export class VramManager extends EventEmitter {
           if (this.sd === proc) this.sd = null;
           const errText = err instanceof Error ? err.message : String(err);
           const isOomBoot = OOM_ERROR_RE.test(errText);
+          if (isOomBoot && this.parkedBmoe) {
+            await this.discardParkedBmoeIfPresent('SD 로드 OOM 감지');
+          }
           if (effectiveBatchedCfg === 'on' && !this.sdBatchedCfgOomFallback && isOomBoot && !signal.aborted) {
             this.sdBatchedCfgOomFallback = true;
             effectiveBatchedCfg = 'off';
@@ -5342,6 +5500,14 @@ export class VramManager extends EventEmitter {
       const signal = rec.ac.signal;
 
       // 1) 기존 LLM / SD 프로세스 언로드 (VRAM 상호 배제)
+      const videoBundleBytes = [rec.model, rec.highNoise, rec.vae, rec.t5xxl, rec.llmEncoder, rec.clipVision].reduce(
+        (sum, entry) => sum + Math.max(0, Number(entry?.sizeBytes) || 0),
+        0
+      );
+      const discardParkedBmoeForVideo = shouldDiscardParkedBmoeForSdSwitch({
+        gpu: this.deps.getGpu?.() ?? null,
+        requiredSdBytes: videoBundleBytes,
+      });
       if (this.llm || this.sd) {
         this.setVideoStage(rec, 'unloading_engines', 4);
         this.clearSdTimer();
@@ -5349,7 +5515,7 @@ export class VramManager extends EventEmitter {
         this.sd = null;
         this.lastSdWarnings = [];
         if (this.llm) {
-          await this.unloadLlmForMediaSwitch();
+          await this.unloadLlmForMediaSwitch({ discardParkedBmoe: discardParkedBmoeForVideo });
         } else {
           this.setState('UNLOADING');
         }
@@ -5357,7 +5523,11 @@ export class VramManager extends EventEmitter {
           await this.stopProc(oldSd);
         }
       }
+      if (this.parkedBmoe && discardParkedBmoeForVideo) {
+        await this.discardParkedBmoeIfPresent('영상 전환 시 VRAM 여유 부족');
+      }
       await this.releaseGpuAudioForVram('영상 생성');
+      await this.reclaimIdleAuxiliaryForModelLoad(`영상(${rec.model.displayName})`);
       if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
 
       // 2) sd-server 영상 전용 프로세스 기동
@@ -6410,6 +6580,7 @@ export class VramManager extends EventEmitter {
       this.lastSdWarnings = [];
       await Promise.allSettled(procs.map((p) => this.stopProc(p)));
       await this.releaseGpuAudioForVram('전체 언로드');
+      await this.reclaimIdleAuxiliaryForModelLoad('전체 언로드');
       this.setState('IDLE');
     } finally {
       release?.();

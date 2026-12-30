@@ -407,12 +407,12 @@ describe('Batch 14.1 (PC Server & Desktop Shell): memory diet for hires upscaler
     );
   });
 
-  it('5. package.json, package-lock.json, and SERVER_VERSION are synchronized to 1.0.85', () => {
+  it('5. package.json, package-lock.json, and SERVER_VERSION remain synchronized (>= 1.0.85)', () => {
     const pkg = JSON.parse(readNorm('package.json'));
     const lock = JSON.parse(readNorm('package-lock.json'));
-    assert.equal(pkg.version, '1.0.85');
-    assert.equal(lock.version, '1.0.85');
-    assert.equal(lock.packages?.['']?.version, '1.0.85');
-    assert.equal(lib.SERVER_VERSION, '1.0.85');
+    assert.equal(lock.version, pkg.version);
+    assert.equal(lock.packages?.['']?.version, pkg.version);
+    assert.equal(lib.SERVER_VERSION, pkg.version);
+    assert.ok(lib.compareVersions(pkg.version, '1.0.85') >= 0);
   });
 });

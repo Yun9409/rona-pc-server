@@ -429,6 +429,10 @@ function scheduleIdleUnload(idleUnloadSec: number, logger?: (msg: string) => voi
   embeddingIdleTimer.unref?.();
 }
 
+export function getActiveEmbeddingRequestCount(): number {
+  return inFlightEmbeddingRequests;
+}
+
 export function isEmbeddingServerRunning(): boolean {
   return Boolean(
     activeEmbeddingServer &&

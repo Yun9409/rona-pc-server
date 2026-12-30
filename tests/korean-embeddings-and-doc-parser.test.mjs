@@ -155,7 +155,7 @@ describe('임베딩 설정, 풀링 추론 및 -ngl 0 강제 검증', () => {
     assert.equal(def.threads, 4);
     assert.equal(def.contextSize, 2048);
     assert.equal(def.ubatchSize, 2048);
-    assert.equal(def.idleUnloadSec, 600);
+    assert.equal(def.idleUnloadSec, 180);
 
     const clamped = lib.sanitizeEmbeddingConfig({
       port: 80,

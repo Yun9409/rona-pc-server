@@ -911,7 +911,7 @@ describe('VRAM 상호배타 수명주기', () => {
     assert.equal(modern.args[modern.args.indexOf('--lora-apply-mode') + 1], 'auto');
     assert.equal(modern.args[modern.args.indexOf('--flash-attn') + 1], 'off,diffusion=on,vae=on');
     assert.equal(modern.args[modern.args.indexOf('--vae-tile-overlap') + 1], '0.125');
-    assert.equal(modern.args[modern.args.indexOf('--conditioning-cache-size') + 1], '8');
+    assert.equal(modern.args[modern.args.indexOf('--conditioning-cache-size') + 1], '4');
     assert.equal(modern.args[modern.args.indexOf('--batched-cfg') + 1], 'off');
     assert.equal(modern.args[modern.args.indexOf('--prediction') + 1], 'flow');
     assert.equal(modern.args[modern.args.indexOf('--vae-format') + 1], 'flux');

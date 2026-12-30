@@ -108,7 +108,7 @@ export function defaultSdPreset(): SdPreset {
     vae_format: '',
     rng: '',
     tensor_type_rules: '',
-    conditioning_cache_size: 8,
+    conditioning_cache_size: 4,
     batched_cfg: 'off',
     tae: '',
     tae_decode_mode: 'preview_only',
@@ -317,7 +317,7 @@ export function defaultEmbeddingConfig(): EmbeddingConfig {
     threads: 4,
     contextSize: 2048,
     ubatchSize: 2048,
-    idleUnloadSec: 600,
+    idleUnloadSec: 180,
   };
 }
 
