@@ -8,8 +8,8 @@ const QWEN35_PRE_REGEX =
 const QWEN35_HF_URL = 'https://huggingface.co/Qwen/Qwen3.5-9B/resolve/main/tokenizer.json';
 const GGUF_SCALAR_SIZE: Record<number, number> = { 0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8 };
 
-const MOSS_MODEL_RE = /\bmoss\b|moss[-_ ]?image/i;
-const QWEN35_ENCODER_RE = /\bmoss\b|qwen[-_ .]?3[._-]?5/i;
+const MOSS_MODEL_RE = /(?:^|[^a-z0-9])moss(?:image|[-_ ]?image)?(?:[^a-z]|$)/i;
+const QWEN35_ENCODER_RE = /(?:^|[^a-z0-9])moss(?:image|[-_ ]?image)?(?:[^a-z]|$)|qwen[-_ .]?3[._-]?5/i;
 
 class GgufReader {
   private fd: number;

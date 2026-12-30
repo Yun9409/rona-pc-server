@@ -416,6 +416,7 @@ export interface TtsRequestBody {
   text?: string;
   voice?: string;
   voiceId?: string;
+  voiceRefPath?: string;
   referenceAudioBase64?: string;
   promptText?: string;
   referenceTextVerified?: boolean;
@@ -4531,10 +4532,14 @@ export async function runLocalTts(
   }
 
   const requestedVoiceId = (body.voiceId || '').trim();
+  const requestedVoiceRefPath = (body.voiceRefPath || '').trim();
   const voiceStore = new VoiceBankStore();
   const voiceEntry = requestedVoiceId ? voiceStore.get(requestedVoiceId) : null;
   const hasInlineRef = Boolean(body.referenceAudioBase64 && body.referenceAudioBase64.trim());
-  if (requestedVoiceId && !voiceEntry && !hasInlineRef) {
+  const hasExistingVoiceRefPath = Boolean(
+    requestedVoiceRefPath && existsSync(requestedVoiceRefPath) && statSync(requestedVoiceRefPath).isFile()
+  );
+  if (requestedVoiceId && !voiceEntry && !hasInlineRef && !hasExistingVoiceRefPath) {
     return {
       ok: false,
       statusCode: 404,
@@ -4542,43 +4547,85 @@ export async function runLocalTts(
       message: '선택한 음성 레퍼런스를 PC 서버에서 찾을 수 없습니다.',
     };
   }
-  const hasVoiceRef = Boolean(voiceEntry || hasInlineRef);
+  if (requestedVoiceRefPath && !hasExistingVoiceRefPath && !voiceEntry && !hasInlineRef) {
+    return {
+      ok: false,
+      statusCode: 404,
+      provider: body.provider || 'qwen3_tts_clone',
+      message: '지정한 참조 음성 파일을 PC 서버에서 찾을 수 없습니다.',
+    };
+  }
+  const hasVoiceRef = Boolean(voiceEntry || hasInlineRef || hasExistingVoiceRefPath);
   const hasStyleInstruction = Boolean((body.customInstruction || '').trim());
+  const requestedProvider = body.provider;
+  const isCloneProviderRequested =
+    requestedProvider === 'voxcpm2_tts' ||
+    requestedProvider === 'qwen3_tts_clone' ||
+    requestedProvider === 'zonos3_clone';
+  const isCloneRequest =
+    hasVoiceRef ||
+    isCloneProviderRequested ||
+    Boolean(requestedVoiceId) ||
+    Boolean(requestedVoiceRefPath);
 
   // 요청 provider 우선(구 zonos3_clone/supertonic3_ko 요청은 qwen3_tts_clone으로 안전 폴백)
   const normalizedReqProvider: TtsProvider | undefined =
     body.provider === 'zonos3_clone' || body.provider === 'supertonic3_ko'
       ? status.engines.tts[body.provider]?.available
         ? body.provider
-        : 'qwen3_tts_clone'
+        : isCloneRequest
+          ? 'qwen3_tts_clone'
+          : body.provider
       : body.provider;
 
-  if (normalizedReqProvider === 'voxcpm2_tts' && !hasVoiceRef && !hasStyleInstruction) {
+  if (isCloneProviderRequested && !hasVoiceRef && !hasStyleInstruction) {
     return {
       ok: false,
       statusCode: 404,
-      provider: 'voxcpm2_tts',
+      provider: requestedProvider,
       message: '선택한 음성 레퍼런스를 PC 서버에서 찾을 수 없습니다.',
     };
   }
 
   let effectiveProvider: TtsProvider = 'browser_fallback';
-  if (
+  if (isCloneRequest) {
+    const isCloneEngine = (
+      p: TtsProvider | undefined
+    ): p is 'voxcpm2_tts' | 'qwen3_tts_clone' | 'zonos3_clone' | 'external_clone_api' =>
+      p === 'voxcpm2_tts' ||
+      p === 'qwen3_tts_clone' ||
+      p === 'zonos3_clone' ||
+      p === 'external_clone_api';
+
+    if (
+      isCloneEngine(normalizedReqProvider) &&
+      status.engines.tts[normalizedReqProvider]?.available
+    ) {
+      effectiveProvider = normalizedReqProvider;
+    } else if (status.engines.tts.voxcpm2_tts.available) {
+      effectiveProvider = 'voxcpm2_tts';
+    } else if (status.engines.tts.qwen3_tts_clone.available) {
+      effectiveProvider = 'qwen3_tts_clone';
+    } else if (status.engines.tts.zonos3_clone.available) {
+      effectiveProvider = 'zonos3_clone';
+    } else if (status.engines.tts.external_clone_api.available) {
+      effectiveProvider = 'external_clone_api';
+    } else {
+      return {
+        ok: false,
+        statusCode: 400,
+        provider: requestedProvider || normalizedReqProvider || 'qwen3_tts_clone',
+        message:
+          '클론 보이스 합성 엔진(VoxCPM2 · Qwen3-TTS)이 PC 서버에 준비되지 않아 기본 음성으로 대체하지 않고 중단했습니다. 보이스 스튜디오에서 클론 음성 엔진 설치 상태를 확인해 주세요.',
+      };
+    }
+  } else if (
     normalizedReqProvider &&
     normalizedReqProvider !== 'browser_fallback' &&
     status.engines.tts[normalizedReqProvider]?.available
   ) {
     effectiveProvider = normalizedReqProvider;
-  } else if (hasVoiceRef && status.engines.tts.voxcpm2_tts.available) {
-    effectiveProvider = 'voxcpm2_tts';
-  } else if (hasVoiceRef && status.engines.tts.qwen3_tts_clone.available) {
-    effectiveProvider = 'qwen3_tts_clone';
-  } else if (hasVoiceRef && status.engines.tts.zonos3_clone.available) {
-    effectiveProvider = 'zonos3_clone';
-  } else if (hasVoiceRef && status.engines.tts.external_clone_api.available) {
-    effectiveProvider = 'external_clone_api';
   } else if (
-    !hasVoiceRef &&
     status.engines.tts.supertonic3_ko.available &&
     (!body.provider || body.provider === 'supertonic3_ko')
   ) {
@@ -4678,6 +4725,8 @@ export async function runLocalTts(
       const storedRefPath = voiceEntry ? voiceStore.wavPath(voiceEntry.id) : '';
       if (storedRefPath && existsSync(storedRefPath)) {
         rawRefWavBuf = readFileSync(storedRefPath);
+      } else if (hasExistingVoiceRefPath) {
+        rawRefWavBuf = readFileSync(requestedVoiceRefPath);
       } else if (hasInlineRef && body.referenceAudioBase64) {
         const refBuf = decodeBase64Payload(body.referenceAudioBase64);
         const conditioned = await conditionReferenceAudioToWav({
@@ -4849,6 +4898,9 @@ export async function runLocalTts(
       if (refWavPath && !existsSync(refWavPath)) {
         refWavPath = '';
       }
+      if (!refWavPath && hasExistingVoiceRefPath) {
+        refWavPath = requestedVoiceRefPath;
+      }
       if (!refWavPath && hasInlineRef && body.referenceAudioBase64) {
         const refBuf = decodeBase64Payload(body.referenceAudioBase64);
         const conditioned = await conditionReferenceAudioToWav({
@@ -4997,6 +5049,9 @@ export async function runLocalTts(
       if (refWavPath && !existsSync(refWavPath)) {
         refWavPath = '';
       }
+      if (!refWavPath && hasExistingVoiceRefPath) {
+        refWavPath = requestedVoiceRefPath;
+      }
       if (embPath && !existsSync(embPath)) {
         embPath = '';
       }
@@ -5011,7 +5066,7 @@ export async function runLocalTts(
         writeFileSync(refWavPath, conditioned.wav44k);
       }
 
-      if (requestedVoiceId && !refWavPath && !embPath) {
+      if (!refWavPath && !embPath) {
         return {
           ok: false,
           statusCode: 404,

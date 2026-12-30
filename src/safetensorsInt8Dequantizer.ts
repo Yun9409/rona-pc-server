@@ -27,6 +27,47 @@ const SUPPORTED_INT8_FORMATS = new Set<string>([
   'int8_per_tensor',
 ]);
 
+const SUPPORTED_FP8_FORMATS = new Set<string>([
+  'fp8',
+  'fp8_e4m3',
+  'fp8_e4m3fn',
+  'fp8_e5m2',
+  'fp8_scaled',
+  'scaled_fp8',
+  'float8_e4m3fn',
+  'float8_e4m3',
+  'float8_e5m2',
+  'fp8_tensorwise',
+  'fp8_blockwise',
+  'fp8_rowwise',
+  'fp8_channelwise',
+  'fp8_per_row',
+  'fp8_per_channel',
+  'fp8_per_tensor',
+  'float8_e4m3fn_tensorwise',
+  'float8_e4m3fn_blockwise',
+  'float8_e4m3fn_rowwise',
+  'float8_e4m3fn_channelwise',
+  'float8_e5m2_tensorwise',
+  'float8_e5m2_blockwise',
+  'float8_e5m2_rowwise',
+  'float8_e5m2_channelwise',
+]);
+
+export type DequantSourceDtype = 'I8' | 'F8_E4M3' | 'F8_E5M2';
+
+export function isFp8Dtype(dtype: string | null | undefined): dtype is 'F8_E4M3' | 'F8_E5M2' {
+  return dtype === 'F8_E4M3' || dtype === 'F8_E5M2';
+}
+
+export function isDequantizableDtype(dtype: string | null | undefined): dtype is DequantSourceDtype {
+  return dtype === 'I8' || dtype === 'F8_E4M3' || dtype === 'F8_E5M2';
+}
+
+function isScaledFp8MarkerTensor(name: string, elements: number): boolean {
+  return (name === 'scaled_fp8' || name.endsWith('.scaled_fp8')) && elements <= 4;
+}
+
 const FORBIDDEN_COMPANION_SUFFIXES = [
   '.weight_s_rel',
   '.weight_s_channel',
@@ -68,7 +109,7 @@ export class DequantCancelledError extends Error {
   }
 }
 
-export type Int8ScaleMode = 'SCALAR' | 'PER_ROW' | 'PER_COL' | 'BLOCKWISE_2D';
+export type Int8ScaleMode = 'NONE' | 'SCALAR' | 'PER_ROW' | 'PER_COL' | 'BLOCKWISE_2D';
 
 export interface SafetensorsTensorInfo {
   name: string;
@@ -88,8 +129,9 @@ export interface ComfyQuantMeta {
 }
 
 export interface Int8TensorPlan {
+  sourceDtype: DequantSourceDtype;
   weight: SafetensorsTensorInfo;
-  scale: SafetensorsTensorInfo;
+  scale: SafetensorsTensorInfo | null;
   scaleMode: Int8ScaleMode;
   formatLabel: string;
   convrot: boolean;
@@ -115,9 +157,13 @@ export interface OutputTensorPlan {
 export interface SafetensorsInt8InspectionResult {
   isSafetensors: boolean;
   hasInt8Tensors: boolean;
+  hasFp8Tensors: boolean;
+  hasDequantTensors: boolean;
   inputFileSize: number;
   inputDataStart: number;
   int8TensorCount: number;
+  fp8TensorCount: number;
+  dequantTensorCount: number;
   copiedTensorCount: number;
   droppedAuxTensorCount: number;
   detectedFormats: string[];
@@ -140,6 +186,8 @@ export interface SafetensorsDequantProgress {
 export interface SafetensorsDequantizeSummary {
   outputPath: string;
   int8TensorCount: number;
+  fp8TensorCount: number;
+  dequantTensorCount: number;
   copiedTensorCount: number;
   droppedAuxTensorCount: number;
   outputFileSize: number;
@@ -211,6 +259,53 @@ export function floatToBf16Bits(value: number): number {
 export function bf16ToFloat(bf16Unsigned: number): number {
   SCRATCH_U32[0] = ((bf16Unsigned & 0xffff) << 16) >>> 0;
   return SCRATCH_F32[0];
+}
+
+/**
+ * Precomputed 256-entry lookup tables for OCP FP8 E4M3FN ("F8_E4M3") and IEEE FP8 E5M2 ("F8_E5M2").
+ * E4M3FN: 1 sign, 4 exp (bias 7), 3 mantissa, no Inf (0x7F/0xFF = NaN, max = +/-448.0).
+ * E5M2: 1 sign, 5 exp (bias 15), 2 mantissa, IEEE Inf/NaN (max = +/-57344.0).
+ */
+const FP8_E4M3_LUT = (() => {
+  const lut = new Float32Array(256);
+  for (let u = 0; u < 256; u += 1) {
+    const sign = (u & 0x80) !== 0 ? -1 : 1;
+    const exp = (u >>> 3) & 0x0f;
+    const mant = u & 0x07;
+    if (exp === 15 && mant === 7) {
+      lut[u] = Number.NaN;
+    } else if (exp === 0) {
+      lut[u] = mant === 0 ? (sign < 0 ? -0 : 0) : Math.fround(sign * (mant / 8) * Math.pow(2, -6));
+    } else {
+      lut[u] = Math.fround(sign * (1 + mant / 8) * Math.pow(2, exp - 7));
+    }
+  }
+  return lut;
+})();
+
+const FP8_E5M2_LUT = (() => {
+  const lut = new Float32Array(256);
+  for (let u = 0; u < 256; u += 1) {
+    const sign = (u & 0x80) !== 0 ? -1 : 1;
+    const exp = (u >>> 2) & 0x1f;
+    const mant = u & 0x03;
+    if (exp === 31) {
+      lut[u] = mant === 0 ? sign * Number.POSITIVE_INFINITY : Number.NaN;
+    } else if (exp === 0) {
+      lut[u] = mant === 0 ? (sign < 0 ? -0 : 0) : Math.fround(sign * (mant / 4) * Math.pow(2, -14));
+    } else {
+      lut[u] = Math.fround(sign * (1 + mant / 4) * Math.pow(2, exp - 15));
+    }
+  }
+  return lut;
+})();
+
+export function f8E4M3ToFloat(u8: number): number {
+  return FP8_E4M3_LUT[u8 & 0xff];
+}
+
+export function f8E5M2ToFloat(u8: number): number {
+  return FP8_E5M2_LUT[u8 & 0xff];
 }
 
 export function f16ToFloat(halfUnsigned: number): number {
@@ -299,9 +394,13 @@ function noInt8FastPath(isSafetensors: boolean, inputFileSize: number): Safetens
   return {
     isSafetensors,
     hasInt8Tensors: false,
+    hasFp8Tensors: false,
+    hasDequantTensors: false,
     inputFileSize,
     inputDataStart: 0,
     int8TensorCount: 0,
+    fp8TensorCount: 0,
+    dequantTensorCount: 0,
     copiedTensorCount: 0,
     droppedAuxTensorCount: 0,
     detectedFormats: [],
@@ -512,6 +611,7 @@ function formatShape(shape: number[]): string {
 }
 
 function resolveScaleLayout(
+  sourceDtype: DequantSourceDtype,
   weight: SafetensorsTensorInfo,
   scale: SafetensorsTensorInfo,
   rawFmt: string,
@@ -523,24 +623,27 @@ function resolveScaleLayout(
   const ss = scale.shape;
   const wRank = ws.length;
   const sRank = ss.length;
-  const explicitBlockwise = rawFmt === 'int8_blockwise';
+  const fmtPrefix =
+    sourceDtype === 'F8_E4M3' ? 'fp8_e4m3' : sourceDtype === 'F8_E5M2' ? 'fp8_e5m2' : 'int8';
+  const explicitBlockwise = rawFmt.endsWith('_blockwise') || rawFmt === 'int8_blockwise';
 
   // Case 1: Scalar scale ([], [1], [1, 1], ...)
   if (scale.elements === 1) {
     if (explicitBlockwise && blockSizeHint > 0) {
       if (wRank !== 2 || ceilDiv(ws[0], blockSizeHint) !== 1 || ceilDiv(ws[1], blockSizeHint) !== 1) {
         throw new UnsupportedInt8FormatError(
-          `int8_blockwise(block_size=${blockSizeHint}) 텐서 '${weight.name}'의 스케일이 스칼라(1개)로 shape ${formatShape(ws)}와 일치하지 않습니다.`
+          `${fmtPrefix}_blockwise(block_size=${blockSizeHint}) 텐서 '${weight.name}'의 스케일이 스칼라(1개)로 shape ${formatShape(ws)}와 일치하지 않습니다.`
         );
       }
     }
     const k = wRank >= 2 ? ws[wRank - 1] : weight.elements;
     const formatLabel = convrot
-      ? `int8_convrot_h${convrotGroupSize}`
+      ? `${fmtPrefix}_convrot_h${convrotGroupSize}`
       : explicitBlockwise
-        ? 'int8_blockwise'
-        : 'int8_tensorwise';
+        ? `${fmtPrefix}_blockwise`
+        : `${fmtPrefix}_tensorwise`;
     return {
+      sourceDtype,
       weight,
       scale,
       scaleMode: 'SCALAR',
@@ -561,10 +664,11 @@ function resolveScaleLayout(
     const [e, n, k] = ws;
     if (isLeadingShapeWithTrailingOnes(ss, e)) {
       return {
+        sourceDtype,
         weight,
         scale,
         scaleMode: 'PER_ROW',
-        formatLabel: convrot ? `int8_convrot_h${convrotGroupSize}` : 'int8_per_channel',
+        formatLabel: convrot ? `${fmtPrefix}_convrot_h${convrotGroupSize}` : `${fmtPrefix}_per_channel`,
         convrot,
         convrotGroupSize,
         outerCount: e,
@@ -577,10 +681,11 @@ function resolveScaleLayout(
     }
     if (isTwoDimWithTrailingOnes(ss, e, n)) {
       return {
+        sourceDtype,
         weight,
         scale,
         scaleMode: 'PER_ROW',
-        formatLabel: convrot ? `int8_convrot_h${convrotGroupSize}` : 'int8_rowwise',
+        formatLabel: convrot ? `${fmtPrefix}_convrot_h${convrotGroupSize}` : `${fmtPrefix}_rowwise`,
         convrot,
         convrotGroupSize,
         outerCount: e * n,
@@ -600,11 +705,12 @@ function resolveScaleLayout(
       const inner = Math.floor(weight.elements / n);
       const k = wRank >= 2 ? ws[wRank - 1] : inner;
       const formatLabel = convrot
-        ? `int8_convrot_h${convrotGroupSize}`
+        ? `${fmtPrefix}_convrot_h${convrotGroupSize}`
         : wRank === 2
-          ? 'int8_rowwise'
-          : 'int8_per_channel';
+          ? `${fmtPrefix}_rowwise`
+          : `${fmtPrefix}_per_channel`;
       return {
+        sourceDtype,
         weight,
         scale,
         scaleMode: 'PER_ROW',
@@ -624,10 +730,11 @@ function resolveScaleLayout(
   // Case 4: 2D weight [N, K] per-column [1, K] (non-convrot, non-blockwise)
   if (wRank === 2 && !convrot && !explicitBlockwise && sRank === 2 && ss[0] === 1 && ss[1] === ws[1]) {
     return {
+      sourceDtype,
       weight,
       scale,
       scaleMode: 'PER_COL',
-      formatLabel: 'int8_per_column',
+      formatLabel: `${fmtPrefix}_per_column`,
       convrot: false,
       convrotGroupSize: 0,
       outerCount: ws[0],
@@ -648,10 +755,11 @@ function resolveScaleLayout(
         if (blockSizeHint > 0) {
           if (s0 === ceilDiv(n, blockSizeHint) && s1 === ceilDiv(k, blockSizeHint)) {
             return {
+              sourceDtype,
               weight,
               scale,
               scaleMode: 'BLOCKWISE_2D',
-              formatLabel: 'int8_blockwise',
+              formatLabel: `${fmtPrefix}_blockwise`,
               convrot: false,
               convrotGroupSize: 0,
               outerCount: n,
@@ -664,10 +772,11 @@ function resolveScaleLayout(
           }
           if (s0 === n && s1 === ceilDiv(k, blockSizeHint)) {
             return {
+              sourceDtype,
               weight,
               scale,
               scaleMode: 'BLOCKWISE_2D',
-              formatLabel: 'int8_blockwise',
+              formatLabel: `${fmtPrefix}_blockwise`,
               convrot: false,
               convrotGroupSize: 0,
               outerCount: n,
@@ -680,10 +789,11 @@ function resolveScaleLayout(
           }
           if (s0 === ceilDiv(n, blockSizeHint) && s1 === k) {
             return {
+              sourceDtype,
               weight,
               scale,
               scaleMode: 'BLOCKWISE_2D',
-              formatLabel: 'int8_blockwise',
+              formatLabel: `${fmtPrefix}_blockwise`,
               convrot: false,
               convrotGroupSize: 0,
               outerCount: n,
@@ -695,7 +805,7 @@ function resolveScaleLayout(
             };
           }
           throw new UnsupportedInt8FormatError(
-            `int8_blockwise(block_size=${blockSizeHint}) 스케일 shape 불일치: weight=${weight.name}${formatShape(ws)}, scale=${scale.name}${formatShape(ss)}`
+            `${fmtPrefix}_blockwise(block_size=${blockSizeHint}) 스케일 shape 불일치: weight=${weight.name}${formatShape(ws)}, scale=${scale.name}${formatShape(ss)}`
           );
         } else if (n % s0 === 0 && k % s1 === 0) {
           const br = Math.floor(n / s0);
@@ -706,10 +816,11 @@ function resolveScaleLayout(
             (explicitBlockwise && br >= 1 && bc >= 1);
           if (validBlock && br <= 0x7fffffff && bc <= 0x7fffffff && s1 <= 0x7fffffff) {
             return {
+              sourceDtype,
               weight,
               scale,
               scaleMode: 'BLOCKWISE_2D',
-              formatLabel: 'int8_blockwise',
+              formatLabel: `${fmtPrefix}_blockwise`,
               convrot: false,
               convrotGroupSize: 0,
               outerCount: n,
@@ -726,10 +837,11 @@ function resolveScaleLayout(
         const g1 = ceilDiv(k, blockSizeHint);
         if (scale.elements === g0 * g1 && g1 <= 0x7fffffff) {
           return {
+            sourceDtype,
             weight,
             scale,
             scaleMode: 'BLOCKWISE_2D',
-            formatLabel: 'int8_blockwise',
+            formatLabel: `${fmtPrefix}_blockwise`,
             convrot: false,
             convrotGroupSize: 0,
             outerCount: n,
@@ -742,10 +854,11 @@ function resolveScaleLayout(
         }
         if (scale.elements === n * g1 && g1 <= 0x7fffffff) {
           return {
+            sourceDtype,
             weight,
             scale,
             scaleMode: 'BLOCKWISE_2D',
-            formatLabel: 'int8_blockwise',
+            formatLabel: `${fmtPrefix}_blockwise`,
             convrot: false,
             convrotGroupSize: 0,
             outerCount: n,
@@ -761,18 +874,21 @@ function resolveScaleLayout(
   }
 
   throw new UnsupportedInt8FormatError(
-    `지원되지 않는 INT8 스케일 shape 조합입니다: weight=${weight.name}${formatShape(ws)}, scale=${scale.name}${formatShape(ss)}${
+    `지원되지 않는 ${fmtPrefix.toUpperCase()} 스케일 shape 조합입니다: weight=${weight.name}${formatShape(ws)}, scale=${scale.name}${formatShape(ss)}${
       rawFmt ? `, format=${rawFmt}` : ''
     }${convrot ? ', convrot=true' : ''}`
   );
 }
 
-function buildInt8TensorPlan(
+function buildDequantTensorPlan(
   weight: SafetensorsTensorInfo,
   tensors: Map<string, SafetensorsTensorInfo>,
   comfyQuantByModule: Map<string, ComfyQuantMeta>,
   fileLevelQuantMeta: Map<string, ComfyQuantMeta>
 ): Int8TensorPlan {
+  const sourceDtype = weight.dtype as DequantSourceDtype;
+  const isFp8 = isFp8Dtype(sourceDtype);
+  const dtypeTag = isFp8 ? (sourceDtype === 'F8_E4M3' ? 'FP8(E4M3)' : 'FP8(E5M2)') : 'INT8';
   const name = weight.name;
   const prefix = modulePrefixForTensor(name);
 
@@ -781,7 +897,7 @@ function buildInt8TensorPlan(
     const cand = prefix + suffix;
     if (tensors.has(cand)) {
       throw new UnsupportedInt8FormatError(
-        `지원되지 않는 INT8 양자화 보조 텐서가 감지되었습니다 (${cand}). 서브바이트(w6a8/w4a8/w4a4) 또는 비대칭(zero_point/pre_quant_scale) INT8 모델은 GGUF 변환 시 노이즈를 유발하므로 차단됩니다.`
+        `지원되지 않는 ${dtypeTag} 양자화 보조 텐서가 감지되었습니다 (${cand}). 서브바이트(w6a8/w4a8/w4a4) 또는 비대칭(zero_point/pre_quant_scale) 모델은 GGUF 변환 시 노이즈를 유발하므로 차단됩니다.`
       );
     }
   }
@@ -789,16 +905,16 @@ function buildInt8TensorPlan(
     for (const extra of NON_WEIGHT_FORBIDDEN_SUFFIXES) {
       if (tensors.has(name + extra)) {
         throw new UnsupportedInt8FormatError(
-          `지원되지 않는 INT8 양자화 보조 텐서가 감지되었습니다: ${name + extra}`
+          `지원되지 않는 ${dtypeTag} 양자화 보조 텐서가 감지되었습니다: ${name + extra}`
         );
       }
     }
   }
 
-  // 2. Validate byte length matches element count (I8 = 1 byte per element)
+  // 2. Validate byte length matches element count (I8 / F8_E4M3 / F8_E5M2 = 1 byte per element)
   if (weight.elements !== weight.byteLength) {
     throw new UnsupportedInt8FormatError(
-      `I8 텐서 바이트 크기와 shape 요소 수가 일치하지 않습니다: ${name} (elements=${weight.elements}, bytes=${weight.byteLength})`
+      `${sourceDtype} 텐서 바이트 크기와 shape 요소 수가 일치하지 않습니다: ${name} (elements=${weight.elements}, bytes=${weight.byteLength})`
     );
   }
 
@@ -809,9 +925,12 @@ function buildInt8TensorPlan(
   if (!meta && prefix !== name) meta = fileLevelQuantMeta.get(name);
 
   const rawFmt = meta ? meta.format.trim().toLowerCase() : '';
-  if (rawFmt && !SUPPORTED_INT8_FORMATS.has(rawFmt)) {
+  const fmtAllowed = isFp8
+    ? !rawFmt || SUPPORTED_FP8_FORMATS.has(rawFmt)
+    : !rawFmt || SUPPORTED_INT8_FORMATS.has(rawFmt);
+  if (!fmtAllowed) {
     throw new UnsupportedInt8FormatError(
-      `지원되지 않는 INT8 양자화 포맷입니다: format='${meta?.format}' (tensor='${name}'). w6a8_int8·convrot_w4a4·asym_w4a8_int8 등 패킹/서브바이트 포맷은 GGUF 변환을 지원하지 않습니다.`
+      `지원되지 않는 ${dtypeTag} 양자화 포맷입니다: format='${meta?.format}' (tensor='${name}'). 패킹/서브바이트 포맷은 GGUF 변환을 지원하지 않습니다.`
     );
   }
 
@@ -824,8 +943,8 @@ function buildInt8TensorPlan(
   const blockSizeHint = meta ? meta.blockSize : 0;
 
   if (convrot) {
-    if (rawFmt === 'int8_blockwise') {
-      throw new UnsupportedInt8FormatError(`ConvRot + int8_blockwise 조합은 지원되지 않습니다: ${name}`);
+    if (rawFmt.endsWith('_blockwise')) {
+      throw new UnsupportedInt8FormatError(`ConvRot + blockwise 조합은 지원되지 않습니다: ${name}`);
     }
     if (!isValidConvrotGroupSize(convrotGroupSize)) {
       throw new UnsupportedInt8FormatError(
@@ -834,7 +953,7 @@ function buildInt8TensorPlan(
     }
     if (weight.shape.length < 2 || weight.shape.length > 3) {
       throw new UnsupportedInt8FormatError(
-        `ConvRot INT8 텐서는 2D/3D 가중치만 지원합니다 (rank=${weight.shape.length}): ${name}`
+        `ConvRot 텐서는 2D/3D 가중치만 지원합니다 (rank=${weight.shape.length}): ${name}`
       );
     }
     const k = weight.shape[weight.shape.length - 1];
@@ -845,31 +964,49 @@ function buildInt8TensorPlan(
     }
   }
 
-  // 4. Find companion scale tensor
+  // 4. Find companion scale tensor (required for I8, optional for F8_E4M3 / F8_E5M2)
   const scale = findScaleTensor(name, prefix, tensors);
   if (!scale) {
+    if (isFp8) {
+      const k = weight.shape.length >= 2 ? weight.shape[weight.shape.length - 1] : weight.elements;
+      return {
+        sourceDtype,
+        weight,
+        scale: null,
+        scaleMode: 'NONE',
+        formatLabel: sourceDtype === 'F8_E4M3' ? 'fp8_e4m3_unscaled' : 'fp8_e5m2_unscaled',
+        convrot,
+        convrotGroupSize,
+        outerCount: 1,
+        rowWidth: weight.elements,
+        cols: k,
+        blockRows: 0,
+        blockCols: 0,
+        scaleCols: 0,
+      };
+    }
     throw new UnsupportedInt8FormatError(
       `INT8 텐서에 대응하는 스케일 텐서(weight_scale / scale_weight / weight_scale_inv)가 누락되었습니다: ${name}`
     );
   }
   if (!isSupportedScaleDtype(scale.dtype)) {
     throw new UnsupportedInt8FormatError(
-      `지원되지 않는 INT8 스케일 dtype입니다 (${scale.name}: ${scale.dtype}, 지원: F32/F16/BF16/F64)`
+      `지원되지 않는 ${dtypeTag} 스케일 dtype입니다 (${scale.name}: ${scale.dtype}, 지원: F32/F16/BF16/F64)`
     );
   }
   const expectedScaleBytes = scale.elements * dtypeElementBytes(scale.dtype);
   if (expectedScaleBytes !== scale.byteLength) {
     throw new UnsupportedInt8FormatError(
-      `INT8 스케일 텐서 바이트 크기가 일치하지 않습니다: ${scale.name} (expected=${expectedScaleBytes}, actual=${scale.byteLength})`
+      `${dtypeTag} 스케일 텐서 바이트 크기가 일치하지 않습니다: ${scale.name} (expected=${expectedScaleBytes}, actual=${scale.byteLength})`
     );
   }
   if (scale.elements <= 0 || scale.elements > MAX_SCALE_ELEMENTS) {
     throw new UnsupportedInt8FormatError(
-      `INT8 스케일 텐서 요소 수가 비정상입니다: ${scale.name} (elements=${scale.elements})`
+      `${dtypeTag} 스케일 텐서 요소 수가 비정상입니다: ${scale.name} (elements=${scale.elements})`
     );
   }
 
-  return resolveScaleLayout(weight, scale, rawFmt, convrot, convrotGroupSize, blockSizeHint);
+  return resolveScaleLayout(sourceDtype, weight, scale, rawFmt, convrot, convrotGroupSize, blockSizeHint);
 }
 
 function buildPaddedSafetensorsHeader(
@@ -1005,14 +1142,25 @@ export async function inspectSafetensorsInt8(inputPath: string): Promise<Safeten
     const dataSize = fileSize - dataStart;
 
     let hasAnyI8 = false;
+    let hasAnyFp8 = false;
     for (const [key, val] of Object.entries(parsedRoot)) {
       if (key === '__metadata__') continue;
-      if (isPlainRecord(val) && val.dtype === 'I8') {
+      if (!isPlainRecord(val)) continue;
+      if (val.dtype === 'I8') {
         hasAnyI8 = true;
-        break;
+      } else if (isFp8Dtype(val.dtype as string)) {
+        const shp = Array.isArray(val.shape) ? val.shape : [];
+        let elems = 1;
+        for (const d of shp) {
+          if (typeof d === 'number') elems *= d;
+        }
+        if (!isScaledFp8MarkerTensor(key, elems)) {
+          hasAnyFp8 = true;
+        }
       }
+      if (hasAnyI8 && hasAnyFp8) break;
     }
-    if (!hasAnyI8) {
+    if (!hasAnyI8 && !hasAnyFp8) {
       return noInt8FastPath(true, fileSize);
     }
 
@@ -1045,12 +1193,12 @@ export async function inspectSafetensorsInt8(inputPath: string): Promise<Safeten
       allComfyQuantTensorNames.add(ti.name);
       if (ti.dtype !== 'U8') {
         throw new UnsupportedInt8FormatError(
-          `INT8 모델의 comfy_quant 메타데이터 dtype이 U8이 아닙니다: ${ti.name} (${ti.dtype})`
+          `양자화 모델의 comfy_quant 메타데이터 dtype이 U8이 아닙니다: ${ti.name} (${ti.dtype})`
         );
       }
       if (ti.byteLength <= 0 || ti.byteLength > MAX_COMFY_QUANT_BYTES) {
         throw new UnsupportedInt8FormatError(
-          `INT8 모델의 comfy_quant 메타데이터 크기가 올바르지 않습니다: ${ti.name} (${ti.byteLength} bytes)`
+          `양자화 모델의 comfy_quant 메타데이터 크기가 올바르지 않습니다: ${ti.name} (${ti.byteLength} bytes)`
         );
       }
       const jsonBytes = Buffer.allocUnsafe(ti.byteLength);
@@ -1060,21 +1208,34 @@ export async function inspectSafetensorsInt8(inputPath: string): Promise<Safeten
       comfyQuantByModule.set(modulePrefix, meta);
     }
 
-    // Plan every I8 tensor
-    const int8Plans = new Map<string, Int8TensorPlan>();
+    // Plan every I8 and FP8 (F8_E4M3 / F8_E5M2) tensor
+    const dequantPlans = new Map<string, Int8TensorPlan>();
     const consumedAuxTensors = new Set<string>();
     const detectedFormatsSet = new Set<string>();
+    let int8TensorCount = 0;
+    let fp8TensorCount = 0;
 
     const markOptionalAuxDrop = (candidate: string) => {
       if (tensors.has(candidate)) consumedAuxTensors.add(candidate);
     };
 
     for (const ti of tensors.values()) {
-      if (ti.dtype !== 'I8') continue;
-      const plan = buildInt8TensorPlan(ti, tensors, comfyQuantByModule, fileLevelQuantMeta);
-      int8Plans.set(ti.name, plan);
+      if (hasAnyFp8 && isScaledFp8MarkerTensor(ti.name, ti.elements)) {
+        consumedAuxTensors.add(ti.name);
+        continue;
+      }
+      if (!isDequantizableDtype(ti.dtype)) continue;
+      const plan = buildDequantTensorPlan(ti, tensors, comfyQuantByModule, fileLevelQuantMeta);
+      dequantPlans.set(ti.name, plan);
+      if (ti.dtype === 'I8') {
+        int8TensorCount += 1;
+      } else {
+        fp8TensorCount += 1;
+      }
       detectedFormatsSet.add(plan.formatLabel);
-      consumedAuxTensors.add(plan.scale.name);
+      if (plan.scale) {
+        consumedAuxTensors.add(plan.scale.name);
+      }
 
       const prefix = modulePrefixForTensor(ti.name);
       markOptionalAuxDrop(`${prefix}.comfy_quant`);
@@ -1093,8 +1254,8 @@ export async function inspectSafetensorsInt8(inputPath: string): Promise<Safeten
     let copiedCount = 0;
     for (const ti of tensors.values()) {
       if (consumedAuxTensors.has(ti.name)) continue;
-      const i8Plan = int8Plans.get(ti.name) ?? null;
-      if (i8Plan) {
+      const dqPlan = dequantPlans.get(ti.name) ?? null;
+      if (dqPlan) {
         if (ti.elements > Math.floor(Number.MAX_SAFE_INTEGER / 2)) {
           throw new UnsupportedInt8FormatError(`BF16 출력 크기 오버플로우: ${ti.name}`);
         }
@@ -1105,7 +1266,7 @@ export async function inspectSafetensorsInt8(inputPath: string): Promise<Safeten
           shape: ti.shape,
           outputByteLength: bf16Bytes,
           sourceTensor: ti,
-          int8Plan: i8Plan,
+          int8Plan: dqPlan,
           outputOffset: 0,
         });
       } else {
@@ -1138,10 +1299,14 @@ export async function inspectSafetensorsInt8(inputPath: string): Promise<Safeten
 
     return {
       isSafetensors: true,
-      hasInt8Tensors: true,
+      hasInt8Tensors: int8TensorCount > 0,
+      hasFp8Tensors: fp8TensorCount > 0,
+      hasDequantTensors: int8TensorCount + fp8TensorCount > 0,
       inputFileSize: fileSize,
       inputDataStart: dataStart,
-      int8TensorCount: int8Plans.size,
+      int8TensorCount,
+      fp8TensorCount,
+      dequantTensorCount: int8TensorCount + fp8TensorCount,
       copiedTensorCount: copiedCount,
       droppedAuxTensorCount: consumedAuxTensors.size,
       detectedFormats: Array.from(detectedFormatsSet),
@@ -1238,7 +1403,7 @@ async function streamDequantizeConvrot(
   fh: FileHandle,
   startPos: number,
   plan: Int8TensorPlan,
-  scales: Float32Array,
+  scales: Float32Array | null,
   writer: BufferedFileWriter,
   i8Buf: Buffer,
   i8View: Int8Array,
@@ -1250,14 +1415,22 @@ async function streamDequantizeConvrot(
   const k = plan.cols;
   const totalRows = Math.floor(plan.weight.elements / k);
   const maxChunkElems = Math.floor(i8Buf.length / group) * group;
+  const fp8Lut =
+    plan.sourceDtype === 'F8_E4M3'
+      ? FP8_E4M3_LUT
+      : plan.sourceDtype === 'F8_E5M2'
+        ? FP8_E5M2_LUT
+        : null;
   let pos = startPos;
 
   for (let row = 0; row < totalRows; row += 1) {
     if ((row & 127) === 0) checkAborted(signal);
     const s =
-      plan.scaleMode === 'SCALAR'
-        ? scales[0]
-        : scales[Math.floor((row * k) / plan.rowWidth)];
+      plan.scaleMode === 'NONE' || !scales
+        ? 1.0
+        : plan.scaleMode === 'SCALAR'
+          ? scales[0]
+          : scales[Math.floor((row * k) / plan.rowWidth)];
 
     let col = 0;
     while (col < k) {
@@ -1266,7 +1439,8 @@ async function streamDequantizeConvrot(
       pos += n;
       if (group <= 1) {
         for (let i = 0; i < n; i += 1) {
-          const bf = floatToBf16Bits(Math.fround(i8View[i] * s));
+          const rawVal = fp8Lut ? fp8Lut[i8Buf[i]] : i8View[i];
+          const bf = floatToBf16Bits(plan.scaleMode === 'NONE' ? rawVal : Math.fround(rawVal * s));
           const p = i << 1;
           bf16Buf[p] = bf & 0xff;
           bf16Buf[p + 1] = (bf >>> 8) & 0xff;
@@ -1274,7 +1448,8 @@ async function streamDequantizeConvrot(
       } else {
         for (let base = 0; base < n; base += group) {
           for (let g = 0; g < group; g += 1) {
-            groupBuf[g] = Math.fround(i8View[base + g] * s);
+            const rawVal = fp8Lut ? fp8Lut[i8Buf[base + g]] : i8View[base + g];
+            groupBuf[g] = plan.scaleMode === 'NONE' ? rawVal : Math.fround(rawVal * s);
           }
           rotateConvrotInPlace(groupBuf, group);
           for (let g = 0; g < group; g += 1) {
@@ -1295,7 +1470,7 @@ async function streamDequantizeInt8Tensor(
   fh: FileHandle,
   dataStart: number,
   plan: Int8TensorPlan,
-  scales: Float32Array,
+  scales: Float32Array | null,
   writer: BufferedFileWriter,
   i8Buf: Buffer,
   i8View: Int8Array,
@@ -1313,9 +1488,15 @@ async function streamDequantizeInt8Tensor(
     return;
   }
 
+  const fp8Lut =
+    plan.sourceDtype === 'F8_E4M3'
+      ? FP8_E4M3_LUT
+      : plan.sourceDtype === 'F8_E5M2'
+        ? FP8_E5M2_LUT
+        : null;
+
   switch (plan.scaleMode) {
-    case 'SCALAR': {
-      const s = scales[0];
+    case 'NONE': {
       let remaining = totalElems;
       while (remaining > 0) {
         checkAborted(signal);
@@ -1323,10 +1504,39 @@ async function streamDequantizeInt8Tensor(
         await readExactAt(fh, i8Buf, n, pos);
         pos += n;
         for (let i = 0; i < n; i += 1) {
-          const bf = floatToBf16Bits(Math.fround(i8View[i] * s));
+          const val = fp8Lut ? fp8Lut[i8Buf[i]] : i8View[i];
+          const bf = floatToBf16Bits(val);
           const p = i << 1;
           bf16Buf[p] = bf & 0xff;
           bf16Buf[p + 1] = (bf >>> 8) & 0xff;
+        }
+        await writer.write(bf16Buf, n << 1);
+        remaining -= n;
+      }
+      break;
+    }
+    case 'SCALAR': {
+      const s = scales![0];
+      let remaining = totalElems;
+      while (remaining > 0) {
+        checkAborted(signal);
+        const n = Math.min(i8Buf.length, remaining);
+        await readExactAt(fh, i8Buf, n, pos);
+        pos += n;
+        if (fp8Lut) {
+          for (let i = 0; i < n; i += 1) {
+            const bf = floatToBf16Bits(Math.fround(fp8Lut[i8Buf[i]] * s));
+            const p = i << 1;
+            bf16Buf[p] = bf & 0xff;
+            bf16Buf[p + 1] = (bf >>> 8) & 0xff;
+          }
+        } else {
+          for (let i = 0; i < n; i += 1) {
+            const bf = floatToBf16Bits(Math.fround(i8View[i] * s));
+            const p = i << 1;
+            bf16Buf[p] = bf & 0xff;
+            bf16Buf[p + 1] = (bf >>> 8) & 0xff;
+          }
         }
         await writer.write(bf16Buf, n << 1);
         remaining -= n;
@@ -1338,17 +1548,26 @@ async function streamDequantizeInt8Tensor(
       const rowWidth = plan.rowWidth;
       for (let row = 0; row < outerCount; row += 1) {
         if ((row & 255) === 0) checkAborted(signal);
-        const s = scales[row];
+        const s = scales![row];
         let rem = rowWidth;
         while (rem > 0) {
           const n = Math.min(i8Buf.length, rem);
           await readExactAt(fh, i8Buf, n, pos);
           pos += n;
-          for (let i = 0; i < n; i += 1) {
-            const bf = floatToBf16Bits(Math.fround(i8View[i] * s));
-            const p = i << 1;
-            bf16Buf[p] = bf & 0xff;
-            bf16Buf[p + 1] = (bf >>> 8) & 0xff;
+          if (fp8Lut) {
+            for (let i = 0; i < n; i += 1) {
+              const bf = floatToBf16Bits(Math.fround(fp8Lut[i8Buf[i]] * s));
+              const p = i << 1;
+              bf16Buf[p] = bf & 0xff;
+              bf16Buf[p + 1] = (bf >>> 8) & 0xff;
+            }
+          } else {
+            for (let i = 0; i < n; i += 1) {
+              const bf = floatToBf16Bits(Math.fround(i8View[i] * s));
+              const p = i << 1;
+              bf16Buf[p] = bf & 0xff;
+              bf16Buf[p + 1] = (bf >>> 8) & 0xff;
+            }
           }
           await writer.write(bf16Buf, n << 1);
           rem -= n;
@@ -1366,11 +1585,20 @@ async function streamDequantizeInt8Tensor(
           const n = Math.min(i8Buf.length, cols - col);
           await readExactAt(fh, i8Buf, n, pos);
           pos += n;
-          for (let i = 0; i < n; i += 1) {
-            const bf = floatToBf16Bits(Math.fround(i8View[i] * scales[col + i]));
-            const p = i << 1;
-            bf16Buf[p] = bf & 0xff;
-            bf16Buf[p + 1] = (bf >>> 8) & 0xff;
+          if (fp8Lut) {
+            for (let i = 0; i < n; i += 1) {
+              const bf = floatToBf16Bits(Math.fround(fp8Lut[i8Buf[i]] * scales![col + i]));
+              const p = i << 1;
+              bf16Buf[p] = bf & 0xff;
+              bf16Buf[p + 1] = (bf >>> 8) & 0xff;
+            }
+          } else {
+            for (let i = 0; i < n; i += 1) {
+              const bf = floatToBf16Bits(Math.fround(i8View[i] * scales![col + i]));
+              const p = i << 1;
+              bf16Buf[p] = bf & 0xff;
+              bf16Buf[p + 1] = (bf >>> 8) & 0xff;
+            }
           }
           await writer.write(bf16Buf, n << 1);
           col += n;
@@ -1398,13 +1626,22 @@ async function streamDequantizeInt8Tensor(
             const blkCol = Math.floor(absCol / bc);
             const offsetInBlk = absCol % bc;
             const run = Math.min(n - idx, bc - offsetInBlk);
-            const s = scales[scaleRowBase + blkCol];
+            const s = scales![scaleRowBase + blkCol];
             const end = idx + run;
-            for (let i = idx; i < end; i += 1) {
-              const bf = floatToBf16Bits(Math.fround(i8View[i] * s));
-              const p = i << 1;
-              bf16Buf[p] = bf & 0xff;
-              bf16Buf[p + 1] = (bf >>> 8) & 0xff;
+            if (fp8Lut) {
+              for (let i = idx; i < end; i += 1) {
+                const bf = floatToBf16Bits(Math.fround(fp8Lut[i8Buf[i]] * s));
+                const p = i << 1;
+                bf16Buf[p] = bf & 0xff;
+                bf16Buf[p + 1] = (bf >>> 8) & 0xff;
+              }
+            } else {
+              for (let i = idx; i < end; i += 1) {
+                const bf = floatToBf16Bits(Math.fround(i8View[i] * s));
+                const p = i << 1;
+                bf16Buf[p] = bf & 0xff;
+                bf16Buf[p + 1] = (bf >>> 8) & 0xff;
+              }
             }
             idx = end;
           }
@@ -1418,7 +1655,7 @@ async function streamDequantizeInt8Tensor(
 }
 
 /**
- * Streams dequantization of all INT8 tensors in inputPath to BF16 in outputPath.
+ * Streams dequantization of all INT8 and FP8 (F8_E4M3 / F8_E5M2) tensors in inputPath to BF16 in outputPath.
  * Checks availableDiskBytes BEFORE creating outputPath and deletes partial outputPath on any failure or cancellation.
  */
 export async function dequantizeSafetensorsInt8ToBf16(
@@ -1427,9 +1664,16 @@ export async function dequantizeSafetensorsInt8ToBf16(
   opts: DequantizeToBf16Options = {}
 ): Promise<SafetensorsDequantizeSummary> {
   const inspection = opts.inspection ?? (await inspectSafetensorsInt8(inputPath));
-  if (!inspection.hasInt8Tensors) {
-    throw new Error(`입력 파일에 INT8 텐서가 없습니다: ${inputPath}`);
+  if (!inspection.hasDequantTensors) {
+    throw new Error(`입력 파일에 INT8/FP8 역양자화 대상 텐서가 없습니다: ${inputPath}`);
   }
+
+  const labelTag =
+    inspection.hasInt8Tensors && inspection.hasFp8Tensors
+      ? 'INT8/FP8'
+      : inspection.hasFp8Tensors
+        ? 'FP8'
+        : 'INT8';
 
   const outParent = path.dirname(outputPath);
   const availBytes =
@@ -1442,7 +1686,7 @@ export async function dequantizeSafetensorsInt8ToBf16(
     throw new InsufficientDiskSpaceError(
       inspection.requiredDiskBytes,
       availBytes,
-      `INT8 → BF16 역양자화 임시 공간이 부족합니다 (필요 약 ${reqGb} GB, 여유 ${availGb} GB). 저장 공간을 확보한 뒤 다시 시도해 주세요.`
+      `${labelTag} → BF16 역양자화 임시 공간이 부족합니다 (필요 약 ${reqGb} GB, 여유 ${availGb} GB). 저장 공간을 확보한 뒤 다시 시도해 주세요.`
     );
   }
 
@@ -1490,7 +1734,7 @@ export async function dequantizeSafetensorsInt8ToBf16(
         totalTensors,
         writtenBytes: 0,
         totalBytes: totalDataBytes,
-        status: `INT8 → BF16 역양자화 전처리 시작 (${inspection.int8TensorCount}개 텐서, ${inspection.detectedFormats.join(', ')})`,
+        status: `${labelTag} → BF16 역양자화 전처리 시작 (${inspection.dequantTensorCount}개 텐서, ${inspection.detectedFormats.join(', ')})`,
       });
       lastReportedPct = 0;
     }
@@ -1508,7 +1752,9 @@ export async function dequantizeSafetensorsInt8ToBf16(
           opts.signal
         );
       } else {
-        const scales = await readScaleTensorAsFloat(inFh, inspection.inputDataStart, plan.int8Plan.scale);
+        const scales = plan.int8Plan.scale
+          ? await readScaleTensorAsFloat(inFh, inspection.inputDataStart, plan.int8Plan.scale)
+          : null;
         await streamDequantizeInt8Tensor(
           inFh,
           inspection.inputDataStart,
@@ -1533,7 +1779,7 @@ export async function dequantizeSafetensorsInt8ToBf16(
           totalTensors,
           writtenBytes: writtenDataBytes,
           totalBytes: totalDataBytes,
-          status: `INT8 → BF16 역양자화 전처리 중 (${tIdx + 1}/${totalTensors})`,
+          status: `${labelTag} → BF16 역양자화 전처리 중 (${tIdx + 1}/${totalTensors})`,
         });
       }
     }
@@ -1571,9 +1817,14 @@ export async function dequantizeSafetensorsInt8ToBf16(
   return {
     outputPath,
     int8TensorCount: inspection.int8TensorCount,
+    fp8TensorCount: inspection.fp8TensorCount,
+    dequantTensorCount: inspection.dequantTensorCount,
     copiedTensorCount: inspection.copiedTensorCount,
     droppedAuxTensorCount: inspection.droppedAuxTensorCount,
     outputFileSize: actualLen,
     detectedFormats: inspection.detectedFormats,
   };
 }
+
+export const inspectSafetensorsDequant = inspectSafetensorsInt8;
+export const dequantizeSafetensorsToBf16 = dequantizeSafetensorsInt8ToBf16;

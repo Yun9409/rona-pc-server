@@ -3610,6 +3610,41 @@ var SUPPORTED_INT8_FORMATS = /* @__PURE__ */ new Set([
   "int8_per_channel",
   "int8_per_tensor"
 ]);
+var SUPPORTED_FP8_FORMATS = /* @__PURE__ */ new Set([
+  "fp8",
+  "fp8_e4m3",
+  "fp8_e4m3fn",
+  "fp8_e5m2",
+  "fp8_scaled",
+  "scaled_fp8",
+  "float8_e4m3fn",
+  "float8_e4m3",
+  "float8_e5m2",
+  "fp8_tensorwise",
+  "fp8_blockwise",
+  "fp8_rowwise",
+  "fp8_channelwise",
+  "fp8_per_row",
+  "fp8_per_channel",
+  "fp8_per_tensor",
+  "float8_e4m3fn_tensorwise",
+  "float8_e4m3fn_blockwise",
+  "float8_e4m3fn_rowwise",
+  "float8_e4m3fn_channelwise",
+  "float8_e5m2_tensorwise",
+  "float8_e5m2_blockwise",
+  "float8_e5m2_rowwise",
+  "float8_e5m2_channelwise"
+]);
+function isFp8Dtype(dtype) {
+  return dtype === "F8_E4M3" || dtype === "F8_E5M2";
+}
+function isDequantizableDtype(dtype) {
+  return dtype === "I8" || dtype === "F8_E4M3" || dtype === "F8_E5M2";
+}
+function isScaledFp8MarkerTensor(name, elements) {
+  return (name === "scaled_fp8" || name.endsWith(".scaled_fp8")) && elements <= 4;
+}
 var FORBIDDEN_COMPANION_SUFFIXES = [
   ".weight_s_rel",
   ".weight_s_channel",
@@ -3696,6 +3731,44 @@ function bf16ToFloat(bf16Unsigned) {
   SCRATCH_U32[0] = (bf16Unsigned & 65535) << 16 >>> 0;
   return SCRATCH_F32[0];
 }
+var FP8_E4M3_LUT = (() => {
+  const lut = new Float32Array(256);
+  for (let u = 0; u < 256; u += 1) {
+    const sign = (u & 128) !== 0 ? -1 : 1;
+    const exp = u >>> 3 & 15;
+    const mant = u & 7;
+    if (exp === 15 && mant === 7) {
+      lut[u] = Number.NaN;
+    } else if (exp === 0) {
+      lut[u] = mant === 0 ? sign < 0 ? -0 : 0 : Math.fround(sign * (mant / 8) * Math.pow(2, -6));
+    } else {
+      lut[u] = Math.fround(sign * (1 + mant / 8) * Math.pow(2, exp - 7));
+    }
+  }
+  return lut;
+})();
+var FP8_E5M2_LUT = (() => {
+  const lut = new Float32Array(256);
+  for (let u = 0; u < 256; u += 1) {
+    const sign = (u & 128) !== 0 ? -1 : 1;
+    const exp = u >>> 2 & 31;
+    const mant = u & 3;
+    if (exp === 31) {
+      lut[u] = mant === 0 ? sign * Number.POSITIVE_INFINITY : Number.NaN;
+    } else if (exp === 0) {
+      lut[u] = mant === 0 ? sign < 0 ? -0 : 0 : Math.fround(sign * (mant / 4) * Math.pow(2, -14));
+    } else {
+      lut[u] = Math.fround(sign * (1 + mant / 4) * Math.pow(2, exp - 15));
+    }
+  }
+  return lut;
+})();
+function f8E4M3ToFloat(u8) {
+  return FP8_E4M3_LUT[u8 & 255];
+}
+function f8E5M2ToFloat(u8) {
+  return FP8_E5M2_LUT[u8 & 255];
+}
 function f16ToFloat(halfUnsigned) {
   const h = halfUnsigned & 65535;
   const sign = (h & 32768) << 16 >>> 0;
@@ -3774,9 +3847,13 @@ function noInt8FastPath(isSafetensors, inputFileSize) {
   return {
     isSafetensors,
     hasInt8Tensors: false,
+    hasFp8Tensors: false,
+    hasDequantTensors: false,
     inputFileSize,
     inputDataStart: 0,
     int8TensorCount: 0,
+    fp8TensorCount: 0,
+    dequantTensorCount: 0,
     copiedTensorCount: 0,
     droppedAuxTensorCount: 0,
     detectedFormats: [],
@@ -3947,23 +4024,25 @@ function ceilDiv(a, b) {
 function formatShape(shape) {
   return `[${shape.join(", ")}]`;
 }
-function resolveScaleLayout(weight, scale, rawFmt, convrot, convrotGroupSize, blockSizeHint) {
+function resolveScaleLayout(sourceDtype, weight, scale, rawFmt, convrot, convrotGroupSize, blockSizeHint) {
   const ws = weight.shape;
   const ss = scale.shape;
   const wRank = ws.length;
   const sRank = ss.length;
-  const explicitBlockwise = rawFmt === "int8_blockwise";
+  const fmtPrefix = sourceDtype === "F8_E4M3" ? "fp8_e4m3" : sourceDtype === "F8_E5M2" ? "fp8_e5m2" : "int8";
+  const explicitBlockwise = rawFmt.endsWith("_blockwise") || rawFmt === "int8_blockwise";
   if (scale.elements === 1) {
     if (explicitBlockwise && blockSizeHint > 0) {
       if (wRank !== 2 || ceilDiv(ws[0], blockSizeHint) !== 1 || ceilDiv(ws[1], blockSizeHint) !== 1) {
         throw new UnsupportedInt8FormatError(
-          `int8_blockwise(block_size=${blockSizeHint}) \uD150\uC11C '${weight.name}'\uC758 \uC2A4\uCF00\uC77C\uC774 \uC2A4\uCE7C\uB77C(1\uAC1C)\uB85C shape ${formatShape(ws)}\uC640 \uC77C\uCE58\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.`
+          `${fmtPrefix}_blockwise(block_size=${blockSizeHint}) \uD150\uC11C '${weight.name}'\uC758 \uC2A4\uCF00\uC77C\uC774 \uC2A4\uCE7C\uB77C(1\uAC1C)\uB85C shape ${formatShape(ws)}\uC640 \uC77C\uCE58\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.`
         );
       }
     }
     const k = wRank >= 2 ? ws[wRank - 1] : weight.elements;
-    const formatLabel = convrot ? `int8_convrot_h${convrotGroupSize}` : explicitBlockwise ? "int8_blockwise" : "int8_tensorwise";
+    const formatLabel = convrot ? `${fmtPrefix}_convrot_h${convrotGroupSize}` : explicitBlockwise ? `${fmtPrefix}_blockwise` : `${fmtPrefix}_tensorwise`;
     return {
+      sourceDtype,
       weight,
       scale,
       scaleMode: "SCALAR",
@@ -3982,10 +4061,11 @@ function resolveScaleLayout(weight, scale, rawFmt, convrot, convrotGroupSize, bl
     const [e, n, k] = ws;
     if (isLeadingShapeWithTrailingOnes(ss, e)) {
       return {
+        sourceDtype,
         weight,
         scale,
         scaleMode: "PER_ROW",
-        formatLabel: convrot ? `int8_convrot_h${convrotGroupSize}` : "int8_per_channel",
+        formatLabel: convrot ? `${fmtPrefix}_convrot_h${convrotGroupSize}` : `${fmtPrefix}_per_channel`,
         convrot,
         convrotGroupSize,
         outerCount: e,
@@ -3998,10 +4078,11 @@ function resolveScaleLayout(weight, scale, rawFmt, convrot, convrotGroupSize, bl
     }
     if (isTwoDimWithTrailingOnes(ss, e, n)) {
       return {
+        sourceDtype,
         weight,
         scale,
         scaleMode: "PER_ROW",
-        formatLabel: convrot ? `int8_convrot_h${convrotGroupSize}` : "int8_rowwise",
+        formatLabel: convrot ? `${fmtPrefix}_convrot_h${convrotGroupSize}` : `${fmtPrefix}_rowwise`,
         convrot,
         convrotGroupSize,
         outerCount: e * n,
@@ -4018,8 +4099,9 @@ function resolveScaleLayout(weight, scale, rawFmt, convrot, convrotGroupSize, bl
     if (n > 0 && isLeadingShapeWithTrailingOnes(ss, n) && (sRank === 1 || sRank === 2 || sRank === wRank)) {
       const inner = Math.floor(weight.elements / n);
       const k = wRank >= 2 ? ws[wRank - 1] : inner;
-      const formatLabel = convrot ? `int8_convrot_h${convrotGroupSize}` : wRank === 2 ? "int8_rowwise" : "int8_per_channel";
+      const formatLabel = convrot ? `${fmtPrefix}_convrot_h${convrotGroupSize}` : wRank === 2 ? `${fmtPrefix}_rowwise` : `${fmtPrefix}_per_channel`;
       return {
+        sourceDtype,
         weight,
         scale,
         scaleMode: "PER_ROW",
@@ -4037,10 +4119,11 @@ function resolveScaleLayout(weight, scale, rawFmt, convrot, convrotGroupSize, bl
   }
   if (wRank === 2 && !convrot && !explicitBlockwise && sRank === 2 && ss[0] === 1 && ss[1] === ws[1]) {
     return {
+      sourceDtype,
       weight,
       scale,
       scaleMode: "PER_COL",
-      formatLabel: "int8_per_column",
+      formatLabel: `${fmtPrefix}_per_column`,
       convrot: false,
       convrotGroupSize: 0,
       outerCount: ws[0],
@@ -4059,10 +4142,11 @@ function resolveScaleLayout(weight, scale, rawFmt, convrot, convrotGroupSize, bl
         if (blockSizeHint > 0) {
           if (s0 === ceilDiv(n, blockSizeHint) && s1 === ceilDiv(k, blockSizeHint)) {
             return {
+              sourceDtype,
               weight,
               scale,
               scaleMode: "BLOCKWISE_2D",
-              formatLabel: "int8_blockwise",
+              formatLabel: `${fmtPrefix}_blockwise`,
               convrot: false,
               convrotGroupSize: 0,
               outerCount: n,
@@ -4075,10 +4159,11 @@ function resolveScaleLayout(weight, scale, rawFmt, convrot, convrotGroupSize, bl
           }
           if (s0 === n && s1 === ceilDiv(k, blockSizeHint)) {
             return {
+              sourceDtype,
               weight,
               scale,
               scaleMode: "BLOCKWISE_2D",
-              formatLabel: "int8_blockwise",
+              formatLabel: `${fmtPrefix}_blockwise`,
               convrot: false,
               convrotGroupSize: 0,
               outerCount: n,
@@ -4091,10 +4176,11 @@ function resolveScaleLayout(weight, scale, rawFmt, convrot, convrotGroupSize, bl
           }
           if (s0 === ceilDiv(n, blockSizeHint) && s1 === k) {
             return {
+              sourceDtype,
               weight,
               scale,
               scaleMode: "BLOCKWISE_2D",
-              formatLabel: "int8_blockwise",
+              formatLabel: `${fmtPrefix}_blockwise`,
               convrot: false,
               convrotGroupSize: 0,
               outerCount: n,
@@ -4106,7 +4192,7 @@ function resolveScaleLayout(weight, scale, rawFmt, convrot, convrotGroupSize, bl
             };
           }
           throw new UnsupportedInt8FormatError(
-            `int8_blockwise(block_size=${blockSizeHint}) \uC2A4\uCF00\uC77C shape \uBD88\uC77C\uCE58: weight=${weight.name}${formatShape(ws)}, scale=${scale.name}${formatShape(ss)}`
+            `${fmtPrefix}_blockwise(block_size=${blockSizeHint}) \uC2A4\uCF00\uC77C shape \uBD88\uC77C\uCE58: weight=${weight.name}${formatShape(ws)}, scale=${scale.name}${formatShape(ss)}`
           );
         } else if (n % s0 === 0 && k % s1 === 0) {
           const br = Math.floor(n / s0);
@@ -4114,10 +4200,11 @@ function resolveScaleLayout(weight, scale, rawFmt, convrot, convrotGroupSize, bl
           const validBlock = br === 1 && bc > 1 || br > 1 && bc === br || explicitBlockwise && br >= 1 && bc >= 1;
           if (validBlock && br <= 2147483647 && bc <= 2147483647 && s1 <= 2147483647) {
             return {
+              sourceDtype,
               weight,
               scale,
               scaleMode: "BLOCKWISE_2D",
-              formatLabel: "int8_blockwise",
+              formatLabel: `${fmtPrefix}_blockwise`,
               convrot: false,
               convrotGroupSize: 0,
               outerCount: n,
@@ -4134,10 +4221,11 @@ function resolveScaleLayout(weight, scale, rawFmt, convrot, convrotGroupSize, bl
         const g1 = ceilDiv(k, blockSizeHint);
         if (scale.elements === g0 * g1 && g1 <= 2147483647) {
           return {
+            sourceDtype,
             weight,
             scale,
             scaleMode: "BLOCKWISE_2D",
-            formatLabel: "int8_blockwise",
+            formatLabel: `${fmtPrefix}_blockwise`,
             convrot: false,
             convrotGroupSize: 0,
             outerCount: n,
@@ -4150,10 +4238,11 @@ function resolveScaleLayout(weight, scale, rawFmt, convrot, convrotGroupSize, bl
         }
         if (scale.elements === n * g1 && g1 <= 2147483647) {
           return {
+            sourceDtype,
             weight,
             scale,
             scaleMode: "BLOCKWISE_2D",
-            formatLabel: "int8_blockwise",
+            formatLabel: `${fmtPrefix}_blockwise`,
             convrot: false,
             convrotGroupSize: 0,
             outerCount: n,
@@ -4168,17 +4257,20 @@ function resolveScaleLayout(weight, scale, rawFmt, convrot, convrotGroupSize, bl
     }
   }
   throw new UnsupportedInt8FormatError(
-    `\uC9C0\uC6D0\uB418\uC9C0 \uC54A\uB294 INT8 \uC2A4\uCF00\uC77C shape \uC870\uD569\uC785\uB2C8\uB2E4: weight=${weight.name}${formatShape(ws)}, scale=${scale.name}${formatShape(ss)}${rawFmt ? `, format=${rawFmt}` : ""}${convrot ? ", convrot=true" : ""}`
+    `\uC9C0\uC6D0\uB418\uC9C0 \uC54A\uB294 ${fmtPrefix.toUpperCase()} \uC2A4\uCF00\uC77C shape \uC870\uD569\uC785\uB2C8\uB2E4: weight=${weight.name}${formatShape(ws)}, scale=${scale.name}${formatShape(ss)}${rawFmt ? `, format=${rawFmt}` : ""}${convrot ? ", convrot=true" : ""}`
   );
 }
-function buildInt8TensorPlan(weight, tensors, comfyQuantByModule, fileLevelQuantMeta) {
+function buildDequantTensorPlan(weight, tensors, comfyQuantByModule, fileLevelQuantMeta) {
+  const sourceDtype = weight.dtype;
+  const isFp8 = isFp8Dtype(sourceDtype);
+  const dtypeTag = isFp8 ? sourceDtype === "F8_E4M3" ? "FP8(E4M3)" : "FP8(E5M2)" : "INT8";
   const name = weight.name;
   const prefix = modulePrefixForTensor(name);
   for (const suffix of FORBIDDEN_COMPANION_SUFFIXES) {
     const cand = prefix + suffix;
     if (tensors.has(cand)) {
       throw new UnsupportedInt8FormatError(
-        `\uC9C0\uC6D0\uB418\uC9C0 \uC54A\uB294 INT8 \uC591\uC790\uD654 \uBCF4\uC870 \uD150\uC11C\uAC00 \uAC10\uC9C0\uB418\uC5C8\uC2B5\uB2C8\uB2E4 (${cand}). \uC11C\uBE0C\uBC14\uC774\uD2B8(w6a8/w4a8/w4a4) \uB610\uB294 \uBE44\uB300\uCE6D(zero_point/pre_quant_scale) INT8 \uBAA8\uB378\uC740 GGUF \uBCC0\uD658 \uC2DC \uB178\uC774\uC988\uB97C \uC720\uBC1C\uD558\uBBC0\uB85C \uCC28\uB2E8\uB429\uB2C8\uB2E4.`
+        `\uC9C0\uC6D0\uB418\uC9C0 \uC54A\uB294 ${dtypeTag} \uC591\uC790\uD654 \uBCF4\uC870 \uD150\uC11C\uAC00 \uAC10\uC9C0\uB418\uC5C8\uC2B5\uB2C8\uB2E4 (${cand}). \uC11C\uBE0C\uBC14\uC774\uD2B8(w6a8/w4a8/w4a4) \uB610\uB294 \uBE44\uB300\uCE6D(zero_point/pre_quant_scale) \uBAA8\uB378\uC740 GGUF \uBCC0\uD658 \uC2DC \uB178\uC774\uC988\uB97C \uC720\uBC1C\uD558\uBBC0\uB85C \uCC28\uB2E8\uB429\uB2C8\uB2E4.`
       );
     }
   }
@@ -4186,14 +4278,14 @@ function buildInt8TensorPlan(weight, tensors, comfyQuantByModule, fileLevelQuant
     for (const extra of NON_WEIGHT_FORBIDDEN_SUFFIXES) {
       if (tensors.has(name + extra)) {
         throw new UnsupportedInt8FormatError(
-          `\uC9C0\uC6D0\uB418\uC9C0 \uC54A\uB294 INT8 \uC591\uC790\uD654 \uBCF4\uC870 \uD150\uC11C\uAC00 \uAC10\uC9C0\uB418\uC5C8\uC2B5\uB2C8\uB2E4: ${name + extra}`
+          `\uC9C0\uC6D0\uB418\uC9C0 \uC54A\uB294 ${dtypeTag} \uC591\uC790\uD654 \uBCF4\uC870 \uD150\uC11C\uAC00 \uAC10\uC9C0\uB418\uC5C8\uC2B5\uB2C8\uB2E4: ${name + extra}`
         );
       }
     }
   }
   if (weight.elements !== weight.byteLength) {
     throw new UnsupportedInt8FormatError(
-      `I8 \uD150\uC11C \uBC14\uC774\uD2B8 \uD06C\uAE30\uC640 shape \uC694\uC18C \uC218\uAC00 \uC77C\uCE58\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4: ${name} (elements=${weight.elements}, bytes=${weight.byteLength})`
+      `${sourceDtype} \uD150\uC11C \uBC14\uC774\uD2B8 \uD06C\uAE30\uC640 shape \uC694\uC18C \uC218\uAC00 \uC77C\uCE58\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4: ${name} (elements=${weight.elements}, bytes=${weight.byteLength})`
     );
   }
   let meta = comfyQuantByModule.get(prefix);
@@ -4201,17 +4293,18 @@ function buildInt8TensorPlan(weight, tensors, comfyQuantByModule, fileLevelQuant
   if (!meta) meta = fileLevelQuantMeta.get(prefix);
   if (!meta && prefix !== name) meta = fileLevelQuantMeta.get(name);
   const rawFmt = meta ? meta.format.trim().toLowerCase() : "";
-  if (rawFmt && !SUPPORTED_INT8_FORMATS.has(rawFmt)) {
+  const fmtAllowed = isFp8 ? !rawFmt || SUPPORTED_FP8_FORMATS.has(rawFmt) : !rawFmt || SUPPORTED_INT8_FORMATS.has(rawFmt);
+  if (!fmtAllowed) {
     throw new UnsupportedInt8FormatError(
-      `\uC9C0\uC6D0\uB418\uC9C0 \uC54A\uB294 INT8 \uC591\uC790\uD654 \uD3EC\uB9F7\uC785\uB2C8\uB2E4: format='${meta?.format}' (tensor='${name}'). w6a8_int8\xB7convrot_w4a4\xB7asym_w4a8_int8 \uB4F1 \uD328\uD0B9/\uC11C\uBE0C\uBC14\uC774\uD2B8 \uD3EC\uB9F7\uC740 GGUF \uBCC0\uD658\uC744 \uC9C0\uC6D0\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.`
+      `\uC9C0\uC6D0\uB418\uC9C0 \uC54A\uB294 ${dtypeTag} \uC591\uC790\uD654 \uD3EC\uB9F7\uC785\uB2C8\uB2E4: format='${meta?.format}' (tensor='${name}'). \uD328\uD0B9/\uC11C\uBE0C\uBC14\uC774\uD2B8 \uD3EC\uB9F7\uC740 GGUF \uBCC0\uD658\uC744 \uC9C0\uC6D0\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.`
     );
   }
   const convrot = Boolean(meta && meta.convrot);
   const convrotGroupSize = convrot ? meta && meta.convrotGroupSize > 0 ? meta.convrotGroupSize : 256 : 0;
   const blockSizeHint = meta ? meta.blockSize : 0;
   if (convrot) {
-    if (rawFmt === "int8_blockwise") {
-      throw new UnsupportedInt8FormatError(`ConvRot + int8_blockwise \uC870\uD569\uC740 \uC9C0\uC6D0\uB418\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4: ${name}`);
+    if (rawFmt.endsWith("_blockwise")) {
+      throw new UnsupportedInt8FormatError(`ConvRot + blockwise \uC870\uD569\uC740 \uC9C0\uC6D0\uB418\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4: ${name}`);
     }
     if (!isValidConvrotGroupSize(convrotGroupSize)) {
       throw new UnsupportedInt8FormatError(
@@ -4220,7 +4313,7 @@ function buildInt8TensorPlan(weight, tensors, comfyQuantByModule, fileLevelQuant
     }
     if (weight.shape.length < 2 || weight.shape.length > 3) {
       throw new UnsupportedInt8FormatError(
-        `ConvRot INT8 \uD150\uC11C\uB294 2D/3D \uAC00\uC911\uCE58\uB9CC \uC9C0\uC6D0\uD569\uB2C8\uB2E4 (rank=${weight.shape.length}): ${name}`
+        `ConvRot \uD150\uC11C\uB294 2D/3D \uAC00\uC911\uCE58\uB9CC \uC9C0\uC6D0\uD569\uB2C8\uB2E4 (rank=${weight.shape.length}): ${name}`
       );
     }
     const k = weight.shape[weight.shape.length - 1];
@@ -4232,27 +4325,45 @@ function buildInt8TensorPlan(weight, tensors, comfyQuantByModule, fileLevelQuant
   }
   const scale = findScaleTensor(name, prefix, tensors);
   if (!scale) {
+    if (isFp8) {
+      const k = weight.shape.length >= 2 ? weight.shape[weight.shape.length - 1] : weight.elements;
+      return {
+        sourceDtype,
+        weight,
+        scale: null,
+        scaleMode: "NONE",
+        formatLabel: sourceDtype === "F8_E4M3" ? "fp8_e4m3_unscaled" : "fp8_e5m2_unscaled",
+        convrot,
+        convrotGroupSize,
+        outerCount: 1,
+        rowWidth: weight.elements,
+        cols: k,
+        blockRows: 0,
+        blockCols: 0,
+        scaleCols: 0
+      };
+    }
     throw new UnsupportedInt8FormatError(
       `INT8 \uD150\uC11C\uC5D0 \uB300\uC751\uD558\uB294 \uC2A4\uCF00\uC77C \uD150\uC11C(weight_scale / scale_weight / weight_scale_inv)\uAC00 \uB204\uB77D\uB418\uC5C8\uC2B5\uB2C8\uB2E4: ${name}`
     );
   }
   if (!isSupportedScaleDtype(scale.dtype)) {
     throw new UnsupportedInt8FormatError(
-      `\uC9C0\uC6D0\uB418\uC9C0 \uC54A\uB294 INT8 \uC2A4\uCF00\uC77C dtype\uC785\uB2C8\uB2E4 (${scale.name}: ${scale.dtype}, \uC9C0\uC6D0: F32/F16/BF16/F64)`
+      `\uC9C0\uC6D0\uB418\uC9C0 \uC54A\uB294 ${dtypeTag} \uC2A4\uCF00\uC77C dtype\uC785\uB2C8\uB2E4 (${scale.name}: ${scale.dtype}, \uC9C0\uC6D0: F32/F16/BF16/F64)`
     );
   }
   const expectedScaleBytes = scale.elements * dtypeElementBytes(scale.dtype);
   if (expectedScaleBytes !== scale.byteLength) {
     throw new UnsupportedInt8FormatError(
-      `INT8 \uC2A4\uCF00\uC77C \uD150\uC11C \uBC14\uC774\uD2B8 \uD06C\uAE30\uAC00 \uC77C\uCE58\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4: ${scale.name} (expected=${expectedScaleBytes}, actual=${scale.byteLength})`
+      `${dtypeTag} \uC2A4\uCF00\uC77C \uD150\uC11C \uBC14\uC774\uD2B8 \uD06C\uAE30\uAC00 \uC77C\uCE58\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4: ${scale.name} (expected=${expectedScaleBytes}, actual=${scale.byteLength})`
     );
   }
   if (scale.elements <= 0 || scale.elements > MAX_SCALE_ELEMENTS) {
     throw new UnsupportedInt8FormatError(
-      `INT8 \uC2A4\uCF00\uC77C \uD150\uC11C \uC694\uC18C \uC218\uAC00 \uBE44\uC815\uC0C1\uC785\uB2C8\uB2E4: ${scale.name} (elements=${scale.elements})`
+      `${dtypeTag} \uC2A4\uCF00\uC77C \uD150\uC11C \uC694\uC18C \uC218\uAC00 \uBE44\uC815\uC0C1\uC785\uB2C8\uB2E4: ${scale.name} (elements=${scale.elements})`
     );
   }
-  return resolveScaleLayout(weight, scale, rawFmt, convrot, convrotGroupSize, blockSizeHint);
+  return resolveScaleLayout(sourceDtype, weight, scale, rawFmt, convrot, convrotGroupSize, blockSizeHint);
 }
 function buildPaddedSafetensorsHeader(preservedMeta, tensors) {
   const headerObj = {};
@@ -4364,14 +4475,25 @@ async function inspectSafetensorsInt8(inputPath) {
     const dataStart = 8 + headerLen;
     const dataSize = fileSize - dataStart;
     let hasAnyI8 = false;
+    let hasAnyFp8 = false;
     for (const [key, val] of Object.entries(parsedRoot)) {
       if (key === "__metadata__") continue;
-      if (isPlainRecord(val) && val.dtype === "I8") {
+      if (!isPlainRecord(val)) continue;
+      if (val.dtype === "I8") {
         hasAnyI8 = true;
-        break;
+      } else if (isFp8Dtype(val.dtype)) {
+        const shp = Array.isArray(val.shape) ? val.shape : [];
+        let elems = 1;
+        for (const d of shp) {
+          if (typeof d === "number") elems *= d;
+        }
+        if (!isScaledFp8MarkerTensor(key, elems)) {
+          hasAnyFp8 = true;
+        }
       }
+      if (hasAnyI8 && hasAnyFp8) break;
     }
-    if (!hasAnyI8) {
+    if (!hasAnyI8 && !hasAnyFp8) {
       return noInt8FastPath(true, fileSize);
     }
     const preservedMeta = {};
@@ -4399,12 +4521,12 @@ async function inspectSafetensorsInt8(inputPath) {
       allComfyQuantTensorNames.add(ti.name);
       if (ti.dtype !== "U8") {
         throw new UnsupportedInt8FormatError(
-          `INT8 \uBAA8\uB378\uC758 comfy_quant \uBA54\uD0C0\uB370\uC774\uD130 dtype\uC774 U8\uC774 \uC544\uB2D9\uB2C8\uB2E4: ${ti.name} (${ti.dtype})`
+          `\uC591\uC790\uD654 \uBAA8\uB378\uC758 comfy_quant \uBA54\uD0C0\uB370\uC774\uD130 dtype\uC774 U8\uC774 \uC544\uB2D9\uB2C8\uB2E4: ${ti.name} (${ti.dtype})`
         );
       }
       if (ti.byteLength <= 0 || ti.byteLength > MAX_COMFY_QUANT_BYTES) {
         throw new UnsupportedInt8FormatError(
-          `INT8 \uBAA8\uB378\uC758 comfy_quant \uBA54\uD0C0\uB370\uC774\uD130 \uD06C\uAE30\uAC00 \uC62C\uBC14\uB974\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4: ${ti.name} (${ti.byteLength} bytes)`
+          `\uC591\uC790\uD654 \uBAA8\uB378\uC758 comfy_quant \uBA54\uD0C0\uB370\uC774\uD130 \uD06C\uAE30\uAC00 \uC62C\uBC14\uB974\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4: ${ti.name} (${ti.byteLength} bytes)`
         );
       }
       const jsonBytes = Buffer.allocUnsafe(ti.byteLength);
@@ -4413,18 +4535,31 @@ async function inspectSafetensorsInt8(inputPath) {
       const modulePrefix = ti.name.slice(0, -".comfy_quant".length);
       comfyQuantByModule.set(modulePrefix, meta);
     }
-    const int8Plans = /* @__PURE__ */ new Map();
+    const dequantPlans = /* @__PURE__ */ new Map();
     const consumedAuxTensors = /* @__PURE__ */ new Set();
     const detectedFormatsSet = /* @__PURE__ */ new Set();
+    let int8TensorCount = 0;
+    let fp8TensorCount = 0;
     const markOptionalAuxDrop = (candidate) => {
       if (tensors.has(candidate)) consumedAuxTensors.add(candidate);
     };
     for (const ti of tensors.values()) {
-      if (ti.dtype !== "I8") continue;
-      const plan = buildInt8TensorPlan(ti, tensors, comfyQuantByModule, fileLevelQuantMeta);
-      int8Plans.set(ti.name, plan);
+      if (hasAnyFp8 && isScaledFp8MarkerTensor(ti.name, ti.elements)) {
+        consumedAuxTensors.add(ti.name);
+        continue;
+      }
+      if (!isDequantizableDtype(ti.dtype)) continue;
+      const plan = buildDequantTensorPlan(ti, tensors, comfyQuantByModule, fileLevelQuantMeta);
+      dequantPlans.set(ti.name, plan);
+      if (ti.dtype === "I8") {
+        int8TensorCount += 1;
+      } else {
+        fp8TensorCount += 1;
+      }
       detectedFormatsSet.add(plan.formatLabel);
-      consumedAuxTensors.add(plan.scale.name);
+      if (plan.scale) {
+        consumedAuxTensors.add(plan.scale.name);
+      }
       const prefix = modulePrefixForTensor(ti.name);
       markOptionalAuxDrop(`${prefix}.comfy_quant`);
       markOptionalAuxDrop(`${ti.name}.comfy_quant`);
@@ -4439,8 +4574,8 @@ async function inspectSafetensorsInt8(inputPath) {
     let copiedCount = 0;
     for (const ti of tensors.values()) {
       if (consumedAuxTensors.has(ti.name)) continue;
-      const i8Plan = int8Plans.get(ti.name) ?? null;
-      if (i8Plan) {
+      const dqPlan = dequantPlans.get(ti.name) ?? null;
+      if (dqPlan) {
         if (ti.elements > Math.floor(Number.MAX_SAFE_INTEGER / 2)) {
           throw new UnsupportedInt8FormatError(`BF16 \uCD9C\uB825 \uD06C\uAE30 \uC624\uBC84\uD50C\uB85C\uC6B0: ${ti.name}`);
         }
@@ -4451,7 +4586,7 @@ async function inspectSafetensorsInt8(inputPath) {
           shape: ti.shape,
           outputByteLength: bf16Bytes,
           sourceTensor: ti,
-          int8Plan: i8Plan,
+          int8Plan: dqPlan,
           outputOffset: 0
         });
       } else {
@@ -4479,10 +4614,14 @@ async function inspectSafetensorsInt8(inputPath) {
     const requiredDiskBytes = Math.max(estimatedOutputSize, heuristicRequired);
     return {
       isSafetensors: true,
-      hasInt8Tensors: true,
+      hasInt8Tensors: int8TensorCount > 0,
+      hasFp8Tensors: fp8TensorCount > 0,
+      hasDequantTensors: int8TensorCount + fp8TensorCount > 0,
       inputFileSize: fileSize,
       inputDataStart: dataStart,
-      int8TensorCount: int8Plans.size,
+      int8TensorCount,
+      fp8TensorCount,
+      dequantTensorCount: int8TensorCount + fp8TensorCount,
       copiedTensorCount: copiedCount,
       droppedAuxTensorCount: consumedAuxTensors.size,
       detectedFormats: Array.from(detectedFormatsSet),
@@ -4564,10 +4703,11 @@ async function streamDequantizeConvrot(fh, startPos, plan, scales, writer, i8Buf
   const k = plan.cols;
   const totalRows = Math.floor(plan.weight.elements / k);
   const maxChunkElems = Math.floor(i8Buf.length / group) * group;
+  const fp8Lut = plan.sourceDtype === "F8_E4M3" ? FP8_E4M3_LUT : plan.sourceDtype === "F8_E5M2" ? FP8_E5M2_LUT : null;
   let pos = startPos;
   for (let row = 0; row < totalRows; row += 1) {
     if ((row & 127) === 0) checkAborted(signal);
-    const s = plan.scaleMode === "SCALAR" ? scales[0] : scales[Math.floor(row * k / plan.rowWidth)];
+    const s = plan.scaleMode === "NONE" || !scales ? 1 : plan.scaleMode === "SCALAR" ? scales[0] : scales[Math.floor(row * k / plan.rowWidth)];
     let col = 0;
     while (col < k) {
       const n = Math.min(maxChunkElems, k - col);
@@ -4575,7 +4715,8 @@ async function streamDequantizeConvrot(fh, startPos, plan, scales, writer, i8Buf
       pos += n;
       if (group <= 1) {
         for (let i = 0; i < n; i += 1) {
-          const bf = floatToBf16Bits(Math.fround(i8View[i] * s));
+          const rawVal = fp8Lut ? fp8Lut[i8Buf[i]] : i8View[i];
+          const bf = floatToBf16Bits(plan.scaleMode === "NONE" ? rawVal : Math.fround(rawVal * s));
           const p = i << 1;
           bf16Buf[p] = bf & 255;
           bf16Buf[p + 1] = bf >>> 8 & 255;
@@ -4583,7 +4724,8 @@ async function streamDequantizeConvrot(fh, startPos, plan, scales, writer, i8Buf
       } else {
         for (let base = 0; base < n; base += group) {
           for (let g = 0; g < group; g += 1) {
-            groupBuf[g] = Math.fround(i8View[base + g] * s);
+            const rawVal = fp8Lut ? fp8Lut[i8Buf[base + g]] : i8View[base + g];
+            groupBuf[g] = plan.scaleMode === "NONE" ? rawVal : Math.fround(rawVal * s);
           }
           rotateConvrotInPlace(groupBuf, group);
           for (let g = 0; g < group; g += 1) {
@@ -4607,7 +4749,27 @@ async function streamDequantizeInt8Tensor(fh, dataStart, plan, scales, writer, i
     await streamDequantizeConvrot(fh, pos, plan, scales, writer, i8Buf, i8View, bf16Buf, convrotBuf, signal);
     return;
   }
+  const fp8Lut = plan.sourceDtype === "F8_E4M3" ? FP8_E4M3_LUT : plan.sourceDtype === "F8_E5M2" ? FP8_E5M2_LUT : null;
   switch (plan.scaleMode) {
+    case "NONE": {
+      let remaining = totalElems;
+      while (remaining > 0) {
+        checkAborted(signal);
+        const n = Math.min(i8Buf.length, remaining);
+        await readExactAt(fh, i8Buf, n, pos);
+        pos += n;
+        for (let i = 0; i < n; i += 1) {
+          const val = fp8Lut ? fp8Lut[i8Buf[i]] : i8View[i];
+          const bf = floatToBf16Bits(val);
+          const p = i << 1;
+          bf16Buf[p] = bf & 255;
+          bf16Buf[p + 1] = bf >>> 8 & 255;
+        }
+        await writer.write(bf16Buf, n << 1);
+        remaining -= n;
+      }
+      break;
+    }
     case "SCALAR": {
       const s = scales[0];
       let remaining = totalElems;
@@ -4616,11 +4778,20 @@ async function streamDequantizeInt8Tensor(fh, dataStart, plan, scales, writer, i
         const n = Math.min(i8Buf.length, remaining);
         await readExactAt(fh, i8Buf, n, pos);
         pos += n;
-        for (let i = 0; i < n; i += 1) {
-          const bf = floatToBf16Bits(Math.fround(i8View[i] * s));
-          const p = i << 1;
-          bf16Buf[p] = bf & 255;
-          bf16Buf[p + 1] = bf >>> 8 & 255;
+        if (fp8Lut) {
+          for (let i = 0; i < n; i += 1) {
+            const bf = floatToBf16Bits(Math.fround(fp8Lut[i8Buf[i]] * s));
+            const p = i << 1;
+            bf16Buf[p] = bf & 255;
+            bf16Buf[p + 1] = bf >>> 8 & 255;
+          }
+        } else {
+          for (let i = 0; i < n; i += 1) {
+            const bf = floatToBf16Bits(Math.fround(i8View[i] * s));
+            const p = i << 1;
+            bf16Buf[p] = bf & 255;
+            bf16Buf[p + 1] = bf >>> 8 & 255;
+          }
         }
         await writer.write(bf16Buf, n << 1);
         remaining -= n;
@@ -4638,11 +4809,20 @@ async function streamDequantizeInt8Tensor(fh, dataStart, plan, scales, writer, i
           const n = Math.min(i8Buf.length, rem);
           await readExactAt(fh, i8Buf, n, pos);
           pos += n;
-          for (let i = 0; i < n; i += 1) {
-            const bf = floatToBf16Bits(Math.fround(i8View[i] * s));
-            const p = i << 1;
-            bf16Buf[p] = bf & 255;
-            bf16Buf[p + 1] = bf >>> 8 & 255;
+          if (fp8Lut) {
+            for (let i = 0; i < n; i += 1) {
+              const bf = floatToBf16Bits(Math.fround(fp8Lut[i8Buf[i]] * s));
+              const p = i << 1;
+              bf16Buf[p] = bf & 255;
+              bf16Buf[p + 1] = bf >>> 8 & 255;
+            }
+          } else {
+            for (let i = 0; i < n; i += 1) {
+              const bf = floatToBf16Bits(Math.fround(i8View[i] * s));
+              const p = i << 1;
+              bf16Buf[p] = bf & 255;
+              bf16Buf[p + 1] = bf >>> 8 & 255;
+            }
           }
           await writer.write(bf16Buf, n << 1);
           rem -= n;
@@ -4660,11 +4840,20 @@ async function streamDequantizeInt8Tensor(fh, dataStart, plan, scales, writer, i
           const n = Math.min(i8Buf.length, cols - col);
           await readExactAt(fh, i8Buf, n, pos);
           pos += n;
-          for (let i = 0; i < n; i += 1) {
-            const bf = floatToBf16Bits(Math.fround(i8View[i] * scales[col + i]));
-            const p = i << 1;
-            bf16Buf[p] = bf & 255;
-            bf16Buf[p + 1] = bf >>> 8 & 255;
+          if (fp8Lut) {
+            for (let i = 0; i < n; i += 1) {
+              const bf = floatToBf16Bits(Math.fround(fp8Lut[i8Buf[i]] * scales[col + i]));
+              const p = i << 1;
+              bf16Buf[p] = bf & 255;
+              bf16Buf[p + 1] = bf >>> 8 & 255;
+            }
+          } else {
+            for (let i = 0; i < n; i += 1) {
+              const bf = floatToBf16Bits(Math.fround(i8View[i] * scales[col + i]));
+              const p = i << 1;
+              bf16Buf[p] = bf & 255;
+              bf16Buf[p + 1] = bf >>> 8 & 255;
+            }
           }
           await writer.write(bf16Buf, n << 1);
           col += n;
@@ -4694,11 +4883,20 @@ async function streamDequantizeInt8Tensor(fh, dataStart, plan, scales, writer, i
             const run2 = Math.min(n - idx, bc - offsetInBlk);
             const s = scales[scaleRowBase + blkCol];
             const end = idx + run2;
-            for (let i = idx; i < end; i += 1) {
-              const bf = floatToBf16Bits(Math.fround(i8View[i] * s));
-              const p = i << 1;
-              bf16Buf[p] = bf & 255;
-              bf16Buf[p + 1] = bf >>> 8 & 255;
+            if (fp8Lut) {
+              for (let i = idx; i < end; i += 1) {
+                const bf = floatToBf16Bits(Math.fround(fp8Lut[i8Buf[i]] * s));
+                const p = i << 1;
+                bf16Buf[p] = bf & 255;
+                bf16Buf[p + 1] = bf >>> 8 & 255;
+              }
+            } else {
+              for (let i = idx; i < end; i += 1) {
+                const bf = floatToBf16Bits(Math.fround(i8View[i] * s));
+                const p = i << 1;
+                bf16Buf[p] = bf & 255;
+                bf16Buf[p + 1] = bf >>> 8 & 255;
+              }
             }
             idx = end;
           }
@@ -4712,9 +4910,10 @@ async function streamDequantizeInt8Tensor(fh, dataStart, plan, scales, writer, i
 }
 async function dequantizeSafetensorsInt8ToBf16(inputPath, outputPath, opts = {}) {
   const inspection = opts.inspection ?? await inspectSafetensorsInt8(inputPath);
-  if (!inspection.hasInt8Tensors) {
-    throw new Error(`\uC785\uB825 \uD30C\uC77C\uC5D0 INT8 \uD150\uC11C\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4: ${inputPath}`);
+  if (!inspection.hasDequantTensors) {
+    throw new Error(`\uC785\uB825 \uD30C\uC77C\uC5D0 INT8/FP8 \uC5ED\uC591\uC790\uD654 \uB300\uC0C1 \uD150\uC11C\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4: ${inputPath}`);
   }
+  const labelTag = inspection.hasInt8Tensors && inspection.hasFp8Tensors ? "INT8/FP8" : inspection.hasFp8Tensors ? "FP8" : "INT8";
   const outParent = path5.dirname(outputPath);
   const availBytes = typeof opts.availableDiskBytes === "number" ? opts.availableDiskBytes : getAvailableDiskBytesForDir(outParent);
   if (availBytes >= 0 && availBytes < inspection.requiredDiskBytes) {
@@ -4723,7 +4922,7 @@ async function dequantizeSafetensorsInt8ToBf16(inputPath, outputPath, opts = {})
     throw new InsufficientDiskSpaceError(
       inspection.requiredDiskBytes,
       availBytes,
-      `INT8 \u2192 BF16 \uC5ED\uC591\uC790\uD654 \uC784\uC2DC \uACF5\uAC04\uC774 \uBD80\uC871\uD569\uB2C8\uB2E4 (\uD544\uC694 \uC57D ${reqGb} GB, \uC5EC\uC720 ${availGb} GB). \uC800\uC7A5 \uACF5\uAC04\uC744 \uD655\uBCF4\uD55C \uB4A4 \uB2E4\uC2DC \uC2DC\uB3C4\uD574 \uC8FC\uC138\uC694.`
+      `${labelTag} \u2192 BF16 \uC5ED\uC591\uC790\uD654 \uC784\uC2DC \uACF5\uAC04\uC774 \uBD80\uC871\uD569\uB2C8\uB2E4 (\uD544\uC694 \uC57D ${reqGb} GB, \uC5EC\uC720 ${availGb} GB). \uC800\uC7A5 \uACF5\uAC04\uC744 \uD655\uBCF4\uD55C \uB4A4 \uB2E4\uC2DC \uC2DC\uB3C4\uD574 \uC8FC\uC138\uC694.`
     );
   }
   await mkdir(outParent, { recursive: true });
@@ -4763,7 +4962,7 @@ async function dequantizeSafetensorsInt8ToBf16(inputPath, outputPath, opts = {})
         totalTensors,
         writtenBytes: 0,
         totalBytes: totalDataBytes,
-        status: `INT8 \u2192 BF16 \uC5ED\uC591\uC790\uD654 \uC804\uCC98\uB9AC \uC2DC\uC791 (${inspection.int8TensorCount}\uAC1C \uD150\uC11C, ${inspection.detectedFormats.join(", ")})`
+        status: `${labelTag} \u2192 BF16 \uC5ED\uC591\uC790\uD654 \uC804\uCC98\uB9AC \uC2DC\uC791 (${inspection.dequantTensorCount}\uAC1C \uD150\uC11C, ${inspection.detectedFormats.join(", ")})`
       });
       lastReportedPct = 0;
     }
@@ -4780,7 +4979,7 @@ async function dequantizeSafetensorsInt8ToBf16(inputPath, outputPath, opts = {})
           opts.signal
         );
       } else {
-        const scales = await readScaleTensorAsFloat(inFh, inspection.inputDataStart, plan.int8Plan.scale);
+        const scales = plan.int8Plan.scale ? await readScaleTensorAsFloat(inFh, inspection.inputDataStart, plan.int8Plan.scale) : null;
         await streamDequantizeInt8Tensor(
           inFh,
           inspection.inputDataStart,
@@ -4804,7 +5003,7 @@ async function dequantizeSafetensorsInt8ToBf16(inputPath, outputPath, opts = {})
           totalTensors,
           writtenBytes: writtenDataBytes,
           totalBytes: totalDataBytes,
-          status: `INT8 \u2192 BF16 \uC5ED\uC591\uC790\uD654 \uC804\uCC98\uB9AC \uC911 (${tIdx + 1}/${totalTensors})`
+          status: `${labelTag} \u2192 BF16 \uC5ED\uC591\uC790\uD654 \uC804\uCC98\uB9AC \uC911 (${tIdx + 1}/${totalTensors})`
         });
       }
     }
@@ -4837,12 +5036,16 @@ async function dequantizeSafetensorsInt8ToBf16(inputPath, outputPath, opts = {})
   return {
     outputPath,
     int8TensorCount: inspection.int8TensorCount,
+    fp8TensorCount: inspection.fp8TensorCount,
+    dequantTensorCount: inspection.dequantTensorCount,
     copiedTensorCount: inspection.copiedTensorCount,
     droppedAuxTensorCount: inspection.droppedAuxTensorCount,
     outputFileSize: actualLen,
     detectedFormats: inspection.detectedFormats
   };
 }
+var inspectSafetensorsDequant = inspectSafetensorsInt8;
+var dequantizeSafetensorsToBf16 = dequantizeSafetensorsInt8ToBf16;
 
 // src/sdModelConverter.ts
 var SD_CONVERT_STAGE_LABELS = {
@@ -5265,7 +5468,7 @@ var SdModelConverter = class {
       if (isSafetensorsPath(inputAbsPath)) {
         inspection = await inspectSafetensorsInt8(inputAbsPath);
       }
-      const needsInt8Preprocess = Boolean(inspection && inspection.hasInt8Tensors);
+      const needsInt8Preprocess = Boolean(inspection && inspection.hasDequantTensors);
       job.usedInt8Preprocess = needsInt8Preprocess;
       job.detectedInt8Formats = inspection?.detectedFormats ?? [];
       this.setStage(job, "unloading", 4, "\uC2E4\uD589 \uC911\uC778 AI \uC5D4\uC9C4 \uBA54\uBAA8\uB9AC \uC815\uB9AC \uC911...");
@@ -5273,16 +5476,17 @@ var SdModelConverter = class {
       if (ac.signal.aborted) throw new DequantCancelledError();
       let effectiveInputPath = inputAbsPath;
       if (needsInt8Preprocess && inspection) {
+        const dequantLabel = inspection.hasInt8Tensors && inspection.hasFp8Tensors ? "INT8/FP8" : inspection.hasFp8Tensors ? "FP8" : "INT8";
         dequantTmpPath = path6.join(workDir, `.${safeStem}_${startTs}.dequant_bf16.tmp.safetensors`);
         effectiveInputPath = dequantTmpPath;
         this.setStage(
           job,
           "dequantizing",
           5,
-          `INT8 \uBAA8\uB378 \uAC10\uC9C0 (${inspection.detectedFormats.join(", ")}) \u2014 \uC5ED\uC591\uC790\uD654 \uC804\uCC98\uB9AC \uC2DC\uC791`
+          `${dequantLabel} \uBAA8\uB378 \uAC10\uC9C0 (${inspection.detectedFormats.join(", ")}) \u2014 \uC5ED\uC591\uC790\uD654 \uC804\uCC98\uB9AC \uC2DC\uC791`
         );
         this.deps.log(
-          `INT8 Safetensors \uAC10\uC9C0 (${job.sourceFileName}, ${inspection.int8TensorCount}\uAC1C \uD150\uC11C, ${inspection.detectedFormats.join(", ")}) \u2192 BF16 \uC2A4\uD2B8\uB9AC\uBC0D \uC5ED\uC591\uC790\uD654 \uC2DC\uC791`
+          `${dequantLabel} Safetensors \uAC10\uC9C0 (${job.sourceFileName}, ${inspection.dequantTensorCount}\uAC1C \uD150\uC11C, ${inspection.detectedFormats.join(", ")}) \u2192 BF16 \uC2A4\uD2B8\uB9AC\uBC0D \uC5ED\uC591\uC790\uD654 \uC2DC\uC791`
         );
         const availBytes = getAvailableDiskBytesForDir(workDir);
         const preSummary = await dequantizeSafetensorsInt8ToBf16(inputAbsPath, dequantTmpPath, {
@@ -5295,7 +5499,7 @@ var SdModelConverter = class {
           }
         });
         pushLog(
-          `INT8 \u2192 BF16 \uC5ED\uC591\uC790\uD654 \uC644\uB8CC (${preSummary.int8TensorCount}\uAC1C \uD150\uC11C, ${preSummary.detectedFormats.join(", ")})`
+          `${dequantLabel} \u2192 BF16 \uC5ED\uC591\uC790\uD654 \uC644\uB8CC (${preSummary.dequantTensorCount}\uAC1C \uD150\uC11C, ${preSummary.detectedFormats.join(", ")})`
         );
         this.setStage(
           job,
@@ -13776,10 +13980,14 @@ async function runLocalTts(serverCfg, body, signal, env) {
     };
   }
   const requestedVoiceId = (body.voiceId || "").trim();
+  const requestedVoiceRefPath = (body.voiceRefPath || "").trim();
   const voiceStore = new VoiceBankStore();
   const voiceEntry = requestedVoiceId ? voiceStore.get(requestedVoiceId) : null;
   const hasInlineRef = Boolean(body.referenceAudioBase64 && body.referenceAudioBase64.trim());
-  if (requestedVoiceId && !voiceEntry && !hasInlineRef) {
+  const hasExistingVoiceRefPath = Boolean(
+    requestedVoiceRefPath && existsSync12(requestedVoiceRefPath) && statSync9(requestedVoiceRefPath).isFile()
+  );
+  if (requestedVoiceId && !voiceEntry && !hasInlineRef && !hasExistingVoiceRefPath) {
     return {
       ok: false,
       statusCode: 404,
@@ -13787,29 +13995,52 @@ async function runLocalTts(serverCfg, body, signal, env) {
       message: "\uC120\uD0DD\uD55C \uC74C\uC131 \uB808\uD37C\uB7F0\uC2A4\uB97C PC \uC11C\uBC84\uC5D0\uC11C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4."
     };
   }
-  const hasVoiceRef = Boolean(voiceEntry || hasInlineRef);
-  const hasStyleInstruction = Boolean((body.customInstruction || "").trim());
-  const normalizedReqProvider = body.provider === "zonos3_clone" || body.provider === "supertonic3_ko" ? status.engines.tts[body.provider]?.available ? body.provider : "qwen3_tts_clone" : body.provider;
-  if (normalizedReqProvider === "voxcpm2_tts" && !hasVoiceRef && !hasStyleInstruction) {
+  if (requestedVoiceRefPath && !hasExistingVoiceRefPath && !voiceEntry && !hasInlineRef) {
     return {
       ok: false,
       statusCode: 404,
-      provider: "voxcpm2_tts",
+      provider: body.provider || "qwen3_tts_clone",
+      message: "\uC9C0\uC815\uD55C \uCC38\uC870 \uC74C\uC131 \uD30C\uC77C\uC744 PC \uC11C\uBC84\uC5D0\uC11C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4."
+    };
+  }
+  const hasVoiceRef = Boolean(voiceEntry || hasInlineRef || hasExistingVoiceRefPath);
+  const hasStyleInstruction = Boolean((body.customInstruction || "").trim());
+  const requestedProvider = body.provider;
+  const isCloneProviderRequested = requestedProvider === "voxcpm2_tts" || requestedProvider === "qwen3_tts_clone" || requestedProvider === "zonos3_clone";
+  const isCloneRequest = hasVoiceRef || isCloneProviderRequested || Boolean(requestedVoiceId) || Boolean(requestedVoiceRefPath);
+  const normalizedReqProvider = body.provider === "zonos3_clone" || body.provider === "supertonic3_ko" ? status.engines.tts[body.provider]?.available ? body.provider : isCloneRequest ? "qwen3_tts_clone" : body.provider : body.provider;
+  if (isCloneProviderRequested && !hasVoiceRef && !hasStyleInstruction) {
+    return {
+      ok: false,
+      statusCode: 404,
+      provider: requestedProvider,
       message: "\uC120\uD0DD\uD55C \uC74C\uC131 \uB808\uD37C\uB7F0\uC2A4\uB97C PC \uC11C\uBC84\uC5D0\uC11C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4."
     };
   }
   let effectiveProvider = "browser_fallback";
-  if (normalizedReqProvider && normalizedReqProvider !== "browser_fallback" && status.engines.tts[normalizedReqProvider]?.available) {
+  if (isCloneRequest) {
+    const isCloneEngine = (p) => p === "voxcpm2_tts" || p === "qwen3_tts_clone" || p === "zonos3_clone" || p === "external_clone_api";
+    if (isCloneEngine(normalizedReqProvider) && status.engines.tts[normalizedReqProvider]?.available) {
+      effectiveProvider = normalizedReqProvider;
+    } else if (status.engines.tts.voxcpm2_tts.available) {
+      effectiveProvider = "voxcpm2_tts";
+    } else if (status.engines.tts.qwen3_tts_clone.available) {
+      effectiveProvider = "qwen3_tts_clone";
+    } else if (status.engines.tts.zonos3_clone.available) {
+      effectiveProvider = "zonos3_clone";
+    } else if (status.engines.tts.external_clone_api.available) {
+      effectiveProvider = "external_clone_api";
+    } else {
+      return {
+        ok: false,
+        statusCode: 400,
+        provider: requestedProvider || normalizedReqProvider || "qwen3_tts_clone",
+        message: "\uD074\uB860 \uBCF4\uC774\uC2A4 \uD569\uC131 \uC5D4\uC9C4(VoxCPM2 \xB7 Qwen3-TTS)\uC774 PC \uC11C\uBC84\uC5D0 \uC900\uBE44\uB418\uC9C0 \uC54A\uC544 \uAE30\uBCF8 \uC74C\uC131\uC73C\uB85C \uB300\uCCB4\uD558\uC9C0 \uC54A\uACE0 \uC911\uB2E8\uD588\uC2B5\uB2C8\uB2E4. \uBCF4\uC774\uC2A4 \uC2A4\uD29C\uB514\uC624\uC5D0\uC11C \uD074\uB860 \uC74C\uC131 \uC5D4\uC9C4 \uC124\uCE58 \uC0C1\uD0DC\uB97C \uD655\uC778\uD574 \uC8FC\uC138\uC694."
+      };
+    }
+  } else if (normalizedReqProvider && normalizedReqProvider !== "browser_fallback" && status.engines.tts[normalizedReqProvider]?.available) {
     effectiveProvider = normalizedReqProvider;
-  } else if (hasVoiceRef && status.engines.tts.voxcpm2_tts.available) {
-    effectiveProvider = "voxcpm2_tts";
-  } else if (hasVoiceRef && status.engines.tts.qwen3_tts_clone.available) {
-    effectiveProvider = "qwen3_tts_clone";
-  } else if (hasVoiceRef && status.engines.tts.zonos3_clone.available) {
-    effectiveProvider = "zonos3_clone";
-  } else if (hasVoiceRef && status.engines.tts.external_clone_api.available) {
-    effectiveProvider = "external_clone_api";
-  } else if (!hasVoiceRef && status.engines.tts.supertonic3_ko.available && (!body.provider || body.provider === "supertonic3_ko")) {
+  } else if (status.engines.tts.supertonic3_ko.available && (!body.provider || body.provider === "supertonic3_ko")) {
     effectiveProvider = "supertonic3_ko";
   } else if (status.tts.available) {
     effectiveProvider = status.tts.provider;
@@ -13885,6 +14116,8 @@ async function runLocalTts(serverCfg, body, signal, env) {
       const storedRefPath = voiceEntry ? voiceStore.wavPath(voiceEntry.id) : "";
       if (storedRefPath && existsSync12(storedRefPath)) {
         rawRefWavBuf = readFileSync6(storedRefPath);
+      } else if (hasExistingVoiceRefPath) {
+        rawRefWavBuf = readFileSync6(requestedVoiceRefPath);
       } else if (hasInlineRef && body.referenceAudioBase64) {
         const refBuf = decodeBase64Payload(body.referenceAudioBase64);
         const conditioned = await conditionReferenceAudioToWav({
@@ -14043,6 +14276,9 @@ async function runLocalTts(serverCfg, body, signal, env) {
       if (refWavPath && !existsSync12(refWavPath)) {
         refWavPath = "";
       }
+      if (!refWavPath && hasExistingVoiceRefPath) {
+        refWavPath = requestedVoiceRefPath;
+      }
       if (!refWavPath && hasInlineRef && body.referenceAudioBase64) {
         const refBuf = decodeBase64Payload(body.referenceAudioBase64);
         const conditioned = await conditionReferenceAudioToWav({
@@ -14181,6 +14417,9 @@ async function runLocalTts(serverCfg, body, signal, env) {
       if (refWavPath && !existsSync12(refWavPath)) {
         refWavPath = "";
       }
+      if (!refWavPath && hasExistingVoiceRefPath) {
+        refWavPath = requestedVoiceRefPath;
+      }
       if (embPath && !existsSync12(embPath)) {
         embPath = "";
       }
@@ -14193,7 +14432,7 @@ async function runLocalTts(serverCfg, body, signal, env) {
         refWavPath = path12.join(tmpDir, "inline_ref.wav");
         writeFileSync6(refWavPath, conditioned.wav44k);
       }
-      if (requestedVoiceId && !refWavPath && !embPath) {
+      if (!refWavPath && !embPath) {
         return {
           ok: false,
           statusCode: 404,
@@ -16202,8 +16441,8 @@ import path15 from "node:path";
 var QWEN35_PRE_REGEX = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 var QWEN35_HF_URL = "https://huggingface.co/Qwen/Qwen3.5-9B/resolve/main/tokenizer.json";
 var GGUF_SCALAR_SIZE2 = { 0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8 };
-var MOSS_MODEL_RE = /\bmoss\b|moss[-_ ]?image/i;
-var QWEN35_ENCODER_RE = /\bmoss\b|qwen[-_ .]?3[._-]?5/i;
+var MOSS_MODEL_RE = /(?:^|[^a-z0-9])moss(?:image|[-_ ]?image)?(?:[^a-z]|$)/i;
+var QWEN35_ENCODER_RE = /(?:^|[^a-z0-9])moss(?:image|[-_ ]?image)?(?:[^a-z]|$)|qwen[-_ .]?3[._-]?5/i;
 var GgufReader = class {
   fd;
   fileSize;
@@ -17201,11 +17440,12 @@ function isQwenImage21TurboModelName(name) {
   return hasQwen && has21 && hasTurbo;
 }
 function isFlowMatchingDitModelName(name) {
-  const raw = String(name || "").toLowerCase();
+  const raw = String(name || "");
   if (!raw) return false;
-  if (/\b(sdxl|sd15|sd1\.5|illustrious|noobai|pony)\b/i.test(raw)) return false;
-  return /\b(flux|moss|qwen|anima|z[_-]?image|sd3(?:\.5)?|wan|chroma|dit|lumina|hidream)\b/i.test(
-    raw.replace(/[_\-./\\]+/g, " ")
+  const norm = raw.replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2").replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[_\-./\\]+/g, " ").toLowerCase();
+  if (/(?:^|[^a-z0-9])(sdxl|sd15|sd1\.5|illustrious|noobai|pony)(?:[^a-z]|$)/i.test(norm)) return false;
+  return /(?:^|[^a-z0-9])(flux|moss(?:\s*image)?|qwen(?:\s*image)?|anima|z[\s_-]*image|sd\s*3(?:\s*\.?\s*5)?|wan|chroma|dit|lumina|hidream|ltx)(?:[^a-z]|$)/i.test(
+    norm
   );
 }
 function computeAdaptiveDitFlowShift(width, height) {
@@ -21788,7 +22028,7 @@ ${capturedErrorLines.join("\n")}` : stderrTail;
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.82";
+var SERVER_VERSION = "1.0.83";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path17.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path17.dirname(fileURLToPath(import.meta.url));
@@ -28368,6 +28608,7 @@ data: ${JSON.stringify(ev)}
         text: pickString(body, "text"),
         voice: pickString(body, "voice"),
         voiceId: pickString(body, "voiceId"),
+        voiceRefPath: pickString(body, "voiceRefPath"),
         referenceAudioBase64: pickString(body, "referenceAudioBase64"),
         promptText: pickString(body, "promptText"),
         referenceTextVerified: pickBool(body, "referenceTextVerified"),
@@ -28853,6 +29094,7 @@ export {
   defaultSdPreset,
   defaultSyncConfig,
   dequantizeSafetensorsInt8ToBf16,
+  dequantizeSafetensorsToBf16,
   describeHttpStatusKo,
   detectCpu,
   detectGpu,
@@ -28880,6 +29122,8 @@ export {
   extractVersionFromDesktopAssetName,
   extractZonosSpeakerEmbeddingWithCli,
   f16ToFloat,
+  f8E4M3ToFloat,
+  f8E5M2ToFloat,
   fetchMobileNodeModels,
   filterArgsByHelp,
   filterKoreanSttHallucinations,
@@ -28911,6 +29155,7 @@ export {
   inferVariantTagFromName,
   inspectGgufMoeMetadata,
   inspectPortOwner,
+  inspectSafetensorsDequant,
   inspectSafetensorsInt8,
   installRisuFromManifest,
   installState,
@@ -28920,8 +29165,10 @@ export {
   isAllowedExternalProxyUrl,
   isBlockedIpAddress,
   isConvertibleCheckpointFilename,
+  isDequantizableDtype,
   isEmbeddingServerRunning,
   isFlowMatchingDitModelName,
+  isFp8Dtype,
   isMoeModelName,
   isQwen35Gguf,
   isQwenImage21TurboModelName,

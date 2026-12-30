@@ -582,7 +582,7 @@ export class SdModelConverter {
         rmSync(outputPath, { force: true });
       }
 
-      // 1) Inspect header for INT8 SafeTensors
+      // 1) Inspect header for INT8 / FP8 SafeTensors
       this.setStage(job, 'inspecting', 2, `Safetensors 헤더 확인 중: ${job.sourceFileName}`);
       if (ac.signal.aborted) throw new DequantCancelledError();
 
@@ -590,7 +590,7 @@ export class SdModelConverter {
       if (isSafetensorsPath(inputAbsPath)) {
         inspection = await inspectSafetensorsInt8(inputAbsPath);
       }
-      const needsInt8Preprocess = Boolean(inspection && inspection.hasInt8Tensors);
+      const needsInt8Preprocess = Boolean(inspection && inspection.hasDequantTensors);
       job.usedInt8Preprocess = needsInt8Preprocess;
       job.detectedInt8Formats = inspection?.detectedFormats ?? [];
 
@@ -599,19 +599,25 @@ export class SdModelConverter {
       await this.deps.unloadActiveEngines();
       if (ac.signal.aborted) throw new DequantCancelledError();
 
-      // 3) Streaming INT8 -> BF16 dequantization preprocessor (0% ~ 50%)
+      // 3) Streaming INT8 / FP8 -> BF16 dequantization preprocessor (0% ~ 50%)
       let effectiveInputPath = inputAbsPath;
       if (needsInt8Preprocess && inspection) {
+        const dequantLabel =
+          inspection.hasInt8Tensors && inspection.hasFp8Tensors
+            ? 'INT8/FP8'
+            : inspection.hasFp8Tensors
+              ? 'FP8'
+              : 'INT8';
         dequantTmpPath = path.join(workDir, `.${safeStem}_${startTs}.dequant_bf16.tmp.safetensors`);
         effectiveInputPath = dequantTmpPath;
         this.setStage(
           job,
           'dequantizing',
           5,
-          `INT8 모델 감지 (${inspection.detectedFormats.join(', ')}) — 역양자화 전처리 시작`
+          `${dequantLabel} 모델 감지 (${inspection.detectedFormats.join(', ')}) — 역양자화 전처리 시작`
         );
         this.deps.log(
-          `INT8 Safetensors 감지 (${job.sourceFileName}, ${inspection.int8TensorCount}개 텐서, ${inspection.detectedFormats.join(', ')}) → BF16 스트리밍 역양자화 시작`
+          `${dequantLabel} Safetensors 감지 (${job.sourceFileName}, ${inspection.dequantTensorCount}개 텐서, ${inspection.detectedFormats.join(', ')}) → BF16 스트리밍 역양자화 시작`
         );
         const availBytes = getAvailableDiskBytesForDir(workDir);
         const preSummary = await dequantizeSafetensorsInt8ToBf16(inputAbsPath, dequantTmpPath, {
@@ -624,7 +630,7 @@ export class SdModelConverter {
           },
         });
         pushLog(
-          `INT8 → BF16 역양자화 완료 (${preSummary.int8TensorCount}개 텐서, ${preSummary.detectedFormats.join(', ')})`
+          `${dequantLabel} → BF16 역양자화 완료 (${preSummary.dequantTensorCount}개 텐서, ${preSummary.detectedFormats.join(', ')})`
         );
         this.setStage(
           job,

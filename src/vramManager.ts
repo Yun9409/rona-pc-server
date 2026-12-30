@@ -1031,11 +1031,16 @@ export function isQwenImage21TurboModelName(name?: string): boolean {
 }
 
 export function isFlowMatchingDitModelName(name?: string): boolean {
-  const raw = String(name || '').toLowerCase();
+  const raw = String(name || '');
   if (!raw) return false;
-  if (/\b(sdxl|sd15|sd1\.5|illustrious|noobai|pony)\b/i.test(raw)) return false;
-  return /\b(flux|moss|qwen|anima|z[_-]?image|sd3(?:\.5)?|wan|chroma|dit|lumina|hidream)\b/i.test(
-    raw.replace(/[_\-./\\]+/g, ' ')
+  const norm = raw
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .replace(/[_\-./\\]+/g, ' ')
+    .toLowerCase();
+  if (/(?:^|[^a-z0-9])(sdxl|sd15|sd1\.5|illustrious|noobai|pony)(?:[^a-z]|$)/i.test(norm)) return false;
+  return /(?:^|[^a-z0-9])(flux|moss(?:\s*image)?|qwen(?:\s*image)?|anima|z[\s_-]*image|sd\s*3(?:\s*\.?\s*5)?|wan|chroma|dit|lumina|hidream|ltx)(?:[^a-z]|$)/i.test(
+    norm
   );
 }
 

@@ -2738,6 +2738,7 @@ async function route(
         text: pickString(body, 'text'),
         voice: pickString(body, 'voice'),
         voiceId: pickString(body, 'voiceId'),
+        voiceRefPath: pickString(body, 'voiceRefPath'),
         referenceAudioBase64: pickString(body, 'referenceAudioBase64'),
         promptText: pickString(body, 'promptText'),
         referenceTextVerified: pickBool(body, 'referenceTextVerified'),
