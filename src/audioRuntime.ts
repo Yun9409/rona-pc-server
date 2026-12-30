@@ -3235,6 +3235,63 @@ export function buildVoxCpm2SpeechPayload(params: {
   };
 }
 
+export const DEFAULT_AUDIOCPP_CLI_OUT_WAV = 'output.wav';
+
+export function resolveGeneratedCliWavPath(outDir: string): string | null {
+  const preferredPath = path.join(outDir, DEFAULT_AUDIOCPP_CLI_OUT_WAV);
+  if (existsSync(preferredPath)) {
+    try {
+      const st = statSync(preferredPath);
+      if (st.isFile() && st.size >= 44) {
+        return preferredPath;
+      }
+    } catch {
+      // Fall back to directory scan
+    }
+  }
+  const files = readdirSync(outDir);
+  const wavName = files.find((f) => f.toLowerCase().endsWith('.wav'));
+  return wavName ? path.join(outDir, wavName) : null;
+}
+
+export function buildZonosCliArgs(params: {
+  backbonePath: string;
+  backend: ZonosBackend;
+  chunk: string;
+  language: string;
+  textNormalization: boolean;
+  outDir: string;
+  voiceRefPath?: string;
+  embeddingPath?: string;
+}): string[] {
+  const args = [
+    '--task',
+    'clon',
+    '--family',
+    'zonos3',
+    '--model',
+    params.backbonePath,
+    '--backend',
+    params.backend,
+    '--text',
+    params.chunk,
+    '--request-option',
+    `language=${params.language || 'ko'}`,
+    '--request-option',
+    `text_normalization=${params.textNormalization ? 'true' : 'false'}`,
+    '--out',
+    path.join(params.outDir, DEFAULT_AUDIOCPP_CLI_OUT_WAV),
+    '--out-dir',
+    params.outDir,
+  ];
+  if (params.embeddingPath && existsSync(params.embeddingPath)) {
+    args.push('--request-option', `speaker_embedding_file=${params.embeddingPath}`);
+  } else if (params.voiceRefPath && existsSync(params.voiceRefPath)) {
+    args.push('--voice-ref', params.voiceRefPath);
+  }
+  return args;
+}
+
 export function buildVoxCpm2CliArgs(params: {
   modelPath: string;
   backend: ZonosBackend;
@@ -3288,6 +3345,8 @@ export function buildVoxCpm2CliArgs(params: {
     inputText,
     '--out-format',
     'pcm16',
+    '--out',
+    path.join(params.outDir, DEFAULT_AUDIOCPP_CLI_OUT_WAV),
     '--out-dir',
     params.outDir,
   ];
@@ -3356,10 +3415,9 @@ async function synthesizeVoxCpm2ViaCli(params: {
     ...(params.signal ? { signal: params.signal } : {}),
   });
 
-  const files = readdirSync(outDir);
-  const wavName = files.find((f) => f.toLowerCase().endsWith('.wav'));
-  if (!wavName) throw new Error('VoxCPM2 CLI가 WAV 출력 파일을 생성하지 않았습니다.');
-  return readFileSync(path.join(outDir, wavName));
+  const wavPath = resolveGeneratedCliWavPath(outDir);
+  if (!wavPath) throw new Error('VoxCPM2 CLI가 WAV 출력 파일을 생성하지 않았습니다.');
+  return readFileSync(wavPath);
 }
 
 export function ensure24kMonoWav(wavBuffer: Buffer): { wav: Buffer; durationSec: number; sampleRate: number } {
@@ -3595,6 +3653,8 @@ export function buildQwen3TtsCliArgs(params: {
     lang,
     '--out-format',
     'pcm16',
+    '--out',
+    path.join(params.outDir, DEFAULT_AUDIOCPP_CLI_OUT_WAV),
     '--out-dir',
     params.outDir,
   ];
@@ -3748,10 +3808,9 @@ async function synthesizeQwen3TtsViaCli(params: {
     ...(params.signal ? { signal: params.signal } : {}),
   });
 
-  const files = readdirSync(outDir);
-  const wavName = files.find((f) => f.toLowerCase().endsWith('.wav'));
-  if (!wavName) throw new Error('Qwen3-TTS CLI가 WAV 출력 파일을 생성하지 않았습니다.');
-  return readFileSync(path.join(outDir, wavName));
+  const wavPath = resolveGeneratedCliWavPath(outDir);
+  if (!wavPath) throw new Error('Qwen3-TTS CLI가 WAV 출력 파일을 생성하지 않았습니다.');
+  return readFileSync(wavPath);
 }
 
 export async function runVoiceDesign(
@@ -4371,29 +4430,16 @@ async function synthesizeZonosChunkViaCli(params: {
 }): Promise<Buffer> {
   const outDir = path.join(params.tmpDir, `zonos_chunk_${params.chunkIndex}`);
   mkdirSync(outDir, { recursive: true });
-  const args = [
-    '--task',
-    'clon',
-    '--family',
-    'zonos3',
-    '--model',
-    params.backbonePath,
-    '--backend',
-    params.backend,
-    '--text',
-    params.chunk,
-    '--request-option',
-    `language=${params.language || 'ko'}`,
-    '--request-option',
-    `text_normalization=${params.textNormalization ? 'true' : 'false'}`,
-    '--out-dir',
+  const args = buildZonosCliArgs({
+    backbonePath: params.backbonePath,
+    backend: params.backend,
+    chunk: params.chunk,
+    language: params.language,
+    textNormalization: params.textNormalization,
     outDir,
-  ];
-  if (params.embeddingPath && existsSync(params.embeddingPath)) {
-    args.push('--request-option', `speaker_embedding_file=${params.embeddingPath}`);
-  } else if (params.voiceRefPath && existsSync(params.voiceRefPath)) {
-    args.push('--voice-ref', params.voiceRefPath);
-  }
+    voiceRefPath: params.voiceRefPath,
+    embeddingPath: params.embeddingPath,
+  });
 
   await execFileAsync(params.cliBinaryPath, args, {
     timeout: 120_000,
@@ -4403,10 +4449,9 @@ async function synthesizeZonosChunkViaCli(params: {
     env: buildBinaryEnv(params.cliBinaryPath),
   });
 
-  const files = readdirSync(outDir);
-  const wavName = files.find((f) => f.toLowerCase().endsWith('.wav'));
-  if (!wavName) throw new Error('ZONOS3-Mini CLI가 WAV 출력 파일을 생성하지 않았습니다.');
-  return readFileSync(path.join(outDir, wavName));
+  const wavPath = resolveGeneratedCliWavPath(outDir);
+  if (!wavPath) throw new Error('ZONOS3-Mini CLI가 WAV 출력 파일을 생성하지 않았습니다.');
+  return readFileSync(wavPath);
 }
 
 async function synthesizeExternalCloneApi(params: {

@@ -153,6 +153,7 @@ export {
   isUnmodifiedDefaultPlaceholderRecord,
 } from './syncStore';
 export {
+  DEFAULT_AUDIOCPP_CLI_OUT_WAV,
   DEFAULT_ZONOS_IDLE_UNLOAD_MS,
   KOREAN_AUDIO_ARTIFACTS,
   QWEN3_CUSTOM_VOICE_SPEAKERS,
@@ -173,6 +174,8 @@ export {
   buildVoxCpm2ServerArgs,
   buildVoxCpm2ServerConfigPayload,
   buildVoxCpm2SpeechPayload,
+  buildZonosCliArgs,
+  resolveGeneratedCliWavPath,
   resolveVoxCpm2SessionOptions,
   buildZonosServerArgs,
   buildZonosServerConfigPayload,

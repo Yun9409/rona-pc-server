@@ -880,6 +880,39 @@ function resolveScaleLayout(
   );
 }
 
+const MODEL_DIFFUSION_PREFIX = 'model.diffusion_model.';
+
+function lookupQuantMeta(
+  map: Map<string, ComfyQuantMeta>,
+  prefix: string,
+  name: string
+): ComfyQuantMeta | undefined {
+  if (!map || map.size === 0) return undefined;
+  let meta = map.get(prefix);
+  if (meta) return meta;
+  if (prefix !== name) {
+    meta = map.get(name);
+    if (meta) return meta;
+  }
+  if (prefix.startsWith(MODEL_DIFFUSION_PREFIX)) {
+    const strippedPrefix = prefix.slice(MODEL_DIFFUSION_PREFIX.length);
+    meta = map.get(strippedPrefix);
+    if (meta) return meta;
+    if (prefix !== name && name.startsWith(MODEL_DIFFUSION_PREFIX)) {
+      meta = map.get(name.slice(MODEL_DIFFUSION_PREFIX.length));
+      if (meta) return meta;
+    }
+  } else {
+    meta = map.get(MODEL_DIFFUSION_PREFIX + prefix);
+    if (meta) return meta;
+    if (prefix !== name) {
+      meta = map.get(MODEL_DIFFUSION_PREFIX + name);
+      if (meta) return meta;
+    }
+  }
+  return undefined;
+}
+
 function buildDequantTensorPlan(
   weight: SafetensorsTensorInfo,
   tensors: Map<string, SafetensorsTensorInfo>,
@@ -918,11 +951,11 @@ function buildDequantTensorPlan(
     );
   }
 
-  // 3. Look up comfy_quant metadata (per-module takes precedence over file-level)
-  let meta = comfyQuantByModule.get(prefix);
-  if (!meta && prefix !== name) meta = comfyQuantByModule.get(name);
-  if (!meta) meta = fileLevelQuantMeta.get(prefix);
-  if (!meta && prefix !== name) meta = fileLevelQuantMeta.get(name);
+  // 3. Look up comfy_quant metadata (per-module takes precedence over file-level, with model.diffusion_model. fallback)
+  let meta = lookupQuantMeta(comfyQuantByModule, prefix, name);
+  if (!meta) {
+    meta = lookupQuantMeta(fileLevelQuantMeta, prefix, name);
+  }
 
   const rawFmt = meta ? meta.format.trim().toLowerCase() : '';
   const fmtAllowed = isFp8

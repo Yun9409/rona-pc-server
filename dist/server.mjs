@@ -4229,6 +4229,33 @@ function resolveScaleLayout(sourceDtype, weight, scale, rawFmt, convrot, convrot
     `\uC9C0\uC6D0\uB418\uC9C0 \uC54A\uB294 ${fmtPrefix.toUpperCase()} \uC2A4\uCF00\uC77C shape \uC870\uD569\uC785\uB2C8\uB2E4: weight=${weight.name}${formatShape(ws)}, scale=${scale.name}${formatShape(ss)}${rawFmt ? `, format=${rawFmt}` : ""}${convrot ? ", convrot=true" : ""}`
   );
 }
+var MODEL_DIFFUSION_PREFIX = "model.diffusion_model.";
+function lookupQuantMeta(map, prefix, name) {
+  if (!map || map.size === 0) return void 0;
+  let meta = map.get(prefix);
+  if (meta) return meta;
+  if (prefix !== name) {
+    meta = map.get(name);
+    if (meta) return meta;
+  }
+  if (prefix.startsWith(MODEL_DIFFUSION_PREFIX)) {
+    const strippedPrefix = prefix.slice(MODEL_DIFFUSION_PREFIX.length);
+    meta = map.get(strippedPrefix);
+    if (meta) return meta;
+    if (prefix !== name && name.startsWith(MODEL_DIFFUSION_PREFIX)) {
+      meta = map.get(name.slice(MODEL_DIFFUSION_PREFIX.length));
+      if (meta) return meta;
+    }
+  } else {
+    meta = map.get(MODEL_DIFFUSION_PREFIX + prefix);
+    if (meta) return meta;
+    if (prefix !== name) {
+      meta = map.get(MODEL_DIFFUSION_PREFIX + name);
+      if (meta) return meta;
+    }
+  }
+  return void 0;
+}
 function buildDequantTensorPlan(weight, tensors, comfyQuantByModule, fileLevelQuantMeta) {
   const sourceDtype = weight.dtype;
   const isFp8 = isFp8Dtype(sourceDtype);
@@ -4257,10 +4284,10 @@ function buildDequantTensorPlan(weight, tensors, comfyQuantByModule, fileLevelQu
       `${sourceDtype} \uD150\uC11C \uBC14\uC774\uD2B8 \uD06C\uAE30\uC640 shape \uC694\uC18C \uC218\uAC00 \uC77C\uCE58\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4: ${name} (elements=${weight.elements}, bytes=${weight.byteLength})`
     );
   }
-  let meta = comfyQuantByModule.get(prefix);
-  if (!meta && prefix !== name) meta = comfyQuantByModule.get(name);
-  if (!meta) meta = fileLevelQuantMeta.get(prefix);
-  if (!meta && prefix !== name) meta = fileLevelQuantMeta.get(name);
+  let meta = lookupQuantMeta(comfyQuantByModule, prefix, name);
+  if (!meta) {
+    meta = lookupQuantMeta(fileLevelQuantMeta, prefix, name);
+  }
   const rawFmt = meta ? meta.format.trim().toLowerCase() : "";
   const fmtAllowed = isFp8 ? !rawFmt || SUPPORTED_FP8_FORMATS.has(rawFmt) : !rawFmt || SUPPORTED_INT8_FORMATS.has(rawFmt);
   if (!fmtAllowed) {
@@ -5111,7 +5138,7 @@ function isConvertibleCheckpointFilename(filePathOrName) {
 }
 function buildDefaultSdConvertTensorRules(normalized) {
   if (!normalized.quantized) return "";
-  return [
+  const rules = [
     "(^|\\.)time_embedding\\.=f32",
     "(^|\\.)video_embedder\\.=f16",
     "(^|\\.)final_linear_video\\.=f16",
@@ -5125,7 +5152,16 @@ function buildDefaultSdConvertTensorRules(normalized) {
     "(^|\\.)llm_adapter\\.=f16",
     "(^|\\.)t_embedder\\.=f16",
     "(^|\\.)final_layer\\.=f16"
-  ].join(",");
+  ];
+  const cliLower = String(normalized.cliType || "").trim().toLowerCase();
+  const labelLower = String(normalized.label || "").trim().toLowerCase();
+  if (cliLower === "q4_0" || cliLower === "q4_k" || labelLower === "q4_0" || labelLower === "q4_k" || labelLower === "q4_k_m") {
+    rules.push(
+      "(^|\\.)layers\\..*\\.proj\\.ffn_down\\.weight$=q8_0",
+      "(^|\\.)layers\\.(0|1|40|41)\\.proj\\.(q|k|v|qkv|o|ffn_up_gate)\\.weight$=q8_0"
+    );
+  }
+  return rules.join(",");
 }
 function parseSdConvertPercent(line2) {
   if (!line2) return -1;
@@ -12862,6 +12898,50 @@ function buildVoxCpm2SpeechPayload(params) {
     options
   };
 }
+var DEFAULT_AUDIOCPP_CLI_OUT_WAV = "output.wav";
+function resolveGeneratedCliWavPath(outDir) {
+  const preferredPath = path12.join(outDir, DEFAULT_AUDIOCPP_CLI_OUT_WAV);
+  if (existsSync12(preferredPath)) {
+    try {
+      const st = statSync9(preferredPath);
+      if (st.isFile() && st.size >= 44) {
+        return preferredPath;
+      }
+    } catch {
+    }
+  }
+  const files = readdirSync5(outDir);
+  const wavName = files.find((f) => f.toLowerCase().endsWith(".wav"));
+  return wavName ? path12.join(outDir, wavName) : null;
+}
+function buildZonosCliArgs(params) {
+  const args = [
+    "--task",
+    "clon",
+    "--family",
+    "zonos3",
+    "--model",
+    params.backbonePath,
+    "--backend",
+    params.backend,
+    "--text",
+    params.chunk,
+    "--request-option",
+    `language=${params.language || "ko"}`,
+    "--request-option",
+    `text_normalization=${params.textNormalization ? "true" : "false"}`,
+    "--out",
+    path12.join(params.outDir, DEFAULT_AUDIOCPP_CLI_OUT_WAV),
+    "--out-dir",
+    params.outDir
+  ];
+  if (params.embeddingPath && existsSync12(params.embeddingPath)) {
+    args.push("--request-option", `speaker_embedding_file=${params.embeddingPath}`);
+  } else if (params.voiceRefPath && existsSync12(params.voiceRefPath)) {
+    args.push("--voice-ref", params.voiceRefPath);
+  }
+  return args;
+}
 function buildVoxCpm2CliArgs(params) {
   const hasVoiceRef = Boolean(params.voiceRefPath && params.voiceRefPath.trim());
   if (hasVoiceRef && !existsSync12(params.voiceRefPath.trim())) {
@@ -12903,6 +12983,8 @@ function buildVoxCpm2CliArgs(params) {
     inputText,
     "--out-format",
     "pcm16",
+    "--out",
+    path12.join(params.outDir, DEFAULT_AUDIOCPP_CLI_OUT_WAV),
     "--out-dir",
     params.outDir
   ];
@@ -12948,10 +13030,9 @@ async function synthesizeVoxCpm2ViaCli(params) {
     env: buildBinaryEnv(params.cliBinaryPath),
     ...params.signal ? { signal: params.signal } : {}
   });
-  const files = readdirSync5(outDir);
-  const wavName = files.find((f) => f.toLowerCase().endsWith(".wav"));
-  if (!wavName) throw new Error("VoxCPM2 CLI\uAC00 WAV \uCD9C\uB825 \uD30C\uC77C\uC744 \uC0DD\uC131\uD558\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4.");
-  return readFileSync6(path12.join(outDir, wavName));
+  const wavPath = resolveGeneratedCliWavPath(outDir);
+  if (!wavPath) throw new Error("VoxCPM2 CLI\uAC00 WAV \uCD9C\uB825 \uD30C\uC77C\uC744 \uC0DD\uC131\uD558\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4.");
+  return readFileSync6(wavPath);
 }
 function ensure24kMonoWav(wavBuffer) {
   const header = inspectWavHeader(wavBuffer);
@@ -13128,6 +13209,8 @@ function buildQwen3TtsCliArgs(params) {
     lang,
     "--out-format",
     "pcm16",
+    "--out",
+    path12.join(params.outDir, DEFAULT_AUDIOCPP_CLI_OUT_WAV),
     "--out-dir",
     params.outDir
   ];
@@ -13246,10 +13329,9 @@ async function synthesizeQwen3TtsViaCli(params) {
     env: buildBinaryEnv(params.cliBinaryPath),
     ...params.signal ? { signal: params.signal } : {}
   });
-  const files = readdirSync5(outDir);
-  const wavName = files.find((f) => f.toLowerCase().endsWith(".wav"));
-  if (!wavName) throw new Error("Qwen3-TTS CLI\uAC00 WAV \uCD9C\uB825 \uD30C\uC77C\uC744 \uC0DD\uC131\uD558\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4.");
-  return readFileSync6(path12.join(outDir, wavName));
+  const wavPath = resolveGeneratedCliWavPath(outDir);
+  if (!wavPath) throw new Error("Qwen3-TTS CLI\uAC00 WAV \uCD9C\uB825 \uD30C\uC77C\uC744 \uC0DD\uC131\uD558\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4.");
+  return readFileSync6(wavPath);
 }
 async function runVoiceDesign(serverCfg, body, signal, env) {
   const description = (body.description || "").trim();
@@ -13785,29 +13867,16 @@ async function synthesizeZonosChunkViaServer(params) {
 async function synthesizeZonosChunkViaCli(params) {
   const outDir = path12.join(params.tmpDir, `zonos_chunk_${params.chunkIndex}`);
   mkdirSync8(outDir, { recursive: true });
-  const args = [
-    "--task",
-    "clon",
-    "--family",
-    "zonos3",
-    "--model",
-    params.backbonePath,
-    "--backend",
-    params.backend,
-    "--text",
-    params.chunk,
-    "--request-option",
-    `language=${params.language || "ko"}`,
-    "--request-option",
-    `text_normalization=${params.textNormalization ? "true" : "false"}`,
-    "--out-dir",
-    outDir
-  ];
-  if (params.embeddingPath && existsSync12(params.embeddingPath)) {
-    args.push("--request-option", `speaker_embedding_file=${params.embeddingPath}`);
-  } else if (params.voiceRefPath && existsSync12(params.voiceRefPath)) {
-    args.push("--voice-ref", params.voiceRefPath);
-  }
+  const args = buildZonosCliArgs({
+    backbonePath: params.backbonePath,
+    backend: params.backend,
+    chunk: params.chunk,
+    language: params.language,
+    textNormalization: params.textNormalization,
+    outDir,
+    voiceRefPath: params.voiceRefPath,
+    embeddingPath: params.embeddingPath
+  });
   await execFileAsync2(params.cliBinaryPath, args, {
     timeout: 12e4,
     windowsHide: true,
@@ -13815,10 +13884,9 @@ async function synthesizeZonosChunkViaCli(params) {
     cwd: path12.dirname(params.cliBinaryPath),
     env: buildBinaryEnv(params.cliBinaryPath)
   });
-  const files = readdirSync5(outDir);
-  const wavName = files.find((f) => f.toLowerCase().endsWith(".wav"));
-  if (!wavName) throw new Error("ZONOS3-Mini CLI\uAC00 WAV \uCD9C\uB825 \uD30C\uC77C\uC744 \uC0DD\uC131\uD558\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4.");
-  return readFileSync6(path12.join(outDir, wavName));
+  const wavPath = resolveGeneratedCliWavPath(outDir);
+  if (!wavPath) throw new Error("ZONOS3-Mini CLI\uAC00 WAV \uCD9C\uB825 \uD30C\uC77C\uC744 \uC0DD\uC131\uD558\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4.");
+  return readFileSync6(wavPath);
 }
 async function synthesizeExternalCloneApi(params) {
   let payload;
@@ -21958,7 +22026,7 @@ ${capturedErrorLines.join("\n")}` : stderrTail;
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.83";
+var SERVER_VERSION = "1.0.84";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path17.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path17.dirname(fileURLToPath(import.meta.url));

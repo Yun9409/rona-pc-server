@@ -150,7 +150,7 @@ export function isConvertibleCheckpointFilename(filePathOrName?: string | null):
  */
 export function buildDefaultSdConvertTensorRules(normalized: NormalizedSdWeightType): string {
   if (!normalized.quantized) return '';
-  return [
+  const rules = [
     '(^|\\.)time_embedding\\.=f32',
     '(^|\\.)video_embedder\\.=f16',
     '(^|\\.)final_linear_video\\.=f16',
@@ -164,7 +164,22 @@ export function buildDefaultSdConvertTensorRules(normalized: NormalizedSdWeightT
     '(^|\\.)llm_adapter\\.=f16',
     '(^|\\.)t_embedder\\.=f16',
     '(^|\\.)final_layer\\.=f16',
-  ].join(',');
+  ];
+  const cliLower = String(normalized.cliType || '').trim().toLowerCase();
+  const labelLower = String(normalized.label || '').trim().toLowerCase();
+  if (
+    cliLower === 'q4_0' ||
+    cliLower === 'q4_k' ||
+    labelLower === 'q4_0' ||
+    labelLower === 'q4_k' ||
+    labelLower === 'q4_k_m'
+  ) {
+    rules.push(
+      '(^|\\.)layers\\..*\\.proj\\.ffn_down\\.weight$=q8_0',
+      '(^|\\.)layers\\.(0|1|40|41)\\.proj\\.(q|k|v|qkv|o|ffn_up_gate)\\.weight$=q8_0'
+    );
+  }
+  return rules.join(',');
 }
 
 export function parseSdConvertPercent(line: string): number {
