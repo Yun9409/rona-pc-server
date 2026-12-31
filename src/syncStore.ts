@@ -56,6 +56,97 @@ export interface SyncPushResult {
 }
 
 const SHA256_RE = /^[a-f0-9]{64}$/;
+const INLINE_BLOB_TOKEN_RE = /^__rona_blob__:([a-f0-9]{64})(?::[^\s]+)?$/i;
+const SERVER_UNHYDRATED_AVATAR_RE =
+  /^(?:__?idb(?:_avatar|_media|_asset)?__?|idb:\/\/|idb:|unhydrated|pending|null|undefined|\[object\s+object\]|about:blank)/i;
+const SERVER_VALID_AVATAR_SRC_RE =
+  /^(?:data:image\/|blob:|https?:\/\/|\/|\.\.?\/|capacitor:\/\/|file:\/\/|asset:\/\/|app:\/\/|rona-desktop:\/\/)/i;
+
+/**
+ * Returns true if a character `avatar` value on the sync hub is either a valid
+ * image URL/data URI or a well-formed `__rona_blob__:<64-hex>[:mime]` reference.
+ */
+export function isValidServerAvatarValue(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('__rona_blob__:')) {
+    return INLINE_BLOB_TOKEN_RE.test(trimmed);
+  }
+  if (SERVER_UNHYDRATED_AVATAR_RE.test(trimmed)) return false;
+  return SERVER_VALID_AVATAR_SRC_RE.test(trimmed);
+}
+
+function readCharacterAvatarFromPayload(payload: unknown): {
+  avatar: unknown;
+  nestedInData: boolean;
+} | null {
+  if (!isPlainObj(payload)) return null;
+  if (isPlainObj(payload.data)) {
+    return { avatar: payload.data.avatar, nestedInData: true };
+  }
+  if ('avatar' in payload) {
+    return { avatar: payload.avatar, nestedInData: false };
+  }
+  return null;
+}
+
+/**
+ * Protects a live character avatar (valid URL/data URI or `__rona_blob__:<sha256>` ref)
+ * stored on the sync hub from being overwritten by an incoming empty or corrupted avatar.
+ */
+export function guardIncomingCharacterAvatarPayload(
+  existingPayload: unknown,
+  incomingPayload: unknown,
+  hasBlob?: (sha256: string) => boolean
+): unknown {
+  const existingInfo = readCharacterAvatarFromPayload(existingPayload);
+  const incomingInfo = readCharacterAvatarFromPayload(incomingPayload);
+  if (!existingInfo || !incomingInfo) return incomingPayload;
+  if (!isValidServerAvatarValue(existingInfo.avatar)) return incomingPayload;
+
+  const existingAvatar = existingInfo.avatar.trim();
+  const incomingValid = isValidServerAvatarValue(incomingInfo.avatar);
+  if (incomingValid) {
+    // Also guard against a dangling incoming `__rona_blob__:<sha>` whose blob does not exist
+    // when the server already holds a live data URI or an on-disk blob.
+    if (hasBlob) {
+      const incBlobMatch = INLINE_BLOB_TOKEN_RE.exec((incomingInfo.avatar as string).trim());
+      if (incBlobMatch) {
+        const incSha = incBlobMatch[1].toLowerCase();
+        const exBlobMatch = INLINE_BLOB_TOKEN_RE.exec(existingAvatar);
+        const existingLive = exBlobMatch ? hasBlob(exBlobMatch[1].toLowerCase()) : true;
+        if (!hasBlob(incSha) && existingLive) {
+          return applyPreservedCharacterAvatar(incomingPayload, existingAvatar, incomingInfo.nestedInData);
+        }
+      }
+    }
+    return incomingPayload;
+  }
+
+  return applyPreservedCharacterAvatar(incomingPayload, existingAvatar, incomingInfo.nestedInData);
+}
+
+function applyPreservedCharacterAvatar(
+  incomingPayload: unknown,
+  preservedAvatar: string,
+  nestedInData: boolean
+): unknown {
+  if (!isPlainObj(incomingPayload)) return incomingPayload;
+  if (nestedInData && isPlainObj(incomingPayload.data)) {
+    return {
+      ...incomingPayload,
+      data: {
+        ...incomingPayload.data,
+        avatar: preservedAvatar,
+      },
+    };
+  }
+  return {
+    ...incomingPayload,
+    avatar: preservedAvatar,
+  };
+}
 
 function isPlainObj(v: unknown): v is Record<string, unknown> {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
@@ -680,6 +771,11 @@ function collectSha256Strings(value: unknown, out: Set<string>, depth = 0): void
     if (trimmed.length === 71 && trimmed.toLowerCase().startsWith('sha256:')) {
       const hash = trimmed.slice(7).toLowerCase();
       if (SHA256_RE.test(hash)) out.add(hash);
+      return;
+    }
+    const inlineBlobMatch = INLINE_BLOB_TOKEN_RE.exec(trimmed);
+    if (inlineBlobMatch) {
+      out.add(inlineBlobMatch[1].toLowerCase());
     }
     return;
   }
@@ -1242,14 +1338,19 @@ export class SyncStore {
 
       // characters / ltm / presets / galleryMeta: 엄격한 updatedAt 최신 우선(LWW)
       // 단, 기존 레코드가 미수정 기본 플레이스홀더이고 수신 레코드가 실제 커스텀 레코드면 커스텀 우선
+      // 또한 characters 레코드의 avatar가 빈 문자열이거나 미복원 손상 값이면 기존 서버의 정상 avatar / __rona_blob__: 참조를 보호
+      const effectiveIncomingPayload =
+        raw.namespace === 'characters' && !existing.deletedAt
+          ? guardIncomingCharacterAvatarPayload(existing.payload, raw.payload, (sha) => this.hasBlob(sha).exists)
+          : raw.payload;
       const existingIsPlaceholder =
         !existing.deletedAt &&
         isUnmodifiedDefaultPlaceholderRecord(raw.namespace, id, existing.payload);
       let incomingJsonCache: string | undefined;
       const payloadDiffersAtSameTs = (): boolean => {
-        if (existing.payload === raw.payload) return false;
+        if (existing.payload === effectiveIncomingPayload) return false;
         const exJson = this.getCachedPayloadJson(raw.namespace, id, existing.payload);
-        incomingJsonCache = JSON.stringify(raw.payload);
+        incomingJsonCache = JSON.stringify(effectiveIncomingPayload);
         return exJson !== incomingJsonCache;
       };
       const shouldWinLww =
@@ -1269,7 +1370,7 @@ export class SyncStore {
               : incomingUpdatedAt,
           deviceId: cleanDevice,
           cursor: this.state.cursor,
-          payload: raw.payload,
+          payload: effectiveIncomingPayload,
         };
         bucket[id] = nextRec;
         if (incomingJsonCache !== undefined) {

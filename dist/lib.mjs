@@ -6088,6 +6088,68 @@ import {
 } from "node:fs";
 import path8 from "node:path";
 var SHA256_RE = /^[a-f0-9]{64}$/;
+var INLINE_BLOB_TOKEN_RE = /^__rona_blob__:([a-f0-9]{64})(?::[^\s]+)?$/i;
+var SERVER_UNHYDRATED_AVATAR_RE = /^(?:__?idb(?:_avatar|_media|_asset)?__?|idb:\/\/|idb:|unhydrated|pending|null|undefined|\[object\s+object\]|about:blank)/i;
+var SERVER_VALID_AVATAR_SRC_RE = /^(?:data:image\/|blob:|https?:\/\/|\/|\.\.?\/|capacitor:\/\/|file:\/\/|asset:\/\/|app:\/\/|rona-desktop:\/\/)/i;
+function isValidServerAvatarValue(value) {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith("__rona_blob__:")) {
+    return INLINE_BLOB_TOKEN_RE.test(trimmed);
+  }
+  if (SERVER_UNHYDRATED_AVATAR_RE.test(trimmed)) return false;
+  return SERVER_VALID_AVATAR_SRC_RE.test(trimmed);
+}
+function readCharacterAvatarFromPayload(payload) {
+  if (!isPlainObj(payload)) return null;
+  if (isPlainObj(payload.data)) {
+    return { avatar: payload.data.avatar, nestedInData: true };
+  }
+  if ("avatar" in payload) {
+    return { avatar: payload.avatar, nestedInData: false };
+  }
+  return null;
+}
+function guardIncomingCharacterAvatarPayload(existingPayload, incomingPayload, hasBlob) {
+  const existingInfo = readCharacterAvatarFromPayload(existingPayload);
+  const incomingInfo = readCharacterAvatarFromPayload(incomingPayload);
+  if (!existingInfo || !incomingInfo) return incomingPayload;
+  if (!isValidServerAvatarValue(existingInfo.avatar)) return incomingPayload;
+  const existingAvatar = existingInfo.avatar.trim();
+  const incomingValid = isValidServerAvatarValue(incomingInfo.avatar);
+  if (incomingValid) {
+    if (hasBlob) {
+      const incBlobMatch = INLINE_BLOB_TOKEN_RE.exec(incomingInfo.avatar.trim());
+      if (incBlobMatch) {
+        const incSha = incBlobMatch[1].toLowerCase();
+        const exBlobMatch = INLINE_BLOB_TOKEN_RE.exec(existingAvatar);
+        const existingLive = exBlobMatch ? hasBlob(exBlobMatch[1].toLowerCase()) : true;
+        if (!hasBlob(incSha) && existingLive) {
+          return applyPreservedCharacterAvatar(incomingPayload, existingAvatar, incomingInfo.nestedInData);
+        }
+      }
+    }
+    return incomingPayload;
+  }
+  return applyPreservedCharacterAvatar(incomingPayload, existingAvatar, incomingInfo.nestedInData);
+}
+function applyPreservedCharacterAvatar(incomingPayload, preservedAvatar, nestedInData) {
+  if (!isPlainObj(incomingPayload)) return incomingPayload;
+  if (nestedInData && isPlainObj(incomingPayload.data)) {
+    return {
+      ...incomingPayload,
+      data: {
+        ...incomingPayload.data,
+        avatar: preservedAvatar
+      }
+    };
+  }
+  return {
+    ...incomingPayload,
+    avatar: preservedAvatar
+  };
+}
 function isPlainObj(v) {
   return Boolean(v) && typeof v === "object" && !Array.isArray(v);
 }
@@ -6568,6 +6630,11 @@ function collectSha256Strings(value, out, depth = 0) {
     if (trimmed.length === 71 && trimmed.toLowerCase().startsWith("sha256:")) {
       const hash = trimmed.slice(7).toLowerCase();
       if (SHA256_RE.test(hash)) out.add(hash);
+      return;
+    }
+    const inlineBlobMatch = INLINE_BLOB_TOKEN_RE.exec(trimmed);
+    if (inlineBlobMatch) {
+      out.add(inlineBlobMatch[1].toLowerCase());
     }
     return;
   }
@@ -7046,12 +7113,13 @@ var SyncStore = class _SyncStore {
         merged += 1;
         continue;
       }
+      const effectiveIncomingPayload = raw.namespace === "characters" && !existing.deletedAt ? guardIncomingCharacterAvatarPayload(existing.payload, raw.payload, (sha) => this.hasBlob(sha).exists) : raw.payload;
       const existingIsPlaceholder = !existing.deletedAt && isUnmodifiedDefaultPlaceholderRecord(raw.namespace, id, existing.payload);
       let incomingJsonCache;
       const payloadDiffersAtSameTs = () => {
-        if (existing.payload === raw.payload) return false;
+        if (existing.payload === effectiveIncomingPayload) return false;
         const exJson = this.getCachedPayloadJson(raw.namespace, id, existing.payload);
-        incomingJsonCache = JSON.stringify(raw.payload);
+        incomingJsonCache = JSON.stringify(effectiveIncomingPayload);
         return exJson !== incomingJsonCache;
       };
       const shouldWinLww = Boolean(existing.deletedAt) || existingIsPlaceholder && !incomingIsPlaceholder || incomingUpdatedAt > existing.updatedAt || incomingUpdatedAt === existing.updatedAt && payloadDiffersAtSameTs();
@@ -7063,7 +7131,7 @@ var SyncStore = class _SyncStore {
           updatedAt: existingIsPlaceholder && !incomingIsPlaceholder ? Math.max(incomingUpdatedAt, existing.updatedAt) : incomingUpdatedAt,
           deviceId: cleanDevice,
           cursor: this.state.cursor,
-          payload: raw.payload
+          payload: effectiveIncomingPayload
         };
         bucket[id] = nextRec;
         if (incomingJsonCache !== void 0) {
@@ -23150,7 +23218,7 @@ ${capturedErrorLines.join("\n")}` : stderrTail;
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.100";
+var SERVER_VERSION = "1.0.101";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path18.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path18.dirname(fileURLToPath(import.meta.url));
