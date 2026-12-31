@@ -444,7 +444,16 @@ describe('BigMoeOnEdge MTP · 드래프트 투기적 디코딩 및 스캐너 자
           bmoe_binary_prefix_args: [MOCK_BMOE],
         },
       });
-      // CUDA 팩 가용 상태를 시뮬레이션해 --mtp-head-on-devices 전달 경로까지 검증
+      // CUDA 팩 및 충분한 VRAM(24GB) 상태를 시뮬레이션해 호스트 실 GPU(8GB) 상태와 무관하게 --mtp-head-on-devices 전달 경로를 검증
+      ctx.gpu = {
+        ...ctx.gpu,
+        backend: 'cuda',
+        deviceName: 'Mock RTX 4090 24GB',
+        vramTotalMb: 24576,
+        vramFreeMb: 20480,
+        vramUsedMb: 4096,
+      };
+      ctx.refreshGpu = async () => ctx.gpu;
       ctx.runtime.backend = 'cuda';
       ctx.runtime.bmoeCudaPackReady = true;
 

@@ -328,6 +328,16 @@ describe('rona-pc-server v1.0.39 LLM preload, BMoE dual-mode unload, llama NVMe 
           sd_unload_grace_sec: 0,
         },
       });
+      // 호스트 실 GPU 여유 VRAM 상태와 무관하게 parkedBmoe 유지 경로를 결정적으로 검증
+      ctx.gpu = {
+        ...ctx.gpu,
+        backend: 'cuda',
+        deviceName: 'Mock RTX 4090 24GB',
+        vramTotalMb: 24576,
+        vramFreeMb: 20480,
+        vramUsedMb: 4096,
+      };
+      ctx.refreshGpu = async () => ctx.gpu;
       ctx.rescan();
       server = createHttpServer(ctx);
       await new Promise((r) => server.listen(0, '127.0.0.1', r));
