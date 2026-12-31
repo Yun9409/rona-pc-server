@@ -22,7 +22,7 @@ import type { CpuInfo, GpuInfo, ModelCatalog, PresetStore, ServerConfig } from '
 import { ServerUpdater, type UpdaterOptions } from './updater';
 import { VramManager } from './vramManager';
 
-export const SERVER_VERSION = '1.0.101';
+export const SERVER_VERSION = '1.0.102';
 
 export interface AppContext {
   appVersion: string;
