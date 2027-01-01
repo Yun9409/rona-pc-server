@@ -58,6 +58,73 @@ var VIDEO_STAGE_LABELS = {
   cancelled: "\uCDE8\uC18C\uB428"
 };
 
+// src/companionOverlayPolicy.ts
+var COMPANION_OVERLAY_ALLOWED_ACTIONS = [
+  "ping",
+  "get-state",
+  "open",
+  "close",
+  "set-bounds",
+  "move-by",
+  "set-always-on-top",
+  "set-click-through",
+  "set-roaming",
+  "sync-state",
+  "focus-main"
+];
+var ALLOWED_ACTION_SET = new Set(COMPANION_OVERLAY_ALLOWED_ACTIONS);
+var COMPANION_OVERLAY_DEFAULT_WIDTH = 360;
+var COMPANION_OVERLAY_DEFAULT_HEIGHT = 480;
+var COMPANION_OVERLAY_MIN_WIDTH = 220;
+var COMPANION_OVERLAY_MIN_HEIGHT = 280;
+var COMPANION_OVERLAY_MAX_WIDTH = 1200;
+var COMPANION_OVERLAY_MAX_HEIGHT = 1200;
+function defaultCompanionOverlaySettings() {
+  return {
+    alwaysOnTop: true,
+    roaming: false,
+    clickThroughLocked: false,
+    bounds: {
+      width: COMPANION_OVERLAY_DEFAULT_WIDTH,
+      height: COMPANION_OVERLAY_DEFAULT_HEIGHT
+    }
+  };
+}
+function sanitizeCompanionOverlaySettings(input, base = defaultCompanionOverlaySettings()) {
+  const src = input && typeof input === "object" && !Array.isArray(input) ? input : {};
+  let bounds = base.bounds ?? {
+    width: COMPANION_OVERLAY_DEFAULT_WIDTH,
+    height: COMPANION_OVERLAY_DEFAULT_HEIGHT
+  };
+  if (src.bounds && typeof src.bounds === "object" && !Array.isArray(src.bounds)) {
+    const b = src.bounds;
+    const rawW = typeof b.width === "number" && Number.isFinite(b.width) ? b.width : bounds.width;
+    const rawH = typeof b.height === "number" && Number.isFinite(b.height) ? b.height : bounds.height;
+    const width = Math.max(
+      COMPANION_OVERLAY_MIN_WIDTH,
+      Math.min(COMPANION_OVERLAY_MAX_WIDTH, Math.round(rawW))
+    );
+    const height = Math.max(
+      COMPANION_OVERLAY_MIN_HEIGHT,
+      Math.min(COMPANION_OVERLAY_MAX_HEIGHT, Math.round(rawH))
+    );
+    const x = typeof b.x === "number" && Number.isFinite(b.x) ? Math.round(b.x) : bounds.x;
+    const y = typeof b.y === "number" && Number.isFinite(b.y) ? Math.round(b.y) : bounds.y;
+    bounds = {
+      width,
+      height,
+      ...x !== void 0 ? { x } : {},
+      ...y !== void 0 ? { y } : {}
+    };
+  }
+  return {
+    alwaysOnTop: typeof src.alwaysOnTop === "boolean" ? src.alwaysOnTop : base.alwaysOnTop,
+    roaming: typeof src.roaming === "boolean" ? src.roaming : base.roaming,
+    clickThroughLocked: typeof src.clickThroughLocked === "boolean" ? src.clickThroughLocked : Boolean(base.clickThroughLocked),
+    bounds
+  };
+}
+
 // src/config.ts
 function appRoot() {
   return path.resolve(process.env.RONA_PC_SERVER_HOME || process.cwd());
@@ -169,6 +236,13 @@ function sanitizeDesktopSettings(input, base = defaultDesktopSettings()) {
       maximized: bool(wb.maximized, Boolean(base.windowBounds?.maximized))
     };
   }
+  let companionOverlay = base.companionOverlay;
+  if (src.companionOverlay && typeof src.companionOverlay === "object" && !Array.isArray(src.companionOverlay)) {
+    companionOverlay = sanitizeCompanionOverlaySettings(
+      src.companionOverlay,
+      base.companionOverlay ?? defaultCompanionOverlaySettings()
+    );
+  }
   return {
     closeToTray: bool(src.closeToTray, base.closeToTray),
     releaseWindowOnTrayMinimize: bool(
@@ -178,7 +252,8 @@ function sanitizeDesktopSettings(input, base = defaultDesktopSettings()) {
     startMinimizedToTray: bool(src.startMinimizedToTray, base.startMinimizedToTray),
     launchAtLogin: bool(src.launchAtLogin, base.launchAtLogin),
     trayNoticeShown: bool(src.trayNoticeShown, Boolean(base.trayNoticeShown)),
-    ...windowBounds ? { windowBounds } : {}
+    ...windowBounds ? { windowBounds } : {},
+    ...companionOverlay ? { companionOverlay } : {}
   };
 }
 function defaultMobileNodeConfig() {
@@ -23148,7 +23223,7 @@ ${capturedErrorLines.join("\n")}` : stderrTail;
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.105";
+var SERVER_VERSION = "1.0.106";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path18.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path18.dirname(fileURLToPath(import.meta.url));

@@ -95,3 +95,9 @@ await build({
   entryPoints: [path.join(root, 'electron', 'preload.ts')],
   outfile: path.join(outDir, 'preload.cjs'),
 });
+
+await build({
+  ...common,
+  entryPoints: [path.join(root, 'electron', 'companionOverlayPreload.ts')],
+  outfile: path.join(outDir, 'companionOverlayPreload.cjs'),
+});

@@ -212,6 +212,20 @@ export interface DesktopWindowBounds {
   maximized?: boolean;
 }
 
+export interface CompanionOverlayBounds {
+  x?: number;
+  y?: number;
+  width: number;
+  height: number;
+}
+
+export interface CompanionOverlaySettings {
+  alwaysOnTop: boolean;
+  roaming: boolean;
+  clickThroughLocked?: boolean;
+  bounds?: CompanionOverlayBounds;
+}
+
 export interface DesktopSettings {
   closeToTray: boolean;
   releaseWindowOnTrayMinimize?: boolean;
@@ -219,6 +233,7 @@ export interface DesktopSettings {
   launchAtLogin: boolean;
   trayNoticeShown?: boolean;
   windowBounds?: DesktopWindowBounds;
+  companionOverlay?: CompanionOverlaySettings;
 }
 
 export interface MobileNodeConfig {

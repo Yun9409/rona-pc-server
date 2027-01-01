@@ -48,7 +48,22 @@ import {
   type ExternalHttpFetchRequest,
   type ImageProxyRequestBody,
 } from '../src/externalHttpProxy';
-import type { DesktopSettings, DesktopWindowBounds, ServerConfig } from '../src/types';
+import {
+  COMPANION_OVERLAY_DEFAULT_HEIGHT,
+  COMPANION_OVERLAY_DEFAULT_WIDTH,
+  COMPANION_OVERLAY_MIN_HEIGHT,
+  COMPANION_OVERLAY_MIN_WIDTH,
+  buildCompanionOverlayHostHtml,
+  clampOverlayBoundsToWorkArea,
+  defaultCompanionOverlaySettings,
+  isAllowedCompanionOverlayAction,
+  sanitizeCompanionOverlaySettings,
+  stepCompanionRoaming,
+  validateCompanionOverlayPayload,
+  type CompanionOverlayAction,
+  type CompanionOverlaySyncedState,
+} from '../src/companionOverlayPolicy';
+import type { CompanionOverlayBounds, DesktopSettings, DesktopWindowBounds, ServerConfig } from '../src/types';
 import type { UpdaterOptions } from '../src/updater';
 import type {
   DesktopPickDirectoryOptions,
@@ -143,6 +158,7 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 let mainWindow: BrowserWindow | null = null;
+let companionOverlayWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let serverCtx: AppContext | null = null;
 let httpServer: http.Server | null = null;
@@ -170,6 +186,33 @@ let desktopSettings: DesktopSettings = {
 let isQuitting = false;
 let shutdownPromise: Promise<void> | null = null;
 let boundsSaveTimer: NodeJS.Timeout | null = null;
+let companionOverlayBoundsSaveTimer: NodeJS.Timeout | null = null;
+let companionOverlayRoamingTimer: NodeJS.Timeout | null = null;
+let companionOverlayClickThroughTimer: NodeJS.Timeout | null = null;
+let companionOverlayLastTickAt = 0;
+
+const companionOverlayState: {
+  alwaysOnTop: boolean;
+  roaming: boolean;
+  roamingPaused: boolean;
+  clickThroughLocked: boolean;
+  clickThroughIgnored: boolean;
+  roamingDirection: 1 | -1;
+  bounds: CompanionOverlayBounds;
+  syncedState: CompanionOverlaySyncedState;
+} = {
+  alwaysOnTop: true,
+  roaming: false,
+  roamingPaused: false,
+  clickThroughLocked: false,
+  clickThroughIgnored: true,
+  roamingDirection: 1,
+  bounds: {
+    width: COMPANION_OVERLAY_DEFAULT_WIDTH,
+    height: COMPANION_OVERLAY_DEFAULT_HEIGHT,
+  },
+  syncedState: {},
+};
 let activeWebOtaDir: string | null = null;
 let webOtaCheckTimer: NodeJS.Timeout | null = null;
 let webOtaCheckInFlight = false;
@@ -661,6 +704,486 @@ function showAndFocusMainWindow(): void {
   }
 }
 
+function isCompanionOverlayOpen(): boolean {
+  return Boolean(companionOverlayWindow && !companionOverlayWindow.isDestroyed());
+}
+
+function getWorkAreaForPoint(x?: number, y?: number): Electron.Rectangle {
+  try {
+    if (typeof x === 'number' && Number.isFinite(x) && typeof y === 'number' && Number.isFinite(y)) {
+      return screen.getDisplayNearestPoint({ x: Math.round(x), y: Math.round(y) }).workArea;
+    }
+    return screen.getPrimaryDisplay().workArea;
+  } catch {
+    return { x: 0, y: 0, width: 1280, height: 720 };
+  }
+}
+
+function syncCompanionOverlayFromDesktopSettings(): void {
+  const saved = sanitizeCompanionOverlaySettings(
+    desktopSettings.companionOverlay,
+    defaultCompanionOverlaySettings()
+  );
+  companionOverlayState.alwaysOnTop = saved.alwaysOnTop;
+  companionOverlayState.roaming = saved.roaming;
+  companionOverlayState.clickThroughLocked = Boolean(saved.clickThroughLocked);
+  if (saved.bounds) {
+    companionOverlayState.bounds = { ...saved.bounds };
+  }
+}
+
+function buildCompanionOverlayStatePayload() {
+  return {
+    open: isCompanionOverlayOpen(),
+    alwaysOnTop: companionOverlayState.alwaysOnTop,
+    roaming: companionOverlayState.roaming,
+    roamingPaused: companionOverlayState.roamingPaused,
+    clickThroughLocked: companionOverlayState.clickThroughLocked,
+    bounds: { ...companionOverlayState.bounds },
+    syncedState: { ...companionOverlayState.syncedState },
+  };
+}
+
+function broadcastCompanionOverlayState(): void {
+  const snapshot = buildCompanionOverlayStatePayload();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('desktop:companion-overlay:state-changed', snapshot);
+  }
+  if (companionOverlayWindow && !companionOverlayWindow.isDestroyed()) {
+    companionOverlayWindow.webContents.send('desktop:companion-overlay:state-changed', snapshot);
+  }
+}
+
+function broadcastCompanionOverlaySyncedState(): void {
+  const synced = { ...companionOverlayState.syncedState };
+  if (companionOverlayWindow && !companionOverlayWindow.isDestroyed()) {
+    companionOverlayWindow.webContents.send('desktop:companion-overlay:synced-state', synced);
+  }
+}
+
+function scheduleSaveCompanionOverlaySettings(): void {
+  if (companionOverlayBoundsSaveTimer) clearTimeout(companionOverlayBoundsSaveTimer);
+  companionOverlayBoundsSaveTimer = setTimeout(() => {
+    companionOverlayBoundsSaveTimer = null;
+    persistDesktopSettings({
+      companionOverlay: {
+        alwaysOnTop: companionOverlayState.alwaysOnTop,
+        roaming: companionOverlayState.roaming,
+        clickThroughLocked: companionOverlayState.clickThroughLocked,
+        bounds: { ...companionOverlayState.bounds },
+      },
+    });
+  }, 350);
+}
+
+function stopCompanionOverlayRoamingLoop(): void {
+  if (companionOverlayRoamingTimer) {
+    clearInterval(companionOverlayRoamingTimer);
+    companionOverlayRoamingTimer = null;
+  }
+}
+
+function startCompanionOverlayRoamingLoop(): void {
+  stopCompanionOverlayRoamingLoop();
+  if (!isCompanionOverlayOpen() || !companionOverlayState.roaming) return;
+  companionOverlayLastTickAt = Date.now();
+  companionOverlayRoamingTimer = setInterval(() => {
+    if (isQuitting || !isCompanionOverlayOpen() || !companionOverlayState.roaming) {
+      stopCompanionOverlayRoamingLoop();
+      return;
+    }
+    const now = Date.now();
+    const dtMs = Math.max(16, Math.min(120, now - companionOverlayLastTickAt));
+    companionOverlayLastTickAt = now;
+    if (companionOverlayState.roamingPaused) return;
+
+    const win = companionOverlayWindow!;
+    const curBounds = win.getBounds();
+    const wa = getWorkAreaForPoint(
+      curBounds.x + Math.round(curBounds.width / 2),
+      curBounds.y + Math.round(curBounds.height / 2)
+    );
+    const step = stepCompanionRoaming(
+      {
+        x: curBounds.x,
+        y: curBounds.y,
+        width: curBounds.width,
+        height: curBounds.height,
+        direction: companionOverlayState.roamingDirection,
+        enabled: companionOverlayState.roaming,
+        paused: companionOverlayState.roamingPaused,
+      },
+      wa,
+      dtMs
+    );
+    companionOverlayState.roamingDirection = step.direction;
+    if (step.moved && !win.isDestroyed()) {
+      win.setBounds(
+        { x: step.x, y: step.y, width: curBounds.width, height: curBounds.height },
+        false
+      );
+      companionOverlayState.bounds = {
+        x: step.x,
+        y: step.y,
+        width: curBounds.width,
+        height: curBounds.height,
+      };
+    }
+  }, 33);
+  companionOverlayRoamingTimer.unref();
+}
+
+function applyCompanionOverlayClickThrough(ignore: boolean, locked?: boolean): void {
+  if (typeof locked === 'boolean') {
+    companionOverlayState.clickThroughLocked = locked;
+    scheduleSaveCompanionOverlaySettings();
+  }
+  const effectiveIgnore = companionOverlayState.clickThroughLocked ? false : ignore;
+
+  if (companionOverlayClickThroughTimer) {
+    clearTimeout(companionOverlayClickThroughTimer);
+    companionOverlayClickThroughTimer = null;
+  }
+
+  const commit = (val: boolean) => {
+    companionOverlayState.clickThroughIgnored = val;
+    if (companionOverlayWindow && !companionOverlayWindow.isDestroyed()) {
+      companionOverlayWindow.setIgnoreMouseEvents(val, val ? { forward: true } : undefined);
+    }
+  };
+
+  if (!effectiveIgnore) {
+    commit(false);
+    return;
+  }
+  // Small debounce returning to click-through prevents border hover flicker
+  companionOverlayClickThroughTimer = setTimeout(() => {
+    companionOverlayClickThroughTimer = null;
+    if (!companionOverlayState.clickThroughLocked) {
+      commit(true);
+    }
+  }, 85);
+}
+
+function setCompanionOverlayBoundsClamped(nextBounds: Partial<CompanionOverlayBounds>): void {
+  const cur = isCompanionOverlayOpen() ? companionOverlayWindow!.getBounds() : companionOverlayState.bounds;
+  const merged = {
+    x: nextBounds.x ?? cur.x,
+    y: nextBounds.y ?? cur.y,
+    width: nextBounds.width ?? cur.width,
+    height: nextBounds.height ?? cur.height,
+  };
+  const wa = getWorkAreaForPoint(
+    (merged.x ?? 0) + Math.round((merged.width ?? COMPANION_OVERLAY_DEFAULT_WIDTH) / 2),
+    (merged.y ?? 0) + Math.round((merged.height ?? COMPANION_OVERLAY_DEFAULT_HEIGHT) / 2)
+  );
+  const clamped = clampOverlayBoundsToWorkArea(merged, wa);
+  companionOverlayState.bounds = clamped;
+  if (companionOverlayWindow && !companionOverlayWindow.isDestroyed()) {
+    companionOverlayWindow.setBounds(clamped, false);
+  }
+  scheduleSaveCompanionOverlaySettings();
+}
+
+function openCompanionOverlayWindow(opts?: {
+  syncState?: CompanionOverlaySyncedState;
+  bounds?: Partial<CompanionOverlayBounds>;
+}): void {
+  if (opts?.syncState) {
+    companionOverlayState.syncedState = {
+      ...companionOverlayState.syncedState,
+      ...opts.syncState,
+    };
+  }
+  if (opts?.bounds) {
+    companionOverlayState.bounds = {
+      ...companionOverlayState.bounds,
+      ...opts.bounds,
+    };
+  }
+
+  if (companionOverlayWindow && !companionOverlayWindow.isDestroyed()) {
+    if (opts?.bounds) {
+      setCompanionOverlayBoundsClamped(opts.bounds);
+    }
+    companionOverlayWindow.showInactive();
+    broadcastCompanionOverlaySyncedState();
+    broadcastCompanionOverlayState();
+    rebuildTrayMenu();
+    return;
+  }
+
+  const targetCenterX =
+    typeof companionOverlayState.bounds.x === 'number'
+      ? companionOverlayState.bounds.x + Math.round(companionOverlayState.bounds.width / 2)
+      : undefined;
+  const targetCenterY =
+    typeof companionOverlayState.bounds.y === 'number'
+      ? companionOverlayState.bounds.y + Math.round(companionOverlayState.bounds.height / 2)
+      : undefined;
+  const wa = getWorkAreaForPoint(targetCenterX, targetCenterY);
+  const clamped = clampOverlayBoundsToWorkArea(companionOverlayState.bounds, wa);
+  companionOverlayState.bounds = clamped;
+
+  const win = new BrowserWindow({
+    title: 'RONA 동반자',
+    x: clamped.x,
+    y: clamped.y,
+    width: clamped.width,
+    height: clamped.height,
+    minWidth: COMPANION_OVERLAY_MIN_WIDTH,
+    minHeight: COMPANION_OVERLAY_MIN_HEIGHT,
+    transparent: true,
+    frame: false,
+    alwaysOnTop: companionOverlayState.alwaysOnTop,
+    skipTaskbar: true,
+    hasShadow: false,
+    resizable: true,
+    backgroundColor: '#00000000',
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'companionOverlayPreload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      spellcheck: false,
+    },
+  });
+
+  win.setAlwaysOnTop(companionOverlayState.alwaysOnTop, 'floating');
+  win.setIgnoreMouseEvents(
+    !companionOverlayState.clickThroughLocked,
+    !companionOverlayState.clickThroughLocked ? { forward: true } : undefined
+  );
+  companionOverlayState.clickThroughIgnored = !companionOverlayState.clickThroughLocked;
+
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-navigate', (event, url) => {
+    if (url !== `${APP_ORIGIN}/__companion-overlay__`) {
+      event.preventDefault();
+    }
+  });
+
+  win.once('ready-to-show', () => {
+    if (win.isDestroyed()) return;
+    if (!IS_SMOKE_TEST) {
+      win.showInactive();
+    }
+    if (companionOverlayState.roaming) {
+      startCompanionOverlayRoamingLoop();
+    }
+    broadcastCompanionOverlayState();
+  });
+
+  const captureOverlayBounds = () => {
+    if (win.isDestroyed()) return;
+    const b = win.getBounds();
+    const displayWa = getWorkAreaForPoint(
+      b.x + Math.round(b.width / 2),
+      b.y + Math.round(b.height / 2)
+    );
+    companionOverlayState.bounds = clampOverlayBoundsToWorkArea(b, displayWa);
+    scheduleSaveCompanionOverlaySettings();
+  };
+  win.on('move', captureOverlayBounds);
+  win.on('resize', captureOverlayBounds);
+  win.on('closed', () => {
+    if (companionOverlayWindow === win) {
+      companionOverlayWindow = null;
+    }
+    stopCompanionOverlayRoamingLoop();
+    if (companionOverlayClickThroughTimer) {
+      clearTimeout(companionOverlayClickThroughTimer);
+      companionOverlayClickThroughTimer = null;
+    }
+    broadcastCompanionOverlayState();
+    rebuildTrayMenu();
+  });
+
+  companionOverlayWindow = win;
+  void win.loadURL(`${APP_ORIGIN}/__companion-overlay__`);
+  broadcastCompanionOverlayState();
+  rebuildTrayMenu();
+}
+
+function closeCompanionOverlayWindow(): void {
+  stopCompanionOverlayRoamingLoop();
+  if (companionOverlayClickThroughTimer) {
+    clearTimeout(companionOverlayClickThroughTimer);
+    companionOverlayClickThroughTimer = null;
+  }
+  const win = companionOverlayWindow;
+  companionOverlayWindow = null;
+  if (win && !win.isDestroyed()) {
+    win.close();
+  }
+  broadcastCompanionOverlayState();
+  rebuildTrayMenu();
+}
+
+function handleCompanionOverlayInvoke(
+  rawAction: unknown,
+  rawPayload: unknown
+): { ok: boolean; data?: unknown; error?: string } {
+  if (!isAllowedCompanionOverlayAction(rawAction)) {
+    return { ok: false, error: '허용되지 않은 컴패니언 오버레이 액션입니다.' };
+  }
+  const action: CompanionOverlayAction = rawAction;
+  const check = validateCompanionOverlayPayload(action, rawPayload);
+  if (!check.ok) {
+    return { ok: false, error: check.error };
+  }
+  const payload = check.payload ?? {};
+
+  switch (action) {
+    case 'ping':
+      return {
+        ok: true,
+        data: {
+          supported: true,
+          state: buildCompanionOverlayStatePayload(),
+        },
+      };
+    case 'get-state':
+      return { ok: true, data: buildCompanionOverlayStatePayload() };
+    case 'open':
+      openCompanionOverlayWindow({
+        syncState: payload.syncState as CompanionOverlaySyncedState | undefined,
+        bounds: payload.bounds as Partial<CompanionOverlayBounds> | undefined,
+      });
+      return { ok: true, data: buildCompanionOverlayStatePayload() };
+    case 'close':
+      closeCompanionOverlayWindow();
+      return { ok: true, data: buildCompanionOverlayStatePayload() };
+    case 'set-bounds':
+      setCompanionOverlayBoundsClamped(payload as Partial<CompanionOverlayBounds>);
+      broadcastCompanionOverlayState();
+      return { ok: true, data: buildCompanionOverlayStatePayload() };
+    case 'move-by': {
+      const dx = Number(payload.dx || 0);
+      const dy = Number(payload.dy || 0);
+      const cur = isCompanionOverlayOpen()
+        ? companionOverlayWindow!.getBounds()
+        : clampOverlayBoundsToWorkArea(companionOverlayState.bounds, getWorkAreaForPoint());
+      setCompanionOverlayBoundsClamped({
+        x: cur.x + dx,
+        y: cur.y + dy,
+        width: cur.width,
+        height: cur.height,
+      });
+      return { ok: true, data: buildCompanionOverlayStatePayload() };
+    }
+    case 'set-always-on-top': {
+      const alwaysOnTop = Boolean(payload.alwaysOnTop);
+      companionOverlayState.alwaysOnTop = alwaysOnTop;
+      if (companionOverlayWindow && !companionOverlayWindow.isDestroyed()) {
+        companionOverlayWindow.setAlwaysOnTop(alwaysOnTop, alwaysOnTop ? 'floating' : 'normal');
+      }
+      scheduleSaveCompanionOverlaySettings();
+      broadcastCompanionOverlayState();
+      return { ok: true, data: buildCompanionOverlayStatePayload() };
+    }
+    case 'set-click-through': {
+      const ignore = Boolean(payload.ignore);
+      const locked = typeof payload.locked === 'boolean' ? payload.locked : undefined;
+      applyCompanionOverlayClickThrough(ignore, locked);
+      if (locked !== undefined) {
+        broadcastCompanionOverlayState();
+      }
+      return { ok: true, data: buildCompanionOverlayStatePayload() };
+    }
+    case 'set-roaming': {
+      const enabled = Boolean(payload.enabled);
+      const paused = typeof payload.paused === 'boolean' ? payload.paused : false;
+      const changedMode = companionOverlayState.roaming !== enabled;
+      companionOverlayState.roaming = enabled;
+      companionOverlayState.roamingPaused = paused;
+      if (enabled && isCompanionOverlayOpen()) {
+        startCompanionOverlayRoamingLoop();
+      } else if (!enabled) {
+        stopCompanionOverlayRoamingLoop();
+      }
+      if (changedMode) {
+        scheduleSaveCompanionOverlaySettings();
+        rebuildTrayMenu();
+      }
+      broadcastCompanionOverlayState();
+      return { ok: true, data: buildCompanionOverlayStatePayload() };
+    }
+    case 'sync-state': {
+      companionOverlayState.syncedState = {
+        ...companionOverlayState.syncedState,
+        ...(payload as CompanionOverlaySyncedState),
+      };
+      broadcastCompanionOverlaySyncedState();
+      return { ok: true, data: buildCompanionOverlayStatePayload() };
+    }
+    case 'focus-main':
+      showAndFocusMainWindow();
+      return { ok: true, data: buildCompanionOverlayStatePayload() };
+  }
+}
+
+function readZipBundleForOverlayFallback(zipPath: string): {
+  entryPath: string;
+  entryHtml: string;
+  files: Record<string, { path: string; mime: string; content: string }>;
+} | null {
+  if (!existsSync(zipPath)) return null;
+  try {
+    const zipBuf = readFileSync(zipPath);
+    let eocdPos = -1;
+    const minPos = Math.max(0, zipBuf.length - 65557);
+    for (let i = zipBuf.length - 22; i >= minPos; i--) {
+      if (zipBuf.readUInt32LE(i) === 0x06054b50) {
+        eocdPos = i;
+        break;
+      }
+    }
+    if (eocdPos < 0) return null;
+    const totalEntries = zipBuf.readUInt16LE(eocdPos + 10);
+    let pos = zipBuf.readUInt32LE(eocdPos + 16);
+    let entryHtml = '';
+    const files: Record<string, { path: string; mime: string; content: string }> = {};
+
+    for (let idx = 0; idx < totalEntries; idx++) {
+      if (zipBuf.readUInt32LE(pos) !== 0x02014b50) break;
+      const method = zipBuf.readUInt16LE(pos + 10);
+      const compSize = zipBuf.readUInt32LE(pos + 20);
+      const nameLen = zipBuf.readUInt16LE(pos + 28);
+      const extraLen = zipBuf.readUInt16LE(pos + 30);
+      const commentLen = zipBuf.readUInt16LE(pos + 32);
+      const localHeaderOffset = zipBuf.readUInt32LE(pos + 42);
+      const rawName = zipBuf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8').replace(/\\/g, '/').replace(/^\/+/, '');
+      pos += 46 + nameLen + extraLen + commentLen;
+      if (!rawName || rawName.endsWith('/')) continue;
+
+      const lNameLen = zipBuf.readUInt16LE(localHeaderOffset + 26);
+      const lExtraLen = zipBuf.readUInt16LE(localHeaderOffset + 28);
+      const dataStart = localHeaderOffset + 30 + lNameLen + lExtraLen;
+      const compSlice = zipBuf.subarray(dataStart, dataStart + compSize);
+      const data = method === 0 ? compSlice : method === 8 ? inflateRawSync(compSlice) : null;
+      if (!data) continue;
+
+      const lower = rawName.toLowerCase();
+      if (lower === 'index.html') {
+        entryHtml = data.toString('utf8');
+      } else if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.css') || lower.endsWith('.json')) {
+        const ext = path.extname(lower);
+        files[rawName] = {
+          path: rawName,
+          mime: STATIC_MIME[ext] || 'text/plain',
+          content: data.toString('utf8'),
+        };
+      }
+    }
+    if (!entryHtml) return null;
+    return { entryPath: 'index.html', entryHtml, files };
+  } catch {
+    return null;
+  }
+}
+
 function buildTrayTooltip(): string {
   const backend = (serverCtx?.gpu.backend || 'cuda').toUpperCase();
   const label = backend === 'CUDA' ? 'CUDA' : backend;
@@ -670,11 +1193,41 @@ function buildTrayTooltip(): string {
 function rebuildTrayMenu(): void {
   if (!tray || tray.isDestroyed()) return;
   tray.setToolTip(buildTrayTooltip());
+  const overlayOpen = isCompanionOverlayOpen();
   const menu = Menu.buildFromTemplate([
     {
       label: 'RONA 열기',
       click: () => showAndFocusMainWindow(),
     },
+    {
+      label: overlayOpen ? '플로팅 컴패니언 닫기' : '플로팅 컴패니언 열기',
+      click: () => {
+        if (isCompanionOverlayOpen()) {
+          closeCompanionOverlayWindow();
+        } else {
+          openCompanionOverlayWindow();
+        }
+      },
+    },
+    {
+      label: '컴패니언 로밍 모드',
+      type: 'checkbox',
+      checked: companionOverlayState.roaming,
+      click: (menuItem) => {
+        handleCompanionOverlayInvoke('set-roaming', {
+          enabled: menuItem.checked,
+          paused: false,
+        });
+      },
+    },
+    {
+      label: 'RONA 창으로 복귀',
+      click: () => {
+        closeCompanionOverlayWindow();
+        showAndFocusMainWindow();
+      },
+    },
+    { type: 'separator' },
     {
       label: 'PC 서버 주소 복사',
       click: () => {
@@ -1185,6 +1738,42 @@ function registerDesktopProtocol(publicDir: string): void {
           },
         });
       }
+      if (decodedPath === '/__companion-overlay__' || decodedPath === '/__companion-overlay__/') {
+        return new Response(buildCompanionOverlayHostHtml(), {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+          },
+        });
+      }
+      if (decodedPath === '/__companion-overlay__/fallback-bundle.json') {
+        const bundledZipCandidates = [
+          path.join(desktopRoot, 'desktop-modules', 'rona-mod-companion.zip'),
+          activeWebOtaDir ? path.join(activeWebOtaDir, 'desktop-modules', 'rona-mod-companion.zip') : '',
+        ].filter(Boolean);
+        let parsedBundle = null;
+        for (const candidateZip of bundledZipCandidates) {
+          parsedBundle = readZipBundleForOverlayFallback(candidateZip);
+          if (parsedBundle) break;
+        }
+        if (!parsedBundle) {
+          return new Response(JSON.stringify({ ok: false, error: 'Companion fallback bundle unavailable' }), {
+            status: 404,
+            headers: {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Cache-Control': 'no-store',
+            },
+          });
+        }
+        return new Response(JSON.stringify(parsedBundle), {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+          },
+        });
+      }
       if (decodedPath === '/' || decodedPath === '') {
         decodedPath = '/index.html';
       }
@@ -1421,6 +2010,13 @@ function registerIpcHandlers(): void {
   ipcMain.handle('desktop:quit-app', async () => {
     await performFullQuit();
   });
+
+  ipcMain.handle(
+    'desktop:companion-overlay:invoke',
+    (_event, req: { action?: unknown; payload?: unknown } | undefined) => {
+      return handleCompanionOverlayInvoke(req?.action, req?.payload);
+    }
+  );
 
   ipcMain.handle('desktop:pick-file', async (_event, options?: DesktopPickFileOptions) => {
     const owner = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
@@ -1857,6 +2453,7 @@ async function startEmbeddedPcServer(publicDir: string): Promise<void> {
       localCtx.config.desktop,
       serverLib.defaultDesktopSettings()
     );
+    syncCompanionOverlayFromDesktopSettings();
 
     localHttpServer = serverLib.createHttpServer(localCtx);
     const targetHost = localCtx.config.host || '0.0.0.0';
@@ -1951,6 +2548,23 @@ async function performFullQuit(): Promise<void> {
     if (boundsSaveTimer) {
       clearTimeout(boundsSaveTimer);
       boundsSaveTimer = null;
+    }
+    if (companionOverlayBoundsSaveTimer) {
+      clearTimeout(companionOverlayBoundsSaveTimer);
+      companionOverlayBoundsSaveTimer = null;
+    }
+    if (companionOverlayClickThroughTimer) {
+      clearTimeout(companionOverlayClickThroughTimer);
+      companionOverlayClickThroughTimer = null;
+    }
+    stopCompanionOverlayRoamingLoop();
+    try {
+      if (companionOverlayWindow && !companionOverlayWindow.isDestroyed()) {
+        companionOverlayWindow.destroy();
+      }
+      companionOverlayWindow = null;
+    } catch {
+      /* 무시 */
     }
     if (webOtaCheckTimer) {
       clearInterval(webOtaCheckTimer);
@@ -2186,8 +2800,16 @@ async function runSmokeVerificationIfRequested(): Promise<void> {
             opfsError,
           };
         })();
+        const companionOverlayPing =
+          api.companionOverlay && typeof api.companionOverlay.ping === 'function'
+            ? await api.companionOverlay.ping()
+            : { ok: false };
+        const overlayRouteRes = await fetch('/__companion-overlay__', { cache: 'no-store' });
+        const overlayRouteHtml = overlayRouteRes.ok ? await overlayRouteRes.text() : '';
         return {
           hasBridge: true,
+          companionOverlayPingOk: Boolean(companionOverlayPing && companionOverlayPing.ok && companionOverlayPing.data && companionOverlayPing.data.supported === true),
+          overlayRouteOk: overlayRouteRes.ok && overlayRouteHtml.includes('ronaCompanionOverlay'),
           closeToTrayDefault: settings.closeToTray,
           updatedStartMin: updated.startMinimizedToTray,
           serverPort: serverInfo.port,
@@ -2224,6 +2846,8 @@ async function runSmokeVerificationIfRequested(): Promise<void> {
         pingRes.status === 200 &&
         Boolean(pingJson.ok) &&
         Boolean(rendererCheck?.hasBridge) &&
+        Boolean(rendererCheck?.companionOverlayPingOk) &&
+        Boolean(rendererCheck?.overlayRouteOk) &&
         rendererCheck?.closeToTrayDefault === true &&
         rendererCheck?.updatedStartMin === true &&
         rendererCheck?.serverOk === true &&

@@ -7,6 +7,7 @@ import {
   type AudioConfig,
   type AuxiliaryConfig,
   type AuxiliaryMode,
+  type CompanionOverlaySettings,
   type DesktopSettings,
   type DesktopWindowBounds,
   type EmbeddingConfig,
@@ -29,6 +30,11 @@ import {
   type TtsProvider,
   type ZonosBackend,
 } from './types';
+
+import {
+  defaultCompanionOverlaySettings,
+  sanitizeCompanionOverlaySettings,
+} from './companionOverlayPolicy';
 
 export function appRoot(): string {
   return path.resolve(process.env.RONA_PC_SERVER_HOME || process.cwd());
@@ -147,6 +153,17 @@ export function sanitizeDesktopSettings(
       maximized: bool(wb.maximized, Boolean(base.windowBounds?.maximized)),
     };
   }
+  let companionOverlay: CompanionOverlaySettings | undefined = base.companionOverlay;
+  if (
+    src.companionOverlay &&
+    typeof src.companionOverlay === 'object' &&
+    !Array.isArray(src.companionOverlay)
+  ) {
+    companionOverlay = sanitizeCompanionOverlaySettings(
+      src.companionOverlay,
+      base.companionOverlay ?? defaultCompanionOverlaySettings()
+    );
+  }
   return {
     closeToTray: bool(src.closeToTray, base.closeToTray),
     releaseWindowOnTrayMinimize: bool(
@@ -157,6 +174,7 @@ export function sanitizeDesktopSettings(
     launchAtLogin: bool(src.launchAtLogin, base.launchAtLogin),
     trayNoticeShown: bool(src.trayNoticeShown, Boolean(base.trayNoticeShown)),
     ...(windowBounds ? { windowBounds } : {}),
+    ...(companionOverlay ? { companionOverlay } : {}),
   };
 }
 

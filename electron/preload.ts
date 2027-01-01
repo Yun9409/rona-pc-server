@@ -1,5 +1,12 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import type { DesktopSettings } from '../src/types';
+import {
+  COMPANION_OVERLAY_CHANNEL_PREFIX,
+  isAllowedCompanionOverlayAction,
+  validateCompanionOverlayMessage,
+  type CompanionOverlayAction,
+  type CompanionOverlaySyncedState,
+} from '../src/companionOverlayPolicy';
+import type { CompanionOverlayBounds, DesktopSettings } from '../src/types';
 import type { DesktopUpdateCheckResult, DesktopUpdateProgress } from '../src/desktopUpdater';
 import type { ExternalHttpFetchRequest, ExternalHttpFetchResponse } from '../src/externalHttpProxy';
 
@@ -128,6 +135,49 @@ export interface RonaDesktopApi {
   }) => Promise<{ ok: boolean; installerPath?: string; error?: string }>;
   onDesktopUpdateProgress: (listener: (progress: DesktopUpdateProgress) => void) => () => void;
   onWindowRestored: (listener: () => void) => () => void;
+  companionOverlay: {
+    ping: () => Promise<{ ok: boolean; data?: unknown; error?: string }>;
+    getState: () => Promise<{ ok: boolean; data?: unknown; error?: string }>;
+    open: (opts?: {
+      syncState?: CompanionOverlaySyncedState;
+      bounds?: Partial<CompanionOverlayBounds>;
+    }) => Promise<{ ok: boolean; data?: unknown; error?: string }>;
+    close: () => Promise<{ ok: boolean; data?: unknown; error?: string }>;
+    setBounds: (
+      bounds: Partial<CompanionOverlayBounds>
+    ) => Promise<{ ok: boolean; data?: unknown; error?: string }>;
+    moveBy: (dx: number, dy: number) => Promise<{ ok: boolean; data?: unknown; error?: string }>;
+    setAlwaysOnTop: (
+      alwaysOnTop: boolean
+    ) => Promise<{ ok: boolean; data?: unknown; error?: string }>;
+    setClickThrough: (
+      ignore: boolean,
+      locked?: boolean
+    ) => Promise<{ ok: boolean; data?: unknown; error?: string }>;
+    setRoaming: (
+      enabled: boolean,
+      paused?: boolean
+    ) => Promise<{ ok: boolean; data?: unknown; error?: string }>;
+    syncState: (
+      state: CompanionOverlaySyncedState
+    ) => Promise<{ ok: boolean; data?: unknown; error?: string }>;
+    focusMain: () => Promise<{ ok: boolean; data?: unknown; error?: string }>;
+    onStateChanged: (listener: (state: unknown) => void) => () => void;
+    onSyncedState: (listener: (state: unknown) => void) => () => void;
+  };
+}
+
+function invokeCompanionOverlay(
+  action: CompanionOverlayAction,
+  payload?: Record<string, unknown>
+): Promise<{ ok: boolean; data?: unknown; error?: string }> {
+  if (!isAllowedCompanionOverlayAction(action)) {
+    return Promise.resolve({ ok: false, error: '허용되지 않은 컴패니언 오버레이 액션입니다.' });
+  }
+  return ipcRenderer.invoke('desktop:companion-overlay:invoke', {
+    action,
+    ...(payload !== undefined ? { payload } : {}),
+  });
 }
 
 const desktopApi: RonaDesktopApi = {
@@ -206,6 +256,178 @@ const desktopApi: RonaDesktopApi = {
       ipcRenderer.removeListener('desktop:window-restored', handler);
     };
   },
+  companionOverlay: {
+    ping: () => invokeCompanionOverlay('ping'),
+    getState: () => invokeCompanionOverlay('get-state'),
+    open: (opts) => invokeCompanionOverlay('open', opts as Record<string, unknown> | undefined),
+    close: () => invokeCompanionOverlay('close'),
+    setBounds: (bounds) => invokeCompanionOverlay('set-bounds', bounds as Record<string, unknown>),
+    moveBy: (dx, dy) => invokeCompanionOverlay('move-by', { dx, dy }),
+    setAlwaysOnTop: (alwaysOnTop) => invokeCompanionOverlay('set-always-on-top', { alwaysOnTop }),
+    setClickThrough: (ignore, locked) =>
+      invokeCompanionOverlay('set-click-through', locked === undefined ? { ignore } : { ignore, locked }),
+    setRoaming: (enabled, paused) =>
+      invokeCompanionOverlay('set-roaming', paused === undefined ? { enabled } : { enabled, paused }),
+    syncState: (state) => invokeCompanionOverlay('sync-state', state as Record<string, unknown>),
+    focusMain: () => invokeCompanionOverlay('focus-main'),
+    onStateChanged: (listener) => {
+      if (typeof listener !== 'function') return () => {};
+      const handler = (_event: Electron.IpcRendererEvent, next: unknown) => {
+        try {
+          listener(next);
+        } catch {
+          /* ignore renderer callback error */
+        }
+      };
+      ipcRenderer.on('desktop:companion-overlay:state-changed', handler);
+      return () => {
+        ipcRenderer.removeListener('desktop:companion-overlay:state-changed', handler);
+      };
+    },
+    onSyncedState: (listener) => {
+      if (typeof listener !== 'function') return () => {};
+      const handler = (_event: Electron.IpcRendererEvent, next: unknown) => {
+        try {
+          listener(next);
+        } catch {
+          /* ignore renderer callback error */
+        }
+      };
+      ipcRenderer.on('desktop:companion-overlay:synced-state', handler);
+      return () => {
+        ipcRenderer.removeListener('desktop:companion-overlay:synced-state', handler);
+      };
+    },
+  },
 };
 
 contextBridge.exposeInMainWorld('ronaDesktop', desktopApi);
+
+// Strictly validated postMessage bridge for sandboxed `rona-mod-companion` iframes inside main window (zero RONA-AI edits)
+interface PreloadMessageSourceLike {
+  closed?: boolean;
+  postMessage: (message: unknown, targetOrigin: string) => void;
+}
+
+interface PreloadMessageEventLike {
+  data: unknown;
+  source: unknown;
+}
+
+interface PreloadGlobalWindowLike {
+  addEventListener?: (type: 'message', listener: (event: PreloadMessageEventLike) => void) => void;
+}
+
+const companionBridgeClients = new Set<PreloadMessageSourceLike>();
+
+function broadcastCompanionOverlayEventToIframes(
+  eventName: 'state-changed' | 'synced-state',
+  data: unknown
+): void {
+  for (const clientWin of Array.from(companionBridgeClients)) {
+    try {
+      if (clientWin.closed) {
+        companionBridgeClients.delete(clientWin);
+        continue;
+      }
+      clientWin.postMessage(
+        {
+          type: `${COMPANION_OVERLAY_CHANNEL_PREFIX}event`,
+          event: eventName,
+          data,
+        },
+        '*'
+      );
+    } catch {
+      companionBridgeClients.delete(clientWin);
+    }
+  }
+}
+
+ipcRenderer.on('desktop:companion-overlay:state-changed', (_event, data: unknown) => {
+  broadcastCompanionOverlayEventToIframes('state-changed', data);
+});
+
+ipcRenderer.on('desktop:companion-overlay:synced-state', (_event, data: unknown) => {
+  broadcastCompanionOverlayEventToIframes('synced-state', data);
+});
+
+const preloadGlobalWindow = globalThis as unknown as PreloadGlobalWindowLike;
+if (typeof preloadGlobalWindow.addEventListener === 'function') {
+  preloadGlobalWindow.addEventListener('message', (event: PreloadMessageEventLike) => {
+    const raw = event.data as Record<string, unknown> | null;
+    if (!raw || typeof raw !== 'object') return;
+    if (typeof raw.type !== 'string' || !raw.type.startsWith(COMPANION_OVERLAY_CHANNEL_PREFIX)) {
+      return;
+    }
+    // Ignore host response/event echoes
+    if (
+      raw.type === `${COMPANION_OVERLAY_CHANNEL_PREFIX}response` ||
+      raw.type === `${COMPANION_OVERLAY_CHANNEL_PREFIX}event`
+    ) {
+      return;
+    }
+
+    const src = event.source as PreloadMessageSourceLike | null;
+    if (!src || typeof src.postMessage !== 'function') return;
+
+    const validated = validateCompanionOverlayMessage(raw);
+    if (!validated.ok) {
+      const reqId = typeof raw.requestId === 'string' ? raw.requestId : '';
+      try {
+        src.postMessage(
+          {
+            type: `${COMPANION_OVERLAY_CHANNEL_PREFIX}response`,
+            action: raw.type.slice(COMPANION_OVERLAY_CHANNEL_PREFIX.length),
+            requestId: reqId,
+            ok: false,
+            error: validated.error,
+          },
+          '*'
+        );
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
+
+    if (src !== (globalThis as unknown)) {
+      companionBridgeClients.add(src);
+    }
+
+    void invokeCompanionOverlay(validated.message.action, validated.message.payload)
+      .then((res) => {
+        try {
+          src.postMessage(
+            {
+              type: `${COMPANION_OVERLAY_CHANNEL_PREFIX}response`,
+              action: validated.message.action,
+              requestId: validated.message.requestId,
+              ok: Boolean(res?.ok),
+              data: res?.data,
+              ...(res?.error ? { error: res.error } : {}),
+            },
+            '*'
+          );
+        } catch {
+          /* ignore detached iframe */
+        }
+      })
+      .catch((err) => {
+        try {
+          src.postMessage(
+            {
+              type: `${COMPANION_OVERLAY_CHANNEL_PREFIX}response`,
+              action: validated.message.action,
+              requestId: validated.message.requestId,
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            },
+            '*'
+          );
+        } catch {
+          /* ignore */
+        }
+      });
+  });
+}

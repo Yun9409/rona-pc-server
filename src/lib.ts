@@ -1,6 +1,34 @@
 export { createContext, resolvePublicDir, SERVER_VERSION } from './app';
 export type { AppContext } from './app';
 export {
+  COMPANION_OVERLAY_ALLOWED_ACTIONS,
+  COMPANION_OVERLAY_CHANNEL_PREFIX,
+  COMPANION_OVERLAY_DEFAULT_HEIGHT,
+  COMPANION_OVERLAY_DEFAULT_WIDTH,
+  COMPANION_OVERLAY_MAX_HEIGHT,
+  COMPANION_OVERLAY_MAX_WIDTH,
+  COMPANION_OVERLAY_MIN_HEIGHT,
+  COMPANION_OVERLAY_MIN_WIDTH,
+  buildCompanionOverlayHostHtml,
+  clampOverlayBoundsToWorkArea,
+  defaultCompanionOverlaySettings,
+  isAllowedCompanionOverlayAction,
+  sanitizeCompanionOverlaySettings,
+  sanitizeCompanionOverlaySyncedState,
+  stepCompanionRoaming,
+  validateCompanionOverlayMessage,
+  validateCompanionOverlayPayload,
+} from './companionOverlayPolicy';
+export type {
+  CompanionOverlayAction,
+  CompanionOverlaySyncedState,
+  CompanionOverlayValidatedMessage,
+  CompanionOverlayValidationResult,
+  CompanionRoamingState,
+  CompanionRoamingStepResult,
+  OverlayWorkArea,
+} from './companionOverlayPolicy';
+export {
   bindPortWithRecovery,
   createDesktopDiagLogBuffer,
   inspectPortOwner,
@@ -116,6 +144,8 @@ export type {
   AudioConfig,
   AuxiliaryConfig,
   AuxiliaryMode,
+  CompanionOverlayBounds,
+  CompanionOverlaySettings,
   DesktopSettings,
   DesktopWindowBounds,
   EmbeddingConfig,
