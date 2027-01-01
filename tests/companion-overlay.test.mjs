@@ -203,7 +203,7 @@ describe('Stage 4 PC Desktop 플로팅 컴패니언 IPC 스키마 검증', () =>
   });
 
   it('companionOverlay 설정이 DesktopSettings에 영속화되고 호스트 HTML·버전·프리로드를 구성함', () => {
-    assert.equal(lib.SERVER_VERSION, '1.0.107');
+    assert.equal(lib.SERVER_VERSION, '1.0.108');
     const saved = lib.saveDesktopSettings({
       companionOverlay: {
         alwaysOnTop: false,
@@ -266,5 +266,34 @@ describe('Stage 4 PC Desktop 플로팅 컴패니언 IPC 스키마 검증', () =>
     // Must parse cleanly with both vm.Script and Function constructor (0 syntax errors)
     assert.doesNotThrow(() => new vm.Script(scriptBody, { filename: 'companion-overlay-host.js' }));
     assert.doesNotThrow(() => new Function(scriptBody));
+  });
+
+  it('호스트 문서와 주입 CSS 모두 color-scheme: normal 을 통일 선언하고 Windows DWM 투명 옵션을 보장함', () => {
+    const hostHtml = lib.buildCompanionOverlayHostHtml();
+
+    // Host stylesheet must declare color-scheme: normal on html/body, #overlay-mount, and iframe
+    const styleMatch = hostHtml.match(/<style>([\s\S]*?)<\/style>/i);
+    assert.ok(styleMatch, '호스트 HTML에 <style> 블록이 존재해야 함');
+    const hostCss = styleMatch[1];
+    assert.match(hostCss, /html,\s*body\s*\{[\s\S]*?color-scheme:\s*normal;[\s\S]*?background:\s*transparent\s*!important;/i);
+    assert.match(hostCss, /#overlay-mount\s*\{[\s\S]*?color-scheme:\s*normal;[\s\S]*?background:\s*transparent\s*!important;/i);
+    assert.match(hostCss, /iframe\s*\{[\s\S]*?color-scheme:\s*normal;[\s\S]*?background:\s*transparent\s*!important;/i);
+    assert.equal(/color-scheme:\s*dark/i.test(hostCss), false, '호스트 문서에 color-scheme: dark 불일치가 없어야 함');
+
+    // Injected srcdoc CSS and bootstrap guard must also enforce color-scheme: normal !important
+    assert.ok(
+      hostHtml.includes('html,body,#root{color-scheme:normal!important;background:transparent!important;background-color:rgba(0,0,0,0)!important;}'),
+      'inlineBundleSrcDoc 주입 CSS에 color-scheme:normal!important와 투명 배경이 포함되어야 함'
+    );
+    assert.ok(
+      hostHtml.includes('setProperty("color-scheme","normal","important")'),
+      '오버레이 부트스트랩 스크립트가 color-scheme: normal !important를 강제해야 함'
+    );
+
+    // Electron BrowserWindow options must stabilize Windows DWM alpha compositing
+    const mainSrc = readFileSync(path.join(repo, 'electron', 'main.ts'), 'utf8').replace(/\r\n/g, '\n');
+    assert.ok(mainSrc.includes('thickFrame: false'), 'companionOverlayWindow에 thickFrame: false가 선언되어야 함');
+    assert.ok(mainSrc.includes("win.setBackgroundColor('#00000000')"), '창 생성 직후 투명 배경색이 강제 적용되어야 함');
+    assert.ok(mainSrc.includes('colorSchemeMatched'), '스모크 검증에 호스트·iframe colorScheme 일치 검증이 포함되어야 함');
   });
 });

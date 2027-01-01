@@ -935,10 +935,11 @@ function openCompanionOverlayWindow(opts?: {
     minHeight: COMPANION_OVERLAY_MIN_HEIGHT,
     transparent: true,
     frame: false,
+    thickFrame: false,
     alwaysOnTop: companionOverlayState.alwaysOnTop,
     skipTaskbar: true,
     hasShadow: false,
-    resizable: true,
+    resizable: false,
     backgroundColor: '#00000000',
     show: false,
     webPreferences: {
@@ -950,6 +951,7 @@ function openCompanionOverlayWindow(opts?: {
     },
   });
 
+  win.setBackgroundColor('#00000000');
   win.setAlwaysOnTop(companionOverlayState.alwaysOnTop, 'floating');
   win.setIgnoreMouseEvents(
     !companionOverlayState.clickThroughLocked,
@@ -2874,6 +2876,9 @@ async function runSmokeVerificationIfRequested(): Promise<void> {
       fallbackVisible: boolean;
       transparentBgOk: boolean;
       hostBg?: Record<string, string>;
+      hostColorScheme?: string;
+      innerColorScheme?: string;
+      colorSchemeMatched: boolean;
       innerRootRendered: boolean;
       innerOverlayAttr: boolean;
       innerBgTransparent: boolean;
@@ -2882,6 +2887,7 @@ async function runSmokeVerificationIfRequested(): Promise<void> {
       iframeMounted: false,
       fallbackVisible: true,
       transparentBgOk: false,
+      colorSchemeMatched: false,
       innerRootRendered: false,
       innerOverlayAttr: false,
       innerBgTransparent: false,
@@ -2895,10 +2901,13 @@ async function runSmokeVerificationIfRequested(): Promise<void> {
         const mount = document.getElementById('overlay-mount');
         const iframe = mount ? mount.querySelector('iframe') : null;
         const fallback = document.querySelector('.overlay-fallback');
-        const htmlBg = getComputedStyle(document.documentElement).backgroundColor;
+        const htmlStyle = getComputedStyle(document.documentElement);
+        const htmlBg = htmlStyle.backgroundColor;
+        const hostColorScheme = htmlStyle.colorScheme;
         const bodyBg = getComputedStyle(document.body).backgroundColor;
         const mountBg = mount ? getComputedStyle(mount).backgroundColor : '';
         const iframeBg = iframe ? getComputedStyle(iframe).backgroundColor : '';
+        const iframeColorScheme = iframe ? getComputedStyle(iframe).colorScheme : '';
         return {
           iframeMounted: Boolean(iframe),
           fallbackVisible: Boolean(fallback),
@@ -2907,12 +2916,16 @@ async function runSmokeVerificationIfRequested(): Promise<void> {
             bodyBg === 'rgba(0, 0, 0, 0)' &&
             mountBg === 'rgba(0, 0, 0, 0)' &&
             (!iframe || iframeBg === 'rgba(0, 0, 0, 0)'),
+          hostColorScheme,
+          iframeColorScheme,
           hostBg: { htmlBg, bodyBg, mountBg, iframeBg },
         };
       })()`)) as {
         iframeMounted: boolean;
         fallbackVisible: boolean;
         transparentBgOk: boolean;
+        hostColorScheme: string;
+        iframeColorScheme: string;
         hostBg: Record<string, string>;
       };
 
@@ -2920,6 +2933,7 @@ async function runSmokeVerificationIfRequested(): Promise<void> {
       overlayDomCheck.fallbackVisible = hostProbe.fallbackVisible;
       overlayDomCheck.transparentBgOk = hostProbe.transparentBgOk;
       overlayDomCheck.hostBg = hostProbe.hostBg;
+      overlayDomCheck.hostColorScheme = hostProbe.hostColorScheme;
 
       const childFrame = ovWin.webContents.mainFrame.frames[0];
       if (hostProbe.iframeMounted && childFrame) {
@@ -2928,24 +2942,34 @@ async function runSmokeVerificationIfRequested(): Promise<void> {
             const root = document.getElementById('root');
             const rootRendered = Boolean(root && root.children.length > 0);
             const overlayAttr = document.documentElement.dataset.companionOverlay === 'true';
-            const innerHtmlBg = getComputedStyle(document.documentElement).backgroundColor;
+            const innerHtmlStyle = getComputedStyle(document.documentElement);
+            const innerHtmlBg = innerHtmlStyle.backgroundColor;
+            const innerColorScheme = innerHtmlStyle.colorScheme;
             const innerBodyBg = getComputedStyle(document.body).backgroundColor;
             const text = document.body ? document.body.innerText : '';
             return {
               innerRootRendered: rootRendered,
               innerOverlayAttr: overlayAttr,
+              innerColorScheme,
               innerBgTransparent: innerHtmlBg === 'rgba(0, 0, 0, 0)' && innerBodyBg === 'rgba(0, 0, 0, 0)',
               hasSyncedBubble: text.includes(${JSON.stringify(syncedSmokeBubble)}),
             };
           })()`)) as {
             innerRootRendered: boolean;
             innerOverlayAttr: boolean;
+            innerColorScheme: string;
             innerBgTransparent: boolean;
             hasSyncedBubble: boolean;
           };
 
           overlayDomCheck.innerRootRendered = innerProbe.innerRootRendered;
           overlayDomCheck.innerOverlayAttr = innerProbe.innerOverlayAttr;
+          overlayDomCheck.innerColorScheme = innerProbe.innerColorScheme;
+          overlayDomCheck.colorSchemeMatched =
+            hostProbe.hostColorScheme === 'normal' &&
+            hostProbe.iframeColorScheme === 'normal' &&
+            innerProbe.innerColorScheme === 'normal' &&
+            hostProbe.hostColorScheme === innerProbe.innerColorScheme;
           overlayDomCheck.innerBgTransparent = innerProbe.innerBgTransparent;
           overlayDomCheck.syncedBubbleDelivered = innerProbe.hasSyncedBubble;
 
@@ -2966,6 +2990,7 @@ async function runSmokeVerificationIfRequested(): Promise<void> {
             hostProbe.iframeMounted &&
             !hostProbe.fallbackVisible &&
             hostProbe.transparentBgOk &&
+            overlayDomCheck.colorSchemeMatched &&
             innerProbe.innerRootRendered &&
             innerProbe.innerOverlayAttr &&
             innerProbe.innerBgTransparent &&
@@ -2990,6 +3015,7 @@ async function runSmokeVerificationIfRequested(): Promise<void> {
         overlayDomCheck.iframeMounted &&
         !overlayDomCheck.fallbackVisible &&
         overlayDomCheck.transparentBgOk &&
+        overlayDomCheck.colorSchemeMatched &&
         overlayDomCheck.innerRootRendered &&
         overlayDomCheck.innerOverlayAttr &&
         overlayDomCheck.innerBgTransparent &&

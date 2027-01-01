@@ -490,6 +490,7 @@ export function buildCompanionOverlayHostHtml(): string {
       width: 100%;
       height: 100%;
       overflow: hidden;
+      color-scheme: normal;
       background: transparent !important;
       background-color: rgba(0, 0, 0, 0) !important;
       user-select: none;
@@ -500,6 +501,7 @@ export function buildCompanionOverlayHostHtml(): string {
       inset: 0;
       width: 100%;
       height: 100%;
+      color-scheme: normal;
       background: transparent !important;
       background-color: rgba(0, 0, 0, 0) !important;
     }
@@ -508,6 +510,7 @@ export function buildCompanionOverlayHostHtml(): string {
       height: 100%;
       border: 0;
       display: block;
+      color-scheme: normal;
       background: transparent !important;
       background-color: rgba(0, 0, 0, 0) !important;
     }
@@ -819,6 +822,7 @@ export function buildCompanionOverlayHostHtml(): string {
         'window.__RONA_COMPANION_OVERLAY__=true;' +
         'try{' +
           'document.documentElement.dataset.companionOverlay="true";' +
+          'document.documentElement.style.setProperty("color-scheme","normal","important");' +
           'document.documentElement.classList.toggle("dark",' + JSON.stringify(themeInfo.theme === 'dark') + ');' +
           'document.documentElement.dataset.palette=' + JSON.stringify(themeInfo.palette) + ';' +
         '}catch(_){}' +
@@ -894,7 +898,7 @@ export function buildCompanionOverlayHostHtml(): string {
         const safeCode = String(f.content || '').replace(/<\\/script>/gi, '<\\\\/script>');
         return '<script' + (isMod ? ' type="module"' : '') + '>\\n' + safeCode + '\\n</scr' + 'ipt>';
       });
-      const inject = '<style>html,body,#root{background:transparent!important;background-color:rgba(0,0,0,0)!important;}</sty' + 'le><script>' +
+      const inject = '<style>html,body,#root{color-scheme:normal!important;background:transparent!important;background-color:rgba(0,0,0,0)!important;}</sty' + 'le><script>' +
         bootstrapScript.replace(/<\\/script>/gi, '<\\\\/script>') +
         '</scr' + 'ipt>';
       if (/<head[^>]*>/i.test(html)) {
