@@ -328,11 +328,6 @@ const FALLBACK_MINI_APPS = [
   { repo: 'rona-mod-media', id: 'rona-mod-media', slot: 'media-player' },
   { repo: 'rona-mod-game', id: 'rona-mod-game', slot: 'game-player' },
   { repo: 'rona-mod-encoding', id: 'rona-mod-encoding', slot: 'encoding-fix' },
-  { repo: 'rona-mod-voice-studio', id: 'rona-mod-voice-studio', slot: 'voice-studio' },
-  { repo: 'rona-mod-group-chat', id: 'rona-mod-group-chat', slot: 'group_chat' },
-  { repo: 'rona-mod-memory-docs', id: 'rona-mod-memory-docs', slot: 'memory_docs' },
-  { repo: 'rona-mod-presets', id: 'rona-mod-presets', slot: 'presets' },
-  { repo: 'rona-mod-device-sync', id: 'rona-mod-device-sync', slot: 'device_sync' },
 ];
 
 mkdirSync(modulesDest, { recursive: true });
