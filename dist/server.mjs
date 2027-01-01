@@ -23223,7 +23223,7 @@ ${capturedErrorLines.join("\n")}` : stderrTail;
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.106";
+var SERVER_VERSION = "1.0.107";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path18.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path18.dirname(fileURLToPath(import.meta.url));

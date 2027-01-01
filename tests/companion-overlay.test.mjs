@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import vm from 'node:vm';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..');
@@ -202,7 +203,7 @@ describe('Stage 4 PC Desktop 플로팅 컴패니언 IPC 스키마 검증', () =>
   });
 
   it('companionOverlay 설정이 DesktopSettings에 영속화되고 호스트 HTML·버전·프리로드를 구성함', () => {
-    assert.equal(lib.SERVER_VERSION, '1.0.106');
+    assert.equal(lib.SERVER_VERSION, '1.0.107');
     const saved = lib.saveDesktopSettings({
       companionOverlay: {
         alwaysOnTop: false,
@@ -236,5 +237,34 @@ describe('Stage 4 PC Desktop 플로팅 컴패니언 IPC 스키마 검증', () =>
     if (existsSync(path.join(repo, 'dist-electron', 'main.cjs'))) {
       assert.ok(existsSync(overlayPreloadOut));
     }
+  });
+
+  it('buildCompanionOverlayHostHtml <script> 본문에 리터럴 닫는 태그가 0건이고 JS 구문 파싱이 100% 통과함', () => {
+    const hostHtml = lib.buildCompanionOverlayHostHtml();
+    const scriptMatches = [...hostHtml.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)];
+    assert.equal(scriptMatches.length, 1, '오버레이 호스트 HTML에는 단일 <script> 블록만 존재해야 함');
+
+    const scriptStart = hostHtml.indexOf('<script>');
+    const lastScriptClose = hostHtml.lastIndexOf('</script>');
+    assert.ok(scriptStart >= 0 && lastScriptClose > scriptStart);
+
+    // Ensure the very first </script> after <script> IS the final closing tag (zero premature termination)
+    const firstScriptClose = hostHtml.indexOf('</script>', scriptStart);
+    assert.equal(
+      firstScriptClose,
+      lastScriptClose,
+      '<script> 내부에 리터럴 </script>가 포함되어 조기 종료되면 안 됨'
+    );
+
+    const scriptBody = scriptMatches[0][1];
+    assert.equal(/<\/script>/i.test(scriptBody), false, '스크립트 본문 내 리터럴 </script> 0건이어야 함');
+    assert.equal(/<\/style>/i.test(scriptBody), false, '스크립트 본문 내 리터럴 </style> 0건이어야 함');
+    assert.equal(scriptBody.includes('mount.innerHTML'), false, 'showFallbackNotice는 innerHTML 대신 DOM API를 사용해야 함');
+    assert.ok(scriptBody.includes('document.createElement'));
+    assert.ok(scriptBody.includes('textContent'));
+
+    // Must parse cleanly with both vm.Script and Function constructor (0 syntax errors)
+    assert.doesNotThrow(() => new vm.Script(scriptBody, { filename: 'companion-overlay-host.js' }));
+    assert.doesNotThrow(() => new Function(scriptBody));
   });
 });

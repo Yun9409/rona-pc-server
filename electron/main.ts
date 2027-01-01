@@ -2827,6 +2827,179 @@ async function runSmokeVerificationIfRequested(): Promise<void> {
       })()`
     );
 
+    // 2.5. 실제 companionOverlayWindow 로드·콘솔 오류 0건·iframe 마운트·.overlay-fallback 미노출·synced-state 말풍선 전달 검증
+    const overlayConsoleErrors: string[] = [];
+    let overlayLoadFailed = '';
+    const syncedSmokeBubble = '오버레이 스모크 실시간 말풍선 동기화';
+    openCompanionOverlayWindow({
+      syncState: {
+        characterName: '아로나',
+        mood: 'happy',
+        moodIntensity: 0.85,
+        theme: 'dark',
+        palette: 'arona',
+        bubbleText: '초기 오버레이 말풍선',
+        isGenerating: false,
+      },
+    });
+    const ovWin = companionOverlayWindow;
+    if (!ovWin || ovWin.isDestroyed()) {
+      throw new Error('companionOverlayWindow creation failed');
+    }
+    ovWin.webContents.on('console-message', (details) => {
+      if (details?.level === 'error') {
+        const msg =
+          typeof details.message === 'string' && details.message
+            ? details.message
+            : 'unknown console error';
+        overlayConsoleErrors.push(msg);
+      }
+    });
+    ovWin.webContents.on('did-fail-load', (_event, errorCode, errorDescription) => {
+      overlayLoadFailed = `${errorCode}: ${errorDescription}`;
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      if (ovWin.isDestroyed()) return reject(new Error('companionOverlayWindow destroyed before load'));
+      if (!ovWin.webContents.isLoading()) return resolve();
+      const timer = setTimeout(() => reject(new Error('companionOverlayWindow load timeout')), 15000);
+      ovWin.webContents.once('did-finish-load', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+
+    let overlayDomCheck: {
+      iframeMounted: boolean;
+      fallbackVisible: boolean;
+      transparentBgOk: boolean;
+      hostBg?: Record<string, string>;
+      innerRootRendered: boolean;
+      innerOverlayAttr: boolean;
+      innerBgTransparent: boolean;
+      syncedBubbleDelivered: boolean;
+    } = {
+      iframeMounted: false,
+      fallbackVisible: true,
+      transparentBgOk: false,
+      innerRootRendered: false,
+      innerOverlayAttr: false,
+      innerBgTransparent: false,
+      syncedBubbleDelivered: false,
+    };
+
+    const overlayDeadline = Date.now() + 10000;
+    let syncedPushSent = false;
+    while (Date.now() < overlayDeadline && !ovWin.isDestroyed()) {
+      const hostProbe = (await ovWin.webContents.executeJavaScript(`(() => {
+        const mount = document.getElementById('overlay-mount');
+        const iframe = mount ? mount.querySelector('iframe') : null;
+        const fallback = document.querySelector('.overlay-fallback');
+        const htmlBg = getComputedStyle(document.documentElement).backgroundColor;
+        const bodyBg = getComputedStyle(document.body).backgroundColor;
+        const mountBg = mount ? getComputedStyle(mount).backgroundColor : '';
+        const iframeBg = iframe ? getComputedStyle(iframe).backgroundColor : '';
+        return {
+          iframeMounted: Boolean(iframe),
+          fallbackVisible: Boolean(fallback),
+          transparentBgOk:
+            htmlBg === 'rgba(0, 0, 0, 0)' &&
+            bodyBg === 'rgba(0, 0, 0, 0)' &&
+            mountBg === 'rgba(0, 0, 0, 0)' &&
+            (!iframe || iframeBg === 'rgba(0, 0, 0, 0)'),
+          hostBg: { htmlBg, bodyBg, mountBg, iframeBg },
+        };
+      })()`)) as {
+        iframeMounted: boolean;
+        fallbackVisible: boolean;
+        transparentBgOk: boolean;
+        hostBg: Record<string, string>;
+      };
+
+      overlayDomCheck.iframeMounted = hostProbe.iframeMounted;
+      overlayDomCheck.fallbackVisible = hostProbe.fallbackVisible;
+      overlayDomCheck.transparentBgOk = hostProbe.transparentBgOk;
+      overlayDomCheck.hostBg = hostProbe.hostBg;
+
+      const childFrame = ovWin.webContents.mainFrame.frames[0];
+      if (hostProbe.iframeMounted && childFrame) {
+        try {
+          const innerProbe = (await childFrame.executeJavaScript(`(() => {
+            const root = document.getElementById('root');
+            const rootRendered = Boolean(root && root.children.length > 0);
+            const overlayAttr = document.documentElement.dataset.companionOverlay === 'true';
+            const innerHtmlBg = getComputedStyle(document.documentElement).backgroundColor;
+            const innerBodyBg = getComputedStyle(document.body).backgroundColor;
+            const text = document.body ? document.body.innerText : '';
+            return {
+              innerRootRendered: rootRendered,
+              innerOverlayAttr: overlayAttr,
+              innerBgTransparent: innerHtmlBg === 'rgba(0, 0, 0, 0)' && innerBodyBg === 'rgba(0, 0, 0, 0)',
+              hasSyncedBubble: text.includes(${JSON.stringify(syncedSmokeBubble)}),
+            };
+          })()`)) as {
+            innerRootRendered: boolean;
+            innerOverlayAttr: boolean;
+            innerBgTransparent: boolean;
+            hasSyncedBubble: boolean;
+          };
+
+          overlayDomCheck.innerRootRendered = innerProbe.innerRootRendered;
+          overlayDomCheck.innerOverlayAttr = innerProbe.innerOverlayAttr;
+          overlayDomCheck.innerBgTransparent = innerProbe.innerBgTransparent;
+          overlayDomCheck.syncedBubbleDelivered = innerProbe.hasSyncedBubble;
+
+          if (innerProbe.innerRootRendered && !syncedPushSent) {
+            syncedPushSent = true;
+            handleCompanionOverlayInvoke('sync-state', {
+              characterName: '아로나',
+              mood: 'happy',
+              moodIntensity: 0.9,
+              theme: 'dark',
+              palette: 'arona',
+              bubbleText: syncedSmokeBubble,
+              isGenerating: false,
+            });
+          }
+
+          if (
+            hostProbe.iframeMounted &&
+            !hostProbe.fallbackVisible &&
+            hostProbe.transparentBgOk &&
+            innerProbe.innerRootRendered &&
+            innerProbe.innerOverlayAttr &&
+            innerProbe.innerBgTransparent &&
+            innerProbe.hasSyncedBubble
+          ) {
+            break;
+          }
+        } catch {
+          // Wait for sandboxed srcdoc iframe to finish booting
+        }
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+
+    closeCompanionOverlayWindow();
+    await new Promise((r) => setTimeout(r, 150));
+
+    const companionOverlayWindowCheck = {
+      ok:
+        overlayConsoleErrors.length === 0 &&
+        !overlayLoadFailed &&
+        overlayDomCheck.iframeMounted &&
+        !overlayDomCheck.fallbackVisible &&
+        overlayDomCheck.transparentBgOk &&
+        overlayDomCheck.innerRootRendered &&
+        overlayDomCheck.innerOverlayAttr &&
+        overlayDomCheck.innerBgTransparent &&
+        overlayDomCheck.syncedBubbleDelivered,
+      consoleErrorCount: overlayConsoleErrors.length,
+      consoleErrors: overlayConsoleErrors,
+      loadFailed: overlayLoadFailed || null,
+      ...overlayDomCheck,
+    };
+
     // 3. closeToTray 창 닫기 가로채기 동작 확인 (releaseWindowOnTrayMinimize=true면 창 파괴 후 트레이 유지·복원 가능)
     mainWindow!.show();
     const visibleBeforeClose = mainWindow!.isVisible();
@@ -2848,6 +3021,7 @@ async function runSmokeVerificationIfRequested(): Promise<void> {
         Boolean(rendererCheck?.hasBridge) &&
         Boolean(rendererCheck?.companionOverlayPingOk) &&
         Boolean(rendererCheck?.overlayRouteOk) &&
+        companionOverlayWindowCheck.ok &&
         rendererCheck?.closeToTrayDefault === true &&
         rendererCheck?.updatedStartMin === true &&
         rendererCheck?.serverOk === true &&
@@ -2858,6 +3032,7 @@ async function runSmokeVerificationIfRequested(): Promise<void> {
       pingStatus: pingRes.status,
       pingJson,
       rendererCheck,
+      companionOverlayWindowCheck,
       closeToTrayCheck: {
         visibleBeforeClose,
         shouldRelease,

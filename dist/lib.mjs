@@ -426,6 +426,7 @@ function buildCompanionOverlayHostHtml() {
       height: 100%;
       overflow: hidden;
       background: transparent !important;
+      background-color: rgba(0, 0, 0, 0) !important;
       user-select: none;
       -webkit-user-select: none;
     }
@@ -434,14 +435,16 @@ function buildCompanionOverlayHostHtml() {
       inset: 0;
       width: 100%;
       height: 100%;
-      background: transparent;
+      background: transparent !important;
+      background-color: rgba(0, 0, 0, 0) !important;
     }
     iframe {
       width: 100%;
       height: 100%;
       border: 0;
       display: block;
-      background: transparent;
+      background: transparent !important;
+      background-color: rgba(0, 0, 0, 0) !important;
     }
     .overlay-fallback {
       position: fixed;
@@ -460,6 +463,13 @@ function buildCompanionOverlayHostHtml() {
       background: rgba(15, 23, 42, 0.86);
       border: 1px solid rgba(56, 189, 248, 0.4);
       box-sizing: border-box;
+    }
+    .overlay-fallback-detail {
+      font-size: 12px;
+      line-height: 1.45;
+      color: #cbd5e1;
+      max-width: 280px;
+      word-break: keep-all;
     }
     .overlay-fallback button {
       min-height: 44px;
@@ -672,34 +682,56 @@ function buildCompanionOverlayHostHtml() {
         const db = await openExtDb();
         if (db.objectStoreNames.contains(STORE_BUNDLES)) {
           const direct = await new Promise(function (resolve) {
-            const tx = db.transaction(STORE_BUNDLES, 'readonly');
-            const req = tx.objectStore(STORE_BUNDLES).get(activePackId);
-            req.onsuccess = function () { resolve(req.result || null); };
-            req.onerror = function () { resolve(null); };
+            try {
+              const tx = db.transaction(STORE_BUNDLES, 'readonly');
+              const req = tx.objectStore(STORE_BUNDLES).get(activePackId);
+              req.onsuccess = function () { resolve(req.result || null); };
+              req.onerror = function () { resolve(null); };
+            } catch (_) { resolve(null); }
           });
-          if (direct && direct.entryHtml) return direct;
+          if (direct && direct.entryHtml) {
+            if (typeof direct.packId === 'string' && direct.packId) {
+              activePackId = direct.packId;
+            }
+            return direct;
+          }
 
           const allBundles = await new Promise(function (resolve) {
-            const tx = db.transaction(STORE_BUNDLES, 'readonly');
-            const req = tx.objectStore(STORE_BUNDLES).getAll();
-            req.onsuccess = function () { resolve(Array.isArray(req.result) ? req.result : []); };
-            req.onerror = function () { resolve([]); };
+            try {
+              const tx = db.transaction(STORE_BUNDLES, 'readonly');
+              const req = tx.objectStore(STORE_BUNDLES).getAll();
+              req.onsuccess = function () { resolve(Array.isArray(req.result) ? req.result : []); };
+              req.onerror = function () { resolve([]); };
+            } catch (_) { resolve([]); }
           });
           const matched = allBundles.find(function (b) {
-            return b && ((b.manifest && b.manifest.id === 'rona-mod-companion') || b.slug === 'rona-mod-companion');
+            return b && (
+              (b.manifest && b.manifest.id === 'rona-mod-companion') ||
+              b.slug === 'rona-mod-companion' ||
+              b.packId === 'pack-rona-rona-mod-companion'
+            );
           });
           if (matched && matched.entryHtml) {
-            if (matched.packId) activePackId = matched.packId;
+            if (typeof matched.packId === 'string' && matched.packId) {
+              activePackId = matched.packId;
+            }
             return matched;
           }
         }
       } catch (_) {}
 
-      const fallbackRes = await fetch('/__companion-overlay__/fallback-bundle.json', { cache: 'no-store' });
-      if (fallbackRes.ok) {
-        const parsed = await fallbackRes.json();
-        if (parsed && parsed.entryHtml) return parsed;
-      }
+      try {
+        const fallbackRes = await fetch('/__companion-overlay__/fallback-bundle.json', { cache: 'no-store' });
+        if (fallbackRes.ok) {
+          const parsed = await fallbackRes.json();
+          if (parsed && parsed.entryHtml) {
+            if (typeof parsed.packId === 'string' && parsed.packId) {
+              activePackId = parsed.packId;
+            }
+            return parsed;
+          }
+        }
+      } catch (_) {}
       return null;
     }
 
@@ -784,18 +816,22 @@ function buildCompanionOverlayHostHtml() {
         const hm = /\\bhref=["']([^"']+)["']/i.exec(attrs);
         if (!hm || !hm[1]) return match;
         const f = lookup(hm[1]);
-        return f ? '<style>\\n' + f.content + '\\n</style>' : match;
+        if (!f) return match;
+        const safeCss = String(f.content || '')
+          .replace(/@font-face\\s*\\{[^}]*_kora_system_font[^}]*\\}/gi, '')
+          .replace(/<\\/style>/gi, '<\\\\/style>');
+        return '<style>\\n' + safeCss + '\\n</sty' + 'le>';
       });
       html = html.replace(/<script\\b([^>]*)src=["']([^"']+)["']([^>]*)>\\s*<\\/script>/gi, function (match, pre, src, post) {
         const f = lookup(src);
         if (!f) return match;
         const isMod = /\\btype=["']module["']/i.test(pre + post);
-        const safeCode = f.content.replace(/<\\/script>/gi, '<\\\\/script>');
-        return '<script' + (isMod ? ' type="module"' : '') + '>\\n' + safeCode + '\\n</script>';
+        const safeCode = String(f.content || '').replace(/<\\/script>/gi, '<\\\\/script>');
+        return '<script' + (isMod ? ' type="module"' : '') + '>\\n' + safeCode + '\\n</scr' + 'ipt>';
       });
-      const inject = '<style>html,body,#root{background:transparent!important;background-color:transparent!important;}</style><script>' +
+      const inject = '<style>html,body,#root{background:transparent!important;background-color:rgba(0,0,0,0)!important;}</sty' + 'le><script>' +
         bootstrapScript.replace(/<\\/script>/gi, '<\\\\/script>') +
-        '</script>';
+        '</scr' + 'ipt>';
       if (/<head[^>]*>/i.test(html)) {
         html = html.replace(/<head[^>]*>/i, function (m) { return m + '\\n' + inject; });
       } else {
@@ -804,18 +840,37 @@ function buildCompanionOverlayHostHtml() {
       return html;
     }
 
-    function showFallbackNotice(msg) {
+    function showFallbackNotice(msg, detail) {
       if (overlayApi) void overlayApi.invoke('set-click-through', { ignore: false, locked: true });
       const mount = document.getElementById('overlay-mount');
       if (!mount) return;
-      mount.innerHTML = '<div class="overlay-fallback"><div>' + msg + '</div><button id="ov-return-btn" type="button">\uCC3D\uC73C\uB85C \uBCF5\uADC0</button></div>';
-      const btn = document.getElementById('ov-return-btn');
-      if (btn && overlayApi) {
+      mount.textContent = '';
+      const box = document.createElement('div');
+      box.className = 'overlay-fallback';
+
+      const msgEl = document.createElement('div');
+      msgEl.textContent = String(msg || '\uD50C\uB85C\uD305 \uD654\uBA74\uC744 \uBD88\uB7EC\uC624\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.');
+      box.appendChild(msgEl);
+
+      if (detail) {
+        const detailEl = document.createElement('div');
+        detailEl.className = 'overlay-fallback-detail';
+        detailEl.textContent = String(detail);
+        box.appendChild(detailEl);
+      }
+
+      const btn = document.createElement('button');
+      btn.id = 'ov-return-btn';
+      btn.type = 'button';
+      btn.textContent = '\uCC3D\uC73C\uB85C \uBCF5\uADC0';
+      if (overlayApi) {
         btn.addEventListener('click', function () {
           void overlayApi.invoke('focus-main');
           void overlayApi.invoke('close');
         });
       }
+      box.appendChild(btn);
+      mount.appendChild(box);
     }
 
     window.addEventListener('message', async function (event) {
@@ -922,6 +977,23 @@ function buildCompanionOverlayHostHtml() {
       });
     }
 
+    function pushInitialOverlayStateToIframe(targetIframe) {
+      if (!targetIframe || !targetIframe.contentWindow) return;
+      const currentTheme = detectInitialThemeAndPalette();
+      targetIframe.contentWindow.postMessage({
+        __ronaOverlayTheme: true,
+        theme: currentTheme.theme,
+        palette: currentTheme.palette
+      }, '*');
+      if (latestSyncedState && Object.keys(latestSyncedState).length > 0) {
+        targetIframe.contentWindow.postMessage({
+          type: COMPANION_PREFIX + 'event',
+          event: 'synced-state',
+          data: latestSyncedState
+        }, '*');
+      }
+    }
+
     (async function boot() {
       try {
         if (overlayApi) {
@@ -932,31 +1004,36 @@ function buildCompanionOverlayHostHtml() {
         }
         const bundle = await loadCompanionBundle();
         if (!bundle || !bundle.entryHtml) {
-          showFallbackNotice('\uB3D9\uBC18\uC790 \uC571\uC744 \uBA3C\uC800 \uC124\uCE58\uD558\uAC70\uB098 \uC5F4\uC5B4 \uC8FC\uC138\uC694.');
+          showFallbackNotice(
+            '\uB3D9\uBC18\uC790 \uD654\uBA74\uC744 \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.',
+            'RONA \uCC3D\uC5D0\uC11C \uB3D9\uBC18\uC790 \uC571\uC744 \uC124\uCE58\uD558\uAC70\uB098 \uD55C \uBC88 \uC5F0 \uB4A4 \uB2E4\uC2DC \uC2DC\uB3C4\uD574 \uC8FC\uC138\uC694.'
+          );
           return;
         }
         const themeInfo = detectInitialThemeAndPalette();
         const srcDoc = inlineBundleSrcDoc(bundle, buildOverlayBootstrapScript(themeInfo));
         const mount = document.getElementById('overlay-mount');
+        if (!mount) {
+          showFallbackNotice(
+            '\uD50C\uB85C\uD305 \uD654\uBA74\uC744 \uD45C\uC2DC\uD560 \uC601\uC5ED\uC744 \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.',
+            'RONA \uCC3D\uC73C\uB85C \uB3CC\uC544\uAC04 \uB4A4 \uBC14\uD0D5\uD654\uBA74 \uB744\uC6B0\uAE30\uB97C \uB2E4\uC2DC \uC2E4\uD589\uD574 \uC8FC\uC138\uC694.'
+          );
+          return;
+        }
         const iframe = document.createElement('iframe');
         iframe.setAttribute('sandbox', 'allow-scripts allow-forms allow-downloads allow-modals');
         iframe.setAttribute('allowtransparency', 'true');
         iframe.title = '\uB3D9\uBC18\uC790 \uD50C\uB85C\uD305 \uC2A4\uD14C\uC774\uC9C0';
+        iframe.addEventListener('load', function () {
+          pushInitialOverlayStateToIframe(iframe);
+        });
         iframe.srcdoc = srcDoc;
         iframeEl = iframe;
-        mount.innerHTML = '';
+        mount.textContent = '';
         mount.appendChild(iframe);
-        iframe.addEventListener('load', function () {
-          if (latestSyncedState && Object.keys(latestSyncedState).length > 0 && iframe.contentWindow) {
-            iframe.contentWindow.postMessage({
-              type: COMPANION_PREFIX + 'event',
-              event: 'synced-state',
-              data: latestSyncedState
-            }, '*');
-          }
-        });
       } catch (err) {
-        showFallbackNotice('\uD50C\uB85C\uD305 \uD654\uBA74\uC744 \uBD88\uB7EC\uC624\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.');
+        const reason = err && err.message ? '\uC6D0\uC778: ' + String(err.message) : '\uC7A0\uC2DC \uD6C4 RONA \uCC3D\uC5D0\uC11C \uB2E4\uC2DC \uC5F4\uC5B4 \uC8FC\uC138\uC694.';
+        showFallbackNotice('\uD50C\uB85C\uD305 \uD654\uBA74\uC744 \uBD88\uB7EC\uC624\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.', reason);
       }
     })();
   })();
@@ -24133,7 +24210,7 @@ ${capturedErrorLines.join("\n")}` : stderrTail;
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.106";
+var SERVER_VERSION = "1.0.107";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path18.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path18.dirname(fileURLToPath(import.meta.url));
