@@ -1407,7 +1407,7 @@ function createMainWindow(forceShow = false): BrowserWindow {
     minHeight: MIN_HEIGHT,
     show: false,
     autoHideMenuBar: true,
-    backgroundColor: '#0F1117',
+    backgroundColor: '#0b0e17',
     ...(appIcon.isEmpty() ? {} : { icon: appIcon }),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),

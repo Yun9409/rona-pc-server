@@ -22,8 +22,8 @@ function sha256Hex(buf) {
 }
 
 describe('companion 동기화 네임스페이스, 하위 호환 마이그레이션, 톰스톤 및 Blob GC 보호', () => {
-  it('SYNC_NAMESPACES와 기본 SyncConfig에 companion이 포함되고 SERVER_VERSION이 1.0.109임', () => {
-    assert.equal(SERVER_VERSION, '1.0.109');
+  it('SYNC_NAMESPACES와 기본 SyncConfig에 companion이 포함되고 SERVER_VERSION이 1.0.110임', () => {
+    assert.equal(SERVER_VERSION, '1.0.110');
     assert.ok(SYNC_NAMESPACES.includes('companion'));
     assert.equal(isValidSyncNamespace('companion'), true);
     const def = defaultSyncConfig();

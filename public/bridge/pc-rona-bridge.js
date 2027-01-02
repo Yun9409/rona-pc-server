@@ -282,9 +282,21 @@
     opts = opts || {};
     var el = document.createElement('div');
     var tone = opts.tone || 'info';
-    var bg = tone === 'error' ? '#E11D48' : tone === 'warning' ? '#D97706' : tone === 'success' ? '#059669' : '#0F172A';
+    var bg = tone === 'error'
+      ? 'var(--kora-danger, #be123c)'
+      : tone === 'warning'
+        ? 'var(--kora-warn, #b45309)'
+        : tone === 'success'
+          ? 'var(--kora-ok, #047857)'
+          : 'var(--kora-surface-modal, #0f172a)';
+    var fg = tone === 'error'
+      ? 'var(--kora-danger-ink, #ffffff)'
+      : tone === 'warning' || tone === 'success'
+        ? '#ffffff'
+        : 'var(--kora-text, #f1f5f9)';
+    el.setAttribute('role', 'status');
     el.textContent = message;
-    el.style.cssText = 'position:fixed;left:50%;bottom:28px;transform:translateX(-50%);z-index:99999;max-width:86vw;padding:10px 16px;border-radius:14px;color:#fff;font:600 13px/1.4 system-ui,sans-serif;background:' + bg + ';box-shadow:0 8px 24px rgba(0,0,0,.35)';
+    el.style.cssText = 'position:fixed;left:50%;bottom:28px;transform:translateX(-50%);z-index:99999;max-width:86vw;padding:12px 16px;border-radius:14px;border:1px solid var(--kora-border-strong, rgba(255,255,255,.18));color:' + fg + ';font:600 13px/1.4 system-ui,sans-serif;background:' + bg + ';box-shadow:0 8px 24px rgba(0,0,0,.35)';
     document.body.appendChild(el);
     setTimeout(function () { el.remove(); }, opts.durationMs || 2600);
     return Promise.resolve();
@@ -310,17 +322,29 @@
       var overlay = document.createElement('div');
       overlay.id = 'rona-pc-gallery';
       var dark = document.documentElement.classList.contains('dark');
-      overlay.style.cssText = 'position:fixed;inset:0;z-index:99998;display:flex;flex-direction:column;background:' + (dark ? '#0F1117' : '#F4F9FD') + ';color:' + (dark ? '#F1F5F9' : '#1E293B') + ';font:14px system-ui,sans-serif';
+      var bgFallback = dark ? '#0b0e17' : '#eff7fd';
+      var fgFallback = dark ? '#f1f5f9' : '#0f172a';
+      var borderFallback = dark ? 'rgba(255,255,255,.14)' : 'rgba(15,23,42,.14)';
+      var borderStrongFallback = dark ? 'rgba(255,255,255,.22)' : 'rgba(15,23,42,.22)';
+      var cardFallback = dark ? '#141926' : '#ffffff';
+      var surface2Fallback = dark ? '#1c2334' : '#e6f2fa';
+      var headerFallback = dark ? 'rgba(11,14,23,.86)' : 'rgba(239,247,253,.88)';
+      var accentFallback = dark ? '#38bdf8' : '#0369a1';
+      overlay.style.cssText = 'position:fixed;inset:0;z-index:99998;display:flex;flex-direction:column;background:var(--kora-bg, ' + bgFallback + ');color:var(--kora-text, ' + fgFallback + ');font:14px system-ui,sans-serif';
+      var focusStyle = document.createElement('style');
+      focusStyle.textContent = '#rona-pc-gallery :focus-visible{outline:2px solid var(--kora-accent, ' + accentFallback + ');outline-offset:2px;}';
+      overlay.appendChild(focusStyle);
       var head = document.createElement('div');
-      head.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 16px;border-bottom:1px solid ' + (dark ? 'rgba(255,255,255,.1)' : '#E2E8F0');
+      head.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;background:var(--kora-header, ' + headerFallback + ');backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border-bottom:1px solid var(--kora-border, ' + borderFallback + ')';
       var title = document.createElement('strong');
       title.textContent = (opts && opts.title) || (pickMode ? '이미지 선택' : '출력 갤러리');
       var close = document.createElement('button');
+      close.type = 'button';
       close.textContent = '닫기';
-      close.style.cssText = 'height:36px;padding:0 16px;border-radius:12px;border:1px solid ' + (dark ? 'rgba(255,255,255,.2)' : '#CBD5E1') + ';background:transparent;color:inherit;font-weight:600;cursor:pointer';
+      close.style.cssText = 'min-height:44px;min-width:44px;height:44px;padding:0 16px;border-radius:12px;border:1px solid var(--kora-border-strong, ' + borderStrongFallback + ');background:var(--kora-surface-2, ' + surface2Fallback + ');color:var(--kora-text, ' + fgFallback + ');font-weight:600;cursor:pointer';
       head.appendChild(title); head.appendChild(close);
       var grid = document.createElement('div');
-      grid.style.cssText = 'flex:1;overflow:auto;padding:14px;display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;align-content:start';
+      grid.style.cssText = 'flex:1;overflow:auto;padding:16px;display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px;align-content:start';
       overlay.appendChild(head); overlay.appendChild(grid);
       document.body.appendChild(overlay);
       var done = false;
@@ -332,7 +356,8 @@
         if (items.length === 0) { grid.textContent = '저장된 이미지가 없습니다.'; return; }
         items.forEach(function (it) {
           var card = document.createElement('button');
-          card.style.cssText = 'padding:0;border:1px solid ' + (dark ? 'rgba(255,255,255,.12)' : '#CBD5E1') + ';border-radius:12px;overflow:hidden;background:' + (dark ? '#181B24' : '#fff') + ';cursor:pointer;aspect-ratio:3/4';
+          card.type = 'button';
+          card.style.cssText = 'padding:0;border:1px solid var(--kora-border, ' + borderFallback + ');border-radius:12px;overflow:hidden;background:var(--kora-surface-1, ' + cardFallback + ');cursor:pointer;aspect-ratio:3/4';
           var img = document.createElement('img');
           img.src = it.thumbnailDataUrl; img.loading = 'lazy'; img.alt = it.prompt || '출력 이미지';
           img.style.cssText = 'width:100%;height:100%;object-fit:cover;display:block';
