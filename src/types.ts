@@ -335,6 +335,7 @@ export type SyncNamespace =
   | 'presets'
   | 'galleryMeta'
   | 'risuData'
+  | 'companion'
   | 'secrets';
 
 export const SYNC_NAMESPACES: readonly SyncNamespace[] = [
@@ -344,6 +345,7 @@ export const SYNC_NAMESPACES: readonly SyncNamespace[] = [
   'presets',
   'galleryMeta',
   'risuData',
+  'companion',
   'secrets',
 ];
 

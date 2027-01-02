@@ -203,7 +203,7 @@ describe('Stage 4 PC Desktop 플로팅 컴패니언 IPC 스키마 검증', () =>
   });
 
   it('companionOverlay 설정이 DesktopSettings에 영속화되고 호스트 HTML·버전·프리로드를 구성함', () => {
-    assert.equal(lib.SERVER_VERSION, '1.0.108');
+    assert.equal(lib.SERVER_VERSION, '1.0.109');
     const saved = lib.saveDesktopSettings({
       companionOverlay: {
         alwaysOnTop: false,

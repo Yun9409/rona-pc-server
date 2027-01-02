@@ -168,6 +168,7 @@ export type {
   TtsProvider,
   ZonosBackend,
 } from './types';
+export { SYNC_NAMESPACES } from './types';
 export { inspectGgufMoeMetadata, isMoeModelName, resolveLlmEngineForModel } from './ggufMeta';
 export type { LlmEngineRoutingDecision } from './ggufMeta';
 export { createHttpServer, isAllowedCorsOrigin } from './httpServer';

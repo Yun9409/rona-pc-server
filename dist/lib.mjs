@@ -30,6 +30,7 @@ var SYNC_NAMESPACES = [
   "presets",
   "galleryMeta",
   "risuData",
+  "companion",
   "secrets"
 ];
 var SD_STAGE_LABELS = {
@@ -7084,7 +7085,7 @@ import {
 } from "node:fs";
 import path8 from "node:path";
 var SHA256_RE = /^[a-f0-9]{64}$/;
-var INLINE_BLOB_TOKEN_RE = /^__rona_blob__:([a-f0-9]{64})(?::[^\s]+)?$/i;
+var INLINE_BLOB_TOKEN_RE = /^__rona_blob__:([a-f0-9]{64})(?::.*)?$/i;
 var SERVER_UNHYDRATED_AVATAR_RE = /^(?:__?idb(?:_avatar|_media|_asset)?__?|idb:\/\/|idb:|unhydrated|pending|null|undefined|\[object\s+object\]|about:blank)/i;
 var SERVER_VALID_AVATAR_SRC_RE = /^(?:data:image\/|blob:|https?:\/\/|\/|\.\.?\/|capacitor:\/\/|file:\/\/|asset:\/\/|app:\/\/|rona-desktop:\/\/)/i;
 function isValidServerAvatarValue(value) {
@@ -7161,6 +7162,7 @@ function emptyRecordsMap() {
     presets: createNullBucket(),
     galleryMeta: createNullBucket(),
     risuData: createNullBucket(),
+    companion: createNullBucket(),
     secrets: createNullBucket()
   };
 }
@@ -7878,6 +7880,7 @@ var SyncStore = class _SyncStore {
       presets: 0,
       galleryMeta: 0,
       risuData: 0,
+      companion: 0,
       secrets: 0,
       blobs: 0
     };
@@ -24214,7 +24217,7 @@ ${capturedErrorLines.join("\n")}` : stderrTail;
 };
 
 // src/app.ts
-var SERVER_VERSION = "1.0.108";
+var SERVER_VERSION = "1.0.109";
 function resolvePublicDir() {
   if (process.env.RONA_PC_SERVER_PUBLIC) return path18.resolve(process.env.RONA_PC_SERVER_PUBLIC);
   const here = path18.dirname(fileURLToPath(import.meta.url));
@@ -30330,6 +30333,7 @@ export {
   SD_SEED_MIN,
   SD_SERVER_FATAL_LOAD_RE,
   SERVER_VERSION,
+  SYNC_NAMESPACES,
   SdModelConverter,
   ServerUpdater,
   SyncStore,

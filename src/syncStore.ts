@@ -56,7 +56,7 @@ export interface SyncPushResult {
 }
 
 const SHA256_RE = /^[a-f0-9]{64}$/;
-const INLINE_BLOB_TOKEN_RE = /^__rona_blob__:([a-f0-9]{64})(?::[^\s]+)?$/i;
+const INLINE_BLOB_TOKEN_RE = /^__rona_blob__:([a-f0-9]{64})(?::.*)?$/i;
 const SERVER_UNHYDRATED_AVATAR_RE =
   /^(?:__?idb(?:_avatar|_media|_asset)?__?|idb:\/\/|idb:|unhydrated|pending|null|undefined|\[object\s+object\]|about:blank)/i;
 const SERVER_VALID_AVATAR_SRC_RE =
@@ -166,6 +166,7 @@ function emptyRecordsMap(): Record<SyncNamespace, Record<string, SyncRecord>> {
     presets: createNullBucket(),
     galleryMeta: createNullBucket(),
     risuData: createNullBucket(),
+    companion: createNullBucket(),
     secrets: createNullBucket(),
   };
 }
@@ -1049,6 +1050,7 @@ export class SyncStore {
       presets: 0,
       galleryMeta: 0,
       risuData: 0,
+      companion: 0,
       secrets: 0,
       blobs: 0,
     };
